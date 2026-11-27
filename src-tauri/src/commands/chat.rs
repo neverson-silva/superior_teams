@@ -384,6 +384,51 @@ pub async fn search_chat_messages(
 }
 
 #[tauri::command]
+pub async fn get_global_search_bootstrap(
+    state: State<'_, AppState>,
+) -> Result<crate::domain::search::GlobalSearchBootstrap, AppError> {
+    state.database.global_search_bootstrap().await
+}
+
+#[tauri::command]
+pub async fn record_global_search(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.database.record_global_search(query).await
+}
+
+#[tauri::command]
+pub async fn search_global_cached_messages(
+    query: String,
+    category: String,
+    offset: usize,
+    limit: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::domain::search::GlobalSearchMessageResult>, AppError> {
+    state.database.search_global_cached_messages(query, category, offset, limit).await
+}
+
+#[tauri::command]
+pub async fn search_global_cached_conversations(
+    query: String,
+    category: String,
+    limit: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::domain::search::GlobalSearchConversationResult>, AppError> {
+    state.database.search_global_cached_conversations(query, category, limit).await
+}
+
+#[tauri::command]
+pub async fn search_global_cached_calendar(
+    query: String,
+    limit: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::domain::search::GlobalSearchCalendarResult>, AppError> {
+    state.database.search_global_cached_calendar(query, limit).await
+}
+
+#[tauri::command]
 pub async fn search_conversation_messages(
     chat_id: String,
     query: String,

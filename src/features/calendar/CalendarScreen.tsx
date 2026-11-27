@@ -13,7 +13,7 @@ import { MonthGrid } from "./MonthGrid";
 import { useAppStore } from "../../stores/app.store";
 import { useAuthStore } from "../../stores/auth.store";
 import {
-  addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, loadCalendarRange, localDateKey, monthGridDayCount, monthGridStart, openMeeting, parseLocalDateKey, readCalendarMemoryRange, rememberCalendarRange, respondToCalendarEvent, updateCalendarPersonalFields, weekStart,
+  addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, openMeeting, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
   type CalendarResponse,
   type CalendarCategory, type CalendarEvent, type CalendarRange,
 } from "./calendar";
@@ -23,7 +23,7 @@ const monthFormat = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "num
 const fullDayFormat = new Intl.DateTimeFormat("pt-BR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const noEvents: CalendarEvent[] = [];
 
-export function CalendarScreen({ onOpenChat }: { onOpenChat: (chatId: string) => void }) {
+export function CalendarScreen({ onOpenChat, active = true }: { onOpenChat: (chatId: string) => void; active?: boolean }) {
   const view = useAppStore((state) => state.calendarView);
   const setView = useAppStore((state) => state.setCalendarView);
   const anchorDate = useAppStore((state) => state.calendarAnchorDate);
@@ -32,6 +32,7 @@ export function CalendarScreen({ onOpenChat }: { onOpenChat: (chatId: string) =>
   const week = useMemo(() => weekStart(selectedDay), [selectedDay]);
   const accountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
   const [attempt, setAttempt] = useState(0);
+  const [forceRefreshAttempt, setForceRefreshAttempt] = useState<number | null>(null);
   const [calendar, setCalendar] = useState<{ key: string; data: CalendarRange }>();
   const [loading, setLoading] = useState<{ key: string }>();
   const [failure, setFailure] = useState<{ key: string; message: string }>();
@@ -51,7 +52,11 @@ export function CalendarScreen({ onOpenChat }: { onOpenChat: (chatId: string) =>
   const [categories, setCategories] = useState<CalendarCategory[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState(false);
   const categoriesRequested = useRef(false);
-  const reload = () => setAttempt((value) => value + 1);
+  const reload = () => {
+    const nextAttempt = attempt + 1;
+    setForceRefreshAttempt(nextAttempt);
+    setAttempt(nextAttempt);
+  };
   const monthDays = monthGridDayCount(selectedDay);
   const rangeStart = view === "month" ? monthGridStart(selectedDay) : view === "day" ? selectedDay : week;
   const rangeEnd = addDays(rangeStart, view === "month" ? monthDays : view === "day" ? 1 : 7);
@@ -59,8 +64,8 @@ export function CalendarScreen({ onOpenChat }: { onOpenChat: (chatId: string) =>
   const endsAt = rangeEnd.toISOString();
   const rangeKey = `${accountId}:${startsAt}:${endsAt}`;
   const requestKey = `${rangeKey}:${attempt}`;
-  const memoryRange = useMemo(() => readCalendarMemoryRange(accountId, rangeStart, rangeEnd), [accountId, rangeKey]);
-  const result = calendar?.key === rangeKey ? calendar.data : memoryRange;
+  const forceRefresh = forceRefreshAttempt === attempt;
+  const result = calendar?.key === rangeKey ? calendar.data : undefined;
   const issue = failure?.key === requestKey ? failure.message : "";
   // Treat an uncached range as loading on the first render, before the effect
   // starts, so the empty-state message never flashes while SQLite is queried.
@@ -78,47 +83,60 @@ export function CalendarScreen({ onOpenChat }: { onOpenChat: (chatId: string) =>
   }, [contextEvent]);
 
   useEffect(() => {
-    let active = true;
+    if (!active) return;
+    let current = true;
     setLoading({ key: requestKey });
     setFailure((current) => current?.key === requestKey ? undefined : current);
 
-    // Hydrate the bounded local snapshot before starting the remote refresh.
-    // Running both requests in parallel allowed a fast/empty Graph response to
-    // win the race and suppress a valid SQLite snapshot that arrived later.
+    // Render the local SQLite snapshot first. A fresh snapshot ends this pass;
+    // stale or missing ranges refresh in the background.
     void (async () => {
       try {
         const cached = await loadCachedCalendarRange(rangeStart, rangeEnd);
-        if (!active) return;
+        if (!current) return;
         if (cached) {
-          rememberCalendarRange(accountId, rangeStart, rangeEnd, cached.range);
           setCalendar({ key: rangeKey, data: cached.range });
-          // Give React a frame to paint the local agenda before remote I/O.
-          await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-          if (!active) return;
+          if (cached.fresh && !forceRefresh) {
+            setLoading((loadingState) => loadingState?.key === requestKey ? undefined : loadingState);
+            return;
+          }
         }
       } catch {
         // A local cache read failure should not prevent the remote refresh.
       }
 
       try {
-        const data = await loadCalendarRange(rangeStart, rangeEnd);
-        if (!active) return;
-        rememberCalendarRange(accountId, rangeStart, rangeEnd, data);
-        setCalendar({ key: rangeKey, data });
-        setCreated((event) => event && data.events.some((item) => item.id === event.id) ? null : event);
+        // The native command persists the response directly to SQLite and
+        // returns only a small summary. Read the bounded visible range back
+        // from SQLite after it finishes, avoiding a second in-memory snapshot.
+        await syncCalendarRangeToCache(rangeStart, rangeEnd, forceRefresh);
+        if (!current) return;
+        const refreshed = await loadCachedCalendarRange(rangeStart, rangeEnd);
+        if (!current) return;
+        if (refreshed) setCalendar({ key: rangeKey, data: refreshed.range });
+        setCreated((event) => event && refreshed?.range.events.some((item) => item.id === event.id) ? null : event);
+        if (forceRefresh) setForceRefreshAttempt(null);
         setFailure((current) => current?.key === requestKey ? undefined : current);
       } catch (error: unknown) {
-        if (active) {
+        if (current) {
           // Keep a valid local snapshot visible on transient provider failures.
           setFailure({ key: requestKey, message: calendarIssue(error, "Não foi possível carregar a agenda.") });
         }
       } finally {
-        if (active) setLoading((current) => current?.key === requestKey ? undefined : current);
+        if (current) setLoading((loadingState) => loadingState?.key === requestKey ? undefined : loadingState);
       }
     })();
 
-    return () => { active = false; };
-  }, [requestKey, rangeKey, accountId, rangeStart.getTime(), rangeEnd.getTime()]);
+    return () => { current = false; };
+  }, [active, forceRefresh, requestKey, rangeKey, accountId, rangeStart.getTime(), rangeEnd.getTime()]);
+
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") setAttempt((value) => value + 1);
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
 
   const events = useMemo(() => {
     const synced = result?.events ?? noEvents;

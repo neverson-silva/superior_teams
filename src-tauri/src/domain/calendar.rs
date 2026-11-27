@@ -73,6 +73,14 @@ pub struct CalendarRange {
 pub struct CachedCalendarRange {
     pub range: CalendarRange,
     pub complete: bool,
+    pub fresh: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarSyncSummary {
+    pub event_count: Option<usize>,
+    pub skipped_fresh_cache: bool,
 }
 
 #[derive(Serialize)]

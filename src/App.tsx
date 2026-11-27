@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { RefreshCw } from "lucide-react";
@@ -9,6 +9,7 @@ import { TopBar } from "./components/TopBar";
 import { AuthScreen } from "./features/auth/AuthScreen";
 import { startChatSyncService } from "./features/chat/chat-sync-service";
 import { prepareChatStartup, type ChatStartupSnapshot } from "./features/chat/chat-startup-sync";
+import { syncPreferredCalendarRangeToCache } from "./features/calendar/calendar";
 import { beginStartupCycle, markStartupMilestone } from "./features/chat/startup-metrics";
 import { ConnectionBanner } from "./features/auth/ConnectionBanner";
 import { classifyNotificationCategory, decideChatNotification, notificationChatIdFromAction } from "./features/notifications/notification-policy";
@@ -41,6 +42,7 @@ export default function App() {
     setScreen(next);
   }, []);
   const [mainStartupReady, setMainStartupReady] = useState(false);
+  const [nativeWindowMaterial, setNativeWindowMaterial] = useState(false);
   const [mainWindowPresented, setMainWindowPresented] = useState(false);
   const mainWindowPresentedRef = useRef(mainWindowPresented);
   mainWindowPresentedRef.current = mainWindowPresented;
@@ -52,6 +54,13 @@ export default function App() {
   const syncServiceCleanup = useRef<(() => void) | null>(null);
   const startupCycleStartedAt = useRef(performance.now());
   const activeChatIdRef = useRef("");
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("native_window_material_enabled")
+      .then((enabled) => { if (active) setNativeWindowMaterial(enabled); })
+      .catch(() => { if (active) setNativeWindowMaterial(false); });
+    return () => { active = false; };
+  }, []);
   const notificationQueueRef = useRef(new Map<string, { conversationId: string; messageId: string; receivedAt: number }>());
   const notificationWorkerRef = useRef(false);
   const notificationPreferencesRef = useRef<{ expiresAt: number; value: { chatMessagesBanner: boolean; personalMentionsBanner: boolean; everyoneMentionsBanner: boolean; showPreview: boolean } } | null>(null);
@@ -248,6 +257,7 @@ export default function App() {
                   try {
                     await invoke<void>("mark_chat_unread_local", { chatId: conversationId });
                     unreadMarkersWritten += 1;
+                    window.dispatchEvent(new CustomEvent("superior-teams:chat-synced", { detail: { chatId: conversationId } }));
                   } catch {
                     if (import.meta.env.DEV) console.debug("[notifications] local-unread-update-failed", { receivedAt: event.receivedAt });
                   }
@@ -532,6 +542,21 @@ export default function App() {
     startupWorkStarted.current = true;
     let active = true;
     let revealTimer: number | undefined;
+    if (authStatus === "authenticated" && profileCacheSafe) {
+      void emit("calendar-startup-sync-status", { status: "started" }).catch(() => {});
+    }
+    const calendarSync = authStatus === "authenticated" && profileCacheSafe
+      ? syncPreferredCalendarRangeToCache().then((summary) => {
+        void emit("calendar-startup-sync-status", { status: "ready" }).catch(() => {});
+        if (active) markStartupMilestone("calendar-cache-ready", {
+          events: summary.eventCount,
+          skippedFreshCache: summary.skippedFreshCache,
+        });
+      }).catch(() => {
+        void emit("calendar-startup-sync-status", { status: "degraded" }).catch(() => {});
+        if (active) markStartupMilestone("calendar-cache-degraded");
+      })
+      : Promise.resolve();
     const prepareLocalData = authStatus === "authenticated" && profileCacheSafe
       ? prepareChatStartup()
         .then((snapshot) => {
@@ -598,7 +623,7 @@ export default function App() {
       ? settleWithin(chatImport!, CHAT_SCREEN_PRELOAD_DEADLINE_MS)
       : Promise.resolve();
 
-    void Promise.all([prepareLocalData, preloadChatScreen]).finally(() => {
+    void Promise.all([prepareLocalData, preloadChatScreen, settleWithin(calendarSync, 4_500)]).finally(() => {
       if (!active) return;
       const remainingSplashTime = Math.max(
         0,
@@ -667,7 +692,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-window bg-app-bg font-sans text-app-text">
+    <div data-native-window-material={nativeWindowMaterial ? "true" : "false"} className="app-window-root flex h-full min-h-0 flex-col overflow-hidden rounded-window bg-app-bg font-sans text-app-text">
       <TopBar
         authStatus={authStatus}
         onOpenConversation={openSearchConversation}
@@ -725,7 +750,7 @@ export default function App() {
               />}
               {calendarVisited && (
                 <div className={screen === "calendar" ? "absolute inset-0" : "hidden"} aria-hidden={screen !== "calendar"}>
-                  <CalendarScreen onOpenChat={openSearchConversation} />
+                  <CalendarScreen active={screen === "calendar"} onOpenChat={openSearchConversation} />
                 </div>
               )}
               {screen === "settings" && <SettingsScreen />}

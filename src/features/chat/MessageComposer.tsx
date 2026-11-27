@@ -178,20 +178,31 @@ export function MessageComposer({
   }
 
   function handlePrimaryTextKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (!mentionQuery || mentionQuery.chatId !== chatId || hasFiles) return;
-    if (event.key === "ArrowDown" && mentionCandidates.length) {
-      event.preventDefault();
-      setActiveMentionIndex((index) => (index + 1) % mentionCandidates.length);
-    } else if (event.key === "ArrowUp" && mentionCandidates.length) {
-      event.preventDefault();
-      setActiveMentionIndex((index) => (index + mentionCandidates.length - 1) % mentionCandidates.length);
-    } else if (event.key === "Enter" && mentionCandidates[activeMentionIndex]) {
+    if (event.key !== "Enter") {
+      if (!mentionQuery || mentionQuery.chatId !== chatId || hasFiles) return;
+      if (event.key === "ArrowDown" && mentionCandidates.length) {
+        event.preventDefault();
+        setActiveMentionIndex((index) => (index + 1) % mentionCandidates.length);
+      } else if (event.key === "ArrowUp" && mentionCandidates.length) {
+        event.preventDefault();
+        setActiveMentionIndex((index) => (index + mentionCandidates.length - 1) % mentionCandidates.length);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+      }
+      return;
+    }
+
+    // Let IME confirm its current composition. Shift+Enter is the only
+    // keyboard path that inserts a line break; plain Enter submits the form.
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.shiftKey) return;
+    if (mentionQuery?.chatId === chatId && !hasFiles && mentionCandidates[activeMentionIndex]) {
       event.preventDefault();
       chooseMention(mentionCandidates[activeMentionIndex]);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      setMentionQuery(null);
+      return;
     }
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
   }
 
   const addTextBlock = () => {

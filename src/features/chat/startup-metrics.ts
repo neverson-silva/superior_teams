@@ -9,6 +9,8 @@ type StartupMilestone =
   | "presence-initial-timeout"
   | "presence-wait-settled"
   | "remote-sync-started"
+  | "calendar-cache-ready"
+  | "calendar-cache-degraded"
   | "chat-module-ready"
   | "startup-ready"
   | "startup-fail-open"
@@ -60,6 +62,8 @@ export function readStartupTimeline() {
     presenceInitialTimeoutMs: elapsed(currentCycle.milestones["presence-initial-timeout"]),
     presenceWaitSettledMs: elapsed(currentCycle.milestones["presence-wait-settled"]),
     remoteSyncStartedMs: elapsed(currentCycle.milestones["remote-sync-started"]),
+    calendarCacheReadyMs: elapsed(currentCycle.milestones["calendar-cache-ready"]),
+    calendarCacheDegradedMs: elapsed(currentCycle.milestones["calendar-cache-degraded"]),
     chatModuleReadyMs: elapsed(currentCycle.milestones["chat-module-ready"]),
     startupReadyMs: elapsed(currentCycle.milestones["startup-ready"]),
     startupFailOpenMs: elapsed(currentCycle.milestones["startup-fail-open"]),

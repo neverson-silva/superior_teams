@@ -40,87 +40,19 @@ COLOCAR ONE DRIVE, NO LEFT PANEL
 
 *******
 
-------
-
 ---
-
----
-
----
-
-## 6. PADRONIZAR O FORMATO DOS BALÕES
-
-Os balões atuais do SuperiorTeams são visivelmente mais arredondados que os do Teams original.
-
-Isso faz a interface parecer outro mensageiro, e não o Teams.
-
-Inspecione e reproduza:
-
-- Raio dos cantos.
-- Padding horizontal.
-- Padding vertical.
-- Cor de fundo das mensagens recebidas.
-- Cor de fundo das mensagens enviadas.
-- Tratamento dos cantos em mensagens agrupadas.
-- Eventuais bordas e estados de hover.
-- Estados de seleção.
-
-Não utilize `rounded-xl`, `rounded-2xl` ou outras classes simplesmente por preferência estética.
-
-**O border-radius deve ser determinado pela referência.**
-
-O Teams original apresenta balões mais discretos e retangulares.
-
-Não introduza sombras, gradientes ou efeitos adicionais inexistentes na referência.
-
----
+EM EXIBIÇÕES RAPIDAS ADICIONAR RASCUNHOS, E INTEGRAR DE VERDADE.
+MENCOES, SALVO, RASCUNHOS.
 
 
 ---
-
+Quando clico numa imagem deve abrir um zoom igual do original, premium, bonito e suave.
+Mas ta abrindo um bem feio, muito feio mesmo.. use rea tools para ver como é feito.
+replique
 
 ---
-
-## 10. TEXTO RICO, MENSAGENS LONGAS E REAÇÕES
-
-O texto deve ser renderizado com fidelidade semântica e visual.
-
-### Mensagens longas
-
-Valide a quebra de linha contra o Teams original usando mensagens idênticas.
-
-A combinação de largura, fonte, peso e altura de linha deve produzir resultados próximos da referência.
-
-### Menções
-
-No print do Teams original, menções a usuários aparecem com destaque visual, como ocorre com o nome Neverson.
-
-Garanta que a implementação suporte o destaque correto quando os dados identificarem uma menção.
-
-Não transforme texto comum em menção por simples correspondência de nomes.
-
-### Parágrafos e listas
-
-Preserve:
-
-- Linhas em branco.
-- Recuos de listas.
-- Numeração.
-- Espaçamento entre blocos.
-- Links clicáveis.
-
-### Reações
-
-As reações devem:
-
-- Ficar posicionadas junto à borda inferior do balão.
-- Ter tamanho equivalente ao original.
-- Respeitar a sobreposição vertical observada na referência.
-- Não deformar o balão.
-- Não provocar mudança de posição do texto.
-- Não comprometer o espaçamento entre mensagens.
-
-**NÃO REESCREVA A LÓGICA DE REAÇÕES.** Preserve ordenação de chegada, estado otimista e sincronização existentes. Modifique apenas a apresentação visual necessária.
+NO geral todas as imagens ficaram menor, nao ficaram com o mesmo tamanho que o teams original tem 
+imagens, wide (width maior) no original sao um pouco maiores, e agora estao menores
 
 ---
 

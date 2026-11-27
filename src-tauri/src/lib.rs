@@ -7,6 +7,30 @@ mod infrastructure;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
+pub struct NativeWindowMaterial(pub bool);
+
+#[tauri::command]
+fn native_window_material_enabled(state: tauri::State<'_, NativeWindowMaterial>) -> bool {
+    state.0
+}
+
+#[cfg(target_os = "macos")]
+fn apply_native_window_corner_radius(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle().map_err(|error| error.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("A janela principal não expôs uma view AppKit.".into());
+    };
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    view.setWantsLayer(true);
+    let layer = view.layer().ok_or_else(|| "A view AppKit não criou sua camada.".to_string())?;
+    layer.setCornerRadius(12.0);
+    layer.setMasksToBounds(true);
+    Ok(())
+}
+
 use application::{
     activity_engine::ActivityEngine, call_history_engine::CallHistoryEngine,
     chat_sections::ChatSections, meeting_engine::MeetingEngine, message_engine::MessageEngine,
@@ -153,6 +177,32 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            let native_window_material_enabled = {
+                use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+
+                app.get_webview_window("main").is_some_and(|window| {
+                    if let Err(error) = apply_native_window_corner_radius(&window) {
+                        eprintln!("[window-frame] macOS corner clipping unavailable: {error}");
+                    }
+                    match apply_vibrancy(
+                        &window,
+                        NSVisualEffectMaterial::Sidebar,
+                        Some(NSVisualEffectState::FollowsWindowActiveState),
+                        Some(12.0),
+                    ) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            eprintln!("[window-material] macOS vibrancy unavailable: {error}");
+                            false
+                        }
+                    }
+                })
+            };
+            #[cfg(not(target_os = "macos"))]
+            let native_window_material_enabled = false;
+            app.manage(NativeWindowMaterial(native_window_material_enabled));
+
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             #[cfg(unix)]
@@ -205,6 +255,7 @@ pub fn run() {
             finish_startup,
             complete_startup_splash,
             set_authenticated_window,
+            native_window_material_enabled,
             auth::auth_status,
             auth::validate_chat_session,
             auth::start_teams_realtime,
@@ -260,6 +311,11 @@ pub fn run() {
             chat::get_chat_user_org_chart,
             chat::load_more_chats,
             chat::search_chat_messages,
+            chat::get_global_search_bootstrap,
+            chat::record_global_search,
+            chat::search_global_cached_messages,
+            chat::search_global_cached_conversations,
+            chat::search_global_cached_calendar,
             chat::search_conversation_messages,
             chat::load_chat_message_context,
             chat::get_latest_messages,
@@ -305,6 +361,7 @@ pub fn run() {
             chat::restore_message,
             calendar::list_calendar_range,
             calendar::get_cached_calendar_range,
+            calendar::sync_calendar_range_cache,
             calendar::list_calendar_transcripts,
             calendar::list_calendar_attendance_reports,
             calendar::list_calendar_attendance_records,

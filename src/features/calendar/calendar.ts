@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useAuthStore } from "../../stores/auth.store";
+import { useAppStore } from "../../stores/app.store";
 
 export type CalendarEvent = {
   id: string;
@@ -24,71 +25,10 @@ export type CalendarEvent = {
 };
 
 export type CalendarRange = { events: CalendarEvent[]; truncated: boolean };
-export type CachedCalendarRange = { range: CalendarRange; complete: boolean };
+export type CachedCalendarRange = { range: CalendarRange; complete: boolean; fresh: boolean };
+export type CalendarSyncSummary = { eventCount: number | null; skippedFreshCache: boolean };
 
-type CalendarSnapshot = {
-  accountId: string;
-  startsAt: number;
-  endsAt: number;
-  data: CalendarRange;
-};
-
-// A small session cache makes calendar navigation instant without retaining an
-// unbounded copy of the user's calendar in React or Zustand.
-const calendarSnapshots: CalendarSnapshot[] = [];
-const MAX_CALENDAR_SNAPSHOTS = 24;
-const MAX_SNAPSHOTS_PER_ACCOUNT = 8;
-
-function eventOverlapsRange(event: CalendarEvent, startsAt: number, endsAt: number) {
-  const eventStart = Date.parse(event.startsAt);
-  const eventEnd = Date.parse(event.endsAt);
-  return Number.isFinite(eventStart) && Number.isFinite(eventEnd) && eventStart < endsAt && eventEnd > startsAt;
-}
-
-export function rememberCalendarRange(accountId: string, startsAt: Date, endsAt: Date, data: CalendarRange) {
-  if (!accountId || startsAt >= endsAt) return;
-  const snapshot: CalendarSnapshot = {
-    accountId,
-    startsAt: startsAt.getTime(),
-    endsAt: endsAt.getTime(),
-    data: { events: [...data.events], truncated: data.truncated },
-  };
-  const exact = calendarSnapshots.findIndex((entry) => entry.accountId === accountId && entry.startsAt === snapshot.startsAt && entry.endsAt === snapshot.endsAt);
-  if (exact >= 0) calendarSnapshots.splice(exact, 1);
-  calendarSnapshots.push(snapshot);
-
-  let accountEntries = calendarSnapshots.filter((entry) => entry.accountId === accountId);
-  while (accountEntries.length > MAX_SNAPSHOTS_PER_ACCOUNT) {
-    const oldest = accountEntries.shift();
-    if (oldest) calendarSnapshots.splice(calendarSnapshots.indexOf(oldest), 1);
-  }
-  while (calendarSnapshots.length > MAX_CALENDAR_SNAPSHOTS) calendarSnapshots.shift();
-}
-
-export function readCalendarMemoryRange(accountId: string, startsAt: Date, endsAt: Date): CalendarRange | undefined {
-  if (!accountId || startsAt >= endsAt) return undefined;
-  const start = startsAt.getTime();
-  const end = endsAt.getTime();
-  const matching = calendarSnapshots.filter((entry) => entry.accountId === accountId && entry.startsAt < end && entry.endsAt > start);
-  if (!matching.length) return undefined;
-
-  const sources = matching;
-  const eventsById = new Map<string, CalendarEvent>();
-  for (const source of sources) {
-    for (const event of source.data.events) {
-      if (eventOverlapsRange(event, start, end)) eventsById.set(event.id, event);
-    }
-  }
-  // Touch all contributing snapshots together, without mutating the array
-  // while iterating it. This keeps the per-account memory cache bounded/LRU.
-  const touched = new Set(sources);
-  const retained = calendarSnapshots.filter((snapshot) => !touched.has(snapshot));
-  calendarSnapshots.splice(0, calendarSnapshots.length, ...retained, ...sources);
-  return {
-    events: [...eventsById.values()].sort(compareCalendarEventStart),
-    truncated: sources.some((source) => source.data.truncated),
-  };
-}
+const calendarSyncsInFlight = new Map<string, Promise<CalendarSyncSummary>>();
 
 export type CalendarTranscript = { id: string; createdAt: string | null; endedAt: string | null };
 export type CalendarTranscriptList = { transcripts: CalendarTranscript[]; truncated: boolean };
@@ -156,6 +96,43 @@ export function loadCalendarRange(startsAt: Date, endsAt: Date) {
     startsAt: startsAt.toISOString(),
     endsAt: endsAt.toISOString(),
   });
+}
+
+export function syncCalendarRangeToCache(startsAt: Date, endsAt: Date, forceRefresh = false) {
+  const key = `${startsAt.toISOString()}:${endsAt.toISOString()}:${forceRefresh}`;
+  const existing = calendarSyncsInFlight.get(key);
+  if (existing) return existing;
+  const request = invoke<CalendarSyncSummary>("sync_calendar_range_cache", {
+    startsAt: startsAt.toISOString(),
+    endsAt: endsAt.toISOString(),
+    forceRefresh,
+  }).finally(() => {
+    if (calendarSyncsInFlight.get(key) === request) calendarSyncsInFlight.delete(key);
+  });
+  calendarSyncsInFlight.set(key, request);
+  return request;
+}
+
+export async function syncPreferredCalendarRangeToCache() {
+  if (!useAppStore.persist.hasHydrated()) {
+    await new Promise<void>((resolve) => {
+      let unsubscribe = () => {};
+      const timeout = window.setTimeout(() => {
+        unsubscribe();
+        resolve();
+      }, 1_500);
+      unsubscribe = useAppStore.persist.onFinishHydration(() => {
+        window.clearTimeout(timeout);
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+  const { calendarView: view, calendarAnchorDate: anchorDate } = useAppStore.getState();
+  const selected = parseLocalDateKey(anchorDate);
+  const start = view === "month" ? monthGridStart(selected) : view === "day" ? selected : weekStart(selected);
+  const end = addDays(start, view === "month" ? monthGridDayCount(selected) : view === "day" ? 1 : 7);
+  return syncCalendarRangeToCache(start, end);
 }
 
 export function loadCachedCalendarRange(startsAt: Date, endsAt: Date) {

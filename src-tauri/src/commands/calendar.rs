@@ -69,6 +69,34 @@ pub async fn get_cached_calendar_range(
 }
 
 #[tauri::command]
+pub async fn sync_calendar_range_cache(
+    starts_at: String,
+    ends_at: String,
+    force_refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<crate::domain::calendar::CalendarSyncSummary, AppError> {
+    ensure_calendar_account_identity(&state).await?;
+    if !force_refresh.unwrap_or(false) {
+        if state.database.calendar_range_cache_is_fresh(starts_at.clone(), ends_at.clone()).await? {
+            return Ok(crate::domain::calendar::CalendarSyncSummary {
+                event_count: None,
+                skipped_fresh_cache: true,
+            });
+        }
+    }
+    let range = match tokio::time::timeout(
+        Duration::from_secs(135),
+        state.graph.list_calendar_range(&starts_at, &ends_at),
+    ).await {
+        Ok(result) => result?,
+        Err(_) => return Err(AppError::new("calendar_timeout", "A agenda demorou para responder.")),
+    };
+    let event_count = range.events.len();
+    state.database.save_calendar_range(starts_at, ends_at, range).await?;
+    Ok(crate::domain::calendar::CalendarSyncSummary { event_count: Some(event_count), skipped_fresh_cache: false })
+}
+
+#[tauri::command]
 pub async fn list_calendar_transcripts(
     join_url: String,
     state: State<'_, AppState>,

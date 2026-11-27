@@ -141,7 +141,7 @@ export function MessageSearch({
     <div className="relative w-[min(620px,calc(100vw-540px))] min-w-[320px] max-[900px]:w-[min(460px,calc(100vw-540px))] max-[900px]:min-w-[240px] max-[680px]:w-full max-[680px]:min-w-0" onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) closeSearch();
       }}>
-      <form className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-line bg-global-search-background px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={submit}>
+      <form className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-divider bg-mention-card px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={submit}>
         <Search size={18} aria-hidden="true" />
         <input
           ref={inputRef}
@@ -157,7 +157,7 @@ export function MessageSearch({
           }}
           onFocus={() => setIsOpen(true)}
           onKeyDown={handleKeyDown}
-          placeholder="Pesquisar mensagens (⌘ E)"
+          placeholder="Pesquisar"
           aria-label="Pesquisar mensagens no Teams"
           aria-expanded={isOpen}
           aria-controls="teams-message-search-results"

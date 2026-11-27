@@ -390,8 +390,8 @@ impl ChatServiceClient {
 
     pub(super) async fn chat_muted(&self, chat_id: &str) -> Result<bool, AppError> {
         let session = self.auth.session().await?;
-        let thread = chatsvc::ChatListing::new(&session)
-            .thread(chat_id)
+        let conversation = chatsvc::ChatListing::new(&session)
+            .conversation(chat_id)
             .await
             .map_err(|error| match error {
                 chatsvc::Error::Session(error) => map_teams_session_error(error),
@@ -400,10 +400,10 @@ impl ChatServiceClient {
                     "Não foi possível consultar o mudo do chat.",
                 ),
             })?;
-        if let Some(error) = network_block_payload_error(&thread) {
+        if let Some(error) = network_block_payload_error(&conversation) {
             return Err(error);
         }
-        Ok(thread["properties"]["alerts"].as_str() == Some("false"))
+        Ok(conversation["properties"]["alerts"].as_str() == Some("false"))
     }
 
     pub(super) async fn post_file_message(

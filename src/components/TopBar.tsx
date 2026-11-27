@@ -395,7 +395,7 @@ export function TopBar({
 
   return (
     <header
-      className="grid h-11 shrink-0 select-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-line bg-chrome-panel/90 px-[10px] backdrop-blur-md max-[900px]:h-11 max-[900px]:gap-1 max-[900px]:px-2"
+      className="window-chrome-surface grid h-11 shrink-0 select-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-line px-[10px] max-[900px]:h-11 max-[900px]:gap-1 max-[900px]:px-2"
       onPointerDown={handleTitlebarPointerDown}
       onPointerMove={handleTitlebarPointerMove}
       onPointerUp={() => { dragStart.current = null; }}

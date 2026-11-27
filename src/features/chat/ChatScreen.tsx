@@ -298,6 +298,13 @@ function formatChatListTime(value: string | null | undefined, now = new Date()) 
   return formatTime(value, !isToday);
 }
 
+function formatChatTypingPreview(names: string[]) {
+  if (names.length === 1) return `${names[0]} está digitando…`;
+  if (names.length === 2) return `${names[0]} e ${names[1]} estão digitando…`;
+  if (names.length === 3) return `${names[0]}, ${names[1]} e ${names[2]} estão digitando…`;
+  return "Várias pessoas estão digitando…";
+}
+
 function formatMessageTimestamp(value: string | null | undefined, now = new Date()) {
   if (!value) return "";
   const date = new Date(value);
@@ -482,7 +489,7 @@ export function ChatScreen({
   const pinnedRevealRequest = useRef(0);
   const pinnedMessagesLoadedChat = useRef("");
   const pinnedMessagesLoadingChat = useRef("");
-  const [typingNames, setTypingNames] = useState<string[]>([]);
+  const [typingByConversation, setTypingByConversation] = useState<Record<string, Record<string, string>>>({});
   const [hasOlderMessages, setHasOlderMessages] = useState(initialMessagePage?.hasMoreOlder ?? false);
   const [hasNewerMessages, setHasNewerMessages] = useState(false);
   const [issue, setIssue] = useState<AuthIssue | null>(null);
@@ -543,7 +550,6 @@ export function ChatScreen({
   const [isResizingChatList, setIsResizingChatList] = useState(false);
   const chatLayoutRef = useRef<HTMLElement>(null);
   const messageStreamRef = useRef<HTMLDivElement>(null);
-  const typingUsersRef = useRef(new Map<string, string>());
   const typingTimersRef = useRef(new Map<string, number>());
   const resizeStart = useRef({ pointerX: 0, width: DEFAULT_CHAT_LIST_WIDTH });
   const loadingOlderRef = useRef(false);
@@ -564,6 +570,8 @@ export function ChatScreen({
   const pendingReactionKeysRef = useRef(new Set<string>());
   const reactionMutationQueuesRef = useRef(new Map<string, ReactionMutationQueue>());
   const manualUnreadChatIdsRef = useRef(new Set<string>());
+  const incomingUnreadChatIdsRef = useRef(new Set<string>());
+  const locallyReadChatIdsRef = useRef(new Set<string>());
   const messageChangeVersion = useRef(0);
   const visibleChatSyncInFlight = useRef(false);
   const loadedChatRef = useRef("");
@@ -571,13 +579,21 @@ export function ChatScreen({
   const initialScrollChatRef = useRef("");
   const prependAnchorRef = useRef<{ id: string; top: number } | null>(null);
   const messageTouchYRef = useRef<number | null>(null);
-  const clearTypingIndicators = useCallback(() => {
-    for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
-    typingTimersRef.current.clear();
-    typingUsersRef.current.clear();
-    setTypingNames([]);
-  }, []);
   const setSelectedChatId = useCallback((id: string) => {
+    if (id) {
+      const existing = chatsRef.current.find((chat) => chat.id === id);
+      const hadLocalUnread = manualUnreadChatIdsRef.current.has(id) || incomingUnreadChatIdsRef.current.has(id);
+      const shouldMarkRead = selectedChatIdRef.current !== id || existing?.isUnread !== false || hadLocalUnread;
+      manualUnreadChatIdsRef.current.delete(id);
+      incomingUnreadChatIdsRef.current.delete(id);
+      locallyReadChatIdsRef.current.add(id);
+      if (existing && (existing.isUnread !== false || hadLocalUnread)) {
+        const nextChats = chatsRef.current.map((chat) => chat.id === id ? { ...chat, isUnread: false } : chat);
+        chatsRef.current = nextChats;
+        setChats(nextChats);
+      }
+      if (shouldMarkRead) void invoke<void>("mark_chat_read", { chatId: id }).catch(() => {});
+    }
     if (selectedChatIdRef.current !== id) {
       searchNavigationRequestRef.current += 1;
       searchScrollPositionRequestRef.current += 1;
@@ -585,7 +601,6 @@ export function ChatScreen({
       searchScrollRestoreRef.current = null;
       setConversationSearchOpen(false);
       setSearchTargetMessageId(null);
-      clearTypingIndicators();
       messageChatGenerationRef.current += 1;
       messageWindowRef.current = [];
       messageRecordsRef.current.clear();
@@ -598,13 +613,12 @@ export function ChatScreen({
       setMessageRecordsVersion((version) => version + 1);
     }
     if (id && selectedChatIdRef.current !== id) startChatOpenMeasurement(id);
-    if (id) manualUnreadChatIdsRef.current.delete(id);
     selectedChatIdRef.current = id;
     setSelectedChatIdState(id);
     window.dispatchEvent(new CustomEvent("superior-teams:selected-chat", { detail: { chatId: id || null } }));
     if (id) void invoke<void>("set_last_selected_chat_id", { chatId: id }).catch(() => {});
     if (id) requestChatSyncScan(id);
-  }, [clearTypingIndicators]);
+  }, []);
 
   useEffect(() => {
     window.dispatchEvent(new CustomEvent("superior-teams:selected-chat", { detail: { chatId: selectedChatId || null } }));
@@ -614,8 +628,12 @@ export function ChatScreen({
     unreadRequestId.current += 1;
     for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
     typingTimersRef.current.clear();
-    typingUsersRef.current.clear();
   }, []);
+
+  const typingNames = useMemo(
+    () => Object.values(typingByConversation[selectedChatId] ?? {}),
+    [selectedChatId, typingByConversation],
+  );
 
   useEffect(() => {
     if (isResizingChatList) return;
@@ -734,13 +752,24 @@ export function ChatScreen({
     if (pendingChatMutationIdsRef.current.has(chat.id)) return;
     pendingChatMutationIdsRef.current.add(chat.id);
     const previous = chatsRef.current.find((entry) => entry.id === chat.id);
+    const wasManuallyUnread = manualUnreadChatIdsRef.current.has(chat.id);
+    const hadIncomingUnread = incomingUnreadChatIdsRef.current.has(chat.id);
+    manualUnreadChatIdsRef.current.delete(chat.id);
+    incomingUnreadChatIdsRef.current.delete(chat.id);
+    locallyReadChatIdsRef.current.add(chat.id);
     const optimistic = chatsRef.current.map((entry) => entry.id === chat.id ? { ...entry, isUnread: false } : entry);
     chatsRef.current = optimistic;
     setChats(optimistic);
     setChatActionIssue(null);
     try {
       await invoke<void>("mark_chat_read", { chatId: chat.id });
+      manualUnreadChatIdsRef.current.delete(chat.id);
+      incomingUnreadChatIdsRef.current.delete(chat.id);
+      locallyReadChatIdsRef.current.add(chat.id);
     } catch (error) {
+      locallyReadChatIdsRef.current.delete(chat.id);
+      if (wasManuallyUnread) manualUnreadChatIdsRef.current.add(chat.id);
+      if (hadIncomingUnread) incomingUnreadChatIdsRef.current.add(chat.id);
       if (previous) {
         const restored = chatsRef.current.map((entry) => entry.id === chat.id ? previous : entry);
         chatsRef.current = restored;
@@ -1734,15 +1763,22 @@ export function ChatScreen({
   const applyChatList = useCallback((page: ConversationPage, replace = false, preferredChatId?: string | null, preserveRemoteHasMore = false) => {
     const previousById = new Map(chatsRef.current.map((chat) => [chat.id, chat]));
     const items = page.items.map((chat) => {
+      if (chat.isUnread === false) locallyReadChatIdsRef.current.delete(chat.id);
       const previous = previousById.get(chat.id);
-      if (!previous) return chat;
+      if (!previous) {
+        if (manualUnreadChatIdsRef.current.has(chat.id) || incomingUnreadChatIdsRef.current.has(chat.id)) return { ...chat, isUnread: true };
+        if (locallyReadChatIdsRef.current.has(chat.id)) return { ...chat, isUnread: false };
+        return chat;
+      }
       const preservesPeer = chat.chatType === "oneOnOne"
         && chat.title === "Chat individual"
         && previous.avatarMembers[0]?.displayName
         && previous.avatarMembers[0].userId === chat.avatarMembers[0]?.userId;
       return {
         ...mergeConversationMetadata(previous, chat),
-        isUnread: chat.isUnread ?? previous.isUnread,
+        isUnread: manualUnreadChatIdsRef.current.has(chat.id) || incomingUnreadChatIdsRef.current.has(chat.id)
+          ? true
+          : locallyReadChatIdsRef.current.has(chat.id) ? false : chat.isUnread ?? previous.isUnread,
         ...(preservesPeer ? { title: previous.title, avatarMembers: previous.avatarMembers } : {}),
       };
     });
@@ -1780,6 +1816,8 @@ export function ChatScreen({
     const previousUnread = chatsRef.current.find((chat) => chat.id === chatId)?.isUnread ?? null;
     const previousSelectedChatId = selectedChatIdRef.current;
     manualUnreadChatIdsRef.current.add(chatId);
+    incomingUnreadChatIdsRef.current.delete(chatId);
+    locallyReadChatIdsRef.current.delete(chatId);
     const optimisticChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: true } : chat);
     chatsRef.current = optimisticChats;
     setChats(optimisticChats);
@@ -1953,6 +1991,8 @@ export function ChatScreen({
       setChatActionIssue(null);
       setMarkingChatReadStateId(null);
       manualUnreadChatIdsRef.current.clear();
+      incomingUnreadChatIdsRef.current.clear();
+      locallyReadChatIdsRef.current.clear();
       messageWindowRef.current = [];
       messageRecordsRef.current.clear();
       setChats([]);
@@ -2311,12 +2351,16 @@ export function ChatScreen({
     // Marking read requires Graph identity and write scopes. It is an optional
     // side effect and must never make a successfully loaded message history
     // look unavailable when the Teams session itself is still valid.
-    if (!useAuthStore.getState().currentUserProfile || manualUnreadChatIdsRef.current.has(chatId)) return;
+    if (manualUnreadChatIdsRef.current.has(chatId)) return;
+    incomingUnreadChatIdsRef.current.delete(chatId);
+    locallyReadChatIdsRef.current.add(chatId);
+    const nextChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: false } : chat);
+    chatsRef.current = nextChats;
+    setChats(nextChats);
+    if (!useAuthStore.getState().currentUserProfile) return;
     try {
       await invoke<void>("mark_chat_read", { chatId });
-      const nextChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: false } : chat);
-      chatsRef.current = nextChats;
-      setChats(nextChats);
+      manualUnreadChatIdsRef.current.delete(chatId);
     } catch {
       // Read markers are best-effort; their permissions are independent from
       // permission to list conversations and read message history.
@@ -2462,7 +2506,12 @@ export function ChatScreen({
     const updated = await invoke<Conversation | null>("get_cached_chat", { chatId });
     if (!updated || !chatsRef.current.some((chat) => chat.id === chatId)) return;
     const next = chatsRef.current.map((chat) => chat.id === chatId
-      ? { ...mergeConversationMetadata(chat, updated), isUnread: updated.isUnread ?? chat.isUnread }
+      ? {
+        ...mergeConversationMetadata(chat, updated),
+        isUnread: manualUnreadChatIdsRef.current.has(chatId) || incomingUnreadChatIdsRef.current.has(chatId)
+          ? true
+          : locallyReadChatIdsRef.current.has(chatId) ? false : updated.isUnread ?? chat.isUnread,
+      }
       : chat);
     chatsRef.current = next;
     setChats(next);
@@ -2521,7 +2570,12 @@ export function ChatScreen({
         const current = chatsRef.current;
         if (!current.some((chat) => chat.id === chatId)) return;
         const next = current.map((chat) => chat.id === chatId
-          ? { ...mergeConversationMetadata(chat, updated), isUnread: updated.isUnread ?? chat.isUnread }
+          ? {
+            ...mergeConversationMetadata(chat, updated),
+            isUnread: manualUnreadChatIdsRef.current.has(chatId) || incomingUnreadChatIdsRef.current.has(chatId)
+              ? true
+              : locallyReadChatIdsRef.current.has(chatId) ? false : updated.isUnread ?? chat.isUnread,
+          }
           : chat);
         chatsRef.current = next;
         setChats(next);
@@ -2737,26 +2791,72 @@ export function ChatScreen({
             return;
           }
           if (payload.kind === "typing") {
-            if (!payload.conversationId || payload.conversationId !== selectedChatIdRef.current) return;
-            const previousTimer = typingTimersRef.current.get(payload.userId);
+            const conversationId = payload.conversationId.trim();
+            const userId = payload.userId.trim();
+            if (!conversationId || !userId) return;
+            const timerKey = `${conversationId}\u0000${userId}`;
+            const previousTimer = typingTimersRef.current.get(timerKey);
             if (previousTimer !== undefined) window.clearTimeout(previousTimer);
             if (payload.active) {
-              typingUsersRef.current.set(payload.userId, payload.displayName.trim() || "Alguém");
-              setTypingNames([...typingUsersRef.current.values()]);
+              const displayName = payload.displayName.trim() || "Alguém";
+              setTypingByConversation((current) => ({
+                ...current,
+                [conversationId]: { ...(current[conversationId] ?? {}), [userId]: displayName },
+              }));
               const timer = window.setTimeout(() => {
-                typingTimersRef.current.delete(payload.userId);
-                typingUsersRef.current.delete(payload.userId);
-                setTypingNames([...typingUsersRef.current.values()]);
-              }, 5_000);
-              typingTimersRef.current.set(payload.userId, timer);
+                typingTimersRef.current.delete(timerKey);
+                setTypingByConversation((current) => {
+                  if (!current[conversationId]?.[userId]) return current;
+                  const users = { ...(current[conversationId] ?? {}) };
+                  delete users[userId];
+                  if (Object.keys(users).length === 0) {
+                    const next = { ...current };
+                    delete next[conversationId];
+                    return next;
+                  }
+                  return { ...current, [conversationId]: users };
+                });
+              }, 8_000);
+              typingTimersRef.current.set(timerKey, timer);
             } else {
-              typingTimersRef.current.delete(payload.userId);
-              typingUsersRef.current.delete(payload.userId);
-              setTypingNames([...typingUsersRef.current.values()]);
+              typingTimersRef.current.delete(timerKey);
+              setTypingByConversation((current) => {
+                if (!current[conversationId]?.[userId]) return current;
+                const users = { ...(current[conversationId] ?? {}) };
+                delete users[userId];
+                if (Object.keys(users).length === 0) {
+                  const next = { ...current };
+                  delete next[conversationId];
+                  return next;
+                }
+                return { ...current, [conversationId]: users };
+              });
             }
             return;
           }
-          if (payload.kind === "messageReceived") return;
+          if (payload.kind === "messageReceived") {
+            const chatId = payload.conversationId;
+            const isVisibleAndFollowing = chatId === selectedChatIdRef.current
+              && messageScrollModeRef.current === "FOLLOWING_LATEST";
+            if (isVisibleAndFollowing) {
+              if (incomingUnreadChatIdsRef.current.delete(chatId)) void markChatAsRead(chatId);
+              return;
+            }
+            incomingUnreadChatIdsRef.current.add(chatId);
+            locallyReadChatIdsRef.current.delete(chatId);
+            // The app-level notification worker treats a focused chat as read.
+            // When it is open but scrolled away from the latest message, retain
+            // the unread marker locally until the user returns to the bottom.
+            if (chatId === selectedChatIdRef.current) {
+              void invoke<void>("mark_chat_unread_local", { chatId }).catch(() => {});
+            }
+            const nextChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: true } : chat);
+            if (nextChats.some((chat, index) => chat !== chatsRef.current[index])) {
+              chatsRef.current = nextChats;
+              setChats(nextChats);
+            }
+            return;
+          }
           if (payload.kind === "messageLoss") {
             refreshConversationList = true;
             refreshConversationId = selectedChatIdRef.current;
@@ -2784,7 +2884,7 @@ export function ChatScreen({
       if (restartTimer !== undefined) window.clearTimeout(restartTimer);
       unlisten?.();
     };
-  }, [authStatus, clearPresence, mainWindowPresented, refreshActiveChat, refreshChats]);
+  }, [authStatus, clearPresence, mainWindowPresented, markChatAsRead, refreshActiveChat, refreshChats]);
 
   useLayoutEffect(() => {
     const searchRestore = searchScrollRestoreRef.current;
@@ -2947,7 +3047,10 @@ export function ChatScreen({
       messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
       void loadNewerMessages();
     }
-  }, [hasNewerMessages, hasOlderMessages, loadNewerMessages, loadOlderMessages]);
+    if (distanceToBottom <= 100 && incomingUnreadChatIdsRef.current.has(selectedChatIdRef.current)) {
+      void markChatAsRead(selectedChatIdRef.current);
+    }
+  }, [hasNewerMessages, hasOlderMessages, loadNewerMessages, loadOlderMessages, markChatAsRead]);
 
   const jumpToLatest = async () => {
     const chatId = selectedChatId;
@@ -3527,11 +3630,11 @@ export function ChatScreen({
   return (
     <section
       ref={chatLayoutRef}
-      className={`relative grid h-full min-h-0 w-full grid-cols-[var(--chat-list-width)_8px_minmax(400px,1fr)_var(--call-pane-width)] overflow-hidden bg-chat-list transition-[grid-template-columns] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:grid-cols-[var(--chat-list-width)_8px_minmax(360px,1fr)] max-[900px]:grid-cols-[var(--chat-list-width)_8px_minmax(310px,1fr)] max-[740px]:grid-cols-[minmax(0,1fr)]${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
+      className={`relative grid h-full min-h-0 w-full grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(400px,1fr)_var(--call-pane-width)] overflow-hidden bg-app-bg transition-[grid-template-columns] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(360px,1fr)] max-[900px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(310px,1fr)] max-[740px]:grid-cols-[minmax(0,1fr)]${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
       style={{ "--chat-list-width": `${chatListWidth}px`, "--call-pane-width": showCallPanel ? "330px" : "0px" } as CSSProperties}
       aria-label="Chat"
     >
-      <aside className="flex min-h-0 min-w-0 flex-col bg-chat-list max-[740px]:hidden" id="chat-list-pane">
+      <aside className="chat-list-material-surface flex min-h-0 min-w-0 flex-col max-[740px]:hidden" id="chat-list-pane">
         <div className="flex h-12 shrink-0 items-center justify-between pl-3 pr-2.5">
           <div className="min-w-0">
             <h1 className="m-0 text-[17px] font-semibold tracking-[-0.04em]">Chat</h1>
@@ -3560,7 +3663,7 @@ export function ChatScreen({
               : unreadStateIssue?.message ?? `${unknownUnreadCount} conversa(s) ainda sem estado de leitura.`}</span>
           {!isLoadingUnreadStates && unknownUnreadCount > 0 && <button className="shrink-0 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-app-text transition-colors hover:bg-surface-3" type="button" onClick={() => void loadChatUnreadStates()}>Consultar</button>}
         </div>}
-        <div className="min-h-0 flex-1 overflow-y-auto px-[7px] pb-4 pt-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" onScroll={handleChatListScroll}>
+        <div data-chat-list-viewport className="min-h-0 flex-1 overflow-y-auto px-[7px] pb-4 pt-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" onScroll={handleChatListScroll}>
           <div className="flex items-center gap-1.5 px-[7px] pb-[7px] pt-3 text-[10px] font-semibold tracking-[0.07em] text-muted"><ChevronDown size={14} /> EXIBIÇÕES RÁPIDAS</div>
           <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openMentions}><AtSign size={17} /> Menções</button>
           <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openSavedMessages}><Bookmark size={17} /> Salvo</button>
@@ -3572,6 +3675,7 @@ export function ChatScreen({
             renderChat={(chat) => (
               <ChatRow
                 chat={chat}
+                typingNames={Object.values(typingByConversation[chat.id] ?? {})}
                 active={chat.id === selectedChatId}
                 showPreview={showChatPreviews}
                 muted={mutedChatIds.has(chat.id)}
@@ -3669,7 +3773,7 @@ export function ChatScreen({
 
       <button
         type="button"
-        className="group relative z-[2] flex min-h-0 w-full touch-none cursor-col-resize items-stretch justify-center border-0 bg-transparent p-0 outline-none max-[740px]:hidden"
+        className="chat-list-resize-handle group relative flex min-h-0 w-px min-w-0 touch-none cursor-col-resize items-stretch justify-center border-0 outline-none max-[740px]:hidden"
         role="separator"
         aria-label="Redimensionar lista de chats"
         aria-controls="chat-list-pane conversation-pane"
@@ -3688,7 +3792,7 @@ export function ChatScreen({
         onKeyDown={handleChatListResizeKey}
         onDoubleClick={resetChatListWidth}
       >
-        <span className="h-full w-px bg-divider transition-colors group-hover:bg-brand-bright group-focus-visible:bg-brand-bright" aria-hidden="true" />
+        <span className="chat-list-divider h-full transition-colors group-hover:bg-brand-bright group-focus-visible:bg-brand-bright" aria-hidden="true" />
         <span className="pointer-events-none absolute left-1/2 top-1/2 z-[2] inline-flex h-8 w-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface-2 text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100">
           <GripVertical size={12} strokeWidth={2.25} aria-hidden="true" />
         </span>
@@ -3726,7 +3830,7 @@ export function ChatScreen({
               : messageWindow.length ? "Mensagens locais · sincronização pendente" : "Mensagens não carregadas"}</span>}
             {typingNames.length > 0 && <span className="flex items-center gap-1.5 text-xs font-medium text-good" role="status" aria-live="polite" aria-atomic="true">
               <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-good" aria-hidden="true" />
-              {typingNames.length === 1 ? `${typingNames[0]} está digitando…` : `${typingNames.length} pessoas estão digitando…`}
+              {formatChatTypingPreview(typingNames)}
             </span>}
             {pinnedMessagesIssue && <span className="max-w-full truncate text-[10px] text-warning" role="status" aria-live="polite" title={pinnedMessagesIssue}>{pinnedMessagesIssue}</span>}
           </div>
@@ -4161,6 +4265,7 @@ export function ChatScreen({
 
 function ChatRow({
   chat,
+  typingNames,
   active,
   showPreview,
   muted,
@@ -4170,6 +4275,7 @@ function ChatRow({
   onOpenContextMenu,
 }: {
   chat: Conversation;
+  typingNames: string[];
   active: boolean;
   showPreview: boolean;
   muted: boolean;
@@ -4196,7 +4302,7 @@ function ChatRow({
       if (!entry?.isIntersecting) return;
       onEnsureMuteState(chat.id);
       observer.disconnect();
-    }, { rootMargin: "64px" });
+    }, { root: row.closest<HTMLElement>("[data-chat-list-viewport]"), rootMargin: "96px" });
     observer.observe(row);
     return () => observer.disconnect();
   }, [authStatus, chat.id, onEnsureMuteState]);
@@ -4243,7 +4349,9 @@ function ChatRow({
         />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <b className={`truncate text-sm leading-[18px] ${unread ? "font-semibold text-chat-row-unread" : "font-normal text-chat-row-read"}`} title={chat.title}>{chat.title}</b>
-          {showPreview && chat.preview.trim() && <small className={`truncate text-[13px] leading-[17px] ${unread ? "font-medium text-chat-row-unread" : "font-normal text-chat-row-read"}`}>{chat.preview}</small>}
+          {(typingNames.length > 0 || (showPreview && chat.preview.trim())) && <small className={`truncate text-[13px] leading-[17px] ${typingNames.length > 0 ? "font-medium text-chat-row-unread" : unread ? "font-semibold text-chat-row-unread" : "font-normal text-chat-row-read"}`}>
+            {typingNames.length > 0 ? formatChatTypingPreview(typingNames) : chat.preview}
+          </small>}
         </span>
         <span className="flex h-9 shrink-0 flex-col items-end justify-between text-xs font-medium text-muted">
           <small className="text-xs text-muted">{formatChatListTime(chat.lastMessageAt)}</small>

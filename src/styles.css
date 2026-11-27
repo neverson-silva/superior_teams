@@ -367,6 +367,10 @@
   --calendar-event-working-elsewhere-fill: #302d56;
   --calendar-event-unknown-fill: #262334;
   --chat-list: #242421;
+  --chat-list-divider-width: 1px;
+  --chat-list-divider-color: #4d4d4d;
+  --window-titlebar-material: #302E30;
+  --app-rail-material: #302E30;
   --mention-card-background: #242424;
   --chat-event-text: #adadad;
   --chat-row-selected: #242424;
@@ -587,6 +591,10 @@
   --calendar-event-working-elsewhere-fill: #e8e4ff;
   --calendar-event-unknown-fill: #f0edf6;
   --chat-list: #f0f0fa;
+  --chat-list-divider-width: 1px;
+  --chat-list-divider-color: #d5d3d4;
+  --window-titlebar-material: #f5f5f5;
+  --app-rail-material: #f5f5f5;
   --mention-card-background: var(--surface-2);
   --chat-event-text: #6e6e6e;
   --chat-row-selected: #e8e8ec;
@@ -791,6 +799,70 @@
   html, body, #root { @apply m-0 h-full w-full min-w-80 bg-transparent; }
   body { @apply overflow-hidden text-[13px] text-app-text; }
   button:focus-visible, input:focus-visible { @apply outline-2 outline-offset-2 outline-brand-bright; }
+
+}
+
+.window-chrome-surface { background-color: var(--chrome-panel); }
+.app-rail-material-surface { background-color: var(--app-rail-material); }
+.chat-list-material-surface { background-color: var(--chat-list); }
+
+.chat-list-resize-handle {
+  position: relative;
+  z-index: 2;
+  inline-size: var(--chat-list-divider-width);
+  min-inline-size: var(--chat-list-divider-width);
+  padding: 0;
+  background: transparent;
+}
+
+.chat-list-resize-handle::before {
+  position: absolute;
+  inset-block: 0;
+  inset-inline: -4px;
+  content: "";
+  cursor: col-resize;
+}
+
+.chat-list-divider {
+  position: relative;
+  z-index: 1;
+  display: block;
+  inline-size: var(--chat-list-divider-width);
+  min-inline-size: var(--chat-list-divider-width);
+  background: var(--chat-list-divider-color);
+}
+
+.app-window-root {
+  --window-frame-radius: 12px;
+  border-radius: var(--window-frame-radius);
+  overflow: clip;
+  clip-path: inset(0 round var(--window-frame-radius));
+}
+
+.app-window-root[data-native-window-material="true"] {
+  background-color: transparent;
+  isolation: isolate;
+}
+
+.app-window-root[data-native-window-material="true"] .window-chrome-surface {
+  background-color: color-mix(in srgb, var(--window-titlebar-material) 90%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(135%);
+  backdrop-filter: blur(22px) saturate(135%);
+  border-top-left-radius: var(--window-frame-radius);
+  border-top-right-radius: var(--window-frame-radius);
+}
+
+.app-window-root[data-native-window-material="true"] .app-rail-material-surface {
+  background-color: color-mix(in srgb, var(--app-rail-material) 90%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(125%);
+  backdrop-filter: blur(22px) saturate(125%);
+  border-bottom-left-radius: var(--window-frame-radius);
+}
+
+.app-window-root[data-native-window-material="true"] .chat-list-material-surface {
+  background-color: color-mix(in srgb, var(--chat-list) 84%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(125%);
+  backdrop-filter: blur(22px) saturate(125%);
 }
 
 /* Chat */

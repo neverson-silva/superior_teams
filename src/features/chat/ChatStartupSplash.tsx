@@ -1,5 +1,24 @@
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 
 export function ChatStartupSplash() {
+  const [status, setStatus] = useState("Sincronizando sua agenda e preparando conversas…");
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ status: "started" | "ready" | "degraded" }>("calendar-startup-sync-status", ({ payload }) => {
+      if (!active) return;
+      setStatus(payload.status === "started"
+        ? "Sincronizando sua agenda e preparando conversas…"
+        : "Preparando suas conversas…");
+    }).then((dispose) => {
+      unlisten = dispose;
+      if (!active) dispose();
+    }).catch(() => {});
+    return () => { active = false; unlisten?.(); };
+  }, []);
+
   return (
     <main
       className="relative flex h-dvh min-h-0 w-full select-none items-center justify-center overflow-hidden rounded-[inherit] bg-gradient-to-br from-startup-canvas via-startup-canvas to-startup-lavender text-startup-ink"
@@ -20,7 +39,7 @@ export function ChatStartupSplash() {
         <div className="mt-14 h-[6px] w-full max-w-[258px] overflow-hidden rounded-full bg-startup-lavender" aria-hidden="true">
           <div className="motion-safe:animate-startup-progress h-full w-[36%] rounded-full bg-gradient-to-r from-startup-brand to-startup-brand-soft" />
         </div>
-        <span className="sr-only">Preparando seus chats e mensagens locais</span>
+        <span className="mt-3 text-[11px] text-startup-ink/70" aria-live="polite">{status}</span>
       </section>
     </main>
   );
