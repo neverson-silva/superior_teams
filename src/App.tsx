@@ -16,15 +16,20 @@ import { classifyNotificationCategory, decideChatNotification, notificationChatI
 import { ReauthBanner } from "./features/auth/ReauthBanner";
 import { isReauthenticationIssue, useAuthStore } from "./stores/auth.store";
 import { usePresenceStore } from "./stores/presence.store";
+import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "./features/search/search-types";
 
 const ChatScreen = lazy(() => import("./features/chat/ChatScreen").then((module) => ({ default: module.ChatScreen })));
 const TeamsScreen = lazy(() => import("./features/teams/TeamsScreen").then((module) => ({ default: module.TeamsScreen })));
 const CalendarScreen = lazy(() => import("./features/calendar/CalendarScreen").then((module) => ({ default: module.CalendarScreen })));
 const SettingsScreen = lazy(() => import("./features/settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+const GlobalSearchResultsScreen = lazy(() => import("./features/search/GlobalSearchResultsScreen").then((module) => ({ default: module.GlobalSearchResultsScreen })));
 
-export type AppScreen = "chat" | "teams" | "calendar" | "settings";
-type SearchConversationRequest = { chatId: string; requestId: string };
-type TeamChannelNavigationRequest = { channelId: string; requestId: string };
+export type AppScreen = "chat" | "teams" | "calendar" | "settings" | "search";
+type SearchConversationRequest = { chatId: string; messageId?: string; requestId: string };
+type TeamChannelNavigationRequest = { channelId: string; messageId?: string; requestId: string };
+type SearchPageRequest = { query: string; category: GlobalSearchCategory };
+type SearchProfileRequest = { person: GlobalSearchPerson; requestId: string };
+type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
 const MINIMUM_SPLASH_DURATION_MS = 600;
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
 const INITIAL_PRESENCE_WAIT_MS = 1_800;
@@ -54,6 +59,9 @@ export default function App() {
   const syncServiceCleanup = useRef<(() => void) | null>(null);
   const startupCycleStartedAt = useRef(performance.now());
   const activeChatIdRef = useRef("");
+  const [activeChatId, setActiveChatId] = useState("");
+  const searchReturnScreenRef = useRef<AppScreen>("chat");
+  const [searchPageRequest, setSearchPageRequest] = useState<SearchPageRequest | null>(null);
   useEffect(() => {
     let active = true;
     void invoke<boolean>("native_window_material_enabled")
@@ -68,7 +76,9 @@ export default function App() {
   const notificationPermissionAsked = useRef(false);
   const signInLaunchAttempted = useRef(false);
   const [searchConversationRequest, setSearchConversationRequest] = useState<SearchConversationRequest | null>(null);
+  const [searchProfileRequest, setSearchProfileRequest] = useState<SearchProfileRequest | null>(null);
   const [teamChannelNavigationRequest, setTeamChannelNavigationRequest] = useState<TeamChannelNavigationRequest | null>(null);
+  const [calendarSearchNavigationRequest, setCalendarSearchNavigationRequest] = useState<CalendarSearchNavigationRequest | null>(null);
   const [callPanelOpen, setCallPanelOpen] = useState(false);
   const authStatus = useAuthStore((state) => state.status);
   const authIssue = useAuthStore((state) => state.issue);
@@ -114,7 +124,9 @@ export default function App() {
 
   useEffect(() => {
     const onSelectedChat = (event: Event) => {
-      activeChatIdRef.current = (event as CustomEvent<{ chatId: string | null }>).detail?.chatId ?? "";
+      const chatId = (event as CustomEvent<{ chatId: string | null }>).detail?.chatId ?? "";
+      activeChatIdRef.current = chatId;
+      setActiveChatId(chatId);
     };
     window.addEventListener("superior-teams:selected-chat", onSelectedChat);
     return () => window.removeEventListener("superior-teams:selected-chat", onSelectedChat);
@@ -639,9 +651,43 @@ export default function App() {
     };
   }, [applyPresenceUpdates, authStatus, finishStartup, presenceEventsReady, profileCacheSafe, profileReady]);
 
-  const openSearchConversation = useCallback((chatId: string) => {
+  const openSearchConversation = useCallback((chatId: string, messageId?: string) => {
+    if (chatId.startsWith("channel:")) {
+      const channelPath = chatId.slice("channel:".length);
+      const separator = channelPath.indexOf(":");
+      if (separator >= 0 && channelPath.slice(separator + 1)) {
+        setScreen("teams");
+        setTeamChannelNavigationRequest({ channelId: channelPath.slice(separator + 1), messageId, requestId: crypto.randomUUID() });
+        return;
+      }
+    }
     setScreen("chat");
-    setSearchConversationRequest({ chatId, requestId: crypto.randomUUID() });
+    setSearchConversationRequest({ chatId, messageId, requestId: crypto.randomUUID() });
+  }, []);
+
+  const openSearchPerson = useCallback((person: GlobalSearchPerson) => {
+    setScreen("chat");
+    setSearchProfileRequest({ person, requestId: crypto.randomUUID() });
+  }, []);
+
+  const openGlobalSearchResults = useCallback((query: string, category: GlobalSearchCategory) => {
+    if (screen !== "search") searchReturnScreenRef.current = screen;
+    setSearchPageRequest({ query, category });
+    setScreen("search");
+  }, [screen]);
+
+  const closeGlobalSearchResults = useCallback(() => {
+    setScreen(searchReturnScreenRef.current);
+  }, []);
+
+  const openSearchCalendarEvent = useCallback((event: GlobalSearchCalendarEvent) => {
+    setCalendarVisited(true);
+    setCalendarSearchNavigationRequest({ eventId: event.id, startsAt: event.startsAt, requestId: crypto.randomUUID() });
+    setScreen("calendar");
+  }, []);
+
+  const finishCalendarSearchNavigation = useCallback((requestId: string) => {
+    setCalendarSearchNavigationRequest((current) => current?.requestId === requestId ? null : current);
   }, []);
 
   const finishSearchConversationRequest = useCallback((requestId: string) => {
@@ -686,6 +732,11 @@ export default function App() {
     setTeamChannelNavigationRequest((current) => current?.requestId === requestId ? null : current);
   }, []);
 
+  const openCurrentChatSearch = useCallback(() => {
+    if (!activeChatIdRef.current || screen !== "chat") return;
+    window.dispatchEvent(new CustomEvent("superior-teams:open-conversation-search"));
+  }, [screen]);
+
   if (!mainStartupReady) return null;
   if (authStatus === "anonymous" || (authStatus === "needs-attention" && isReauthenticationIssue(authIssue))) {
     return <AuthScreen />;
@@ -695,7 +746,13 @@ export default function App() {
     <div data-native-window-material={nativeWindowMaterial ? "true" : "false"} className="app-window-root flex h-full min-h-0 flex-col overflow-hidden rounded-window bg-app-bg font-sans text-app-text">
       <TopBar
         authStatus={authStatus}
+        activeChatId={screen === "chat" ? activeChatId : ""}
         onOpenConversation={openSearchConversation}
+        onOpenPerson={openSearchPerson}
+        onOpenChannel={openTeamChannelMention}
+        onOpenCalendarEvent={openSearchCalendarEvent}
+        onShowResults={openGlobalSearchResults}
+        onFindInCurrentChat={openCurrentChatSearch}
       />
       {authStatus === "authenticated" && <ConnectionBanner onRetry={() => {
         setScreen("chat");
@@ -739,6 +796,7 @@ export default function App() {
                 skipInitialPresenceWatch={Boolean(startupChatSnapshot?.conversations?.items.length)}
                 onOpenChannelMention={openTeamChannelMention}
                 searchConversationRequest={searchConversationRequest}
+                searchProfileRequest={searchProfileRequest}
                 onSearchConversationRequestHandled={finishSearchConversationRequest}
                 showCallPanel={callPanelOpen}
                 onToggleCallPanel={() => setCallPanelOpen((open) => !open)}
@@ -750,10 +808,20 @@ export default function App() {
               />}
               {calendarVisited && (
                 <div className={screen === "calendar" ? "absolute inset-0" : "hidden"} aria-hidden={screen !== "calendar"}>
-                  <CalendarScreen active={screen === "calendar"} onOpenChat={openSearchConversation} />
+                  <CalendarScreen active={screen === "calendar"} onOpenChat={openSearchConversation} navigationRequest={calendarSearchNavigationRequest} onNavigationHandled={finishCalendarSearchNavigation} />
                 </div>
               )}
               {screen === "settings" && <SettingsScreen />}
+              {screen === "search" && searchPageRequest && <GlobalSearchResultsScreen
+                query={searchPageRequest.query}
+                initialCategory={searchPageRequest.category}
+                bootstrap={null}
+                onBack={closeGlobalSearchResults}
+                onOpenConversation={openSearchConversation}
+                onOpenPerson={openSearchPerson}
+                onOpenChannel={openTeamChannelMention}
+                onOpenCalendarEvent={openSearchCalendarEvent}
+              />}
             </Suspense>
           </main>
         </div>

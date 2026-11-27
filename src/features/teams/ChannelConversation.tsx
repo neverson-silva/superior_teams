@@ -32,6 +32,7 @@ export function ChannelConversation({
   channel,
   readOnly,
   messages,
+  highlightMessageId,
   hasOlderMessages,
   isLoading,
   isLoadingOlder,
@@ -71,6 +72,7 @@ export function ChannelConversation({
   channel: TeamChannel | undefined;
   readOnly: boolean;
   messages: ChannelMessage[];
+  highlightMessageId: string;
   hasOlderMessages: boolean;
   isLoading: boolean;
   isLoadingOlder: boolean;
@@ -226,6 +228,16 @@ export function ChannelConversation({
     if (messages.length === 0 && !isLoading) initialLoad.current = true;
   }, [channel?.id, isLoading, messages.length, lastMessage?.id, lastMessage?.isMine]);
 
+  useEffect(() => {
+    if (!highlightMessageId || isLoading) return;
+    const frame = requestAnimationFrame(() => {
+      const row = [...(streamRef.current?.querySelectorAll<HTMLElement>("[data-channel-message-id]") ?? [])]
+        .find((element) => element.dataset.channelMessageId === highlightMessageId);
+      row?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [channel?.id, highlightMessageId, isLoading, messages.length]);
+
   return (
     <section className="flex min-w-0 min-h-0 flex-col bg-surface-1" aria-label="Conversa do canal">
       <header className="flex min-h-[66px] basis-[66px] shrink-0 items-center gap-[11px] border-b border-line px-4 max-[680px]:min-h-[58px] max-[680px]:basis-[58px] max-[680px]:gap-[7px] max-[680px]:px-2">
@@ -288,6 +300,7 @@ export function ChannelConversation({
               <ChannelMessageRow
                 key={message.id}
                 message={message}
+                isSearchTarget={message.id === highlightMessageId}
                 readOnly={readOnly}
                 threadOpen={activeThreadId === message.id}
                 onToggleThread={onToggleThread}
@@ -372,6 +385,7 @@ export function ChannelConversation({
 
 function ChannelMessageRow({
   message,
+  isSearchTarget,
   readOnly,
   threadOpen,
   isChangingReaction,
@@ -382,6 +396,7 @@ function ChannelMessageRow({
   children,
 }: {
   message: ChannelMessage;
+  isSearchTarget: boolean;
   readOnly: boolean;
   threadOpen: boolean;
   isChangingReaction: boolean;
@@ -406,7 +421,7 @@ function ChannelMessageRow({
   };
 
   return (
-    <li className={`flex items-start gap-[9px] ${message.isMine ? "justify-end" : ""}`} data-channel-message-id={message.id}>
+    <li className={`flex items-start gap-[9px] rounded-md ${message.isMine ? "justify-end" : ""} ${isSearchTarget ? "outline outline-2 outline-offset-2 outline-brand-bright" : ""}`} data-channel-message-id={message.id}>
       {!message.isMine && <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-channel-message-avatar-background text-[10px] font-semibold text-text-on-accent max-[680px]:size-[27px] max-[680px]:text-[8px]" aria-hidden="true">{initials}</span>}
       <article className={`flex min-w-0 max-w-[min(84%,620px)] flex-col items-start ${threadOpen ? "w-[min(100%,680px)] max-w-[min(92%,680px)]" : ""} ${message.isMine ? "items-end" : ""}`}>
         <div className="mb-1 flex w-full items-baseline gap-[9px] text-[10px] text-muted max-[680px]:gap-1">

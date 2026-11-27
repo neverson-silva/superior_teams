@@ -2413,6 +2413,19 @@ impl MessageRemote for GraphClient {
         Box::pin(async move { search::search_chat_messages(self, &query, offset).await })
     }
 
+    fn search_message_context(
+        &self,
+        chat_id: String,
+        message_id: String,
+        current_user_id: String,
+    ) -> RemoteFuture<'_, Vec<Message>> {
+        Box::pin(async move {
+            self.chat_service
+                .search_message_context(&chat_id, &message_id, &current_user_id)
+                .await
+        })
+    }
+
     fn chat_members(&self, chat_id: String) -> RemoteFuture<'_, Vec<ChatMember>> {
         Box::pin(async move {
             match self.chat_service.chat_members(&chat_id).await {

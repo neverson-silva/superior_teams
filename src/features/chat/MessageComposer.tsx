@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ALargeSmall, AtSign, Bold, Code2, File, Flag, Highlighter, ImagePlus, Italic, Link2, List, ListOrdered, LoaderCircle, Paperclip, Pencil, Plus, Quote, Send, Smile, Strikethrough, Trash2, Type, Underline } from "lucide-react";
 import { useMessagePriorityPolicy } from "../../lib/use-message-priority-policy";
 import type { ChatMember } from "./ChatMembersDialog";
+import { chatUiStyles } from "./chat-ui-styles";
 
 export type OutgoingMention = { start: number; length: number; userId: string };
 
@@ -297,11 +298,11 @@ export function MessageComposer({
     }
   };
 
-  const actionButton = "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50";
-  const formatToolButton = "inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50";
+  const actionButton = chatUiStyles.composer.actionButton;
+  const formatToolButton = chatUiStyles.composer.formatButton;
 
   return (
-    <form className={`relative col-start-1 mx-3 mb-2 flex shrink-0 flex-col overflow-visible rounded-md border border-line bg-composer-bg font-chat lg:col-start-2 lg:mx-0 ${formattingOpen ? "min-h-44 border-b-2 border-b-brand-bright" : "focus-within:border-b-2 focus-within:border-b-brand-bright"}`} onSubmit={submit}>
+    <form className={`${chatUiStyles.composer.form} ${formattingOpen ? "min-h-44 border-b-2 border-b-brand-bright" : "focus-within:border-b-2 focus-within:border-b-brand-bright"}`} onSubmit={submit}>
       {formattingOpen && <div className="flex min-h-10 items-center gap-0.5 border-b border-line px-2">
         <button className={formatToolButton} type="button" aria-label="Negrito" title="Negrito"><Bold size={15} strokeWidth={2.5} /></button>
         <button className={formatToolButton} type="button" aria-label="Itálico" title="Itálico"><Italic size={15} /></button>
@@ -346,7 +347,7 @@ export function MessageComposer({
       <div className={`relative flex min-w-0 ${formattingOpen ? "min-h-24 flex-1 px-1" : "min-h-12 items-center gap-1.5 px-2"}`}>
         {primaryText?.kind === "text" && <textarea
           ref={primaryTextRef}
-          className={`min-w-0 resize-none bg-transparent text-sm leading-5 text-app-text outline-none placeholder:text-muted [&::-webkit-scrollbar]:hidden [scrollbar-width:none] ${formattingOpen ? "min-h-24 max-h-40 w-full flex-1 px-2 py-2" : "min-h-8 max-h-40 flex-1 px-2 py-1.5 pr-40 overflow-y-hidden"}`}
+          className={formattingOpen ? chatUiStyles.composer.expandedTextArea : chatUiStyles.composer.compactTextArea}
           value={primaryText.text} onChange={(event) => updatePrimaryText(event.target.value, event.currentTarget.selectionStart)}
           onKeyDown={handlePrimaryTextKeyDown}
           onKeyUp={(event) => setMentionQuery(findMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart, chatId))}
@@ -369,7 +370,7 @@ export function MessageComposer({
           <button className={actionButton} type="button" aria-label="Anexar arquivo" title="Anexar arquivo" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={18} /></button>
           <button className={actionButton} type="button" aria-label="Mais opções" title="Mais opções" aria-expanded={moreOpen} onClick={() => { setMoreOpen((open) => !open); setEmojiOpen(false); }}><Plus size={19} /></button>
           <span className="mx-1 h-6 w-px bg-line" aria-hidden="true" />
-              <button className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50" type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code)))}><Send size={17} /></button>
+              <button className={chatUiStyles.composer.sendButton} type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code)))}><Send size={17} /></button>
 
           {emojiOpen && <div className="absolute bottom-full right-16 z-20 mb-2 flex gap-1 rounded-lg border border-line bg-surface-1 p-2 shadow-lg" aria-label="Escolher emoji">{COMMON_EMOJI.map((emoji) => <button className="inline-flex size-8 items-center justify-center rounded hover:bg-surface-3" type="button" key={emoji} aria-label={`Inserir ${emoji}`} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}</div>}
           {moreOpen && <div className="absolute bottom-full right-12 z-20 mb-2 flex min-w-44 flex-col rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="menu" aria-label="Mais opções de mensagem">

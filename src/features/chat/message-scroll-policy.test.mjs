@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   mergeMessageCursors,
   mergeBoundedMessageRecords,
+  shouldCompensateMessageResize,
   stableMessageRenderKey,
   transitionMessageScroll,
 } from "./message-scroll-policy.ts";
@@ -23,11 +24,44 @@ test("manual scrolling into history disables following until the user returns to
   assert.equal(mode, "FOLLOWING_LATEST");
 });
 
-test("older-page anchor restoration returns to reading history without re-enabling follow", () => {
-  let mode = transitionMessageScroll("READING_HISTORY", "BEGIN_ANCHOR_RESTORE");
-  assert.equal(mode, "RESTORING_ANCHOR");
-  mode = transitionMessageScroll(mode, "ANCHOR_RESTORED");
-  assert.equal(mode, "READING_HISTORY");
+test("a first measured message crossing the viewport edge does not write a scroll correction", () => {
+  assert.equal(shouldCompensateMessageResize({
+    itemStart: 480,
+    itemSize: 92,
+    scrollOffset: 500,
+    firstMeasurement: true,
+    scrollDirection: "backward",
+  }), false);
+});
+
+test("first measurements wholly above the viewport keep the visible anchor fixed", () => {
+  assert.equal(shouldCompensateMessageResize({
+    itemStart: 300,
+    itemSize: 92,
+    scrollOffset: 500,
+    firstMeasurement: true,
+    scrollDirection: "backward",
+  }), true);
+});
+
+test("remeasurements above the viewport do not write scrollTop during upward motion", () => {
+  assert.equal(shouldCompensateMessageResize({
+    itemStart: 300,
+    itemSize: 92,
+    scrollOffset: 500,
+    firstMeasurement: false,
+    scrollDirection: "backward",
+  }), false);
+});
+
+test("remeasurements above the viewport compensate after upward motion ends", () => {
+  assert.equal(shouldCompensateMessageResize({
+    itemStart: 300,
+    itemSize: 92,
+    scrollOffset: 500,
+    firstMeasurement: false,
+    scrollDirection: null,
+  }), true);
 });
 
 test("large message windows merge by stable id and preserve chronological order", () => {

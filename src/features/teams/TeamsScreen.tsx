@@ -49,7 +49,7 @@ const MAX_CHANNEL_REPLIES = 150;
 const MAX_CHANNEL_NAVIGATION_PAGES_PER_TEAM = 20;
 const MAX_CHANNEL_NAVIGATION_PAGES_TOTAL = 100;
 
-type ChannelNavigationRequest = { channelId: string; requestId: string };
+type ChannelNavigationRequest = { channelId: string; messageId?: string; requestId: string };
 type ChannelNavigationFeedback = { kind: "searching" | "success" | "error"; message: string };
 
 type ChannelChangeTarget =
@@ -89,6 +89,8 @@ export function TeamsScreen({
   const [channels, setChannels] = useState<TeamChannel[]>([]);
   const [channelCursor, setChannelCursor] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChannelMessage[]>([]);
+  const [pendingSearchMessage, setPendingSearchMessage] = useState<{ channelId: string; messageId: string; requestId: string } | null>(null);
+  const [highlightMessageId, setHighlightMessageId] = useState("");
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [threadReplies, setThreadReplies] = useState<ChannelReply[]>([]);
   const [hasOlderThreadReplies, setHasOlderThreadReplies] = useState(false);
@@ -139,6 +141,8 @@ export function TeamsScreen({
   const selectedChannelRef = useRef("");
   const activeThreadRef = useRef<string | null>(null);
   const handledChannelNavigationRef = useRef("");
+  const loadingSearchMessageRef = useRef<string | null>(null);
+  const isLoadingMessagesRef = useRef(false);
   const preserveLoadedChannelsForTeamRef = useRef("");
   const changingChannelReactionRef = useRef(false);
   const changingChannelMessageRef = useRef(false);
@@ -284,6 +288,8 @@ export function TeamsScreen({
         setIsLoadingChannels(false);
         setIsLoadingMoreChannels(false);
         setMessages([]);
+        setHighlightMessageId("");
+        setPendingSearchMessage(request.messageId ? { channelId: found.channel.id, messageId: request.messageId, requestId: request.requestId } : null);
         setHasOlderMessages(false);
         setMessagesIssue(null);
         setSendIssue(null);
@@ -375,6 +381,7 @@ export function TeamsScreen({
     setHasOlderMessages(false);
     setIsLoadingOlder(false);
     setIsLoadingMessages(true);
+    isLoadingMessagesRef.current = true;
     setMessagesIssue(null);
     try {
       try {
@@ -398,6 +405,7 @@ export function TeamsScreen({
       if (requestId === messageRequestId.current) setMessagesIssue(teamsIssueFromError(error, "Não foi possível carregar as mensagens deste canal."));
     } finally {
       if (requestId === messageRequestId.current) {
+        isLoadingMessagesRef.current = false;
         setIsLoadingMessages(false);
       }
     }
@@ -437,6 +445,39 @@ export function TeamsScreen({
       if (requestId === messageRequestId.current) setIsLoadingOlder(false);
     }
   }, [selectedTeamId, selectedChannelId, messages, hasOlderMessages, isLoadingOlder]);
+
+  useEffect(() => {
+    const target = pendingSearchMessage;
+    if (!target || !selectedChannelId) return;
+    if (target.channelId !== selectedChannelId) {
+      setPendingSearchMessage(null);
+      setHighlightMessageId("");
+      loadingSearchMessageRef.current = null;
+      return;
+    }
+    if (messages.some((message) => message.id === target.messageId)) {
+      setHighlightMessageId(target.messageId);
+      setPendingSearchMessage(null);
+      loadingSearchMessageRef.current = null;
+      return;
+    }
+    if (isLoadingMessages || isLoadingMessagesRef.current || isLoadingOlder) return;
+    if (!messages.length) {
+      setPendingSearchMessage(null);
+      setChannelNavigationFeedback({ kind: "error", message: "A mensagem foi encontrada no índice local, mas o canal não retornou mensagens para exibição." });
+      return;
+    }
+    if (!hasOlderMessages) {
+      setPendingSearchMessage(null);
+      setChannelNavigationFeedback({ kind: "error", message: "A mensagem foi encontrada no índice local, mas não está mais disponível no histórico do canal." });
+      return;
+    }
+    if (loadingSearchMessageRef.current === target.requestId) return;
+    loadingSearchMessageRef.current = target.requestId;
+    void loadOlderMessages().finally(() => {
+      if (loadingSearchMessageRef.current === target.requestId) loadingSearchMessageRef.current = null;
+    });
+  }, [hasOlderMessages, isLoadingMessages, isLoadingOlder, loadOlderMessages, messages, pendingSearchMessage, selectedChannelId]);
 
   const loadThread = useCallback(async (teamId: string, channelId: string, parentMessageId: string) => {
     const requestId = ++threadRequestId.current;
@@ -914,6 +955,7 @@ export function TeamsScreen({
         channel={selectedChannel}
         readOnly={Boolean(selectedTeam?.isArchived || selectedChannel?.isArchived)}
         messages={messages}
+        highlightMessageId={highlightMessageId}
         activeThreadId={activeThreadId}
         threadReplies={threadReplies}
         hasOlderThreadReplies={hasOlderThreadReplies}

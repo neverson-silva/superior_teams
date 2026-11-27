@@ -1,210 +1,354 @@
 import { invoke } from "@tauri-apps/api/core";
-import { LoaderCircle, Search } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { AtSign, CalendarDays, ChevronRight, Clock3, FileText, Hash, LoaderCircle, MessageSquareText, Search, ThumbsDown, ThumbsUp, Users, X } from "lucide-react";
+import { ProfilePhoto } from "../../components/ProfilePhoto";
+import type { GlobalSearchBootstrap, GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchConversation, GlobalSearchMessage, GlobalSearchPerson } from "./search-types";
+import { flyoutSearchCategories } from "./search-types";
 
 type AuthStatus = "checking" | "authenticated" | "needs-attention" | "anonymous";
-type SearchResult = {
-  messageId: string;
-  chatId: string;
-  summary: string;
-  senderName: string;
-  createdAt: string | null;
-};
-type SearchPage = { items: SearchResult[]; nextOffset: number | null };
+type RemoteMessagePage = { items: Array<{ messageId: string; chatId: string; summary: string; senderName: string; createdAt: string | null }>; nextOffset: number | null };
+type DirectoryPerson = { id: string; displayName: string | null };
+type FlyoutPosition = { top: number; left: number; width: number; maxHeight: number };
 
-function errorMessage(error: unknown) {
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-    return error.message;
-  }
-  if (typeof error === "string") {
-    try {
-      const parsed = JSON.parse(error) as { message?: string };
-      if (parsed.message) return parsed.message;
-    } catch { /* Tauri can return a plain error string. */ }
-    return error;
-  }
-  return "Não foi possível buscar mensagens no Microsoft Graph.";
-}
-
-function formatTimestamp(value: string | null) {
+function dateLabel(value: string | null | undefined) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat("pt-BR", {
-    day: "2-digit",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
+  return new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit" }).format(date);
+}
+
+function clampPosition(input: HTMLInputElement | null): FlyoutPosition {
+  const margin = 8;
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
+  const bounds = input?.getBoundingClientRect();
+  const width = Math.min(640, Math.max(320, viewportWidth - margin * 2), bounds?.width ? Math.max(360, bounds.width) : 640);
+  const left = bounds ? Math.max(margin, Math.min(bounds.left, viewportWidth - width - margin)) : margin;
+  const top = bounds ? Math.min(bounds.bottom + 8, viewportHeight - 240) : 48;
+  return { top, left, width, maxHeight: Math.max(220, viewportHeight - top - margin) };
+}
+
+function categoryToLocal(category: GlobalSearchCategory) {
+  if (category === "images" || category === "files") return category;
+  return "messages";
 }
 
 export function MessageSearch({
   authStatus,
+  activeChatId,
   onOpenConversation,
+  onOpenPerson,
+  onOpenChannel,
+  onOpenCalendarEvent,
+  onShowResults,
+  onFindInCurrentChat,
 }: {
   authStatus: AuthStatus;
-  onOpenConversation: (chatId: string) => void;
+  activeChatId: string;
+  onOpenConversation: (chatId: string, messageId?: string) => void;
+  onOpenPerson: (person: GlobalSearchPerson) => void;
+  onOpenChannel: (channelId: string) => void;
+  onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
+  onShowResults: (query: string, category: GlobalSearchCategory) => void;
+  onFindInCurrentChat: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const [items, setItems] = useState<SearchResult[]>([]);
+  const [category, setCategory] = useState<GlobalSearchCategory>("messages");
+  const [bootstrap, setBootstrap] = useState<GlobalSearchBootstrap | null>(null);
+  const [messages, setMessages] = useState<GlobalSearchMessage[]>([]);
+  const [people, setPeople] = useState<GlobalSearchPerson[]>([]);
+  const [conversations, setConversations] = useState<GlobalSearchConversation[]>([]);
+  const [meetings, setMeetings] = useState<GlobalSearchCalendarEvent[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
-  const [issue, setIssue] = useState("");
   const [isOpen, setIsOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [issue, setIssue] = useState("");
+  const [position, setPosition] = useState<FlyoutPosition>({ top: 48, left: 8, width: 640, maxHeight: 600 });
   const requestId = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const historyRef = useRef<string[]>([]);
 
-  useEffect(() => {
-    const handleShortcut = (event: globalThis.KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === "e") {
-        event.preventDefault();
-        inputRef.current?.focus();
-        setIsOpen(true);
-      }
-    };
-    window.addEventListener("keydown", handleShortcut);
-    return () => {
-      requestId.current += 1;
-      window.removeEventListener("keydown", handleShortcut);
-    };
-  }, []);
-
-  useEffect(() => {
-    requestId.current += 1;
-    setIsLoading(false);
-    if (authStatus !== "authenticated") {
-      setItems([]);
-      setNextOffset(null);
+  const refreshBootstrap = useCallback(async () => {
+    if (authStatus !== "authenticated") return;
+    try {
+      const value = await invoke<GlobalSearchBootstrap>("get_global_search_bootstrap");
+      setBootstrap(value);
+      historyRef.current = value.recentSearches;
+    } catch {
+      // The flyout can still search Graph and SQLite without its suggestions.
     }
   }, [authStatus]);
 
-  const closeSearch = () => {
-    requestId.current += 1;
-    setIsLoading(false);
-    setIsOpen(false);
-  };
+  const show = useCallback(() => {
+    setPosition(clampPosition(inputRef.current));
+    setIsOpen(true);
+    if (!bootstrap) void refreshBootstrap();
+  }, [bootstrap, refreshBootstrap]);
 
-  const search = async (offset = 0) => {
+  const close = useCallback(() => {
+    requestId.current += 1;
+    setLoading(false);
+    setIsOpen(false);
+  }, []);
+
+  const recordSearch = useCallback(async (value: string) => {
+    const normalized = value.trim();
+    if (!normalized || authStatus !== "authenticated") return;
+    try {
+      await invoke("record_global_search", { query: normalized });
+      const recent = [normalized, ...historyRef.current.filter((item) => item.toLocaleLowerCase() !== normalized.toLocaleLowerCase())].slice(0, 6);
+      historyRef.current = recent;
+      setBootstrap((current) => current ? { ...current, recentSearches: recent } : { people: [], recentSearches: recent, recentConversations: [] });
+    } catch {
+      // Search remains usable if the local history write fails.
+    }
+  }, [authStatus]);
+
+  useEffect(() => {
+    const reposition = () => { if (isOpen) setPosition(clampPosition(inputRef.current)); };
+    const outside = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return;
+      if (wrapperRef.current?.contains(event.target) || panelRef.current?.contains(event.target)) return;
+      close();
+    };
+    const shortcut = (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === "e") {
+        event.preventDefault();
+        inputRef.current?.focus();
+        show();
+      }
+    };
+    document.addEventListener("pointerdown", outside);
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", reposition, true);
+    window.addEventListener("keydown", shortcut);
+    return () => {
+      requestId.current += 1;
+      document.removeEventListener("pointerdown", outside);
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("keydown", shortcut);
+    };
+  }, [close, isOpen, show]);
+
+  useEffect(() => {
+    if (authStatus !== "authenticated") {
+      setBootstrap(null);
+      setMessages([]);
+      setPeople([]);
+      setConversations([]);
+      setMeetings([]);
+      return;
+    }
+    if (isOpen && !bootstrap) void refreshBootstrap();
+  }, [authStatus, bootstrap, isOpen, refreshBootstrap]);
+
+  useEffect(() => {
+    if (!isOpen || !query.trim() || authStatus !== "authenticated") {
+      setMessages([]);
+      setPeople([]);
+      setConversations([]);
+      setMeetings([]);
+      setNextOffset(null);
+      setIssue("");
+      setLoading(false);
+      return;
+    }
     const normalized = query.trim();
     const currentRequest = ++requestId.current;
-    setIsOpen(true);
+    let active = true;
+    setMessages([]);
+    setPeople([]);
+    setConversations([]);
+    setMeetings([]);
+    setNextOffset(null);
     setIssue("");
-    setIsLoading(false);
-    if (offset === 0) {
-      setItems([]);
-      setNextOffset(null);
-    }
-    if (authStatus !== "authenticated") {
-      setItems([]);
-      setNextOffset(null);
-      setIssue(authStatus === "needs-attention"
-        ? "Entre novamente no Teams antes de buscar mensagens."
-        : "Aguarde a verificação da sessão do Teams para buscar mensagens.");
-      return;
-    }
-    if (normalized.length < 2) {
-      setItems([]);
-      setNextOffset(null);
-      setIssue("Digite pelo menos 2 caracteres para buscar mensagens.");
-      return;
-    }
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      const tasks: Promise<void>[] = [];
+      if (["messages", "files", "images"].includes(category)) {
+        tasks.push(invoke<GlobalSearchMessage[]>("search_global_cached_messages", {
+          query: normalized, category: categoryToLocal(category), offset: 0, limit: 8,
+          sender: null, after: null, before: null, chatId: null,
+        }).then((items) => { if (active && currentRequest === requestId.current) setMessages(items); })
+          .catch(() => { if (active && currentRequest === requestId.current) setIssue("O histórico local não pôde ser pesquisado."); }));
+      }
+      if (["channels", "groups", "meetings"].includes(category)) {
+        const localCategory = category === "channels" ? "channels" : category === "groups" ? "groups" : "meetings";
+        tasks.push(invoke<GlobalSearchConversation[]>("search_global_cached_conversations", { query: normalized, category: localCategory, limit: 8 })
+          .then((items) => { if (active && currentRequest === requestId.current) setConversations(items); })
+          .catch(() => { if (active && currentRequest === requestId.current) setIssue("As conversas em cache não puderam ser pesquisadas."); }));
+      }
+      if (category === "meetings") {
+        tasks.push(invoke<GlobalSearchCalendarEvent[]>("search_global_cached_calendar", { query: normalized, limit: 8 })
+          .then((items) => { if (active && currentRequest === requestId.current) setMeetings(items); }).catch(() => {}));
+      }
+      const canSearchPeople = normalized.length >= 2 && category !== "files" && category !== "images";
+      if (canSearchPeople) {
+        tasks.push(invoke<DirectoryPerson[]>("search_directory_people", { query: normalized })
+          .then((items) => { if (active && currentRequest === requestId.current) setPeople(items.flatMap((person) => person.displayName ? [{ id: person.id, displayName: person.displayName }] : [])); })
+          .catch(() => { if (active && currentRequest === requestId.current) setIssue((current) => current || "O diretório de pessoas não respondeu; sugestões do cache continuam disponíveis."); }));
+      }
+      if (normalized.length >= 2 && category === "messages") {
+        tasks.push(invoke<RemoteMessagePage>("search_chat_messages", { query: normalized, offset: 0 })
+          .then((page) => {
+            if (active && currentRequest === requestId.current) {
+              setMessages((current) => {
+                const byKey = new Map(current.map((item) => [`${item.chatId}:${item.messageId}`, item]));
+                for (const item of page.items) {
+                  const key = `${item.chatId}:${item.messageId}`;
+                  byKey.set(key, { ...item, chatTitle: "", chatType: "" });
+                }
+                return [...byKey.values()].slice(0, 8);
+              });
+              setNextOffset(page.nextOffset);
+            }
+          })
+          .catch(() => { if (active && currentRequest === requestId.current) setIssue((current) => current || "A busca remota de mensagens não respondeu; resultados locais continuam disponíveis."); }));
+      }
+      if (!tasks.length) { setLoading(false); return; }
+      void Promise.allSettled(tasks).then(() => {
+        if (active && currentRequest === requestId.current) setLoading(false);
+      });
+    }, 180);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [authStatus, category, isOpen, query]);
 
-    setIsLoading(true);
-    try {
-      const page = await invoke<SearchPage>("search_chat_messages", { query: normalized, offset });
-          if (currentRequest !== requestId.current) return;
-      setItems((current) => offset === 0 ? page.items : [...current, ...page.items]);
-      setNextOffset(page.nextOffset);
-    } catch (error) {
-      if (currentRequest !== requestId.current) return;
-      setIssue(errorMessage(error));
-      if (offset === 0) setItems([]);
-      setNextOffset(null);
-    } finally {
-      if (currentRequest === requestId.current) setIsLoading(false);
-    }
+  const cachedPeople = useMemo(() => {
+    const normalized = query.trim().toLocaleLowerCase();
+    if (!normalized || category === "files" || category === "images") return bootstrap?.people ?? [];
+    return (bootstrap?.people ?? []).filter((person) => person.displayName.toLocaleLowerCase().includes(normalized));
+  }, [bootstrap?.people, category, query]);
+  const displayedPeople = useMemo(() => {
+    const peopleById = new Map<string, GlobalSearchPerson>();
+    for (const person of [...cachedPeople, ...people]) peopleById.set(person.id.toLocaleLowerCase(), person);
+    return [...peopleById.values()].slice(0, 7);
+  }, [cachedPeople, people]);
+  const items = useMemo(() => {
+    const normalized = query.trim().toLocaleLowerCase();
+    return messages.filter((item) => category === "messages" || (category === "files" ? item.hasFiles : item.hasImages))
+      .filter((item) => !normalized || item.summary.toLocaleLowerCase().includes(normalized) || item.senderName.toLocaleLowerCase().includes(normalized))
+      .slice(0, 8);
+  }, [category, messages, query]);
+  const recentQueries = bootstrap?.recentSearches ?? historyRef.current;
+  const recentConversations = bootstrap?.recentConversations ?? [];
+  const emptyQuery = !query.trim();
+  const hasTypedResults = displayedPeople.length + items.length + conversations.length + meetings.length > 0;
+
+  const runSearch = (value = query, selectedCategory = category) => {
+    const normalized = value.trim();
+    if (!normalized) return;
+    void recordSearch(normalized);
+    close();
+    onShowResults(normalized, selectedCategory);
   };
 
-  const submit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    void search();
+  const openCachedConversation = (item: GlobalSearchConversation) => {
+    close();
+    if (item.chatType === "channel" && item.id.startsWith("channel:")) {
+      const raw = item.id.slice("channel:".length);
+      const separator = raw.indexOf(":");
+      if (separator >= 0 && raw.slice(separator + 1)) onOpenChannel(raw.slice(separator + 1));
+      return;
+    }
+    onOpenConversation(item.id);
+  };
+
+  const chooseRecentQuery = (value: string) => {
+    setQuery(value);
+    setCategory("messages");
+    void recordSearch(value);
+    onShowResults(value, "messages");
+    close();
+  };
+
+  const removeRecentQuery = async (value: string) => {
+    try { await invoke("remove_global_search_history", { query: value }); } catch { /* Keep local UI useful on cache failure. */ }
+    const recent = recentQueries.filter((item) => item.toLocaleLowerCase() !== value.toLocaleLowerCase());
+    historyRef.current = recent;
+    setBootstrap((current) => current ? { ...current, recentSearches: recent } : null);
+  };
+
+  const clearRecentQueries = async () => {
+    try { await invoke("clear_global_search_history"); } catch { /* The panel still clears its in-memory view. */ }
+    historyRef.current = [];
+    setBootstrap((current) => current ? { ...current, recentSearches: [] } : null);
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeSearch();
+    if (event.key === "Escape") { event.preventDefault(); close(); return; }
+    if (event.key === "ArrowDown") {
+      const first = panelRef.current?.querySelector<HTMLElement>("[data-search-option]");
+      if (first) { event.preventDefault(); first.focus(); }
     }
   };
 
-  return (
-    <div className="relative w-[min(620px,calc(100vw-540px))] min-w-[320px] max-[900px]:w-[min(460px,calc(100vw-540px))] max-[900px]:min-w-[240px] max-[680px]:w-full max-[680px]:min-w-0" onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) closeSearch();
-      }}>
-      <form className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-divider bg-mention-card px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={submit}>
+  const onOptionKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const options = Array.from(panelRef.current?.querySelectorAll<HTMLElement>("[data-search-option]") ?? []);
+      const index = options.indexOf(event.currentTarget as HTMLElement);
+      const next = options[index + (event.key === "ArrowDown" ? 1 : -1)];
+      event.preventDefault();
+      if (next) next.focus(); else if (event.key === "ArrowUp") inputRef.current?.focus();
+    } else if (event.key === "Escape") { event.preventDefault(); close(); inputRef.current?.focus(); }
+  };
+
+  const optionProps = { "data-search-option": true, onKeyDown: onOptionKeyDown };
+  const panel = isOpen && typeof document !== "undefined" ? createPortal(
+    <section ref={panelRef} id="teams-global-search-flyout" role="dialog" aria-label="Pesquisa global" className="fixed z-[1200] flex flex-col overflow-hidden rounded-b-lg border border-divider bg-surface-1 text-app-text shadow-2xl" style={{ top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight }}>
+      <div className="shrink-0 border-b border-line px-3 pb-2 pt-2">
+        <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Categorias da pesquisa">
+          {flyoutSearchCategories.map((item) => <button key={item.id} type="button" role="tab" aria-selected={category === item.id} onClick={() => setCategory(item.id)} className={`min-h-7 cursor-pointer rounded-full px-2.5 text-xs transition-colors ${category === item.id ? "bg-brand-bright text-text-on-accent" : "bg-surface-2 text-app-text hover:bg-surface-3"}`}>{item.label}</button>)}
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+        {activeChatId && <button type="button" {...optionProps} onClick={() => { close(); onFindInCurrentChat(); }} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm hover:bg-surface-2"><span className="grid size-8 place-items-center rounded-full bg-surface-3"><MessageSquareText size={15} /></span><span>Localizar neste chat <kbd className="text-xs text-muted">(⌘ F)</kbd></span><ChevronRight className="ml-auto text-muted" size={14} /></button>}
+
+        {emptyQuery ? <>
+          <div className="mt-3 px-2 text-xs text-muted">Pessoas</div>
+          <div className="mt-2 grid grid-cols-7 gap-1">
+            {cachedPeople.slice(0, 7).map((person) => <button key={person.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenPerson(person); }} className="flex min-w-0 cursor-pointer flex-col items-center gap-1 rounded-md p-1 text-center hover:bg-surface-2">
+              <span className="grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-[11px] leading-4">{person.displayName}</span>
+            </button>)}
+          </div>
+          <div className="mt-3 flex items-center justify-between px-2 text-xs text-muted"><span>Pesquisas recentes</span>{recentQueries.length > 0 && <button type="button" onClick={() => void clearRecentQueries()} className="cursor-pointer text-brand-bright hover:underline">Limpar</button>}</div>
+          <div className="mt-1 flex flex-col">
+            {recentQueries.map((item) => <div key={item} className="group flex items-center rounded-md hover:bg-surface-2">
+              <button type="button" {...optionProps} onClick={() => chooseRecentQuery(item)} className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-2.5 text-left text-sm"><span className="grid size-7 shrink-0 place-items-center rounded-full bg-surface-3 text-muted"><Clock3 size={14} /></span><span className="truncate">{item}</span></button>
+              <button type="button" onClick={() => void removeRecentQuery(item)} aria-label={`Remover pesquisa ${item}`} title="Remover do histórico" className="mr-1 grid size-7 shrink-0 cursor-pointer place-items-center rounded text-muted opacity-0 hover:bg-surface-3 hover:text-app-text group-hover:opacity-100 focus:opacity-100"><X size={13} /></button>
+            </div>)}
+            {!recentQueries.length && <p className="px-2.5 py-2 text-xs text-muted">Suas pesquisas recentes aparecerão aqui.</p>}
+          </div>
+          <div className="mt-2 flex flex-col">
+            {recentConversations.map((item) => <button key={item.id} type="button" {...optionProps} onClick={() => openCachedConversation(item)} className="flex min-h-10 cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left hover:bg-surface-2"><span className="grid size-7 shrink-0 place-items-center rounded-full bg-brand-bright/20 text-brand-bright"><Users size={14} /></span><span className="min-w-0 flex-1"><span className="block truncate text-sm">{item.title}</span><span className="block truncate text-xs text-muted">{item.preview}</span></span><span className="text-[11px] text-muted">{dateLabel(item.lastMessageAt)}</span></button>)}
+          </div>
+        </> : <>
+          {loading && !hasTypedResults && <p className="flex items-center gap-2 px-2.5 py-4 text-sm text-muted" role="status"><LoaderCircle className="animate-spin" size={15} /> Pesquisando…</p>}
+          {issue && <p className="mx-1 my-2 rounded-md bg-warning/10 px-2.5 py-2 text-xs text-warning" role="status">{issue}</p>}
+          {category === "messages" && displayedPeople.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">Pessoas</div><div className="flex gap-1 overflow-x-auto">{displayedPeople.map((person) => <button key={person.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenPerson(person); }} className="flex w-[78px] shrink-0 cursor-pointer flex-col items-center gap-1 rounded-md p-1.5 hover:bg-surface-2"><span className="grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-center text-[11px] leading-4">{person.displayName}</span></button>)}</div></section>}
+          {items.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">{category === "files" ? "Arquivos" : category === "images" ? "Imagens" : "Mensagens"}</div><div className="flex flex-col">{items.map((item) => <button key={`${item.chatId}:${item.messageId}`} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenConversation(item.chatId, item.messageId); }} className="flex w-full cursor-pointer items-start gap-2.5 rounded-md px-2.5 py-2 text-left hover:bg-surface-2"><span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-surface-3 text-muted">{category === "files" ? <FileText size={15} /> : category === "images" ? <AtSign size={15} /> : <MessageSquareText size={15} />}</span><span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2 text-xs"><span className="truncate font-medium">{item.senderName}{item.chatTitle ? ` · ${item.chatTitle}` : ""}</span><time className="shrink-0 text-muted">{dateLabel(item.createdAt)}</time></span><span className="mt-0.5 line-clamp-2 block text-sm text-muted">{item.summary}</span></span></button>)}</div></section>}
+          {conversations.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">{category === "channels" ? "Canais" : category === "groups" ? "Chats em grupo" : "Conversas"}</div>{conversations.map((item) => <button key={item.id} type="button" {...optionProps} onClick={() => openCachedConversation(item)} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left hover:bg-surface-2"><span className="grid size-8 place-items-center rounded-full bg-surface-3 text-muted">{item.chatType === "channel" ? <Hash size={15} /> : <Users size={15} />}</span><span className="min-w-0 flex-1"><span className="block truncate text-sm">{item.title}</span><span className="block truncate text-xs text-muted">{item.preview}</span></span></button>)}</section>}
+          {meetings.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">Reuniões</div>{meetings.map((item) => <button key={item.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenCalendarEvent(item); }} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left hover:bg-surface-2"><CalendarDays size={16} className="text-muted" /><span className="min-w-0 flex-1 truncate text-sm">{item.title}</span><time className="text-xs text-muted">{dateLabel(item.startsAt)}</time></button>)}</section>}
+          {!loading && !hasTypedResults && !issue && <p className="px-2.5 py-4 text-sm text-muted">Nenhum resultado encontrado no conteúdo disponível.</p>}
+          {nextOffset !== null && category === "messages" && <button type="button" {...optionProps} onClick={() => runSearch()} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-md px-3 py-2 text-xs text-brand-bright hover:bg-surface-2">Exibir todos os resultados <ChevronRight size={14} /></button>}
+        </>}
+      </div>
+      {!emptyQuery && <button type="button" onClick={() => runSearch()} className="flex shrink-0 cursor-pointer items-center justify-center gap-1 border-t border-line px-3 py-2 text-xs text-brand-bright hover:bg-surface-2">Pressione <kbd className="rounded border border-line px-1">Enter</kbd> para exibir todos os resultados</button>}
+      <footer className="flex shrink-0 items-center justify-end gap-2 border-t border-line-soft px-3 py-1.5 text-[11px] text-muted"><span>Enviar comentários</span><button type="button" disabled title="Integração de feedback não configurada" aria-label="Enviar feedback positivo indisponível" className="cursor-not-allowed opacity-50"><ThumbsUp size={13} /></button><button type="button" disabled title="Integração de feedback não configurada" aria-label="Enviar feedback negativo indisponível" className="cursor-not-allowed opacity-50"><ThumbsDown size={13} /></button></footer>
+    </section>, document.body,
+  ) : null;
+
+  return <>
+    <div ref={wrapperRef} className="relative w-[min(620px,calc(100vw-540px))] min-w-[320px] max-[900px]:w-[min(460px,calc(100vw-540px))] max-[900px]:min-w-[240px] max-[680px]:w-full max-[680px]:min-w-0">
+      <form className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-divider bg-[#242424] px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={(event) => { event.preventDefault(); runSearch(); }}>
         <Search size={18} aria-hidden="true" />
-        <input
-          ref={inputRef}
-          type="search"
-          value={query}
-          onChange={(event) => {
-            requestId.current += 1;
-            setIsLoading(false);
-            setItems([]);
-            setNextOffset(null);
-            setIssue("");
-            setQuery(event.target.value);
-          }}
-          onFocus={() => setIsOpen(true)}
-          onKeyDown={handleKeyDown}
-          placeholder="Pesquisar"
-          aria-label="Pesquisar mensagens no Teams"
-          aria-expanded={isOpen}
-          aria-controls="teams-message-search-results"
-          className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-app-text outline-none placeholder:text-muted"
-        />
+        <input ref={inputRef} type="search" value={query} onChange={(event) => setQuery(event.target.value)} onFocus={show} onKeyDown={handleKeyDown} placeholder="Pesquisar" aria-label="Pesquisar" aria-expanded={isOpen} aria-controls="teams-global-search-flyout" className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-app-text outline-none placeholder:text-muted" />
         <kbd className="text-[11px] text-muted-2 max-[680px]:hidden">⌘ E</kbd>
       </form>
-      {isOpen && (
-        <section
-          id="teams-message-search-results"
-          className="absolute left-0 top-full z-50 mt-2 max-h-[min(70vh,560px)] w-full overflow-y-auto rounded-xl border border-line bg-surface-1 p-2 text-app-text shadow-xl"
-          role="dialog"
-          aria-label="Resultados da busca de mensagens"
-        >
-          <header className="flex items-center justify-between gap-3 px-2 py-1.5">
-            <span className="text-xs font-semibold text-muted">Mensagens do Teams</span>
-            <span className="text-xs text-muted">Busca Microsoft Graph</span>
-          </header>
-          {issue && <p className="mx-1 my-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{issue}</p>}
-          {isLoading && items.length === 0 && <p className="flex items-center gap-2 px-3 py-4 text-sm text-muted" role="status"><LoaderCircle className="animate-spin" size={15} /> Buscando mensagens…</p>}
-          {!isLoading && !issue && items.length === 0 && <p className="px-3 py-4 text-sm text-muted">Digite e pressione Enter para buscar em suas mensagens.</p>}
-          <ul className="flex flex-col gap-1">
-            {items.map((item) => (
-              <li key={`${item.chatId}:${item.messageId}`}>
-                <button
-                  className="flex w-full flex-col gap-1 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand-bright"
-                  type="button"
-                  onClick={() => { closeSearch(); onOpenConversation(item.chatId); }}
-                >
-                  <span className="flex w-full items-center justify-between gap-3 text-xs">
-                    <b className="truncate text-app-text">{item.senderName}</b>
-                    <time className="shrink-0 text-muted">{formatTimestamp(item.createdAt)}</time>
-                  </span>
-                  <span className="line-clamp-2 w-full text-sm text-muted">{item.summary || "Mensagem sem prévia disponível."}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          {isLoading && items.length > 0 && <p className="px-3 py-2 text-xs text-muted" role="status">Carregando mais resultados…</p>}
-          {nextOffset !== null && !isLoading && (
-            <button className="mt-1 min-h-9 w-full rounded-md px-3 text-sm font-medium text-brand-bright transition-colors hover:bg-surface-2" type="button" onClick={() => void search(nextOffset)}>
-              Carregar mais resultados
-            </button>
-          )}
-          {!isLoading && !issue && items.length > 0 && nextOffset === null && <p className="px-3 py-2 text-xs text-muted">Fim dos resultados desta busca.</p>}
-        </section>
-      )}
     </div>
-  );
+    {panel}
+  </>;
 }

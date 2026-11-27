@@ -11,6 +11,34 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+const DISABLE_MICROSOFT_LOGIN_AUTOFILL: &str = r#"
+(() => {
+  if (!/(^|\.)login\.(microsoftonline|microsoft|live)\.com$/i.test(window.location.hostname)) return;
+  const selectors = 'form, input, textarea, select';
+  const disable = (root) => {
+    if (!(root instanceof Element)) return;
+    const fields = [];
+    if (root.matches(selectors)) fields.push(root);
+    fields.push(...root.querySelectorAll(selectors));
+    for (const field of fields) {
+      if (field.getAttribute('autocomplete') !== 'off') field.setAttribute('autocomplete', 'off');
+    }
+  };
+  disable(document.documentElement);
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') disable(record.target);
+      for (const node of record.addedNodes) disable(node);
+    }
+  }).observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['autocomplete'],
+  });
+})();
+"#;
+
 #[tauri::command]
 pub async fn open_account_portal(app: AppHandle) -> Result<(), AppError> {
     app.opener()
@@ -57,6 +85,7 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
         })?),
     )
     .title("Entrar com a Microsoft")
+    .initialization_script_for_all_frames(DISABLE_MICROSOFT_LOGIN_AUTOFILL)
     .inner_size(460.0, 590.0)
     .min_inner_size(460.0, 590.0)
     .max_inner_size(460.0, 590.0)

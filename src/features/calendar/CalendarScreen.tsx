@@ -23,7 +23,12 @@ const monthFormat = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "num
 const fullDayFormat = new Intl.DateTimeFormat("pt-BR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const noEvents: CalendarEvent[] = [];
 
-export function CalendarScreen({ onOpenChat, active = true }: { onOpenChat: (chatId: string) => void; active?: boolean }) {
+export function CalendarScreen({ onOpenChat, active = true, navigationRequest = null, onNavigationHandled }: {
+  onOpenChat: (chatId: string, messageId?: string) => void;
+  active?: boolean;
+  navigationRequest?: { eventId: string; startsAt: string; requestId: string } | null;
+  onNavigationHandled?: (requestId: string) => void;
+}) {
   const view = useAppStore((state) => state.calendarView);
   const setView = useAppStore((state) => state.setCalendarView);
   const anchorDate = useAppStore((state) => state.calendarAnchorDate);
@@ -52,6 +57,7 @@ export function CalendarScreen({ onOpenChat, active = true }: { onOpenChat: (cha
   const [categories, setCategories] = useState<CalendarCategory[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState(false);
   const categoriesRequested = useRef(false);
+  const pendingSearchNavigationRef = useRef<string | null>(null);
   const reload = () => {
     const nextAttempt = attempt + 1;
     setForceRefreshAttempt(nextAttempt);
@@ -74,6 +80,13 @@ export function CalendarScreen({ onOpenChat, active = true }: { onOpenChat: (cha
     ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay), index))
     : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays]);
   const selectedEvent = selected && (result?.events.find((event) => event.id === selected.id) ?? selected);
+
+  useEffect(() => {
+    if (!navigationRequest || !active || pendingSearchNavigationRef.current === navigationRequest.requestId) return;
+    pendingSearchNavigationRef.current = navigationRequest.requestId;
+    setView("day");
+    navigateToDate(new Date(navigationRequest.startsAt));
+  }, [active, navigationRequest?.requestId]);
 
   useEffect(() => {
     if (!contextEvent || categoriesRequested.current) return;
@@ -144,6 +157,16 @@ export function CalendarScreen({ onOpenChat, active = true }: { onOpenChat: (cha
     const [start] = eventDayBounds(created);
     return start >= rangeStart && start < rangeEnd ? [...synced, created] : synced;
   }, [created, result, rangeStart, rangeEnd]);
+
+  useEffect(() => {
+    const request = navigationRequest;
+    if (!request || !active || pendingSearchNavigationRef.current !== request.requestId || pending) return;
+    if (anchorDate !== localDateKey(new Date(request.startsAt))) return;
+    const event = events.find((item) => item.id === request.eventId);
+    if (event) select(event);
+    pendingSearchNavigationRef.current = null;
+    onNavigationHandled?.(request.requestId);
+  }, [active, anchorDate, events, navigationRequest?.requestId, onNavigationHandled, pending]);
 
   const nextEvents = events
     .filter((event) => !event.cancelled && new Date(event.endsAt).getTime() > Date.now())

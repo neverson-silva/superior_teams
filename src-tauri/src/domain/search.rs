@@ -5,6 +5,7 @@ use serde::Serialize;
 pub struct GlobalSearchBootstrap {
     pub people: Vec<GlobalSearchPerson>,
     pub recent_searches: Vec<String>,
+    pub recent_conversations: Vec<GlobalSearchConversationResult>,
 }
 
 #[derive(Clone, Debug, Serialize)]

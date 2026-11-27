@@ -826,6 +826,45 @@ impl ChatServiceClient {
         }).and_then(|record| chat_service_message(chat_id, current_user_id, record, &HashMap::new())))
     }
 
+    pub(super) async fn search_message_context(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        current_user_id: &str,
+    ) -> Result<Vec<Message>, AppError> {
+        if message_id.is_empty() || !message_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(AppError::new(
+                "message_context_missing",
+                "O identificador da mensagem encontrada não pode ser recuperado pelo histórico do Teams.",
+            ));
+        }
+        let session = self.auth.session().await?;
+        let url = chatsvc::Messages::new(&session).message_window_url(
+            chat_id, message_id, chatsvc::WindowDirection::Bidirectional, 30,
+        );
+        let response = session.send(Request::get(url), &chatsvc::messages::messages_scope())
+            .await.map_err(map_teams_session_error)?;
+        ensure_teams_http_success(response.status, "localizar mensagem da pesquisa")?;
+        if let Some(error) = network_block_payload_error(&response.body) {
+            return Err(error);
+        }
+        let records = response.body["messages"].as_array().ok_or_else(|| {
+            AppError::new("teams_message_response", "O serviço de mensagens retornou uma lista inválida.")
+        })?;
+        let mut messages = records.iter()
+            .filter_map(|record| chat_service_message(chat_id, current_user_id, record, &HashMap::new()))
+            .collect::<Vec<_>>();
+        if !messages.iter().any(|message| message.id == message_id) {
+            return Err(AppError::new(
+                "message_context_missing",
+                "A mensagem encontrada não está mais disponível no histórico desta conversa.",
+            ));
+        }
+        messages.sort_by(|left, right| left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id)));
+        self.fill_message_reaction_names(&mut messages).await;
+        Ok(messages)
+    }
+
     pub(super) async fn older_messages_page(
         &self,
         next_link: &str,

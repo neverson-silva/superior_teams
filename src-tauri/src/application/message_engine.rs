@@ -153,6 +153,25 @@ impl<R: MessageRemote> MessageEngine<R> {
         self.database.conversation_by_id(chat_id).await
     }
 
+    pub async fn resolve_search_chat(&self, chat_id: String) -> Result<Conversation, AppError> {
+        validate_chat_message_action_id(&chat_id, "chat")?;
+        if let Some(conversation) = self.database.conversation_by_id(chat_id.clone()).await? {
+            return Ok(conversation);
+        }
+        let current_user_id = self.display_user().await?;
+        let conversation = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            self.remote.chat_details(chat_id, current_user_id),
+        )
+        .await
+        .map_err(|_| AppError::new(
+            "chat_search_resolve_timeout",
+            "O Teams demorou para abrir a conversa encontrada.",
+        ))??;
+        self.database.save_conversations(vec![conversation.clone()]).await?;
+        Ok(conversation)
+    }
+
     pub async fn refresh_chat_details(&self, chat_id: String) -> Result<Conversation, AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
         if self
@@ -472,16 +491,31 @@ impl<R: MessageRemote> MessageEngine<R> {
             ));
         }
         const CONTEXT_PAGE: usize = 30;
-        let target = self
-            .database
-            .get_message(chat_id.clone(), message_id.clone())
-            .await?
-            .ok_or_else(|| {
-                AppError::new(
-                    "message_context_missing",
-                    "A mensagem não está mais disponível no histórico local.",
-                )
-            })?;
+        let target = match self.database.get_message(chat_id.clone(), message_id.clone()).await? {
+            Some(message) => message,
+            None => {
+                // Global Graph search can find messages older than the local
+                // conversation window. Fetch a bounded provider window around
+                // the selected ID, persist it through the same SQLite path,
+                // then build the usual context from the index.
+                let current_user_id = self.display_user().await?;
+                let messages = self.remote.search_message_context(
+                    chat_id.clone(), message_id.clone(), current_user_id,
+                ).await?;
+                if !messages.iter().any(|message| message.id == message_id) {
+                    return Err(AppError::new(
+                        "message_context_missing",
+                        "A mensagem encontrada não está mais disponível no histórico desta conversa.",
+                    ));
+                }
+                self.database.save_graph_messages(messages).await?;
+                self.database.get_message(chat_id.clone(), message_id.clone()).await?
+                    .ok_or_else(|| AppError::new(
+                        "message_context_missing",
+                        "A mensagem encontrada não foi salva no histórico local.",
+                    ))?
+            }
+        };
         let before = self
             .database
             .messages_before(

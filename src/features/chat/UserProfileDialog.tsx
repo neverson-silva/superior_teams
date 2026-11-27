@@ -348,7 +348,7 @@ function ProfileInfoItem({ icon, label, value, href }: {
     <div className="min-w-0">
       <p className="m-0 text-xs leading-4 text-muted">{label}</p>
       {href
-        ? <a className="mt-0.5 block break-words text-sm leading-5 text-brand-bright underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" href={href}>{value}</a>
+        ? <a className="mt-0.5 block break-words text-sm leading-5 text-link underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" href={href}>{value}</a>
         : <p className="m-0 mt-0.5 break-words text-sm leading-5">{value}</p>}
     </div>
   </div>;

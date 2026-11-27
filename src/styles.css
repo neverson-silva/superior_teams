@@ -141,6 +141,7 @@
   --color-message-incoming-text: var(--message-incoming-text);
   --color-message-outgoing: var(--message-outgoing);
   --color-message-outgoing-text: var(--message-outgoing-text);
+  --color-link: var(--link-color);
   --color-message-outgoing-link: var(--message-outgoing-link);
   --color-reaction-face: var(--reaction-face);
   --color-reaction-ink: var(--reaction-ink);
@@ -162,8 +163,6 @@
   --color-auth-banner-button-fg: var(--auth-banner-button-fg);
   --color-auth-banner-button-hover: var(--auth-banner-button-hover);
   --color-auth-banner-focus: var(--auth-banner-focus);
-  --color-window-controls-mac-color: var(--window-controls-mac-color);
-  --color-window-controls-mac-box-shadow: var(--window-controls-mac-box-shadow);
   --color-window-controls-desktop-background: var(--window-controls-desktop-background);
   --color-global-search-background: var(--global-search-background);
   --color-top-profile-background: var(--top-profile-background);
@@ -293,9 +292,6 @@
   --color-avatar-slate: var(--avatar-slate);
   --color-avatar-rose: var(--avatar-rose);
   --color-avatar-cyan: var(--avatar-cyan);
-  --color-mac-traffic-red: var(--mac-traffic-red);
-  --color-mac-traffic-yellow: var(--mac-traffic-yellow);
-  --color-mac-traffic-green: var(--mac-traffic-green);
   --color-microsoft-red: var(--microsoft-red);
   --color-microsoft-green: var(--microsoft-green);
   --color-microsoft-blue: var(--microsoft-blue);
@@ -404,7 +400,8 @@
   --message-incoming-text: #FFFFFF;
   --message-outgoing: #2B2B40;
   --message-outgoing-text: var(--text-on-accent);
-  --message-outgoing-link: #9295f4;
+  --link-color: #7F85F5;
+  --message-outgoing-link: var(--link-color);
   --message-quote-accent: #757575;
   --message-quote-background: #242424;
   --reaction-face: #f5c542;
@@ -437,8 +434,6 @@
   --auth-banner-focus: #ffffff;
   --panel-shadow: 0 12px 36px rgba(0, 0, 0, .24);
   /* Component roles: platform chrome, calls, calendar, meetings and auth. */
-  --window-controls-mac-color: rgba(0,0,0,.7);
-  --window-controls-mac-box-shadow: rgba(0,0,0,.16);
   --window-controls-desktop-background: #c42b1c;
   --global-search-background: #19191d;
   --top-profile-background: #686ee3;
@@ -560,9 +555,6 @@
   --avatar-slate: #64748b;
   --avatar-rose: #c81045;
   --avatar-cyan: #168bd2;
-  --mac-traffic-red: #ff6058;
-  --mac-traffic-yellow: #ffbd2e;
-  --mac-traffic-green: #28c840;
   --microsoft-red: #f25022;
   --microsoft-green: #7fba00;
   --microsoft-blue: #00a4ef;
@@ -628,6 +620,7 @@
   --message-incoming-text: var(--app-text);
   --message-outgoing: #e4e5f0;
   --message-outgoing-text: var(--app-text);
+  --link-color: #4246ad;
   --message-outgoing-link: #4b4eab;
   --message-quote-accent: #757575;
   --message-quote-background: var(--surface-1);
@@ -661,8 +654,6 @@
   --auth-banner-focus: #8f1c26;
   --panel-shadow: 0 12px 36px rgba(0, 0, 0, .12);
   /* Feature roles resolve through the same semantic palette in both themes. */
-  --window-controls-mac-color: rgba(0,0,0,.7);
-  --window-controls-mac-box-shadow: rgba(0,0,0,.16);
   --window-controls-desktop-background: #c42b1c;
   --global-search-background: var(--surface-2);
   --top-profile-background: var(--brand);
@@ -784,9 +775,6 @@
   --avatar-slate: #64748b;
   --avatar-rose: #c81045;
   --avatar-cyan: #168bd2;
-  --mac-traffic-red: #ff6058;
-  --mac-traffic-yellow: #ffbd2e;
-  --mac-traffic-green: #28c840;
   --microsoft-red: #f25022;
   --microsoft-green: #7fba00;
   --microsoft-blue: #00a4ef;
@@ -1106,6 +1094,101 @@
 .new-chat-actions button { min-height: 35px; font-size: 11px; }
 .new-chat-cancel:hover { background: var(--surface-3); }
 @keyframes auth-spin { to { transform: rotate(360deg); } }
+
+/* Teams-style one-up viewer for images opened from a message. */
+.message-image-viewer {
+  position: fixed;
+  z-index: 10000;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 64px;
+  background: var(--overlay-image);
+  -webkit-backdrop-filter: blur(10px) saturate(.88);
+  backdrop-filter: blur(10px) saturate(.88);
+  opacity: 1;
+  transition: opacity 190ms cubic-bezier(.2, .7, .2, 1);
+}
+.message-image-viewer[data-state="opening"],
+.message-image-viewer[data-state="closing"] { opacity: 0; }
+.message-image-viewer__figure {
+  display: grid;
+  max-width: 100%;
+  max-height: 100%;
+  place-items: center;
+  margin: 0;
+  pointer-events: none;
+}
+.message-image-viewer__image {
+  display: block;
+  max-width: calc(100vw - 128px);
+  max-height: calc(100vh - 128px);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 8px;
+  object-fit: contain;
+  box-shadow: 0 20px 72px rgb(0 0 0 / 44%);
+  transform: var(--image-viewer-origin-transform);
+  transform-origin: center;
+  pointer-events: auto;
+  transition: transform 230ms cubic-bezier(.2, .72, .22, 1), opacity 160ms ease;
+  user-select: none;
+}
+.message-image-viewer[data-state="open"] .message-image-viewer__image { transform: translate3d(0, 0, 0) scale(1); }
+.message-image-viewer[data-state="closing"] .message-image-viewer__image { transform: var(--image-viewer-exit-transform); }
+.message-image-viewer__image--change { animation: message-image-change 150ms ease-out both; }
+.message-image-viewer__close,
+.message-image-viewer__navigation {
+  position: absolute;
+  z-index: 1;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid rgb(255 255 255 / 16%);
+  color: var(--app-text);
+  background: rgb(36 36 40 / 96%);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 26%);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+.message-image-viewer__close:hover,
+.message-image-viewer__navigation:hover { border-color: rgb(255 255 255 / 28%); background: #3a3a40; }
+.message-image-viewer__close:active,
+.message-image-viewer__navigation:active { transform: scale(.96); }
+.message-image-viewer__close:focus-visible,
+.message-image-viewer__navigation:focus-visible { outline: 2px solid var(--brand-bright); outline-offset: 2px; }
+.message-image-viewer__close { top: 22px; right: 22px; width: 42px; height: 42px; border-radius: 50%; }
+.message-image-viewer__navigation { top: 50%; width: 46px; height: 46px; border-radius: 50%; transform: translateY(-50%); }
+.message-image-viewer__navigation:hover { transform: translateY(-50%) scale(1.04); }
+.message-image-viewer__navigation:active { transform: translateY(-50%) scale(.96); }
+.message-image-viewer__navigation--previous { left: 22px; }
+.message-image-viewer__navigation--next { right: 22px; }
+.message-image-viewer__counter {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  padding: 6px 12px;
+  border: 1px solid rgb(255 255 255 / 13%);
+  border-radius: 999px;
+  color: var(--app-text);
+  background: rgb(36 36 40 / 96%);
+  font-size: 12px;
+  line-height: 18px;
+  transform: translateX(-50%);
+}
+.message-image-viewer__unavailable { display: grid; min-width: 260px; min-height: 160px; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #202024; }
+@keyframes message-image-change {
+  from { opacity: .7; transform: translate3d(0, 4px, 0) scale(.99); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@media (max-width: 640px) {
+  .message-image-viewer { padding: 58px 52px; }
+  .message-image-viewer__image { max-width: calc(100vw - 104px); max-height: calc(100vh - 116px); }
+  .message-image-viewer__close { top: 12px; right: 12px; }
+  .message-image-viewer__navigation { width: 38px; height: 38px; }
+  .message-image-viewer__navigation--previous { left: 8px; }
+  .message-image-viewer__navigation--next { right: 8px; }
+  .message-image-viewer__counter { bottom: 12px; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *,

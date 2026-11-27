@@ -2,9 +2,10 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Bell, Building2, Check, ChevronLeft, ChevronRight, ExternalLink, Home, MessageSquareText, Maximize2, Minus, Square, UserRound, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bell, Building2, Check, ChevronLeft, ChevronRight, ExternalLink, Home, MessageSquareText, Minus, Square, UserRound, X } from "lucide-react";
 import { useAuthStore } from "../stores/auth.store";
 import { MessageSearch } from "../features/search/MessageSearch";
+import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "../features/search/search-types";
 import { describePresence, toAvatarPresence } from "../features/chat/presence-display";
 import { shouldShowAccountPresenceIndicator } from "../lib/account-identity";
 import { useCurrentTeamsUserId } from "../features/chat/useCurrentTeamsUserId";
@@ -67,10 +68,22 @@ function getProfileSubmenuPosition(parentLeft: number, width: number, anchor: DO
 
 export function TopBar({
   authStatus,
+  activeChatId,
   onOpenConversation,
+  onOpenPerson,
+  onOpenChannel,
+  onOpenCalendarEvent,
+  onShowResults,
+  onFindInCurrentChat,
 }: {
   authStatus: "checking" | "authenticated" | "needs-attention" | "anonymous";
-  onOpenConversation: (chatId: string) => void;
+  activeChatId: string;
+  onOpenConversation: (chatId: string, messageId?: string) => void;
+  onOpenPerson: (person: GlobalSearchPerson) => void;
+  onOpenChannel: (channelId: string) => void;
+  onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
+  onShowResults: (query: string, category: GlobalSearchCategory) => void;
+  onFindInCurrentChat: () => void;
 }) {
   const profile = useAuthStore((state) => state.currentUserProfile);
   const profileIssue = useAuthStore((state) => state.profileIssue);
@@ -270,13 +283,7 @@ export function TopBar({
     toggleWindowSize();
   };
 
-  const windowControls = platform === "macos" ? (
-    <div className="group flex w-[76px] shrink-0 items-center gap-2 pl-[5px]" aria-label="Controles da janela">
-      <button className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-mac-traffic-red p-0 text-window-controls-mac-color shadow-[inset_0_0_0_1px_var(--color-window-controls-mac-box-shadow)]" type="button" aria-label="Fechar janela" title="Fechar" onClick={closeWindow}><X className="opacity-0 transition-opacity duration-100 group-hover:opacity-100" size={9} strokeWidth={3} /></button>
-      <button className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-mac-traffic-yellow p-0 text-window-controls-mac-color shadow-[inset_0_0_0_1px_var(--color-window-controls-mac-box-shadow)]" type="button" aria-label="Minimizar janela" title="Minimizar" onClick={minimizeWindow}><Minus className="opacity-0 transition-opacity duration-100 group-hover:opacity-100" size={9} strokeWidth={3} /></button>
-      <button className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-mac-traffic-green p-0 text-window-controls-mac-color shadow-[inset_0_0_0_1px_var(--color-window-controls-mac-box-shadow)]" type="button" aria-label="Maximizar ou restaurar janela" title="Maximizar ou restaurar" onClick={toggleWindowSize}><Maximize2 className="opacity-0 transition-opacity duration-100 group-hover:opacity-100" size={9} strokeWidth={3} /></button>
-    </div>
-  ) : (
+  const windowControls = (
     <div className="-mr-[10px] ml-0 flex shrink-0 items-stretch gap-0.5 max-[900px]:[&>button]:w-10" aria-label="Controles da janela">
       <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Minimizar janela" title="Minimizar" onClick={minimizeWindow}><Minus size={16} /></button>
       <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Maximizar ou restaurar janela" title="Maximizar ou restaurar" onClick={toggleWindowSize}><Square size={13} /></button>
@@ -404,14 +411,22 @@ export function TopBar({
       onDoubleClick={handleTitlebarDoubleClick}
     >
       <div className="flex h-full min-w-0 items-center justify-self-start">
-        {platform === "macos" && windowControls}
       </div>
       <div className="flex min-w-0 items-center justify-self-center gap-2 max-[900px]:gap-1">
         <div className="flex shrink-0 items-center gap-px max-[680px]:hidden" aria-label="Navegação">
           <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Voltar"><ArrowLeft size={18} /></button>
           <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Avançar"><ArrowRight size={18} /></button>
         </div>
-        <MessageSearch authStatus={authStatus} onOpenConversation={onOpenConversation} />
+        <MessageSearch
+          authStatus={authStatus}
+          activeChatId={activeChatId}
+          onOpenConversation={onOpenConversation}
+          onOpenPerson={onOpenPerson}
+          onShowResults={onShowResults}
+          onFindInCurrentChat={onFindInCurrentChat}
+          onOpenChannel={onOpenChannel}
+          onOpenCalendarEvent={onOpenCalendarEvent}
+        />
       </div>
       <div className="flex h-full min-w-0 items-center justify-self-end gap-1.5">
         <div ref={profileMenuRef} className="relative z-50 shrink-0">

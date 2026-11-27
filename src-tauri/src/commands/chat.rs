@@ -384,6 +384,14 @@ pub async fn search_chat_messages(
 }
 
 #[tauri::command]
+pub async fn resolve_search_chat(
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<Conversation, AppError> {
+    state.engine.resolve_search_chat(chat_id).await
+}
+
+#[tauri::command]
 pub async fn get_global_search_bootstrap(
     state: State<'_, AppState>,
 ) -> Result<crate::domain::search::GlobalSearchBootstrap, AppError> {
@@ -399,14 +407,33 @@ pub async fn record_global_search(
 }
 
 #[tauri::command]
+pub async fn remove_global_search_history(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.database.remove_global_search_history(query).await
+}
+
+#[tauri::command]
+pub async fn clear_global_search_history(
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.database.clear_global_search_history().await
+}
+
+#[tauri::command]
 pub async fn search_global_cached_messages(
     query: String,
     category: String,
     offset: usize,
     limit: usize,
+    sender: Option<String>,
+    after: Option<String>,
+    before: Option<String>,
+    chat_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::domain::search::GlobalSearchMessageResult>, AppError> {
-    state.database.search_global_cached_messages(query, category, offset, limit).await
+    state.database.search_global_cached_messages(query, category, offset, limit, sender, after, before, chat_id).await
 }
 
 #[tauri::command]

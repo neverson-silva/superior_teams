@@ -1,0 +1,38 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Superior Teams",
+        "url": "splash.html",
+        "width": 460,
+        "height": 590,
+        "minWidth": 460,
+        "minHeight": 590,
+        "center": true,
+        "visible": true,
+        "focus": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "backgroundColor": "#F7F7FF",
+        "shadow": true
+      },
+      {
+        "label": "main",
+        "title": "Superior Teams",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 640,
+        "visible": false,
+        "decorations": true,
+        "resizable": true,
+        "transparent": true,
+        "shadow": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ]
+  }
+}

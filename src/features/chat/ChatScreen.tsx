@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type SetStateAction, type UIEvent } from "react";
 import {
   AtSign, Bookmark, Check, ChevronDown, CirclePlus,
@@ -33,6 +33,7 @@ import { MentionsDialog, type Mention } from "./MentionsDialog";
 import { UserProfileDialog } from "./UserProfileDialog";
 import { MessageComposer, type OutgoingBlock } from "./MessageComposer";
 import { MessageContentView, type MessageBlock, type MessageContent } from "./MessageContentView";
+import { chatUiStyles } from "./chat-ui-styles";
 import { ChatSharedFiles, type SharedChatFile } from "./ChatSharedFiles";
 import { ConversationSearchPanel, type ConversationSearchResult } from "./ConversationSearchPanel";
 import { readSharedFile } from "./MessageContentView";
@@ -43,7 +44,7 @@ import { listenForChatCatalogReady, listenForChatSync, requestChatSyncScan } fro
 import type { ChatStartupSnapshot } from "./chat-startup-sync";
 import { CallsSidebar } from "./CallsSidebar";
 import { formatMessagePreview } from "./message-preview";
-import { mergeBoundedMessageRecords, mergeMessageCursors, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
+import { mergeBoundedMessageRecords, mergeMessageCursors, shouldCompensateMessageResize, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
 import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy";
 import { applyOwnReactionIntent, mergeReactionsInOrder, reconcilePendingMessageReactions, restoreOwnReaction } from "./reaction-state";
 
@@ -152,6 +153,19 @@ function reportError(
   } else {
     setIssue(issue);
   }
+}
+
+async function getMessageRecordsByIds(chatId: string, ids: string[]) {
+  const batches: string[][] = [];
+  for (let index = 0; index < ids.length; index += 40) batches.push(ids.slice(index, index + 40));
+  const records = await Promise.all(batches.map((batch) =>
+    invoke<Message[]>("get_messages_by_ids", { chatId, ids: batch }),
+  ));
+  return records.flat();
+}
+
+function isChatScrollTraceEnabled() {
+  return import.meta.env.DEV && window.sessionStorage.getItem("superior-teams.debug-chat-scroll") === "1";
 }
 
 function isMutationOutcomeUncertain(code?: string) {
@@ -359,6 +373,7 @@ export function ChatScreen({
   skipInitialPresenceWatch,
   onOpenChannelMention,
   searchConversationRequest,
+  searchProfileRequest,
   onSearchConversationRequestHandled,
   showCallPanel,
   onToggleCallPanel,
@@ -369,7 +384,8 @@ export function ChatScreen({
   startupSnapshot: ChatStartupSnapshot | null;
   skipInitialPresenceWatch: boolean;
   onOpenChannelMention: (channelId: string) => void;
-  searchConversationRequest: { chatId: string; requestId: string } | null;
+  searchConversationRequest: { chatId: string; messageId?: string; requestId: string } | null;
+  searchProfileRequest: { person: { id: string; displayName: string }; requestId: string } | null;
   onSearchConversationRequestHandled: (requestId: string) => void;
   showCallPanel: boolean;
   onToggleCallPanel: () => void;
@@ -403,6 +419,7 @@ export function ChatScreen({
   const selectedChatIdRef = useRef(initialSelectedChatId);
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [searchTargetMessageId, setSearchTargetMessageId] = useState<string | null>(null);
+  const [pendingGlobalSearchTarget, setPendingGlobalSearchTarget] = useState<{ chatId: string; messageId: string; requestId: string } | null>(null);
   const searchTriggerRef = useRef<HTMLButtonElement>(null);
   const searchNavigationRequestRef = useRef(0);
   const searchScrollPositionRequestRef = useRef(0);
@@ -417,6 +434,7 @@ export function ChatScreen({
   } | null>(null);
   const searchScrollRestoreRef = useRef<{ chatId: string; scrollTop: number; scrollMode: MessageScrollMode } | null>(null);
   const chatsRef = useRef<Conversation[]>(initialChatPage?.items ?? []);
+  const selfChatPreviewHydrationAttemptedRef = useRef(false);
   const pendingChatMutationIdsRef = useRef(new Set<string>());
   const sectionChatIdsRef = useRef(new Set<string>());
   const sectionsHydratedRef = useRef(false);
@@ -431,6 +449,9 @@ export function ChatScreen({
   })) ?? [];
   const [messageWindow, setMessageWindowState] = useState<MessageCursor[]>(initialMessageCursors);
   const [conversationTab, setConversationTab] = useState<"chat" | "shared" | "apps">("chat");
+  const hasVirtualizedMessages = messageWindow.length > 0;
+  const [messageListScrollMargin, setMessageListScrollMargin] = useState(0);
+  const messageListScrollMarginRef = useRef(0);
   const [sharedFiles, setSharedFiles] = useState<SharedChatFile[]>([]);
   const [isLoadingSharedFiles, setIsLoadingSharedFiles] = useState(false);
   const [isLoadingMoreSharedFiles, setIsLoadingMoreSharedFiles] = useState(false);
@@ -550,6 +571,7 @@ export function ChatScreen({
   const [isResizingChatList, setIsResizingChatList] = useState(false);
   const chatLayoutRef = useRef<HTMLElement>(null);
   const messageStreamRef = useRef<HTMLDivElement>(null);
+  const virtualMessagesRef = useRef<HTMLDivElement>(null);
   const typingTimersRef = useRef(new Map<string, number>());
   const resizeStart = useRef({ pointerX: 0, width: DEFAULT_CHAT_LIST_WIDTH });
   const loadingOlderRef = useRef(false);
@@ -577,7 +599,15 @@ export function ChatScreen({
   const loadedChatRef = useRef("");
   const messageScrollModeRef = useRef<MessageScrollMode>("INITIALIZING");
   const initialScrollChatRef = useRef("");
-  const prependAnchorRef = useRef<{ id: string; top: number } | null>(null);
+  const prependAuditRef = useRef<{
+    chatId: string;
+    generation: number;
+    messageId: string;
+    top: number;
+    scrollTop: number;
+    scrollHeight: number;
+    pageCount: number;
+  } | null>(null);
   const messageTouchYRef = useRef<number | null>(null);
   const setSelectedChatId = useCallback((id: string) => {
     if (id) {
@@ -606,7 +636,7 @@ export function ChatScreen({
       messageRecordsRef.current.clear();
       messageRenderKeysRef.current.clear();
       pendingMessageRecordIdsRef.current.clear();
-      prependAnchorRef.current = null;
+      prependAuditRef.current = null;
       initialScrollChatRef.current = id;
       messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "OPEN_CHAT");
       setMessageWindow([]);
@@ -695,6 +725,44 @@ export function ChatScreen({
     () => includeFavoritesSelfChat(chats, sections, currentUserDisplayName),
     [chats, currentUserDisplayName, sections],
   );
+  const hasSelfChatInState = chats.some((chat) => chat.id === "48:notes");
+  const selfChatPreviewMissing = chats.some((chat) => chat.id === "48:notes" && (!chat.preview.trim() || !chat.lastMessageAt));
+
+  useEffect(() => {
+    const current = chatsRef.current;
+    const next = includeFavoritesSelfChat(current, sections, currentUserDisplayName);
+    if (next === current) return;
+    chatsRef.current = next;
+    setChats(next);
+  }, [currentUserDisplayName, sections]);
+
+  useEffect(() => {
+    if (authStatus !== "authenticated" || !sectionCacheEnabled || !mainWindowPresented) {
+      selfChatPreviewHydrationAttemptedRef.current = false;
+      return;
+    }
+    if (!hasSelfChatInState || !selfChatPreviewMissing || selfChatPreviewHydrationAttemptedRef.current) return;
+
+    let active = true;
+    selfChatPreviewHydrationAttemptedRef.current = true;
+    void (async () => {
+      try {
+        // The self chat is omitted from the ordinary chat catalog, so hydrate its
+        // preview directly from the account-scoped SQLite message index.
+        const page = await invoke<MessageIdPage>("get_latest_message_ids", { chatId: "48:notes" });
+        const latestCursor = page.items[page.items.length - 1];
+        if (!latestCursor) return;
+        const records = await getMessageRecordsByIds("48:notes", [latestCursor.id]);
+        const latestMessage = records.find((message) => message.id === latestCursor.id) ?? records[records.length - 1];
+        if (!active || !latestMessage) return;
+        setChats((current) => updateConversationPreview(current, "48:notes", latestMessage));
+      } catch {
+        // The normal message load will still update this row when the self chat is opened.
+      }
+    })();
+    return () => { active = false; };
+  }, [authStatus, hasSelfChatInState, mainWindowPresented, sectionCacheEnabled, selfChatPreviewMissing]);
+
   const filteredChats = useMemo(() => chatsWithFavoritesSelfChat.filter((chat) => {
     const matchesQuery = chat.title.toLocaleLowerCase().includes(query.toLocaleLowerCase());
     if (!matchesQuery) return false;
@@ -941,9 +1009,58 @@ export function ChatScreen({
         : isReauthenticationIssue(authIssue)
           ? "Entre novamente no Teams para carregar conversas"
           : "Verifique a sessão Teams para carregar conversas";
+  const shouldAdjustMessageSize = useCallback((item: VirtualItem, delta: number, instance: Virtualizer<HTMLDivElement, Element>) => {
+    const stream = messageStreamRef.current;
+    const scrollOffset = instance.scrollOffset ?? stream?.scrollTop ?? 0;
+    const firstMeasurement = !instance.itemSizeCache.has(item.key);
+    const shouldCompensate = shouldCompensateMessageResize({
+      itemStart: item.start,
+      itemSize: item.size,
+      scrollOffset,
+      firstMeasurement,
+      scrollDirection: instance.scrollDirection,
+    });
+    if (isChatScrollTraceEnabled() && Math.abs(delta) >= 0.5) {
+      const row = stream?.querySelector<HTMLElement>(`[data-index="${item.index}"]`);
+      const streamTop = stream?.getBoundingClientRect().top ?? 0;
+      const position = item.start >= scrollOffset
+        ? "below-viewport"
+        : item.start + item.size <= scrollOffset ? "above-viewport" : "crosses-viewport-top";
+      console.debug("[chat-scroll-size-change]", {
+        messageId: messageWindow[item.index]?.id ?? null,
+        index: item.index,
+        rowState: row?.dataset.messageState ?? null,
+        mediaDimensions: row ? [...row.querySelectorAll<HTMLImageElement>("img")].map((image) => ({
+          complete: image.complete,
+          naturalWidth: image.naturalWidth,
+          naturalHeight: image.naturalHeight,
+        })) : [],
+        source: firstMeasurement ? "estimate-to-measured" : "row-resize",
+        previousHeight: item.size,
+        nextHeight: item.size + delta,
+        delta,
+        scrollTop: stream ? Math.round(stream.scrollTop * 100) / 100 : null,
+        virtualScrollOffset: Math.round(scrollOffset * 100) / 100,
+        rowTopInViewport: row ? Math.round((row.getBoundingClientRect().top - streamTop) * 100) / 100 : null,
+        scrollDirection: instance.scrollDirection,
+        isScrolling: instance.isScrolling,
+        position,
+        compensation: shouldCompensate,
+        compensationReason: shouldCompensate
+          ? "entire-row-above-viewport"
+          : position === "crosses-viewport-top" ? "visible-row-must-not-move" : "upward-motion-or-below-viewport",
+      });
+    }
+    return shouldCompensate;
+  }, [messageWindow]);
   const virtualizer = useVirtualizer({
     count: messageWindow.length,
     getScrollElement: () => messageStreamRef.current,
+    scrollMargin: messageListScrollMargin,
+    // The virtualizer still preserves the visible item while reading history,
+    // and also keeps the timeline pinned to its end when rows resize there.
+    anchorTo: "end",
+    // Fallback for items not in the DOM yet; rendered rows use measureElement.
     estimateSize: () => 92,
     overscan: 6,
     getItemKey: (index) => {
@@ -952,10 +1069,14 @@ export function ChatScreen({
       return stableMessageRenderKey(selectedChatId, id, messageRenderKeysRef.current);
     },
   });
+  // The installed virtual-core exposes this public hook on the instance but
+  // does not copy it from setOptions; assign it before React commits measured
+  // rows so every ResizeObserver measurement uses the same anchor policy.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = shouldAdjustMessageSize;
   const positionMessageIndex = useCallback((index: number, align: "start" | "center" | "end", reason: string, behavior: ScrollBehavior = "auto") => {
     const stream = messageStreamRef.current;
     if (!stream || index < 0 || index >= virtualizer.options.count) return;
-    if (import.meta.env.DEV) {
+    if (isChatScrollTraceEnabled()) {
       console.debug("[chat-scroll]", {
         reason,
         mode: messageScrollModeRef.current,
@@ -1046,6 +1167,40 @@ export function ChatScreen({
     setMessageRecordsVersion((version) => version + 1);
     setSearchTargetMessageId(result.messageId);
   }, [hasNewerMessages, hasOlderMessages, setMessageWindow]);
+
+  useEffect(() => {
+    if (!searchProfileRequest) return;
+    setMentionProfile({ userId: searchProfileRequest.person.id, displayName: searchProfileRequest.person.displayName });
+  }, [searchProfileRequest?.requestId]);
+
+  useEffect(() => {
+    const openSearch = () => openConversationSearch();
+    window.addEventListener("superior-teams:open-conversation-search", openSearch);
+    return () => window.removeEventListener("superior-teams:open-conversation-search", openSearch);
+  }, [openConversationSearch]);
+
+  useEffect(() => {
+    const target = pendingGlobalSearchTarget;
+    if (!target || target.chatId !== selectedChatId || !conversationSearchOpen) return;
+    let active = true;
+    const isCurrent = () => active
+      && selectedChatIdRef.current === target.chatId
+      && pendingGlobalSearchTarget?.requestId === target.requestId;
+    void openSearchResult({
+      chatId: target.chatId,
+      messageId: target.messageId,
+      summary: "",
+      senderName: "",
+      createdAt: "",
+      isMine: false,
+    }, isCurrent).catch((error) => {
+      if (active && isCurrent()) reportError(error, setIssue, true);
+    }).finally(() => {
+      if (active && isCurrent()) setPendingGlobalSearchTarget(null);
+    });
+    return () => { active = false; };
+  }, [conversationSearchOpen, openSearchResult, pendingGlobalSearchTarget, selectedChatId]);
+
   useEffect(() => {
     if (!selectedChatId) return;
     const handleConversationSearchShortcut = (event: globalThis.KeyboardEvent) => {
@@ -1088,7 +1243,7 @@ export function ChatScreen({
   }, [conversationSearchOpen, messageRecordsVersion, messageWindow, positionMessageIndex, searchTargetMessageId, selectedChatId]);
   const virtualItems = virtualizer.getVirtualItems();
   useLayoutEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!isChatScrollTraceEnabled()) return;
     const stream = messageStreamRef.current;
     const virtualList = stream?.querySelector<HTMLElement>(".virtual-messages");
     const virtualListParent = virtualList?.parentElement;
@@ -1144,7 +1299,7 @@ export function ChatScreen({
     });
   }, [messageRecordsVersion, messageWindow, selectedChatId, virtualItems, virtualizer]);
   useEffect(() => {
-    if (!import.meta.env.DEV || !selectedChatId) return;
+    if (!isChatScrollTraceEnabled() || !selectedChatId) return;
     let active = true;
     const chatId = selectedChatId;
     const generation = messageChatGenerationRef.current;
@@ -1253,7 +1408,7 @@ export function ChatScreen({
       return (forceRefresh || !messageRecordsRef.current.has(id)) && !pendingMessageRecordIdsRef.current.has(pendingKey);
     });
     if (!missingIds.length) return;
-    if (import.meta.env.DEV) console.debug("[chat-hydration]", {
+    if (isChatScrollTraceEnabled()) console.debug("[chat-hydration]", {
       phase: "request",
       chatKeyLength: chatId.length,
       generation,
@@ -1269,7 +1424,7 @@ export function ChatScreen({
       pendingKeys.forEach((key) => pendingMessageRecordIdsRef.current.add(key));
       void invoke<Message[]>("get_messages_by_ids", { chatId, ids: batch }).then((records) => {
         if (selectedChatIdRef.current !== chatId || messageChatGenerationRef.current !== generation) {
-          if (import.meta.env.DEV) console.debug("[chat-hydration]", { phase: "discard-stale", generation, returnedCount: records.length });
+          if (isChatScrollTraceEnabled()) console.debug("[chat-hydration]", { phase: "discard-stale", generation, returnedCount: records.length });
           return;
         }
         const returnedIds = new Set(records.map((message) => message.id));
@@ -1281,7 +1436,7 @@ export function ChatScreen({
           requestedIds,
           MAX_MESSAGE_RECORDS,
         );
-        if (import.meta.env.DEV) console.debug("[chat-hydration]", {
+        if (isChatScrollTraceEnabled()) console.debug("[chat-hydration]", {
           phase: "resolved",
           generation,
           requestedCount: batch.length,
@@ -1292,7 +1447,7 @@ export function ChatScreen({
         });
         setMessageRecordsVersion((version) => version + 1);
       }).catch((error: unknown) => {
-        if (selectedChatIdRef.current === chatId && messageChatGenerationRef.current === generation && import.meta.env.DEV) {
+        if (selectedChatIdRef.current === chatId && messageChatGenerationRef.current === generation && isChatScrollTraceEnabled()) {
           console.debug("[chat-hydration]", { phase: "failed", generation, requestedCount: batch.length, error: String(error) });
         }
       }).finally(() => pendingKeys.forEach((key) => pendingMessageRecordIdsRef.current.delete(key)));
@@ -2241,6 +2396,16 @@ export function ChatScreen({
       let pagesLoaded = 0;
       let recoveredCursor = false;
       try {
+        if (!conversation) {
+          try {
+            conversation = await invoke<Conversation>("resolve_search_chat", { chatId: request.chatId });
+            if (!active) return;
+            applyChatList({ items: [conversation], hasMore: hasMoreChatsRef.current }, false, request.chatId, true);
+          } catch {
+            // If the detail endpoint cannot resolve this chat, use the existing
+            // bounded chat catalog pagination as a fallback.
+          }
+        }
         if (!conversation && hasMoreChatsRef.current && !loadingMoreChatsRef.current) {
           loadingMoreChatsRef.current = true;
           setIsLoadingMoreChats(true);
@@ -2273,6 +2438,10 @@ export function ChatScreen({
           setIssue(null);
           setQuery("");
           setSelectedChatId(conversation.id);
+          if (request.messageId) {
+            setPendingGlobalSearchTarget({ chatId: request.chatId, messageId: request.messageId, requestId: request.requestId });
+            setConversationSearchOpen(true);
+          }
         } else {
           const loadedCount = chatsRef.current.length;
           setIssue({
@@ -2596,6 +2765,7 @@ export function ChatScreen({
     // owned by the app-wide background service and never awaited by navigation.
     setIsLoadingMessages(false);
     setMessageIssue(null);
+    const generation = messageChatGenerationRef.current;
     const startupMessages = startupMessagesRef.current;
     if (startupMessages?.chatId === chatId) {
       startupMessagesRef.current = null;
@@ -2618,8 +2788,23 @@ export function ChatScreen({
     }
     try {
       const page = await invoke<MessageIdPage>("get_latest_message_ids", { chatId });
-      if (selectedChatIdRef.current !== chatId) return;
+      if (selectedChatIdRef.current !== chatId || messageChatGenerationRef.current !== generation) return;
+      let records: Message[] = [];
+      try {
+        records = await getMessageRecordsByIds(chatId, page.items.map((message) => message.id));
+      } catch (error) {
+        if (isChatScrollTraceEnabled()) console.debug("[chat-scroll-hydration]", { phase: "open-prefetch-failed", error: String(error) });
+      }
+      if (selectedChatIdRef.current !== chatId || messageChatGenerationRef.current !== generation) return;
+      const reconciled = reconcilePendingMessageReactions(records, messageRecordsRef.current, pendingReactionKeysRef.current);
+      messageRecordsRef.current = mergeBoundedMessageRecords(
+        messageRecordsRef.current,
+        reconciled,
+        page.items.map((message) => message.id),
+        MAX_MESSAGE_RECORDS,
+      );
       setMessageWindow(page.items);
+      setMessageRecordsVersion((version) => version + 1);
       setHasOlderMessages(page.hasMoreOlder);
       if (allowScroll) messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
       loadedChatRef.current = chatId;
@@ -2687,7 +2872,7 @@ export function ChatScreen({
     }
     initialScrollChatRef.current = selectedChatId;
     loadedChatRef.current = "";
-    prependAnchorRef.current = null;
+    prependAuditRef.current = null;
     messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "OPEN_CHAT");
     loadingOlderRef.current = false;
     loadingNewerRef.current = false;
@@ -2897,26 +3082,30 @@ export function ChatScreen({
         return;
       }
     }
-    const anchor = prependAnchorRef.current;
-    if (anchor) {
-      prependAnchorRef.current = null;
-      const stream = messageStreamRef.current;
-      const row = stream && [...stream.querySelectorAll<HTMLElement>("[data-message-id]")]
-        .find((element) => element.dataset.messageId === anchor.id);
-      if (stream && row) {
-        if (import.meta.env.DEV) console.debug("[chat-scroll]", {
-          reason: "restore-prepend-anchor",
-          mode: messageScrollModeRef.current,
-          chatKeyLength: selectedChatIdRef.current.length,
-          anchorIndex: messageWindow.findIndex((cursor) => cursor.id === anchor.id),
-          scrollTop: Math.round(stream.scrollTop),
-          scrollHeight: Math.round(stream.scrollHeight),
-          clientHeight: Math.round(stream.clientHeight),
+    const prependAudit = prependAuditRef.current;
+    if (prependAudit) {
+      prependAuditRef.current = null;
+      if (isChatScrollTraceEnabled()) {
+        requestAnimationFrame(() => {
+          if (selectedChatIdRef.current !== prependAudit.chatId
+            || messageChatGenerationRef.current !== prependAudit.generation) return;
+          const stream = messageStreamRef.current;
+          const row = stream && [...stream.querySelectorAll<HTMLElement>("[data-message-id]")]
+            .find((element) => element.dataset.messageId === prependAudit.messageId);
+          const rowTop = row?.getBoundingClientRect().top ?? null;
+          console.debug("[chat-scroll-prepend-audit]", {
+            messageId: prependAudit.messageId,
+            pageCount: prependAudit.pageCount,
+            anchorTopBefore: Math.round(prependAudit.top * 100) / 100,
+            anchorTopAfter: rowTop === null ? null : Math.round(rowTop * 100) / 100,
+            anchorTopDelta: rowTop === null ? null : Math.round((rowTop - prependAudit.top) * 100) / 100,
+            scrollTopDelta: stream ? Math.round((stream.scrollTop - prependAudit.scrollTop) * 100) / 100 : null,
+            scrollHeightDelta: stream ? Math.round((stream.scrollHeight - prependAudit.scrollHeight) * 100) / 100 : null,
+            isScrolling: virtualizer.isScrolling,
+            scrollDirection: virtualizer.scrollDirection,
+          });
         });
-        stream.scrollTop += row.getBoundingClientRect().top - anchor.top;
       }
-      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
-      return;
     }
     if (!selectedChatId || messageWindow.length === 0) return;
     if (initialScrollChatRef.current === selectedChatId) {
@@ -2928,13 +3117,77 @@ export function ChatScreen({
     if (messageScrollModeRef.current === "FOLLOWING_LATEST") {
       positionMessageIndex(messageWindow.length - 1, "end", "follow-latest-update", "auto");
     }
-  }, [messageWindow, positionMessageIndex, selectedChatId, messageRecordsVersion]);
+  }, [conversationTab, messageListScrollMargin, messageWindow, positionMessageIndex, selectedChatId, messageRecordsVersion]);
+
+  useLayoutEffect(() => {
+    if (conversationTab !== "chat") return;
+    const stream = messageStreamRef.current;
+    if (!stream || typeof ResizeObserver === "undefined") return;
+
+    let previousWidth: number | null = null;
+    let previousHeight: number | null = null;
+    let frame = 0;
+    const virtualMessages = virtualMessagesRef.current;
+    const measureListOffset = () => {
+      const list = virtualMessagesRef.current;
+      if (!list) {
+        if (messageListScrollMarginRef.current !== 0) {
+          messageListScrollMarginRef.current = 0;
+          setMessageListScrollMargin(0);
+        }
+        return;
+      }
+      const streamRect = stream.getBoundingClientRect();
+      const listRect = list.getBoundingClientRect();
+      const offset = Math.max(0, Math.round(listRect.top - streamRect.top - stream.clientTop + stream.scrollTop));
+      if (Math.abs(offset - messageListScrollMarginRef.current) < 0.5) return;
+      messageListScrollMarginRef.current = offset;
+      setMessageListScrollMargin(offset);
+    };
+    measureListOffset();
+
+    const observer = new ResizeObserver((entries) => {
+      let viewportChanged = false;
+      for (const entry of entries) {
+        if (entry.target === stream) {
+          const width = entry.contentRect.width;
+          const height = entry.contentRect.height;
+          viewportChanged ||= (previousWidth !== null && Math.abs(width - previousWidth) >= 1)
+            || (previousHeight !== null && Math.abs(height - previousHeight) >= 1);
+          previousWidth = width;
+          previousHeight = height;
+        }
+        if (entry.target === virtualMessagesRef.current) measureListOffset();
+      }
+      if (entries.some((entry) => entry.target === stream)) measureListOffset();
+      if (!viewportChanged || messageScrollModeRef.current !== "FOLLOWING_LATEST") return;
+
+      // The composer, chat-list divider, or window can resize the viewport.
+      // Let the virtualizer refresh its rect and row measurements first, then
+      // keep the newest message reachable above the composer.
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (messageScrollModeRef.current !== "FOLLOWING_LATEST") return;
+        const lastIndex = messageWindowRef.current.length - 1;
+        if (lastIndex >= 0) positionMessageIndex(lastIndex, "end", "message-viewport-resize");
+      });
+    });
+
+    observer.observe(stream);
+    if (virtualMessages) observer.observe(virtualMessages);
+    return () => {
+      observer.disconnect();
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [conversationTab, hasVirtualizedMessages, positionMessageIndex]);
 
   const loadOlderMessages = useCallback(async () => {
     if (!selectedChatId || !hasOlderMessages || loadingOlderRef.current || messageWindow.length === 0) return;
     loadingOlderRef.current = true;
     const version = messageChangeVersion.current;
     const chatId = selectedChatId;
+    const generation = messageChatGenerationRef.current;
     const before = messageWindow[0];
     try {
       const page = await invoke<MessageIdPage>("load_older_message_ids", {
@@ -2942,16 +3195,27 @@ export function ChatScreen({
         beforeCreatedAt: before.createdAt,
         beforeId: before.id,
       });
-      if (selectedChatIdRef.current !== chatId || version !== messageChangeVersion.current) {
-        prependAnchorRef.current = null;
-        messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
-        return;
-      }
-      setHasOlderMessages(page.hasMoreOlder);
+      if (selectedChatIdRef.current !== chatId
+        || generation !== messageChatGenerationRef.current
+        || version !== messageChangeVersion.current) return;
       if (page.items.length) {
-        // Capture the row that is visible now, after the request completes. The
-        // user may keep scrolling while the page is in flight; anchoring to the
-        // row from request start makes that motion jump when the page is prepended.
+        // Hydrate the page before inserting its cursors. Otherwise rows first
+        // appear as short placeholders and expand after the user has scrolled
+        // past them, invalidating the virtualizer's height model.
+        let records: Message[] = [];
+        try {
+          records = await getMessageRecordsByIds(chatId, page.items.map((message) => message.id));
+        } catch (error) {
+          if (isChatScrollTraceEnabled()) console.debug("[chat-scroll-hydration]", {
+            phase: "older-page-prefetch-failed",
+            pageCount: page.items.length,
+            error: String(error),
+          });
+        }
+        if (selectedChatIdRef.current !== chatId
+          || generation !== messageChatGenerationRef.current
+          || version !== messageChangeVersion.current) return;
+
         const stream = messageStreamRef.current;
         const currentWindow = messageWindowRef.current;
         const scrollTop = stream?.scrollTop ?? 0;
@@ -2962,25 +3226,38 @@ export function ChatScreen({
         const anchorMessage = firstVisible && currentWindow[firstVisible.index];
         const anchorRow = anchorMessage && [...(stream?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])]
           .find((element) => element.dataset.messageId === anchorMessage.id);
-        if (anchorMessage && anchorRow) {
-          prependAnchorRef.current = { id: anchorMessage.id, top: anchorRow.getBoundingClientRect().top };
-          messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "BEGIN_ANCHOR_RESTORE");
+        if (anchorMessage && anchorRow && stream && isChatScrollTraceEnabled()) {
+          prependAuditRef.current = {
+            chatId,
+            generation,
+            messageId: anchorMessage.id,
+            top: anchorRow.getBoundingClientRect().top,
+            scrollTop,
+            scrollHeight: stream.scrollHeight,
+            pageCount: page.items.length,
+          };
         }
         const combined = mergeMessageCursors(currentWindow, page.items);
-        setMessageWindow(combined.slice(0, MAX_MESSAGE_WINDOW));
+        const nextWindow = combined.slice(0, MAX_MESSAGE_WINDOW);
+        const reconciled = reconcilePendingMessageReactions(records, messageRecordsRef.current, pendingReactionKeysRef.current);
+        messageRecordsRef.current = mergeBoundedMessageRecords(
+          messageRecordsRef.current,
+          reconciled,
+          [...visibleMessageIds, ...page.items.map((message) => message.id)],
+          MAX_MESSAGE_RECORDS,
+        );
+        setMessageWindow(nextWindow);
+        setMessageRecordsVersion((current) => current + 1);
         if (combined.length > MAX_MESSAGE_WINDOW) setHasNewerMessages(true);
-      } else {
-        prependAnchorRef.current = null;
-        messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
       }
+      setHasOlderMessages(page.hasMoreOlder);
     } catch (error) {
-      prependAnchorRef.current = null;
-      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
+      prependAuditRef.current = null;
       reportError(error, setMessageIssue, true);
     } finally {
       loadingOlderRef.current = false;
     }
-  }, [hasOlderMessages, messageWindow, selectedChatId, virtualizer]);
+  }, [hasOlderMessages, messageWindow, selectedChatId, visibleMessageIds, virtualizer]);
 
   const loadNewerMessages = useCallback(async () => {
     if (!selectedChatId || !hasNewerMessages || loadingNewerRef.current || messageWindow.length === 0) return;
@@ -2995,11 +3272,9 @@ export function ChatScreen({
         afterId: last.id,
       });
       if (selectedChatIdRef.current !== chatId || version !== messageChangeVersion.current) {
-        prependAnchorRef.current = null;
         return;
       }
       if (!page.items.length) {
-        prependAnchorRef.current = null;
         setHasNewerMessages(false);
         return;
       }
@@ -3010,7 +3285,6 @@ export function ChatScreen({
       messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
       setHasNewerMessages(page.hasMoreNewer || messageWindow.length + page.items.length > MAX_MESSAGE_WINDOW);
     } catch (error) {
-      prependAnchorRef.current = null;
       reportError(error, setMessageIssue, true);
     } finally {
       loadingNewerRef.current = false;
@@ -3030,8 +3304,7 @@ export function ChatScreen({
     const stream = messageStreamRef.current;
     if (!stream) return;
     const distanceToBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
-    const wasReadingHistory = messageScrollModeRef.current === "READING_HISTORY"
-      || messageScrollModeRef.current === "RESTORING_ANCHOR";
+    const wasReadingHistory = messageScrollModeRef.current === "READING_HISTORY";
     if (messageScrollModeRef.current !== "INITIALIZING") {
       messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "SCROLL_POSITION_CHANGED", distanceToBottom);
     }
@@ -3630,7 +3903,7 @@ export function ChatScreen({
   return (
     <section
       ref={chatLayoutRef}
-      className={`relative grid h-full min-h-0 w-full grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(400px,1fr)_var(--call-pane-width)] overflow-hidden bg-app-bg transition-[grid-template-columns] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(360px,1fr)] max-[900px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(310px,1fr)] max-[740px]:grid-cols-[minmax(0,1fr)]${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
+      className={`${chatUiStyles.conversationLayout.shell}${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
       style={{ "--chat-list-width": `${chatListWidth}px`, "--call-pane-width": showCallPanel ? "330px" : "0px" } as CSSProperties}
       aria-label="Chat"
     >
@@ -3798,7 +4071,7 @@ export function ChatScreen({
         </span>
       </button>
 
-      <section className="relative flex min-h-0 min-w-0 flex-col bg-surface-1" id="conversation-pane">
+      <section className={chatUiStyles.conversationLayout.pane} id="conversation-pane">
         <header className="relative flex h-14 shrink-0 items-center gap-2 border-b border-line pl-3 pr-3 max-[1250px]:gap-[7px] max-[1250px]:pl-2.5 max-[1250px]:pr-3 max-[680px]:h-[54px]">
           {selectedChat ? <ConversationAvatar
             chatId={selectedChat.id}
@@ -3965,7 +4238,7 @@ export function ChatScreen({
             onLoadMore={() => void loadMoreSharedFiles()}
           />
         ) : <div
-          className="message-stream flex font-chat [min-height:0] [flex:1] [flex-direction:column] [overflow-y:auto] [overflow-anchor:none] px-3 pt-2 pb-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent] focus-visible:outline-2 focus-visible:outline-brand-bright"
+          className={chatUiStyles.conversationLayout.stream}
           ref={messageStreamRef}
           onScroll={handleMessageStreamScroll}
           onWheel={(event) => noteMessageScrollInput(event.deltaY < 0)}
@@ -3986,11 +4259,11 @@ export function ChatScreen({
           tabIndex={0}
           aria-label="Histórico de mensagens"
         >
-          <div className="mx-auto flex min-h-full w-full max-w-[1024px] min-w-0 flex-col px-4 sm:px-8">
+          <div className={chatUiStyles.conversationLayout.messageViewport}>
             {messageWindow.length > 0 && (
               <div className={`${!searchTargetMessageId && (initialScrollChatRef.current === selectedChatId || messageScrollModeRef.current === "FOLLOWING_LATEST") ? "mt-auto" : ""} flex min-w-0 shrink-0 flex-col`}>
-                {!selectedChatId.startsWith("19:meeting_") && <div className="day-divider"><span>{formatDay(messageWindow[messageWindow.length - 1]?.createdAt)}</span></div>}
-                <div className="virtual-messages relative shrink-0" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+                {!selectedChatId.startsWith("19:meeting_") && <div className={chatUiStyles.dateSeparators.day}><span>{formatDay(messageWindow[messageWindow.length - 1]?.createdAt)}</span></div>}
+                <div ref={virtualMessagesRef} className="virtual-messages relative shrink-0" style={{ height: `${virtualizer.getTotalSize()}px` }}>
               {virtualItems.map((item) => {
                 const cursor = messageWindow[item.index];
                 if (!cursor) {
@@ -4012,8 +4285,8 @@ export function ChatScreen({
                   data-index={item.index}
                   data-message-id={cursor?.id}
                   data-message-state="hydrating"
-                  className="virtual-message-row absolute left-0 top-0 w-full pb-1.5"
-                  style={{ transform: `translateY(${item.start}px)` }}
+                  className={chatUiStyles.messageLayout.loadingVirtualRow}
+                  style={{ transform: `translateY(${item.start - messageListScrollMargin}px)` }}
                   role="status"
                   aria-label="Carregando mensagem do cache local"
                 ><span className="inline-block px-2 text-xs leading-5 text-muted">Carregando mensagem…</span></div>;
@@ -4027,8 +4300,8 @@ export function ChatScreen({
                     data-index={item.index}
                     data-message-id={cursor.id}
                     data-message-state="loaded"
-                    className={`virtual-message-row absolute left-0 top-0 w-full ${spacingAfterMessage} ${searchTargetMessageId === cursor.id ? "z-10 rounded-lg outline outline-2 outline-offset-2 outline-brand-bright" : ""}`}
-                    style={{ transform: `translateY(${item.start}px)` }}
+                    className={`${chatUiStyles.messageLayout.virtualRow} ${spacingAfterMessage} ${searchTargetMessageId === cursor.id ? "z-10 rounded-lg outline outline-2 outline-offset-2 outline-brand-bright" : ""}`}
+                    style={{ transform: `translateY(${item.start - messageListScrollMargin}px)` }}
                     data-search-target={searchTargetMessageId === cursor.id ? "true" : undefined}
                   >
                     <MessageRow
@@ -4146,7 +4419,7 @@ export function ChatScreen({
             </button>
           </div>
         )}
-        <div className="mx-auto grid w-full max-w-[1024px] shrink-0 grid-cols-1 px-4 sm:px-8 lg:w-[calc(100%-24px)] lg:grid-cols-[30px_minmax(0,1fr)] lg:gap-x-[9px]">
+        <div className={chatUiStyles.conversationLayout.composerRow}>
           <MessageComposer chatId={selectedChatId} enabled={Boolean(selectedChat)} placeholder={composerPlaceholder} onSend={sendMessage} onFormattingChange={handleComposerFormattingChange} />
         </div>
         </div>
@@ -4458,8 +4731,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
       ? message.senderName.trim()
       : "";
     if (meetingEvent?.kind === "recording" && recordingStatus === "success") {
-      return <div className="flex w-full justify-start py-1 text-left" role="note">
-        <div className="w-full max-w-[min(100%,640px)] rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+      return <div className={chatUiStyles.systemEvents.recordingRow} role="note">
+        <div className={chatUiStyles.systemEvents.recordingCard}>
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-surface-3 text-muted"><Video size={18} aria-hidden="true" /></span>
@@ -4492,8 +4765,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
           ? Phone
           : Users;
     return (
-      <div className="flex w-full min-w-0 items-center justify-start gap-2 py-0.5 text-left text-chat-event text-chat-event-text" role="note">
-        <span className="flex w-[30px] shrink-0 justify-center">
+      <div className={chatUiStyles.systemEvents.row} role="note">
+        <span className={chatUiStyles.systemEvents.iconSlot}>
           <EventIcon size={14} className="shrink-0 text-chat-event-text" aria-hidden="true" />
         </span>
         <time className="shrink-0">{formatMessageTimestamp(message.createdAt)}</time>
@@ -4512,8 +4785,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
   const visibleBlocks = message.content?.blocks.filter((block) => block.kind !== "text" || block.text.trim().length > 0) ?? [];
   const mediaOnly = visibleBlocks.length > 0 && visibleBlocks.every((block) => block.kind === "image" && !block.inlineEmoji);
   return (
-    <article className={`group @container ${message.isMine ? "flex justify-end" : "grid grid-cols-[30px_minmax(0,1fr)] grid-rows-[auto_auto] items-start gap-x-[9px]"}`}>
-      {!message.isMine && !previousMine && <div className="col-start-1 row-start-2 pt-0.5">
+    <article className={message.isMine ? chatUiStyles.messageLayout.outgoingArticle : chatUiStyles.messageLayout.incomingArticle}>
+      {!message.isMine && !previousMine && <div className={chatUiStyles.messageLayout.avatarCell}>
         <ConversationAvatar
           chatId={message.chatId}
           initials={avatar}
@@ -4523,18 +4796,18 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
           members={message.senderId ? [{ userId: message.senderId, displayName: message.senderName }] : []}
         />
       </div>}
-      {!message.isMine && previousMine && <span className="col-start-1 row-start-2 h-avatar-chat w-avatar-chat shrink-0" aria-hidden="true" />}
-      {!message.isMine && !previousMine && <div className="col-start-2 row-start-1 mb-chat-header-gap flex min-w-0 max-w-full flex-row items-baseline gap-2 text-chat-meta"><span className="truncate text-chat-sender font-medium text-chat-message-sender">{message.senderName}</span><time className="shrink-0 text-muted">{formatMessageTimestamp(message.createdAt)}</time></div>}
-      <div className={`relative flex min-w-0 max-w-[min(84%,800px)] flex-col ${message.isMine ? "items-end" : "col-start-2 row-start-2 items-start"}`}>
-        {message.isMine && (!previousMine || isSelfChat) && <time className={`${isSelfChat ? "mb-1.5" : "mb-0.5"} self-end text-chat-meta text-muted`}>{formatMessageTimestamp(message.createdAt)}</time>}
-        <div className={`group/message relative w-fit max-w-full ${message.isMine ? "self-end" : "self-start"}`}>
-          {(canReact || canSave || canPin || canChange) && <div className="pointer-events-none absolute bottom-full right-0 z-20 mb-1 flex h-9 items-center gap-0.5 rounded-lg border border-line bg-chat-menu-background px-1.5 text-app-text opacity-0 shadow-md transition-opacity duration-100 after:absolute after:-bottom-1 after:left-0 after:h-1 after:w-full after:content-[''] group-hover/message:pointer-events-auto group-hover/message:opacity-100 group-focus-within/message:pointer-events-auto group-focus-within/message:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+      {!message.isMine && previousMine && <span className={chatUiStyles.messageLayout.skippedAvatar} aria-hidden="true" />}
+      {!message.isMine && !previousMine && <div className={`${chatUiStyles.messageMetadata.incomingHeader} ${chatUiStyles.messageTypography.senderHeader}`}><span className={chatUiStyles.messageTypography.senderName}>{message.senderName}</span><time className={chatUiStyles.messageTypography.timestamp}>{formatMessageTimestamp(message.createdAt)}</time></div>}
+      <div className={message.isMine ? chatUiStyles.messageLayout.outgoingColumn : chatUiStyles.messageLayout.incomingColumn}>
+        {message.isMine && (!previousMine || isSelfChat) && <time className={`${isSelfChat ? "mb-1.5" : "mb-0.5"} ${chatUiStyles.messageMetadata.outgoingTime}`}>{formatMessageTimestamp(message.createdAt)}</time>}
+        <div className={`${chatUiStyles.messageLayout.messageGroup} ${message.isMine ? "self-end" : "self-start"}`}>
+          {(canReact || canSave || canPin || canChange) && <div className={chatUiStyles.reactions.toolbar}>
             {canReact && REACTION_OPTIONS.slice(0, 4).map((reaction) => {
               const currentReaction = message.reactions.find((item) => reactionEmoji(item.reactionType) === reaction.type);
               const pending = pendingReactionTypes.includes(reaction.type);
               return <button
                 key={reaction.type}
-                className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md leading-none transition-transform hover:scale-110 hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50 ${currentReaction?.isMine ? "bg-brand-wash" : ""}`}
+                className={`${chatUiStyles.reactions.toolbarButton} ${currentReaction?.isMine ? "bg-brand-wash" : ""}`}
                 type="button"
                 aria-label={reaction.label}
                 aria-pressed={currentReaction?.isMine ?? false}
@@ -4571,7 +4844,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             ><MoreHorizontal size={12} /></button>}
           </div>}
           <div
-          className={`${mediaOnly ? `relative w-fit max-w-full self-start border-0 bg-transparent p-0 ${message.isMine ? "self-end" : ""}` : `relative max-w-full rounded-chat-message border-0 bg-message-incoming px-chat-message-inline pt-chat-message-top pb-chat-message-bottom text-chat-body text-message-incoming-text [&_p]:m-0 ${bubbleRadius} ${message.isMine ? "bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "failed" ? "border border-danger" : ""}`} ${isDeleted ? "italic" : ""}`}
+          className={`${mediaOnly ? `${chatUiStyles.messageBubble.mediaOnly} ${message.isMine ? "self-end" : ""}` : `${chatUiStyles.messageBubble.incoming} ${bubbleRadius} ${message.isMine ? "bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "failed" ? "border border-danger" : ""}`} ${isDeleted ? "italic" : ""}`}
           onContextMenu={(event) => {
             if (!canChange && !canSave && !canPin) return;
             event.preventDefault();
@@ -4579,7 +4852,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             onOpenActions();
           }}
         >
-          <div className="flex flex-col gap-1">
+          <div className={chatUiStyles.messageBubble.bodyStack}>
           {isPinned && <span className="inline-flex items-center gap-1 self-start text-[10px] font-medium text-brand-bright"><Pin size={11} aria-hidden="true" /> Fixada</span>}
           {message.isImportant && <span className="inline-flex items-center gap-1 self-start text-[10px] font-semibold text-warning" aria-label="Mensagem importante"><Flag size={11} aria-hidden="true" />Importante</span>}
           {isEditing && <form className="flex w-full min-w-[min(300px,75vw)] flex-col gap-2" onSubmit={submitEdit}>
@@ -4610,15 +4883,15 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             : !isEditing && <MessageContentView chatId={message.chatId} messageId={message.id} content={message.content} fallback={message.body} isMine={message.isMine} onOpenMentionProfile={onOpenMentionProfile} />}
           </div>
           {message.isMine && message.deliveryState === "sent" && (
-            <span className="absolute -right-4 bottom-1 text-muted" title="Enviada">
+            <span className={chatUiStyles.messageMetadata.sentState} title="Enviada">
               <Check size={13} aria-label="Enviada" />
             </span>
           )}
           </div>
           {/* Zero inline width keeps chips out of the bubble's intrinsic width.
               Their actual height is included in the virtual row. */}
-          {canReact && message.reactions.length > 0 && <div className={`relative z-10 -mt-chat-reaction-overlap flex w-0 min-w-0 ${message.isMine ? "ml-auto justify-end" : "justify-start"}`}>
-            <div className="w-max max-w-[min(77cqw,800px)] shrink-0">
+          {canReact && message.reactions.length > 0 && <div className={`${chatUiStyles.reactions.row} ${message.isMine ? "ml-auto justify-end" : "justify-start"}`}>
+            <div className={chatUiStyles.reactions.boundedList}>
               <MessageReactionList className={`flex flex-wrap ${message.isMine ? "justify-end" : "justify-start"}`} reactions={message.reactions} chatId={message.chatId} messageId={message.id} disabled={false} pendingReactionTypes={pendingReactionTypes} onReact={(reactionType, remove) => onChangeReaction(reactionType, remove)} onAdd={(reactionType) => onChangeReaction(reactionType, false)} />
             </div>
           </div>}

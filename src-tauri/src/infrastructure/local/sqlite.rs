@@ -218,7 +218,7 @@ impl Database {
              CREATE VIRTUAL TABLE IF NOT EXISTS global_message_search USING fts5(
                  chat_id UNINDEXED,
                  message_id UNINDEXED,
-                 sender_name UNINDEXED,
+                 sender_name,
                  created_at UNINDEXED,
                  body,
                  content_json,
@@ -226,26 +226,53 @@ impl Database {
              );
              CREATE TRIGGER IF NOT EXISTS global_message_search_insert
              AFTER INSERT ON messages BEGIN
-                 INSERT OR REPLACE INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
+                 DELETE FROM global_message_search WHERE chat_id=new.chat_id AND message_id=new.id;
+                 INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
                  VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
              END;
              CREATE TRIGGER IF NOT EXISTS global_message_search_delete
              AFTER DELETE ON messages BEGIN
-                 DELETE FROM global_message_search WHERE rowid=old.rowid;
+                 DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
              END;
              CREATE TRIGGER IF NOT EXISTS global_message_search_update
              AFTER UPDATE OF chat_id,id,sender_name,created_at,body,content_json ON messages BEGIN
-                 DELETE FROM global_message_search WHERE rowid=old.rowid;
-                 INSERT OR REPLACE INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
+                 DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
+                 INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
                  VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
              END;",
         )?;
-        let has_global_search_index: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='global_search_fts_version' AND value='1')",
+        let has_global_search_index_v2: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='global_search_fts_version' AND value='2')",
             [],
             |row| row.get(0),
         )?;
-        if !has_global_search_index {
+        if !has_global_search_index_v2 {
+            // Version 2 adds sender-name terms and makes the triggers key
+            // updates by the stable (chat_id,message_id) pair. REPLACE can
+            // allocate a new rowid, so rowid-only cleanup left stale terms.
+            connection.execute_batch(
+                "DROP TRIGGER IF EXISTS global_message_search_insert;
+                 DROP TRIGGER IF EXISTS global_message_search_delete;
+                 DROP TRIGGER IF EXISTS global_message_search_update;
+                 DROP TABLE IF EXISTS global_message_search;
+                 CREATE VIRTUAL TABLE global_message_search USING fts5(
+                     chat_id UNINDEXED, message_id UNINDEXED, sender_name, created_at UNINDEXED,
+                     body, content_json, tokenize='unicode61 remove_diacritics 2'
+                 );
+                 CREATE TRIGGER global_message_search_insert AFTER INSERT ON messages BEGIN
+                     DELETE FROM global_message_search WHERE chat_id=new.chat_id AND message_id=new.id;
+                     INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
+                     VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
+                 END;
+                 CREATE TRIGGER global_message_search_delete AFTER DELETE ON messages BEGIN
+                     DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
+                 END;
+                 CREATE TRIGGER global_message_search_update AFTER UPDATE OF chat_id,id,sender_name,created_at,body,content_json ON messages BEGIN
+                     DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
+                     INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
+                     VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
+                 END;",
+            )?;
             let transaction = connection.transaction()?;
             transaction.execute("DELETE FROM global_message_search", [])?;
             transaction.execute(
@@ -254,7 +281,7 @@ impl Database {
                 [],
             )?;
             transaction.execute(
-                "INSERT INTO app_metadata(key,value) VALUES('global_search_fts_version','1')
+                "INSERT INTO app_metadata(key,value) VALUES('global_search_fts_version','2')
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [],
             )?;
@@ -1706,6 +1733,18 @@ impl Database {
                 statement.query_map([&account_id], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
+            let recent_conversations = {
+                let mut statement = connection.prepare(
+                    "SELECT id,title,chat_type,preview,last_message_at FROM conversations
+                     WHERE chat_type IN ('oneOnOne','group','meeting')
+                     ORDER BY COALESCE(sidebar_activity_at,last_message_at,'') DESC,title COLLATE NOCASE
+                     LIMIT 3",
+                )?;
+                statement.query_map([], |row| Ok(GlobalSearchConversationResult {
+                    id: row.get(0)?, title: row.get(1)?, chat_type: row.get(2)?,
+                    preview: row.get(3)?, last_message_at: row.get(4)?,
+                }))?.collect::<Result<Vec<_>, _>>()?
+            };
             let people = {
                 let mut statement = connection.prepare(
                     "SELECT user_id, display_name FROM (
@@ -1727,7 +1766,7 @@ impl Database {
                     display_name: row.get(1)?,
                 }))?.collect::<Result<Vec<_>, _>>()?
             };
-            Ok(GlobalSearchBootstrap { people, recent_searches })
+            Ok(GlobalSearchBootstrap { people, recent_searches, recent_conversations })
         }).await
     }
 
@@ -1762,40 +1801,99 @@ impl Database {
         }).await
     }
 
+    pub async fn remove_global_search_history(&self, query: String) -> Result<(), AppError> {
+        let query_key = query.trim().to_lowercase();
+        self.run(move |connection| {
+            let account_id = connection.query_row(
+                "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                [],
+                |row| row.get::<_, String>(0),
+            ).optional()?;
+            let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else { return Ok(()) };
+            connection.execute(
+                "DELETE FROM global_search_history WHERE account_id=?1 AND query_key=?2",
+                params![account_id, query_key],
+            )?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn clear_global_search_history(&self) -> Result<(), AppError> {
+        self.run(|connection| {
+            if let Some(account_id) = connection.query_row(
+                "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                [],
+                |row| row.get::<_, String>(0),
+            ).optional()? {
+                connection.execute("DELETE FROM global_search_history WHERE account_id=?1", [account_id])?;
+            }
+            Ok(())
+        }).await
+    }
+
     pub async fn search_global_cached_messages(
         &self,
         query: String,
         category: String,
         offset: usize,
         limit: usize,
+        sender: Option<String>,
+        after: Option<String>,
+        before: Option<String>,
+        chat_id: Option<String>,
     ) -> Result<Vec<GlobalSearchMessageResult>, AppError> {
         let query = query.trim().to_owned();
         if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
             return Err(AppError::new("search_query_invalid", "A pesquisa está vazia ou contém caracteres inválidos."));
         }
+        let sender = sender.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+        if sender.as_ref().is_some_and(|value| value.chars().count() > 100 || value.chars().any(char::is_control)) {
+            return Err(AppError::new("search_filter_invalid", "O filtro de remetente é inválido."));
+        }
+        for boundary in [after.as_deref(), before.as_deref()].into_iter().flatten() {
+            if boundary.chars().count() > 40 || boundary.chars().any(char::is_control) {
+                return Err(AppError::new("search_filter_invalid", "O filtro de data é inválido."));
+            }
+            chrono::DateTime::parse_from_rfc3339(boundary)
+                .map_err(|_| AppError::new("search_filter_invalid", "O filtro de data é inválido."))?;
+        }
+        let chat_id = chat_id.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+        if chat_id.as_ref().is_some_and(|value| value.chars().count() > 512 || value.chars().any(char::is_control)) {
+            return Err(AppError::new("search_filter_invalid", "O filtro de conversa é inválido."));
+        }
         let Some(fts_query) = global_fts_query(&query) else { return Ok(Vec::new()) };
         let filter = match category.as_str() {
             "files" => "(CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1))",
-            "images" => "(EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR instr(lower(m.content_json),'image/')>0)",
+            "images" => "(EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))",
             "messages" | "all" => "1=1",
             _ => return Err(AppError::new("search_category_invalid", "A categoria de pesquisa não é válida.")),
         };
         self.run(move |connection| {
+            let has_account: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND trim(value)<>'')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_account { return Ok(Vec::new()); }
             let limit = limit.clamp(1, 50) as i64;
             let offset = offset.min(10_000) as i64;
             let sql = format!(
                 "SELECT m.id,m.chat_id,c.title,c.chat_type,substr(m.body,1,500),m.sender_name,m.created_at,m.is_mine,
                         (CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1)),
-                        (EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR instr(lower(m.content_json),'image/')>0)
+                        (EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))
                  FROM global_message_search
                  JOIN messages m ON m.chat_id=global_message_search.chat_id AND m.id=global_message_search.message_id
                  JOIN conversations c ON c.id=m.chat_id
                  WHERE global_message_search MATCH ?1 AND {filter}
-                   AND m.delivery_state IN ('sent','deleted') AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
+                   AND m.delivery_state='sent' AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
+                   AND (?4 IS NULL OR instr(unicode_lower(m.sender_name),unicode_lower(?4))>0)
+                   AND (?5 IS NULL OR m.created_at>=?5)
+                   AND (?6 IS NULL OR m.created_at<?6)
+                   AND (?7 IS NULL OR m.chat_id=?7)
                  ORDER BY bm25(global_message_search),m.created_at DESC,m.id DESC LIMIT ?2 OFFSET ?3"
             );
             let mut statement = connection.prepare(&sql)?;
-            statement.query_map(params![fts_query, limit, offset], |row| {
+            statement.query_map(params![fts_query, limit, offset, sender, after, before, chat_id], |row| {
                 let mut summary: String = row.get(4)?;
                 if summary.trim().is_empty() { summary = "Conteúdo da mensagem".into(); }
                 Ok(GlobalSearchMessageResult {
@@ -1818,12 +1916,19 @@ impl Database {
             return Err(AppError::new("search_query_invalid", "A pesquisa está vazia ou contém caracteres inválidos."));
         }
         let filter = match category.as_str() {
-            "chats" => "c.chat_type IN ('oneOnOne','group','meeting')",
+            "all" | "chats" => "c.chat_type IN ('oneOnOne','group')",
             "groups" => "c.chat_type='group'",
             "channels" => "c.chat_type='channel'",
+            "meetings" => "c.chat_type='meeting'",
             _ => return Err(AppError::new("search_category_invalid", "A categoria de pesquisa não é válida.")),
         };
         self.run(move |connection| {
+            let has_account: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND trim(value)<>'')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_account { return Ok(Vec::new()); }
             let limit = limit.clamp(1, 50) as i64;
             let sql = format!(
                 "SELECT id,title,chat_type,preview,last_message_at FROM conversations c
@@ -2450,6 +2555,116 @@ mod tests {
             },
             modified_at: Some("2026-11-18T12:02:00Z".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn global_search_uses_persistent_fts_and_removes_stale_terms() {
+        let (database, path) = temp_db();
+        database.save_current_user_id("user-1".into()).await.unwrap();
+        database.save_conversations(vec![conversation()]).await.unwrap();
+        database.save_channel_conversations(vec![Conversation {
+            id: "channel:team-1:channel-1".into(),
+            title: "Geral".into(),
+            preview: String::new(),
+            last_message_at: None,
+            effective_activity_at: None,
+            catalog_order: None,
+            chat_type: "channel".into(),
+            is_unread: None,
+            avatar_members: vec![],
+            has_custom_avatar: false,
+            avatar_photo_ref: None,
+            activity_moves_chat: None,
+        }]).await.unwrap();
+        let mut item = message("global-search-message");
+        item.sender_name = "Ação da Ana".into();
+        item.body = "Reunião sobre orçamento".into();
+        database.save_graph_messages(vec![item.clone()]).await.unwrap();
+        let mut channel_message = message("channel-search-message");
+        channel_message.chat_id = "channel:team-1:channel-1".into();
+        channel_message.body = "canal de pagamentos".into();
+        database.save_graph_messages(vec![channel_message]).await.unwrap();
+
+        let initial = database.search_global_cached_messages(
+            "orcamento".into(), "all".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert_eq!(initial.len(), 1, "diacritics are ignored by the persistent FTS index");
+        assert_eq!(initial[0].sender_name, "Ação da Ana");
+        let image_results = database.search_global_cached_messages(
+            "orcamento".into(), "images".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert_eq!(image_results.len(), 1, "ordinary image blocks are searchable in the image scope");
+
+        let by_sender = database.search_global_cached_messages(
+            "ana".into(), "all".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert_eq!(by_sender.len(), 2, "sender names are searchable across chats and channels too");
+
+        let by_filter = database.search_global_cached_messages(
+            "orcamento".into(), "messages".into(), 0, 10,
+            Some("ana".into()), Some("2026-11-18T12:00:00Z".into()),
+            Some("2026-11-19T00:00:00Z".into()), None,
+        ).await.unwrap();
+        assert_eq!(by_filter.len(), 1, "sender and inclusive local-date filters narrow indexed results");
+        let outside_date = database.search_global_cached_messages(
+            "orcamento".into(), "messages".into(), 0, 10, None, None,
+            Some("2026-11-18T12:00:00Z".into()), None,
+        ).await.unwrap();
+        assert!(outside_date.is_empty(), "the exclusive upper bound excludes later instants");
+
+        assert_eq!(database.search_global_cached_conversations("Teste".into(), "groups".into(), 10).await.unwrap().len(), 1);
+        assert!(database.search_global_cached_conversations("Teste".into(), "channels".into(), 10).await.unwrap().is_empty());
+        let channels = database.search_global_cached_conversations("geral".into(), "channels".into(), 10).await.unwrap();
+        assert_eq!(channels.len(), 1, "cached channel names are available in the channel scope");
+        let channel_messages = database.search_global_cached_messages(
+            "pagamentos".into(), "messages".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert_eq!(channel_messages[0].chat_type, "channel", "indexed channel messages retain their navigation identity");
+
+        let mut custom_emoji = message("inline-custom-emoji");
+        custom_emoji.body = "adesivo colorido".into();
+        custom_emoji.content.attachments.clear();
+        custom_emoji.content.blocks = vec![MessageBlock::Image {
+            source: ImageSource::Unavailable,
+            alt: "custom emoji".into(),
+            width: None,
+            height: None,
+            inline_emoji: true,
+        }];
+        database.save_graph_messages(vec![custom_emoji]).await.unwrap();
+        let emoji_in_images = database.search_global_cached_messages(
+            "adesivo".into(), "images".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert!(emoji_in_images.is_empty(), "custom inline emoji must not be classified as a user image");
+
+        item.body = "Consulta nova".into();
+        database.save_graph_messages(vec![item]).await.unwrap();
+        let stale = database.search_global_cached_messages(
+            "orcamento".into(), "all".into(), 0, 10, None, None, None, None,
+        ).await.unwrap();
+        assert!(stale.is_empty(), "updated messages must not keep stale indexed terms");
+
+        let connection = database.connection.lock().unwrap();
+        let plan = connection.query_row(
+            "EXPLAIN QUERY PLAN SELECT rowid FROM global_message_search WHERE global_message_search MATCH 'consulta*'",
+            [],
+            |row| row.get::<_, String>(3),
+        ).unwrap();
+        assert!(plan.contains("VIRTUAL TABLE INDEX"), "expected FTS index use, got: {plan}");
+        drop(connection);
+
+        database.record_global_search("orçamento".into()).await.unwrap();
+        drop(database);
+        let reopened = Database::open(&path).unwrap();
+        reopened.save_current_user_id("user-1".into()).await.unwrap();
+        assert_eq!(reopened.global_search_bootstrap().await.unwrap().recent_searches, vec!["orçamento"]);
+        reopened.remove_global_search_history("ORÇAMENTO".into()).await.unwrap();
+        assert!(reopened.global_search_bootstrap().await.unwrap().recent_searches.is_empty());
+        reopened.record_global_search("mensagem 1".into()).await.unwrap();
+        reopened.record_global_search("mensagem 2".into()).await.unwrap();
+        reopened.clear_global_search_history().await.unwrap();
+        assert!(reopened.global_search_bootstrap().await.unwrap().recent_searches.is_empty());
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

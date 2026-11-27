@@ -1,6 +1,31 @@
-export type MessageScrollMode = "INITIALIZING" | "FOLLOWING_LATEST" | "READING_HISTORY" | "RESTORING_ANCHOR";
-export type MessageScrollEvent = "OPEN_CHAT" | "INITIAL_POSITIONED" | "USER_SCROLL" | "SCROLL_POSITION_CHANGED" | "BEGIN_ANCHOR_RESTORE" | "ANCHOR_RESTORED" | "JUMP_TO_LATEST";
+export type MessageScrollMode = "INITIALIZING" | "FOLLOWING_LATEST" | "READING_HISTORY";
+export type MessageScrollEvent = "OPEN_CHAT" | "INITIAL_POSITIONED" | "USER_SCROLL" | "SCROLL_POSITION_CHANGED" | "JUMP_TO_LATEST";
 export type MessageCursor = { id: string; createdAt: string };
+
+export function shouldCompensateMessageResize({
+  itemStart,
+  itemSize,
+  scrollOffset,
+  firstMeasurement,
+  scrollDirection,
+}: {
+  itemStart: number;
+  itemSize: number;
+  scrollOffset: number;
+  firstMeasurement: boolean;
+  scrollDirection: "forward" | "backward" | null;
+}) {
+  // Only content entirely above the viewport can be compensated without
+  // moving the visible portion of that same message. In particular, a newly
+  // hydrated row that crosses the top edge must not move scrollTop just
+  // because its estimated height was replaced by its real height.
+  if (itemStart + itemSize > scrollOffset) return false;
+
+  // Re-measurements while moving backward are intentionally left to layout:
+  // writing scrollTop during an active upward gesture can disturb trackpad
+  // inertia. First measurements above the viewport still need anchoring.
+  return firstMeasurement || scrollDirection !== "backward";
+}
 
 export function stableMessageRenderKey(chatId: string, id: string, aliases: Map<string, string>) {
   // TanStack Virtual retains measured sizes by item key. Message IDs are only
@@ -10,7 +35,7 @@ export function stableMessageRenderKey(chatId: string, id: string, aliases: Map<
 }
 
 export function transitionMessageScroll(
-  mode: MessageScrollMode,
+  _mode: MessageScrollMode,
   event: MessageScrollEvent,
   distanceToBottom = Number.POSITIVE_INFINITY,
   followThreshold = 100,
@@ -22,8 +47,6 @@ export function transitionMessageScroll(
     case "USER_SCROLL": return "READING_HISTORY";
     case "SCROLL_POSITION_CHANGED":
       return distanceToBottom <= followThreshold ? "FOLLOWING_LATEST" : "READING_HISTORY";
-    case "BEGIN_ANCHOR_RESTORE": return "RESTORING_ANCHOR";
-    case "ANCHOR_RESTORED": return mode === "RESTORING_ANCHOR" ? "READING_HISTORY" : mode;
   }
 }
 

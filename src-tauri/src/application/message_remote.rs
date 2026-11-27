@@ -69,6 +69,13 @@ pub trait MessageRemote: Clone + Send + Sync + 'static {
         offset: usize,
     ) -> RemoteFuture<'_, ChatMessageSearchPage>;
 
+    fn search_message_context(
+        &self,
+        chat_id: String,
+        message_id: String,
+        current_user_id: String,
+    ) -> RemoteFuture<'_, Vec<Message>>;
+
     fn chat_members(&self, chat_id: String) -> RemoteFuture<'_, Vec<ChatMember>>;
 
     fn chat_call_targets(
