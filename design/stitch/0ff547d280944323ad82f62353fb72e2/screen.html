@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="pt-BR"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><meta content="web_dashboard" name="shell-type"/><link href="https://fonts.googleapis.com" rel="preconnect"/><link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/><link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/><style>@layer base{html,body{margin:0;padding:0;}body{overscroll-behavior:none;}main>:first-child{margin-top:0!important;}main>:last-child{margin-bottom:0!important;}}::-webkit-scrollbar{display:none;}</style><script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script><script id="tailwind-config">tailwind.config = { darkMode: "class", theme: { extend: { "colors": { "brand-primary": "#5B5FC7", "bg-top": "#2B2B2C", "bg-left": "#2B2B2C", "bg-content": "#1F1F1F", "bg-panel": "#232224", "bg-card": "#292929", "border-custom": "#39383A", "hover-card": "#3D3D3D", "tertiary-fixed": "#6bff8f", "on-surface": "#e4e1e7", "surface-container-lowest": "#0e0e12", "tertiary": "#4ae176", "surface-container-low": "#1b1b1f", "on-secondary-fixed-variant": "#3e4080", "error": "#ffb4ab", "on-primary-fixed-variant": "#3639a1", "secondary-fixed": "#e1e0ff", "tertiary-fixed-dim": "#4ae176", "secondary": "#c0c1ff", "primary-container": "#5B5FC7", "on-primary-container": "#eceaff", "error-container": "#93000a", "primary": "#5B5FC7", "surface-dim": "#131317", "on-tertiary-fixed-variant": "#005321", "surface-container-highest": "#39383A", "primary-fixed-dim": "#c0c1ff", "surface-container": "#202020", "surface-container-high": "#2a2a2a", "surface-variant": "#353439", "tertiary-container": "#007b35", "on-background": "#e4e1e7", "on-error-container": "#ffdad6", "secondary-fixed-dim": "#c0c1ff", "inverse-surface": "#e4e1e7", "background": "#1F1F1F", "on-secondary": "#272968", "outline": "#908f9e", "on-primary": "#ffffff", "on-secondary-fixed": "#101053", "on-tertiary": "#003915", "surface": "#1F1F1F", "on-error": "#690005", "inverse-primary": "#4e52ba", "inverse-on-surface": "#303034", "on-tertiary-container": "#aaffb4", "on-secondary-container": "#b0b2fb", "surface-bright": "#39393d", "surface-tint": "#c0c1ff", "on-primary-fixed": "#05006d", "primary-fixed": "#e1e0ff", "on-tertiary-fixed": "#002109", "outline-variant": "#39383A", "on-surface-variant": "#c7c5d4", "secondary-container": "#404283" }, "borderRadius": { "DEFAULT": "0.125rem", "lg": "0.25rem", "xl": "0.5rem", "full": "0.75rem" }, "spacing": { "space-xs": "0.25rem", "space-xl": "1.5rem", "space-md": "0.75rem", "space-sm": "0.5rem", "gutter": "0.75rem", "margin": "1rem", "space-lg": "1rem" }, "fontFamily": { "label-sm": ["Plus Jakarta Sans"], "label-lg": ["Plus Jakarta Sans"], "headline-sm": ["Plus Jakarta Sans"], "body-sm": ["Plus Jakarta Sans"], "label-md": ["Plus Jakarta Sans"], "headline-md": ["Plus Jakarta Sans"], "body-lg": ["Plus Jakarta Sans"], "body-md": ["Plus Jakarta Sans"], "headline-lg": ["Plus Jakarta Sans"] }, "fontSize": { "label-sm": ["0.6875rem", { "lineHeight": "0.875rem", "fontWeight": "600" }], "label-lg": ["0.875rem", { "lineHeight": "1.25rem", "fontWeight": "500" }], "headline-sm": ["1rem", { "lineHeight": "1.375rem", "fontWeight": "600" }], "body-sm": ["0.8125rem", { "lineHeight": "1.125rem", "fontWeight": "400" }], "label-md": ["0.75rem", { "lineHeight": "1rem", "letterSpacing": "0.02em", "fontWeight": "500" }], "headline-md": ["1.125rem", { "lineHeight": "1.5rem", "letterSpacing": "-0.01em", "fontWeight": "600" }], "body-lg": ["0.9375rem", { "lineHeight": "1.375rem", "fontWeight": "400" }], "body-md": ["0.875rem", { "lineHeight": "1.25rem", "fontWeight": "400" }], "headline-lg": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.01em", "fontWeight": "600" }] } } } };</script></head><body class="bg-bg-content font-body-md text-on-surface antialiased selection:bg-[#5B5FC7] selection:text-white"><header class="fixed top-0 left-0 right-0 h-12 bg-[#2B2B2C] border-b border-[#39383A] z-50 flex items-center justify-between px-space-md select-none"><div class="flex items-center gap-space-md w-60"><div class="flex items-center gap-space-xs text-on-surface-variant"><button aria-label="Minimizar janela" class="w-3 h-3 rounded-full bg-[#39383A] hover:bg-outline flex items-center justify-center transition-colors"></button><button aria-label="Maximizar janela" class="w-3 h-3 rounded-full bg-[#39383A] hover:bg-outline flex items-center justify-center transition-colors"></button><button aria-label="Fechar janela" class="w-3 h-3 rounded-full bg-[#39383A] hover:bg-error flex items-center justify-center transition-colors"></button></div><div class="flex items-center gap-space-xs ml-space-xs text-on-surface-variant"><button aria-label="Voltar" class="p-space-xs rounded hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-colors flex items-center justify-center"><span class="material-symbols-outlined text-[18px]">arrow_back</span></button><button aria-label="Avançar" class="p-space-xs rounded hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-colors flex items-center justify-center"><span class="material-symbols-outlined text-[18px]">arrow_forward</span></button></div></div><div class="flex-1 max-w-xl mx-auto"><div class="flex items-center h-8 bg-[#1F1F1F] border border-[#39383A] rounded-lg px-space-md gap-space-sm text-on-surface-variant focus-within:border-[#5B5FC7] focus-within:text-on-surface shadow-[0_1px_8px_rgba(0,0,0,0.04)]"><span class="material-symbols-outlined text-[18px]">search</span><input class="w-full bg-transparent border-none outline-none font-body-sm text-on-surface placeholder:text-outline" placeholder="Pesquisar (⌘ E)" type="text"/></div></div><div class="flex items-center justify-end gap-space-sm w-60"><button aria-label="Opções da janela" class="p-space-xs rounded hover:bg-[#3D3D3D] hover:text-[#5B5FC7] text-on-surface-variant flex items-center justify-center"><span class="material-symbols-outlined text-[20px]">more_horiz</span></button><div class="relative flex items-center"><div class="w-8 h-8 rounded-full bg-[#5B5FC7] flex items-center justify-center cursor-pointer shadow-[0_1px_8px_rgba(0,0,0,0.04)]"><span class="material-symbols-outlined text-white text-[18px]">person</span></div><span class="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-tertiary-container ring-2 ring-[#2B2B2C]"></span></div></div></header><aside class="fixed left-0 top-12 bottom-0 w-16 bg-[#2B2B2C] border-r border-[#39383A] z-40 flex flex-col justify-between py-space-sm select-none"><nav class="flex flex-col gap-space-xs px-space-xs"><a class="group relative flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="atividade" href="#"><span class="material-symbols-outlined text-[22px]">notifications</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Atividade</span><span class="absolute top-1 right-2 w-2 h-2 rounded-full bg-error"></span></a><a class="group relative flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="chat" href="#"><span class="material-symbols-outlined text-[22px]">chat</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Chat</span><span class="absolute top-1 right-1.5 min-w-[14px] h-3.5 px-0.5 rounded-full bg-[#5B5FC7] text-white font-label-sm text-[9px] flex items-center justify-center leading-none">3</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="equipes" href="#"><span class="material-symbols-outlined text-[22px]">groups</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Equipes</span></a><a aria-current="page" class='group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg transition-all bg-[#1F1F1F] text-[#5B5FC7] font-label-sm relative before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-1 before:bg-[#5B5FC7] before:rounded-r' data-path="calendario" href="#"><span class="material-symbols-outlined text-[22px]">calendar_today</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Calendário</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="chamadas" href="#"><span class="material-symbols-outlined text-[22px]">call</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Chamadas</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="arquivos" href="#"><span class="material-symbols-outlined text-[22px]">folder</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Arquivos</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="mais-opcoes" href="#"><span class="material-symbols-outlined text-[20px]">more_horiz</span></a></nav><div class="flex flex-col gap-space-xs px-space-xs"><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="aplicativos" href="#"><span class="material-symbols-outlined text-[20px]">apps</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Apps</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="ajuda" href="#"><span class="material-symbols-outlined text-[20px]">help</span><span class="font-label-sm text-[10px] mt-0.5 tracking-tight">Ajuda</span></a><a class="group flex flex-col items-center justify-center py-space-sm px-space-xs rounded-lg text-on-surface-variant hover:bg-[#3D3D3D] hover:text-[#5B5FC7] transition-all" data-path="configuracoes" href="#"><span class="material-symbols-outlined text-[20px]">settings</span></a></div></aside><div class="pl-16"><main class="w-full min-h-[calc(100vh-3rem)] pt-12 bg-[#1F1F1F] text-on-surface"><div class="flex flex-col w-full h-[calc(100vh-3rem)] overflow-hidden select-none">
+<!-- Top Calendar Header Toolbar -->
+<header class="flex items-center justify-between px-space-lg py-space-sm bg-[#2B2B2C] border-b border-[#39383A] shrink-0 shadow-sm z-20">
+<!-- Left: Title, Month switcher, Today button -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-[#5B5FC7] text-[24px]">calendar_month</span>
+<h1 class="font-headline-md text-headline-md text-on-surface font-semibold tracking-tight">Calendário</h1>
+</div>
+<div class="flex items-center bg-[#1F1F1F] border border-[#39383A] rounded-lg p-0.5 shadow-inner">
+<button class="px-space-md py-1 rounded font-label-md text-label-md text-on-surface hover:bg-[#5B5FC7] hover:text-white transition-colors" id="btn-today">
+          Hoje
+        </button>
+<div class="h-4 w-px bg-[#39383A] mx-0.5"></div>
+<button aria-label="Semana anterior" class="p-1 rounded text-on-surface-variant hover:text-white hover:bg-[#5B5FC7] transition-colors flex items-center justify-center">
+<span class="material-symbols-outlined text-[18px]">chevron_left</span>
+</button>
+<button aria-label="Próxima semana" class="p-1 rounded text-on-surface-variant hover:text-white hover:bg-[#5B5FC7] transition-colors flex items-center justify-center">
+<span class="material-symbols-outlined text-[18px]">chevron_right</span>
+</button>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface ml-space-xs font-semibold">
+        16 - 20 de Novembro, 2026
+      </span>
+</div>
+<!-- Right: View Modes & Action Launchers -->
+<div class="flex items-center gap-space-md">
+<!-- View mode picker: Work Week / Full Week / Day -->
+<div class="flex items-center bg-[#1F1F1F] border border-[#39383A] rounded-lg p-0.5 shadow-inner">
+<button class="px-space-md py-1 rounded font-label-md text-label-md bg-[#292929] hover:bg-[#5B5FC7] hover:text-white text-on-surface font-semibold shadow-sm flex items-center gap-1 transition-colors">
+<span>Semana de trabalho</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">arrow_drop_down</span>
+</button>
+</div>
+<div class="h-6 w-px bg-[#39383A]"></div>
+<!-- Teams Call CTAs -->
+<div class="flex items-center gap-space-sm">
+<!-- Reunir agora Button -->
+<button class="flex items-center gap-space-xs px-3.5 py-1.5 rounded-lg bg-[#292929] border border-[#39383A] hover:bg-[#5B5FC7] hover:text-white text-on-surface font-label-lg text-label-lg transition-all shadow-sm">
+<span class="material-symbols-outlined text-[18px] text-[#5B5FC7]">videocam</span>
+<span>Reunir agora</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">expand_more</span>
+</button>
+<!-- Split CTA: + Nova reunião (Primary #5B5FC7) -->
+<div class="inline-flex rounded-lg shadow-sm bg-[#5B5FC7] text-white overflow-hidden border border-[#5B5FC7]">
+<button class="flex items-center gap-space-xs px-3.5 py-1.5 font-label-lg text-label-lg font-semibold hover:bg-[#4d51b3] transition-colors">
+<span class="material-symbols-outlined text-[18px]">add</span>
+<span>Nova reunião</span>
+</button>
+<button aria-label="Mais opções de agendamento" class="px-1.5 border-l border-white/20 hover:bg-[#4d51b3] flex items-center justify-center transition-colors">
+<span class="material-symbols-outlined text-[18px]">arrow_drop_down</span>
+</button>
+</div>
+</div>
+</div>
+</header>
+<!-- Calendar Workspace Grid Area -->
+<div class="flex flex-1 overflow-hidden bg-[#1F1F1F]">
+<!-- Main Timeline Container -->
+<div class="flex-1 flex flex-col min-w-0 overflow-y-auto overflow-x-hidden relative bg-[#1F1F1F]" id="calendar-scroller">
+<!-- Sticky Weekdays Header -->
+<div class="sticky top-0 z-30 flex bg-[#2B2B2C] border-b border-[#39383A] shadow-sm">
+<!-- Time Axis Placeholder -->
+<div class="w-16 shrink-0 flex flex-col items-center justify-center p-space-sm border-r border-[#39383A] text-outline text-[10px] font-label-sm">
+<span>GMT-3</span>
+</div>
+<!-- Days Columns Header (Mon - Fri) -->
+<div class="flex-1 grid grid-cols-5 divide-x divide-[#39383A]">
+<!-- Seg 16 -->
+<div class="py-2.5 px-3 flex items-center justify-between group hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2">
+<span class="font-headline-md text-headline-md font-semibold text-on-surface">16</span>
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Seg</span>
+</div>
+<span class="text-[11px] text-outline font-label-sm">2 reuniões</span>
+</div>
+<!-- Ter 17 (ACTIVE DAY - TODAY INDICATOR #5B5FC7) -->
+<div class="py-2.5 px-3 flex items-center justify-between bg-[#5B5FC7]/10 border-b-2 border-[#5B5FC7]">
+<div class="flex items-center gap-2">
+<span class="w-7 h-7 rounded-full bg-[#5B5FC7] text-white flex items-center justify-center font-headline-sm text-headline-sm font-bold shadow-sm">
+                17
+              </span>
+<span class="font-label-md text-label-md text-[#5B5FC7] font-bold uppercase tracking-wider">Ter</span>
+</div>
+<span class="text-[11px] font-semibold text-white font-label-sm bg-[#5B5FC7] px-1.5 py-0.5 rounded">Hoje</span>
+</div>
+<!-- Qua 18 -->
+<div class="py-2.5 px-3 flex items-center justify-between group hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2">
+<span class="font-headline-md text-headline-md font-semibold text-on-surface">18</span>
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Qua</span>
+</div>
+<span class="text-[11px] text-outline font-label-sm">3 reuniões</span>
+</div>
+<!-- Qui 19 -->
+<div class="py-2.5 px-3 flex items-center justify-between group hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2">
+<span class="font-headline-md text-headline-md font-semibold text-on-surface">19</span>
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Qui</span>
+</div>
+<span class="text-[11px] text-outline font-label-sm">1 reunião</span>
+</div>
+<!-- Sex 20 -->
+<div class="py-2.5 px-3 flex items-center justify-between group hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2">
+<span class="font-headline-md text-headline-md font-semibold text-on-surface">20</span>
+<span class="font-label-md text-label-md text-on-surface-variant uppercase tracking-wider">Sex</span>
+</div>
+<span class="text-[11px] text-outline font-label-sm">4 reuniões</span>
+</div>
+</div>
+</div>
+<!-- Timeline & Hours Schedule Grid -->
+<div class="relative flex flex-1 min-h-[960px] bg-[#1F1F1F]">
+<!-- Y-Axis Time Labels (08:00 to 18:00, 80px per hour) -->
+<div class="w-16 shrink-0 flex flex-col border-r border-[#39383A] select-none bg-[#1F1F1F]">
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">08:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">09:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">10:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">11:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">12:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">13:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">14:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">15:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">16:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">17:00</div>
+<div class="h-20 flex items-start justify-end pr-2 pt-1 font-label-sm text-outline text-[11px]">18:00</div>
+</div>
+<!-- Columns Schedule Canvas -->
+<div class="flex-1 grid grid-cols-5 divide-x divide-[#39383A] relative">
+<!-- Background Hour Horizontal Guidelines (1px #39383A) -->
+<div class="absolute inset-0 pointer-events-none flex flex-col z-0">
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+<div class="h-20 border-b border-[#39383A]"></div>
+</div>
+<!-- CURRENT TIME BAR INDICATOR (Active Day Tuesday @ 10:20 AM: top = 186px) -->
+<div class="absolute left-0 right-0 top-[186px] z-20 pointer-events-none flex items-center">
+<div class="w-1/5"></div>
+<div class="w-1/5 relative flex items-center">
+<div class="w-2.5 h-2.5 rounded-full bg-error -ml-1.5 shadow-[0_0_8px_rgba(255,180,171,0.8)]"></div>
+<div class="flex-1 h-0.5 bg-error shadow-[0_0_6px_rgba(255,180,171,0.6)]"></div>
+</div>
+<div class="w-3/5 h-[1px] bg-error/40"></div>
+</div>
+<!-- COLUMN 1: Segunda-feira 16 -->
+<div class="relative p-1 z-10">
+<!-- Event: Standup Semanal Geral (08:30 - 09:30) -->
+<div class="absolute top-[40px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#5B5FC7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate group-hover:text-[#5B5FC7]">
+                    Alinhamento Tribo Core
+                  </span>
+<span class="material-symbols-outlined text-[14px] text-tertiary">check_circle</span>
+</div>
+<div class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>08:30 - 09:30</span>
+</div>
+</div>
+<div class="flex items-center gap-1">
+<span class="w-4 h-4 rounded-full bg-[#404283] text-[#b0b2fb] font-label-sm text-[9px] flex items-center justify-center">NB</span>
+<span class="w-4 h-4 rounded-full bg-[#39383A] text-on-surface-variant font-label-sm text-[9px] flex items-center justify-center">+8</span>
+</div>
+</div>
+<!-- Event: Tech Debt Refactor (15:00 - 16:30) -->
+<div class="absolute top-[560px] left-1.5 right-1.5 h-[120px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#36a3f7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate block group-hover:text-[#5B5FC7]">
+                  Code Review &amp; Refactor Core
+                </span>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>15:00 - 16:30</span>
+</span>
+<span class="inline-block mt-1.5 px-1.5 py-0.5 rounded bg-[#1F1F1F] text-[10px] text-on-surface-variant font-label-sm border border-[#39383A]">
+                  Salão Principal Devs
+                </span>
+</div>
+<div class="flex items-center justify-between text-[11px] text-outline">
+<div class="flex -space-x-1">
+<div class="w-5 h-5 rounded-full bg-[#5B5FC7] text-white text-[10px] flex items-center justify-center ring-1 ring-[#292929]">RO</div>
+<div class="w-5 h-5 rounded-full bg-[#007b35] text-white text-[10px] flex items-center justify-center ring-1 ring-[#292929]">NB</div>
+</div>
+<span class="text-tertiary font-label-sm">Aceito</span>
+</div>
+</div>
+</div>
+<!-- COLUMN 2: Terça-feira 17 (HOJE) -->
+<div class="relative p-1 z-10 bg-[#5B5FC7]/[0.03]">
+<!-- Event 1: 1:1 Neverson & Rafael (09:00 - 09:30) -->
+<div class="absolute top-[80px] left-1.5 right-1.5 h-[42px] bg-[#292929] border border-[#39383A] rounded-md p-1.5 shadow-sm border-l-4 border-l-[#c0c1ff] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-center">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm font-semibold text-on-surface truncate">1:1 Neverson &amp; Rafael</span>
+<span class="text-[10px] text-on-surface-variant">09:00</span>
+</div>
+<span class="text-[10px] text-outline truncate">Chamada Privada Teams</span>
+</div>
+<!-- Event 2: DAILY SYNC DEVS SEM LIDERES (10:00 - 10:45) - ACTIVE/IN-PROGRESS -->
+<div class="absolute top-[160px] left-1.5 right-1.5 h-[90px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-lg border-l-4 border-l-[#5B5FC7] ring-1 ring-[#5B5FC7]/60 hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-error animate-pulse"></span>
+<span class="font-label-md text-label-md font-bold text-white truncate group-hover:text-[#5B5FC7]">
+                      Daily - Sync Devs Sem Líderes
+                    </span>
+</div>
+<span class="text-[10px] bg-[#5B5FC7] text-white font-bold px-1.5 py-0.5 rounded">Em andamento</span>
+</div>
+<div class="text-[11px] text-on-secondary-container font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[13px]">videocam</span>
+<span>10:00 - 10:45 (Faltam 25 min)</span>
+</div>
+</div>
+<!-- Quick Action Join Button (#5B5FC7) -->
+<div class="flex items-center justify-between pt-1">
+<div class="flex -space-x-1.5">
+<div class="w-5 h-5 rounded-full bg-purple-700 text-white font-label-sm text-[9px] flex items-center justify-center ring-1 ring-[#292929]">RF</div>
+<div class="w-5 h-5 rounded-full bg-emerald-600 text-white font-label-sm text-[9px] flex items-center justify-center ring-1 ring-[#292929]">NB</div>
+<div class="w-5 h-5 rounded-full bg-blue-600 text-white font-label-sm text-[9px] flex items-center justify-center ring-1 ring-[#292929]">VH</div>
+<div class="w-5 h-5 rounded-full bg-amber-600 text-white font-label-sm text-[9px] flex items-center justify-center ring-1 ring-[#292929]">+4</div>
+</div>
+<button class="px-3 py-1 rounded bg-[#5B5FC7] hover:bg-[#4d51b3] text-white font-label-sm text-label-sm font-bold flex items-center gap-1 shadow-sm transition-all transform active:scale-95">
+<span class="material-symbols-outlined text-[14px]">call</span>
+<span>Ingressar</span>
+</button>
+</div>
+</div>
+<!-- Event 3: Alinhamento Hotfix Produção (11:15 - 12:15) -->
+<div class="absolute top-[260px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-error hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-semibold text-error truncate">
+                    Alinhamento Hotfix Produção
+                  </span>
+<span class="material-symbols-outlined text-[14px] text-error">priority_high</span>
+</div>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>11:15 - 12:15</span>
+</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-[10px] text-error font-label-sm bg-error/20 px-1 py-0.2 rounded">Crítico • Canal Hotfixes</span>
+<span class="text-[11px] text-outline">Organizador: Neverson</span>
+</div>
+</div>
+<!-- Event 4: Squad Finance & DX Sync (14:00 - 15:00) -->
+<div class="absolute top-[480px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#4ae176] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate block group-hover:text-[#5B5FC7]">
+                  Squad Finance &amp; DX Platform
+                </span>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>14:00 - 15:00</span>
+</span>
+</div>
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[10px] text-on-surface-variant">Recorrente semanal</span>
+<span class="text-tertiary text-[11px] font-label-sm">Confirmado</span>
+</div>
+</div>
+</div>
+<!-- COLUMN 3: Quarta-feira 18 -->
+<div class="relative p-1 z-10">
+<!-- Event: Review de Arquitetura Microfrontends (10:00 - 11:30) -->
+<div class="absolute top-[160px] left-1.5 right-1.5 h-[120px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#a855f7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate block group-hover:text-[#5B5FC7]">
+                  Review Arquitetura Microfrontends
+                </span>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>10:00 - 11:30</span>
+</span>
+<p class="text-[11px] text-outline mt-1 line-clamp-2">
+                  Discussão sobre bundle splitting e novas esteiras de CI/CD via GitHub Actions.
+                </p>
+</div>
+<div class="flex items-center justify-between">
+<div class="flex -space-x-1">
+<div class="w-5 h-5 rounded-full bg-[#39383A] text-on-surface text-[10px] flex items-center justify-center">RO</div>
+<div class="w-5 h-5 rounded-full bg-[#404283] text-[#b0b2fb] text-[10px] flex items-center justify-center">CS</div>
+</div>
+<span class="text-[10px] text-on-surface-variant font-label-sm">Canal Devs Geral</span>
+</div>
+</div>
+<!-- Event: Product Planning Pré Férias (16:00 - 17:30) -->
+<div class="absolute top-[640px] left-1.5 right-1.5 h-[120px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#5B5FC7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate group-hover:text-[#5B5FC7]">
+                    Product Planning Pré Férias
+                  </span>
+<span class="material-symbols-outlined text-[15px] text-[#5B5FC7]">groups</span>
+</div>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>16:00 - 17:30</span>
+</span>
+<span class="inline-block mt-1 text-[10px] text-outline truncate max-w-full">
+                  Com Camila Silva Nunes e Victor Oliveira
+                </span>
+</div>
+<div class="flex items-center justify-between text-[11px]">
+<span class="px-1.5 py-0.5 rounded bg-[#1F1F1F] border border-[#39383A] text-on-surface-variant text-[10px]">Gravação agendada</span>
+<span class="text-[#c0c1ff] text-[11px] font-label-sm">Aceito</span>
+</div>
+</div>
+</div>
+<!-- COLUMN 4: Quinta-feira 19 -->
+<div class="relative p-1 z-10">
+<!-- Event: Aprovação PR Plataforma (14:30 - 15:30) -->
+<div class="absolute top-[520px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#f59e0b] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate group-hover:text-[#5B5FC7]">
+                    Aprovação PR Plataforma ✓
+                  </span>
+<span class="material-symbols-outlined text-[14px] text-tertiary">done_all</span>
+</div>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>14:30 - 15:30</span>
+</span>
+</div>
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[10px] text-outline">Vitor Hugo Arthozo</span>
+<span class="text-tertiary font-label-sm">Provisório</span>
+</div>
+</div>
+</div>
+<!-- COLUMN 5: Sexta-feira 20 -->
+<div class="relative p-1 z-10">
+<!-- Event 1: Retro da Sprint (10:00 - 11:00) -->
+<div class="absolute top-[160px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#5B5FC7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<span class="font-label-md text-label-md font-semibold text-on-surface truncate block group-hover:text-[#5B5FC7]">
+                  Retrospectiva Quinzenal
+                </span>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>10:00 - 11:00</span>
+</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="text-[10px] text-outline">Miro Board / Todos os Devs</span>
+<span class="text-tertiary font-label-sm text-[11px]">Confirmado</span>
+</div>
+</div>
+<!-- Event 2: [GO] Live mensal | Novembro (11:30 - 13:00) -->
+<div class="absolute top-[280px] left-1.5 right-1.5 h-[120px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#5B5FC7] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-bold text-on-surface truncate group-hover:text-[#5B5FC7]">
+                    [GO] Live Mensal - Edição Nov
+                  </span>
+<span class="material-symbols-outlined text-[16px] text-[#5B5FC7]">broadcast_on_home</span>
+</div>
+<span class="text-[11px] text-[#c0c1ff] font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>11:30 - 13:00</span>
+</span>
+<p class="text-[11px] text-on-surface-variant mt-1 line-clamp-2">
+                  Apresentação de resultados e atualização sobre o Plano de Saúde Bradesco.
+                </p>
+</div>
+<div class="flex items-center justify-between text-[11px]">
+<span class="px-1.5 py-0.5 rounded bg-[#1F1F1F] border border-[#39383A] text-[10px] text-on-surface">Transmissão All-hands</span>
+<span class="text-[#5B5FC7] font-semibold">Obrigatório</span>
+</div>
+</div>
+<!-- Event 3: Sextou Devs & Happy Hour Virtual (17:00 - 18:00) -->
+<div class="absolute top-[720px] left-1.5 right-1.5 h-[80px] bg-[#292929] border border-[#39383A] rounded-md p-2 shadow-sm border-l-4 border-l-[#4ae176] hover:bg-[#3D3D3D] cursor-pointer transition-all flex flex-col justify-between group">
+<div>
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md font-semibold text-tertiary truncate">
+                    Sextou &amp; Jogatina Devs 🍻
+                  </span>
+<span class="material-symbols-outlined text-[14px] text-tertiary">celebration</span>
+</div>
+<span class="text-[11px] text-on-surface-variant font-body-sm flex items-center gap-1 mt-0.5">
+<span class="material-symbols-outlined text-[12px]">schedule</span>
+<span>17:00 - 18:00</span>
+</span>
+</div>
+<span class="text-[10px] text-outline">Sem pauta • Canal Geral</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Quick Mini-Calendar & Details Right Panel (#232224) -->
+<aside class="w-72 shrink-0 bg-[#232224] border-l border-[#39383A] p-space-md flex flex-col gap-space-md hidden xl:flex overflow-y-auto">
+<!-- Mini Month Calendar Picker Widget (#292929 com borda 1px #39383A) -->
+<div class="bg-[#292929] border border-[#39383A] rounded-lg p-3 shadow-inner">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-md text-label-md font-bold text-on-surface">Novembro 2026</span>
+<div class="flex items-center gap-1">
+<button class="p-0.5 hover:bg-[#3D3D3D] hover:text-[#5B5FC7] rounded text-on-surface-variant transition-colors"><span class="material-symbols-outlined text-[16px]">chevron_left</span></button>
+<button class="p-0.5 hover:bg-[#3D3D3D] hover:text-[#5B5FC7] rounded text-on-surface-variant transition-colors"><span class="material-symbols-outlined text-[16px]">chevron_right</span></button>
+</div>
+</div>
+<div class="grid grid-cols-7 gap-1 text-center font-label-sm text-[10px] text-outline mb-1">
+<span>D</span><span>S</span><span>T</span><span>Q</span><span>Q</span><span>S</span><span>S</span>
+</div>
+<div class="grid grid-cols-7 gap-1 text-center font-body-sm text-[11px] text-on-surface-variant">
+<span class="text-outline/40">1</span>
+<span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span>
+<span>8</span><span>9</span><span>10</span><span>11</span><span>12</span><span>13</span><span>14</span>
+<span>15</span>
+<span class="rounded bg-[#5B5FC7]/20 text-on-surface font-semibold hover:bg-[#5B5FC7] hover:text-white cursor-pointer transition-colors">16</span>
+<span class="rounded bg-[#5B5FC7] text-white font-bold shadow-sm">17</span>
+<span class="rounded bg-[#5B5FC7]/20 text-on-surface font-semibold hover:bg-[#5B5FC7] hover:text-white cursor-pointer transition-colors">18</span>
+<span class="rounded bg-[#5B5FC7]/20 text-on-surface font-semibold hover:bg-[#5B5FC7] hover:text-white cursor-pointer transition-colors">19</span>
+<span class="rounded bg-[#5B5FC7]/20 text-on-surface font-semibold hover:bg-[#5B5FC7] hover:text-white cursor-pointer transition-colors">20</span>
+<span>21</span>
+<span>22</span><span>23</span><span>24</span><span>25</span><span>26</span><span>27</span><span>28</span>
+<span>29</span><span>30</span><span class="text-outline/40">1</span><span class="text-outline/40">2</span><span class="text-outline/40">3</span><span class="text-outline/40">4</span><span class="text-outline/40">5</span>
+</div>
+</div>
+<!-- Quick Meeting Preview Card: Next Meeting (#292929 com borda 1px #39383A) -->
+<div class="flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-outline uppercase tracking-wider font-semibold">A Seguir</span>
+<span class="text-[11px] text-error font-medium">11:15</span>
+</div>
+<div class="p-3 bg-[#292929] rounded-lg border border-[#39383A] hover:bg-[#3D3D3D] transition-all">
+<div class="flex items-start gap-2">
+<div class="w-2.5 h-2.5 rounded-full bg-error mt-1 shrink-0"></div>
+<div class="flex-1 min-w-0">
+<h4 class="font-label-md text-label-md font-bold text-on-surface truncate">Alinhamento Hotfix Produção</h4>
+<p class="text-[11px] text-on-surface-variant mt-0.5">11:15 - 12:15 (1 hora)</p>
+<div class="flex items-center gap-1.5 mt-2 text-[11px] text-outline">
+<span class="material-symbols-outlined text-[14px]">link</span>
+<span class="truncate">teams.microsoft.com/l/meetup...</span>
+</div>
+<div class="flex items-center justify-between mt-3 pt-2 border-t border-[#39383A]">
+<div class="flex items-center gap-1 text-[11px] text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px] text-tertiary">check</span>
+<span>Você confirmou</span>
+</div>
+<button class="px-2.5 py-1 rounded bg-[#1F1F1F] border border-[#39383A] hover:bg-[#5B5FC7] hover:text-white text-on-surface text-label-sm font-semibold transition-colors">
+                  Detalhes
+                </button>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Team Members Status / Calendar Sync -->
+<div class="flex flex-col gap-2 flex-1">
+<span class="font-label-sm text-label-sm text-outline uppercase tracking-wider font-semibold">Devs Online Hoje</span>
+<div class="flex flex-col gap-1.5">
+<div class="flex items-center justify-between p-1.5 rounded hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<div class="relative shrink-0">
+<div class="w-7 h-7 rounded-full bg-[#404283] text-[#b0b2fb] font-label-sm text-[10px] flex items-center justify-center">RF</div>
+<span class="absolute bottom-0 right-0 w-2 h-2 rounded-full bg-error ring-1 ring-[#232224]"></span>
+</div>
+<div class="truncate">
+<p class="font-label-md text-label-md text-on-surface truncate">Robert Frederico</p>
+<p class="text-[10px] text-error truncate">Em Reunião (Daily)</p>
+</div>
+</div>
+<button class="p-1 text-on-surface-variant hover:text-[#5B5FC7] rounded transition-colors"><span class="material-symbols-outlined text-[16px]">chat</span></button>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<div class="relative shrink-0">
+<div class="w-7 h-7 rounded-full bg-[#5B5FC7] text-white font-label-sm text-[10px] flex items-center justify-center">RO</div>
+<span class="absolute bottom-0 right-0 w-2 h-2 rounded-full bg-tertiary ring-1 ring-[#232224]"></span>
+</div>
+<div class="truncate">
+<p class="font-label-md text-label-md text-on-surface truncate">Rafael Ozelin</p>
+<p class="text-[10px] text-tertiary truncate">Disponível</p>
+</div>
+</div>
+<button class="p-1 text-on-surface-variant hover:text-[#5B5FC7] rounded transition-colors"><span class="material-symbols-outlined text-[16px]">call</span></button>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<div class="relative shrink-0">
+<div class="w-7 h-7 rounded-full bg-[#39383A] text-on-surface-variant font-label-sm text-[10px] flex items-center justify-center">VH</div>
+<span class="absolute bottom-0 right-0 w-2 h-2 rounded-full bg-error ring-1 ring-[#232224]"></span>
+</div>
+<div class="truncate">
+<p class="font-label-md text-label-md text-on-surface truncate">Vitor Hugo</p>
+<p class="text-[10px] text-error truncate">Em Reunião</p>
+</div>
+</div>
+<button class="p-1 text-on-surface-variant hover:text-[#5B5FC7] rounded transition-colors"><span class="material-symbols-outlined text-[16px]">chat</span></button>
+</div>
+<div class="flex items-center justify-between p-1.5 rounded hover:bg-[#3D3D3D] transition-colors">
+<div class="flex items-center gap-2 min-w-0">
+<div class="relative shrink-0">
+<div class="w-7 h-7 rounded-full bg-[#404283] text-[#b0b2fb] font-label-sm text-[10px] flex items-center justify-center">CS</div>
+<span class="absolute bottom-0 right-0 w-2 h-2 rounded-full bg-amber-400 ring-1 ring-[#232224]"></span>
+</div>
+<div class="truncate">
+<p class="font-label-md text-label-md text-on-surface truncate">Camila Silva</p>
+<p class="text-[10px] text-amber-400 truncate">Ausente</p>
+</div>
+</div>
+<button class="p-1 text-on-surface-variant hover:text-[#5B5FC7] rounded transition-colors"><span class="material-symbols-outlined text-[16px]">chat</span></button>
+</div>
+</div>
+</div>
+</aside>
+</div>
+</div>
+<script>
+  (function() {
+    const calendarNavItem = document.querySelector('aside nav a[data-path="calendario"]');
+    if (calendarNavItem) {
+      document.querySelectorAll('aside nav a').forEach(a => {
+        a.classList.remove('bg-[#1F1F1F]', 'text-[#5B5FC7]', 'font-label-sm', 'before:content-[""]', 'before:absolute', 'before:left-0', 'before:top-2', 'before:bottom-2', 'before:w-1', 'before:bg-[#5B5FC7]', 'before:rounded-r');
+        a.classList.add('text-on-surface-variant');
+      });
+      calendarNavItem.classList.add('bg-[#1F1F1F]', 'text-[#5B5FC7]', 'font-label-sm', 'relative', 'before:content-[""]', 'before:absolute', 'before:left-0', 'before:top-2', 'before:bottom-2', 'before:w-1', 'before:bg-[#5B5FC7]', 'before:rounded-r');
+      calendarNavItem.classList.remove('text-on-surface-variant');
+    }
+
+    const scroller = document.getElementById('calendar-scroller');
+    if (scroller) {
+      setTimeout(() => {
+        scroller.scrollTop = 120;
+      }, 50);
+    }
+  })();
+</script></main></div></body></html>

@@ -1,0 +1,727 @@
+agendar mensagens envio (nativo do teams)
+editar msg hoje ta abrindo modal, ao inves de ir chat envio text area.
+
+
+
+Referenced pasted text files:
+- pasted text file: /Users/neverson/.codex/attachments/bf02ab05-2ea7-4812-a09d-e18fe060295f/pasted-text-1.txt. Read this file before continuing.
+
+As bolinhas e o menu em si / junto com texto do avatar clique
+muito grande, a bolinha nao perturbe deve ser vermelha com om sinal de "-"dentro
+os icones de. status das pessoas chat list
+devem ser iguais ao do avatar suprrior direito
+
+Transformar o Reunir Agora em conversa direta apenas
+em um telefone
+grudar os icones mais pertos da borda
+
+
+***
+
+Notas
+Compartilhado
+Recapitular
+Button + (APPS)
+
+
+***************
+
+PREVIEW (THUMB) DE GRAVACOES CHAT.
+PREVIEW URLs youtube e parecidos (mostrar thumb) com capacidade de tocar ali mesmo 
+
+**********
+
+VIZUALIZAR O VIDEO COMPLETO EM PREVIA ABRINDO UMA NOVA JANELA
+NO TEAMS.
+
+**********
+
+COLOCAR ONE DRIVE, NO LEFT PANEL
+
+*******
+
+------
+
+---
+
+---
+
+---
+
+## 6. PADRONIZAR O FORMATO DOS BALÕES
+
+Os balões atuais do SuperiorTeams são visivelmente mais arredondados que os do Teams original.
+
+Isso faz a interface parecer outro mensageiro, e não o Teams.
+
+Inspecione e reproduza:
+
+- Raio dos cantos.
+- Padding horizontal.
+- Padding vertical.
+- Cor de fundo das mensagens recebidas.
+- Cor de fundo das mensagens enviadas.
+- Tratamento dos cantos em mensagens agrupadas.
+- Eventuais bordas e estados de hover.
+- Estados de seleção.
+
+Não utilize `rounded-xl`, `rounded-2xl` ou outras classes simplesmente por preferência estética.
+
+**O border-radius deve ser determinado pela referência.**
+
+O Teams original apresenta balões mais discretos e retangulares.
+
+Não introduza sombras, gradientes ou efeitos adicionais inexistentes na referência.
+
+---
+
+
+---
+
+
+---
+
+## 10. TEXTO RICO, MENSAGENS LONGAS E REAÇÕES
+
+O texto deve ser renderizado com fidelidade semântica e visual.
+
+### Mensagens longas
+
+Valide a quebra de linha contra o Teams original usando mensagens idênticas.
+
+A combinação de largura, fonte, peso e altura de linha deve produzir resultados próximos da referência.
+
+### Menções
+
+No print do Teams original, menções a usuários aparecem com destaque visual, como ocorre com o nome Neverson.
+
+Garanta que a implementação suporte o destaque correto quando os dados identificarem uma menção.
+
+Não transforme texto comum em menção por simples correspondência de nomes.
+
+### Parágrafos e listas
+
+Preserve:
+
+- Linhas em branco.
+- Recuos de listas.
+- Numeração.
+- Espaçamento entre blocos.
+- Links clicáveis.
+
+### Reações
+
+As reações devem:
+
+- Ficar posicionadas junto à borda inferior do balão.
+- Ter tamanho equivalente ao original.
+- Respeitar a sobreposição vertical observada na referência.
+- Não deformar o balão.
+- Não provocar mudança de posição do texto.
+- Não comprometer o espaçamento entre mensagens.
+
+**NÃO REESCREVA A LÓGICA DE REAÇÕES.** Preserve ordenação de chegada, estado otimista e sincronização existentes. Modifique apenas a apresentação visual necessária.
+
+---
+
+## 11. REFAZER A GEOMETRIA DO COMPOSER
+
+No SuperiorTeams, o campo de digitação ocupa praticamente toda a largura disponível.
+
+No Teams original, o composer ocupa uma coluna mais restrita e coerente com a área onde as mensagens são apresentadas.
+
+Corrija:
+
+- Largura máxima.
+- Centralização horizontal.
+- Altura inicial.
+- Padding interno.
+- Border-radius.
+- Cor da borda.
+- Cor do fundo.
+- Tamanho do placeholder.
+- Alinhamento dos ícones.
+- Distância entre ícones.
+- Espaçamento inferior.
+- Comportamento de expansão ao digitar.
+
+O composer deve permanecer adequadamente associado à região de leitura, sem depender de uma largura fixa inadequada.
+
+Preserve todas as funcionalidades existentes:
+
+- Envio.
+- Multilinhas.
+- Anexos.
+- Emojis.
+- Formatação.
+- Atalhos.
+- Estados de foco.
+- Resposta a mensagens, quando disponível.
+
+Não altere regras de teclado ou envio durante essa correção visual.
+
+---
+
+## 12. IMPLEMENTAÇÃO: REACT + TAILWIND CSS V4
+
+Depois da inspeção, localize os componentes responsáveis pelos problemas e realize as alterações.
+
+Diretrizes obrigatórias:
+
+1. Aproveitar a arquitetura existente.
+2. Não duplicar componentes.
+3. Não criar CSS global que afete outras telas.
+4. Não espalhar valores arbitrários por dezenas de arquivos.
+5. Centralizar tokens reutilizáveis quando apropriado.
+6. Utilizar Tailwind CSS v4.
+7. Evitar estilos inline para medidas estáticas.
+8. Manter a hierarquia semântica do HTML.
+9. Preservar acessibilidade e navegação por teclado.
+10. Não introduzir dependências desnecessárias.
+
+Organize os estilos em categorias conceituais:
+
+- Conversation layout.
+- Message layout.
+- Message typography.
+- Message metadata.
+- Message bubble.
+- System events.
+- Date separators.
+- Reactions.
+- Composer.
+
+A estrutura de layout deve ser responsiva.
+
+**Não faça uma coleção de ajustes isolados de `margin-top`, `left`, `right`, `translateX` e `width` sem resolver a causa estrutural.**
+
+---
+
+## 13. ATENÇÃO ESPECIAL À VIRTUALIZAÇÃO E AO SCROLL
+
+O SuperiorTeams utiliza uma interface de chat com carregamento incremental e comportamento de scroll que não pode sofrer regressões.
+
+Alterações de largura e tipografia modificam a altura renderizada das mensagens.
+
+Portanto, assegure que:
+
+- O scroll não pule ao recalcular dimensões.
+- Não ocorra oscilação entre posições.
+- Mensagens não desapareçam durante a reconciliação.
+- O scroll anchoring continue correto.
+- Mensagens antigas continuem carregando.
+- A posição visual seja preservada durante prepend de histórico.
+- A atualização de reações não provoque reposicionamento inesperado.
+- Mudanças de tamanho do composer não façam a timeline saltar.
+- O último item continue acessível sem ficar escondido atrás do composer.
+
+Se houver virtualização de mensagens, identifique como são medidos e invalidados os tamanhos dos itens.
+
+**Não use alturas fixas para mensagens com conteúdo variável.**
+
+Se necessário, ajuste a integração entre layout e medição, sem reescrever a lógica de paginação.
+
+---
+
+## 14. VALIDAÇÃO VISUAL OBRIGATÓRIA COM REA TOOLS E CUA
+
+A implementação só será considerada concluída depois de uma comparação real.
+
+### Etapa 1 — Antes das alterações
+
+Capture a UI atual e documente as principais dimensões.
+
+### Etapa 2 — Referência original
+
+Capture o Microsoft Teams exibindo a mesma conversa e as mesmas mensagens.
+
+Garanta, sempre que possível:
+
+- Dimensões equivalentes de janela.
+- Mesma escala de exibição.
+- Mesmo zoom.
+- Mesma região visível.
+- Mesmo tema.
+- Mesmo conteúdo.
+
+### Etapa 3 — Depois das alterações
+
+Capture o SuperiorTeams e compare lado a lado com o original.
+
+Analise especialmente estas mensagens do screenshot:
+
+**Mensagem 1 — Robert Frederico**
+
+"Continuo na análise de um problema do fluxo de caixa..."
+
+Compare largura do balão, quantidade de linhas, altura do texto, posição do avatar e reações.
+
+**Mensagem 2 — Roberto Luiz**
+
+"Eu e o Murilo nos dividimos no desenvolvimento das telas do Onboarding..."
+
+Compare quebras de linha, altura total, padding e agrupamento.
+
+**Mensagem 3 — mensagem enviada**
+
+"Bom dia Continuo atuando na refatoração do Sync..."
+
+Compare alinhamento à direita, largura, cor, formatação do conteúdo e distância em relação às mensagens seguintes.
+
+**Mensagem 4 — Vitor Hugo**
+
+"Algum impeditivo por aí?"
+
+Compare como o original preserva as linhas e os parágrafos dessa mensagem.
+
+### Etapa 4 — Inspeção em diferentes tamanhos
+
+Verifique ao menos:
+
+- Janela compacta.
+- Janela intermediária equivalente ao screenshot.
+- Janela desktop maximizada.
+
+Nenhum ajuste pode depender exclusivamente da resolução utilizada no print.
+
+### Etapa 5 — Regressões
+
+Teste:
+
+- Conversas individuais.
+- Conversas em grupo.
+- Mensagens de uma linha.
+- Mensagens extensas.
+- Múltiplos parágrafos.
+- Emojis.
+- Links.
+- Menções.
+- Reações.
+- Datas diferentes.
+- Eventos de sistema.
+- Scroll para mensagens anteriores.
+- Redimensionamento da janela.
+
+---
+
+## 15. CRITÉRIOS DE ACEITAÇÃO
+
+Não declare a tarefa concluída sem verificar todos os itens abaixo.
+
+- [ ] A coluna principal de mensagens apresenta geometria equivalente ao Teams original.
+- [ ] As mensagens recebidas não ficam artificialmente estreitas.
+- [ ] As mensagens enviadas utilizam alinhamento e largura corretos.
+- [ ] A tipografia foi inspecionada e calibrada.
+- [ ] O corpo das mensagens possui altura de linha equivalente à referência.
+- [ ] As quebras de linha das mensagens de teste são visualmente compatíveis.
+- [ ] O padding interno dos balões foi corrigido.
+- [ ] O border-radius foi ajustado ao original.
+- [ ] A distância entre mensagens foi corrigida.
+- [ ] Os nomes e horários possuem hierarquia visual correta.
+- [ ] Os separadores de data estão presentes e posicionados corretamente.
+- [ ] Os eventos de sistema possuem aparência coerente.
+- [ ] Os avatares e indicadores permanecem corretamente alinhados.
+- [ ] As reações não alteram indevidamente a geometria das mensagens.
+- [ ] O composer está alinhado à coluna principal da conversa.
+- [ ] A interface permanece responsiva.
+- [ ] A virtualização e o scroll não sofreram regressões.
+- [ ] Nenhuma funcionalidade existente foi removida ou comprometida.
+- [ ] Existem screenshots comparativos que demonstram as melhorias.
+
+## 16. ENTREGA E EVIDÊNCIAS
+
+Ao finalizar, apresente um relatório contendo:
+
+**A. Diagnóstico inicial**
+
+Quais diferenças foram encontradas e suas respectivas causas.
+
+**B. Medições comparativas**
+
+Tabela contendo, para cada elemento relevante:
+
+- Valor observado ou estimado no Teams original.
+- Valor anterior do SuperiorTeams.
+- Valor implementado.
+- Diferença residual, quando mensurável.
+
+Diferencie medidas comprovadas de estimativas visuais.
+
+**C. Arquivos alterados**
+
+Explique sucintamente a finalidade de cada alteração.
+
+**D. Evidência visual**
+
+Apresente screenshots antes/depois e a referência original, com destaque para as regiões corrigidas.
+
+**E. Testes**
+
+Demonstre que a alteração não comprometeu scroll, virtualização, renderização de mensagens ou funcionalidades preexistentes.
+
+**F. Pendências**
+
+Se algum aspecto não puder ser reproduzido fielmente, documente a limitação em vez de declarar equivalência inexistente.
+
+---
+
+# REGRA FINAL — ABSOLUTAMENTE OBRIGATÓRIA
+
+**NÃO QUERO UMA MELHORIA ESTÉTICA SUBJETIVA. QUERO FIDELIDADE AO MICROSOFT TEAMS ORIGINAL.**
+
+Não escolha tamanhos, margens, fontes ou cores apenas porque parecem visualmente agradáveis.
+
+Investigue primeiro.
+
+Compare depois.
+
+Implemente com base em evidências.
+
+Valide na aplicação executando.
+
+Se as mensagens continuarem estreitas, se a fonte continuar comprimida, se o espaçamento continuar diferente ou se o composer permanecer desalinhado, **A TAREFA NÃO ESTÁ CONCLUÍDA**.
+
+Não aceite como evidência apenas um build bem-sucedido ou ausência de erros TypeScript.
+
+**O critério definitivo de sucesso é a equivalência visual observável entre a conversa renderizada no SuperiorTeams e a mesma conversa renderizada no Microsoft Teams original, sem regressões funcionais.**
+
+
+-------------
+
+Suporte a menções nos chat.
+Veja como o teams original faz, analise com REA tools e faça igual.
+
+-----------
+
+Quero que ao clicar no search dentro de uma conversa..
+
+tenha a mesma animação do expand, para quick chamadas e calendario (hoje) do lado direito.
+
+-------------
+quando usei o campo de pesquisa...
+o CHAT se perdeu completamente, devido ao fato do algoritmo de reconciliação.
+-------------
+
+ASSIM QUE EU SCROLLO PARA CIMA NUMA CONVERSA, elçe ta forçando descer automaticamente, e nem sequer to chegando no topo (de conversas salvas, para buscar mais antigas), nao ta suave.
+
+
+--------
+Corrija o fluxo de reações do SuperiorTeams de ponta a ponta. Hoje existem três problemas concretos. Os ícones e as animações diferem dos oficiais, as reações já exibidas trocam de posição quando novas reações chegam e o clique ainda tem um atraso perceptível antes de aparecer na mensagem. **As três correções precisam ser demonstradas no aplicativo em execução.**
+
+## 1. Use REA Tools para levantar o catálogo e o comportamento do Teams original
+
+Use **REA Tools** para analisar o Microsoft Teams original. Faça também a verificação na interface em execução no macOS. Abra o menu rápido de reações, o seletor completo e as áreas de emojis e GIFs. Compare o que aparece no seletor, no hover da mensagem e na reação já aplicada.
+
+- **Inventarie todos os ícones e ativos desses fluxos**. Cubra as reações rápidas, o catálogo expandido, os ícones dos controles, as variantes estáticas e animadas e os ativos do seletor de GIFs. Informe quais catálogos são fechados e quais são dinâmicos.
+- **Descubra de onde vem cada ativo**. Verifique o que está empacotado no aplicativo, o que vem de fontes ou sprites e o que é carregado em tempo de execução por API, CDN ou outro provedor. Confirme a origem antes de escolher como integrar. Se GIFs vierem de um catálogo remoto, identifique o provedor, o comportamento da busca, o carregamento das prévias e a paginação observada. A integração deve reproduzir o fluxo do catálogo, inclusive quando o conteúdo muda.
+- **Mapeie o identificador de cada reação ao ativo oficial correspondente**. Registre a representação usada no seletor, no balão aplicado e na animação. Identifique também o rótulo, o tooltip e os estados de hover e seleção quando existirem no original.
+- **Confirme as regras reais de interação**. Verifique adicionar duas reações diferentes na mesma mensagem com a mesma conta, clicar novamente em uma reação própria, clicar em uma reação já aplicada por outra pessoa e receber reações enquanto você interage. Faça isso em chat privado e em grupo.
+- **Confirme os casos em que a ordem pode mudar**. Verifique o que ocorre quando uma reação agrupada perde seu último participante, quando ela volta a aparecer depois de removida, quando duas pessoas adicionam a mesma reação e quando a conversa é reaberta ou o app é reiniciado.
+
+Registre quais conclusões vieram de análise estática, quais foram reproduzidas na UI e quais dependem de um contrato ainda não confirmado. Se um ativo oficial ou uma fonte dinâmica ficar indisponível na integração existente, identifique precisamente o item pendente. Qualquer fallback deve ser reportado como fallback.
+
+## 2. Substitua as reações atuais pelos ativos oficiais
+
+Implemente o mapeamento oficial em **todos os pontos onde a reação aparece**. Isso inclui o menu rápido, o seletor completo, a reação aplicada abaixo da mensagem, a lista de pessoas que reagiram e a leitura do histórico.
+
+- Use o mesmo mapeamento de identificador e ativo em todas as superfícies. Confira tamanho, alinhamento, contagem, estado selecionado e momento em que a animação toca.
+- Faça mensagens antigas renderizarem com os ativos corretos. Preserve os identificadores que já existem no armazenamento e normalize aliases quando houver evidência de que representam a mesma reação. Trocar o ativo visual deve preservar autoria e contagem.
+- Use a lógica de GIFs de acordo com o que foi confirmado no Teams. Trate o seletor de GIFs e a reprodução de GIF em mensagens como fluxos distintos das reações animadas. Preserve o comportamento especificado para GIFs no chat, com reprodução e pausa no hover e sem maximizar ao clicar.
+- Deixe as reações rápidas prontas para renderizar quando o usuário clicar. Carregue catálogos grandes, prévias de GIF e animações mais pesadas conforme o uso para evitar custo desnecessário de memória e rede.
+
+## 3. Preserve a ordem em que as reações entram
+
+**Uma reação nova entra depois das reações já visíveis. Uma atualização de contagem mantém o grupo de reação na mesma posição.** A ordem visual precisa sobreviver a cliques locais, eventos remotos, confirmações, reabertura da conversa e sincronização.
+
+Exemplo obrigatório. Se a primeira reação da mensagem foi ❤️, depois chegou 👍 e depois 😂, a ordem exibida deve ser **❤️ → 👍 → 😂**. Se outra pessoa também adicionar 👍, a contagem do 👍 sobe e ele continua no meio. Se chegar 🎉, ela entra no fim.
+
+- Identifique onde a ordem se perde hoje. Inspecione o payload recebido, a normalização, o cache, a mesclagem do estado otimista com o servidor e o render. Elimine ordenações por emoji, catálogo, popularidade ou contagem que mudem a posição dos grupos existentes.
+- Mantenha uma ordem explícita por mensagem, com chaves estáveis por tipo de reação. Se o servidor disponibilizar a ordem inicial ou uma sequência confiável, use-a para reconstruir o histórico. Em atualizações incrementais, preserve a posição dos grupos conhecidos e acrescente novos grupos conforme chegam. Trate o caso de remoção completa e reinserção conforme o comportamento observado no Teams.
+- Na confirmação de uma reação local, reconcilie o item que já apareceu. **A confirmação do servidor ou o eco do evento remoto não pode fazer a reação sumir, piscar, duplicar ou mudar de posição.**
+- Se o histórico antigo vier sem informação suficiente para recuperar a ordem original, preserve a ordem da primeira carga disponível de forma estável e documente a limitação. Abra a mesma conversa novamente e verifique que a ordem não muda por causa de refetch, sincronização ou remontagem da lista.
+
+## 4. Faça a reação aparecer no próximo frame
+
+**O clique precisa alterar a mensagem no próximo frame disponível, ainda que a requisição esteja pendente.** O primeiro feedback visual deve vir da atualização otimista no cliente.
+
+No mesmo fluxo do clique, atualize o estado da reação, a contagem, a seleção do usuário e a posição do novo grupo. Inicie o envio em segundo plano. Aplique a mesma regra ao remover uma reação própria. A renderização inicial deve funcionar sem esperar resposta de rede, sincronização, consulta ao SQLite, download do ícone ou conclusão de uma animação.
+
+Implemente a reconciliação para os casos reais de concorrência:
+
+- **Clique seguido de outro clique** — adicionar e remover rapidamente a mesma reação deve refletir a última intenção do usuário. Uma confirmação antiga não pode sobrescrever a mais recente.
+- **Reação remota durante uma reação local pendente** — preserve as duas contribuições, atualize as contagens e mantenha a posição dos grupos.
+- **Confirmação e evento duplicado** — a mesma operação pode chegar pela resposta da requisição e pelo evento em tempo real. Reconcilie pelo identificador ou pelos dados estáveis da operação para contar uma única vez.
+- **Refetch enquanto há uma alteração pendente** — mescle a atualização recebida com o estado local pendente para evitar desaparecimento temporário e reordenação.
+- **Falha confirmada no envio** — reverta apenas o efeito da operação que falhou, quando ele ainda estiver vigente. Preserve cliques posteriores e reações recebidas de outras pessoas. Só apresente a operação como sincronizada quando houver confirmação.
+- **Renderização** — atualize a mensagem afetada sem remontar a lista inteira, refazer a consulta do histórico como parte do clique ou deslocar a rolagem.
+
+## 5. Critérios obrigatórios de aceite
+
+Valide no macOS com `npx tauri dev`, em chat privado e em grupo. Use duas contas ou sessões para demonstrar o fluxo entre pessoas diferentes.
+
+| Cenário | Evidência exigida |
+|---|---|
+| Ativos oficiais | Comparação lado a lado com o Teams original do menu rápido, seletor expandido e reações aplicadas, incluindo pelo menos uma animação. |
+| GIFs | Demonstração do seletor, origem confirmada do catálogo ou dos ativos e reprodução no chat conforme o comportamento observado. |
+| Ordem de chegada | Sequência com pelo menos três tipos de reação. Acrescente uma reação de outra pessoa e mostre que os grupos existentes mantêm a posição. |
+| Atualização de contagem | Duas pessoas reagem com o mesmo emoji. A contagem muda no mesmo grupo, sem duplicação ou reordenação. |
+| Remoção e reinserção | Exercite a remoção do último participante de um grupo e a posterior reinserção. Mostre o comportamento equivalente no Teams. |
+| Clique instantâneo | Introduza pelo menos **1 segundo de atraso** na operação de teste. Mostre a reação visível enquanto a confirmação ainda está pendente. Registre o intervalo entre o clique e a primeira atualização visual por gravação quadro a quadro ou trace de renderização. |
+| Intenção mais recente | Adicione, remova e adicione de novo rapidamente. Confirme que respostas atrasadas não alteram o estado final nem provocam piscadas. |
+| Falha e concorrência | Force a falha de uma operação local enquanto outra pessoa reage. Mostre que somente o efeito da operação que falhou é revertido. |
+| Histórico e sincronização | Reabra a conversa, recarregue o histórico e reinicie o app após sincronizar. Confira ordem, contagem, seleção e ativos das mensagens já existentes. |
+
+**Só marque como concluído com evidência dos três resultados**. Mostre os ativos oficiais em uso, a ordem estável sob reações locais e remotas e o efeito do clique visível antes da resposta da rede. Na entrega, informe a origem dos ativos, a causa da reordenação, a causa da latência percebida, os arquivos alterados e os cenários efetivamente validados.
+
+---------
+
+Quando eu envio uma mensagem para um contato mais antigo, que ta la em baixo, ou numa reunião mais antiga... no teams original e qualquer chat do mundo, a reuniao/chat/grupo vai pro topo, pois eh a mais recente, aqui não esta acontecendo isso
+
+----------
+
+# CORREÇÃO COMPLETA DA RENDERIZAÇÃO DE MENSAGENS E HYPERLINKS
+
+Atue como um engenheiro frontend sênior, especialista em UI/UX de aplicações de comunicação corporativa, tipografia digital, renderização de rich text e reprodução fiel da interface do Microsoft Teams.
+
+A renderização atual das mensagens que contêm hyperlinks no SuperiorTeams está visualmente INACEITÁVEL.
+
+O texto está comprimido, as URLs estão sendo quebradas em posições completamente inadequadas, os espaçamentos estão inconsistentes e a composição visual está muito distante do nível de qualidade esperado.
+
+**NÃO quero uma correção superficial de CSS. Quero uma investigação completa da causa raiz e uma correção definitiva do pipeline de renderização das mensagens.**
+
+## 1. Investigação obrigatória
+
+Antes de alterar qualquer código, investigue:
+
+- O conteúdo original recebido pela API.
+- O conteúdo persistido no SQLite.
+- O processo de parsing e sanitização do HTML.
+- A transformação de rich text em componentes React.
+- O mecanismo de identificação automática de hyperlinks.
+- O DOM efetivamente renderizado.
+- As propriedades CSS computadas.
+- Os estilos herdados dos componentes ancestrais.
+- As restrições de largura impostas pelos containers.
+- A existência de normalizações indevidas de espaços e quebras de linha.
+
+Utilize REA Tools para investigar o Microsoft Teams original e CUA, quando disponível, para comparar visualmente o comportamento real das duas aplicações.
+
+Não presuma que o problema seja exclusivamente CSS. Comprove a origem de cada anomalia.
+
+## 2. Corrigir a quebra de hyperlinks
+
+Atualmente, as URLs estão sendo quebradas arbitrariamente, inclusive no meio de palavras e identificadores numéricos.
+
+Isso é inaceitável.
+
+Investigue especialmente a utilização de:
+
+- `break-all`
+- `word-break: break-all`
+- `overflow-wrap`
+- `white-space`
+- `min-width`
+- `max-width`
+- `flex-shrink`
+- `display: inline-block`
+- `display: inline-flex`
+
+A quebra de hyperlinks deve priorizar pontos semanticamente naturais da URL, como barras e separadores, sempre que possível.
+
+Identificadores de pull requests, números, nomes de repositórios e segmentos de URLs não devem ser fragmentados desnecessariamente.
+
+Utilize mecanismos de quebra emergencial somente quando um segmento não couber na largura disponível.
+
+NÃO aplique `break-all` indiscriminadamente ao container de mensagens.
+
+NÃO permita overflow horizontal.
+
+NÃO trunque URLs arbitrariamente.
+
+NÃO altere o endereço real do hyperlink para resolver um problema visual.
+
+Caso sejam necessárias oportunidades adicionais de quebra de linha, elas devem existir exclusivamente na camada de apresentação, sem modificar o endereço original ou o conteúdo copiado.
+
+## 3. Preservação integral da formatação original
+
+Garanta que a renderização preserve corretamente:
+
+- Espaços entre textos e hyperlinks.
+- Quebras de linha.
+- Parágrafos.
+- Múltiplos hyperlinks na mesma mensagem.
+- Textos antes e depois de hyperlinks.
+- Hyperlinks consecutivos.
+- Negrito, itálico e sublinhado.
+- Formatação HTML suportada pelo Teams.
+- Emojis e caracteres especiais.
+
+Investigue por que determinadas mensagens apresentam URLs concatenadas, aparentemente sem qualquer separação.
+
+Determine se o problema está no conteúdo original ou se estamos destruindo a formatação durante o parsing.
+
+Não insira espaços ou quebras de linha arbitrariamente no conteúdo original.
+
+Não utilize expressões regulares simplistas para processar mensagens HTML complexas.
+
+Não transforme toda a mensagem em um hyperlink quando somente uma parte dela representa uma URL.
+
+## 4. Revisão completa da tipografia
+
+Compare a tipografia com o Microsoft Teams original.
+
+Investigue e corrija:
+
+- Font family.
+- Font size.
+- Font weight.
+- Line height.
+- Letter spacing.
+- Baseline.
+- Alinhamento vertical.
+- Espaçamento entre parágrafos.
+- Espaçamento entre elementos inline.
+- Espessura do sublinhado.
+- Distância do sublinhado em relação ao texto.
+
+Como referência inicial, avalie uma tipografia de 14px com altura de linha de 20px, mas priorize os valores efetivamente comprovados no Teams original.
+
+Texto comum e hyperlinks devem compartilhar a mesma baseline, tamanho de fonte e altura de linha.
+
+Um hyperlink NÃO deve modificar a geometria vertical de uma linha de texto.
+
+O conteúdo precisa ter espaço suficiente para respirar, sem tornar os balões desnecessariamente grandes.
+
+## 5. Corrigir o dimensionamento dos balões
+
+Revise completamente o algoritmo de dimensionamento dos balões de mensagem.
+
+Atualmente, mensagens com URLs extensas estão sendo comprimidas em containers aparentemente limitados, mesmo quando existe espaço horizontal disponível.
+
+A largura deve ser adaptativa e considerar:
+
+- Largura disponível na área de conversa.
+- Sidebar aberta ou fechada.
+- Painel de detalhes aberto ou fechado.
+- Redimensionamento da janela.
+- Comprimento do conteúdo.
+- Mensagens recebidas e enviadas.
+- Comportamento original do Microsoft Teams.
+
+Mensagens pequenas devem continuar utilizando balões pequenos.
+
+Mensagens extensas devem utilizar adequadamente o espaço disponível, respeitando o limite visual identificado no Teams original.
+
+Não transforme todos os balões em elementos de largura fixa ou largura máxima.
+
+Não corrija uma URL extensa causando regressão em mensagens curtas.
+
+## 6. Estilização dos hyperlinks
+
+Reproduza fielmente os hyperlinks do Microsoft Teams:
+
+- Cor no tema claro.
+- Cor no tema escuro.
+- Comportamento de hover.
+- Comportamento de foco.
+- Sublinhado.
+- Cursor.
+- Contraste.
+- Abertura no navegador externo.
+- Seleção e cópia de texto.
+
+Utilize elementos semânticos de hyperlink.
+
+Não transforme hyperlinks em botões com padding, margens ou dimensões incompatíveis com texto inline.
+
+Não crie previews, cards ou títulos artificiais quando o conteúdo original não possuir esses elementos.
+
+## 7. Restrições técnicas obrigatórias
+
+- Utilize Tailwind CSS para toda a estilização.
+- Não crie arquivos CSS isolados para contornar o problema.
+- Não utilize estilos inline.
+- Não implemente gambiarras específicas para as URLs apresentadas no print.
+- Não adicione processamento desnecessário durante cada renderização.
+- Não introduza novas dependências sem justificativa técnica.
+- Não comprometa a virtualização das mensagens.
+- Não comprometa a performance do scroll.
+- Não introduza processamento adicional desnecessário no WebView.
+- Garanta compatibilidade com macOS, Windows e Linux.
+- Realize os testes disponíveis no macOS utilizando o ambiente Tauri de desenvolvimento.
+- Não gere novos bundles `.app` desnecessariamente.
+
+## 8. Testes obrigatórios
+
+Valide mensagens contendo:
+
+1. Apenas uma URL curta.
+2. Apenas uma URL extremamente longa.
+3. Texto seguido de hyperlink.
+4. Hyperlink seguido de texto.
+5. Dois hyperlinks na mesma linha.
+6. Dois hyperlinks em linhas diferentes.
+7. Hyperlinks do Azure DevOps.
+8. Hyperlinks do GitLab.
+9. URLs contendo query strings extensas.
+10. URLs contendo caracteres percent-encoded.
+11. Mensagens com HTML formatado.
+12. Mensagens com emojis e hyperlinks.
+13. Mensagens comuns sem hyperlinks.
+14. Mensagens com reações.
+15. Mensagens com citações.
+16. Mensagens recebidas e enviadas.
+17. Mensagens durante o redimensionamento da janela.
+18. Mensagens com palavras extremamente longas.
+19. Mensagens recuperadas do SQLite.
+20. Mensagens recém-recebidas pela API.
+
+Valide também a cópia integral do conteúdo e a abertura correta dos hyperlinks.
+
+## 9. Critérios de aceite
+
+Esta tarefa somente poderá ser considerada concluída quando houver evidências concretas de que:
+
+- A causa raiz foi identificada.
+- Os espaços e as quebras de linha originais são preservados.
+- Os hyperlinks não são concatenados indevidamente.
+- As URLs não são fragmentadas desnecessariamente.
+- A tipografia apresenta espaçamento natural e legível.
+- A largura dos balões é adequada ao conteúdo.
+- Não existe overflow horizontal.
+- Os hyperlinks continuam integralmente funcionais.
+- Não existem regressões nas mensagens sem hyperlinks.
+- Não existem regressões no scroll, virtualização ou reações.
+- O resultado foi comparado visualmente com o Microsoft Teams original.
+
+Apresente screenshots de antes e depois, os estilos computados relevantes, os arquivos modificados, a causa raiz identificada e os resultados dos testes executados.
+
+Caso algum cenário não possa ser validado, declare-o explicitamente.
+
+**NÃO marque a tarefa como concluída simplesmente porque o código foi alterado, o TypeScript compilou ou os testes unitários passaram.**
+
+O objetivo é uma correção visual e funcional comprovada.
+
+Não quero aproximações grosseiras. Não quero soluções paliativas. Não quero que a correção de hyperlinks introduza novos problemas em todo o restante do chat.
+0----------------
+
+
+quando um chat tiver mensagem pendente tem que ficar mais ou menos assim, texto (nome e preview) mais branco, negrito e uma bolinha roxa abaixo do nome
+
+-------
+
+Imagens estão vindo com tamanho muito grande.
+Original a direita (bem menor)
+Nossa UI a esquerda (deve ficar maior se clicarmos em cima para dar "zoom")
+
+---------
+
+Qual lib ta usando para os popovers do calendários?? Estão sendo abertos de forma muito seca, sem animação, ou sem suavidade.
+
+----------
+
+AGENDA, O BG DE CADA COMPROMISSO DEVERIA REPLICAR O TEAMS ORIGINAL, MAS SOH REPLICAMOS O PILL, DO LADO ESQUERDO HOJE, OS BGs estao com #292929, veja o print do original diferentes tons de roxo
+
+
+NÃO USE REA TOOLS. NÃO USE CUA TOOLS PARA CONTROLAR A UI.
+SOH QUANDO EU PEDIR

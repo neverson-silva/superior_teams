@@ -1,0 +1,392 @@
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { ALargeSmall, AtSign, Bold, Code2, File, Flag, Highlighter, ImagePlus, Italic, Link2, List, ListOrdered, LoaderCircle, Paperclip, Pencil, Plus, Quote, Send, Smile, Strikethrough, Trash2, Type, Underline } from "lucide-react";
+import { useMessagePriorityPolicy } from "../../lib/use-message-priority-policy";
+import type { ChatMember } from "./ChatMembersDialog";
+
+export type OutgoingMention = { start: number; length: number; userId: string };
+
+export type OutgoingBlock =
+  | { kind: "text"; text: string; mentions?: OutgoingMention[] }
+  | { kind: "code"; language: string; code: string }
+  | { kind: "image"; name: string; base64: string; mimeType: string }
+  | { kind: "file"; path: string; name: string };
+
+const LANGUAGES = ["typescript", "javascript", "json", "sql", "python", "go", "rust", "java", "csharp", "html", "css", "bash", "plaintext"];
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_PRIMARY_TEXT_HEIGHT = 160;
+const COMMON_EMOJI = ["😀", "😂", "😍", "👍", "❤️", "🎉", "🙏", "🤔"];
+
+type MentionQuery = { chatId: string; start: number; end: number; query: string };
+type MentionCandidate = { userId: string; displayName: string };
+
+function findMentionQuery(text: string, caret: number, chatId: string | null): MentionQuery | null {
+  if (!chatId) return null;
+  const beforeCaret = text.slice(0, caret);
+  const match = /(^|[\s([{])@([^\s@]*)$/u.exec(beforeCaret);
+  if (!match) return null;
+  return { chatId, start: caret - match[2].length - 1, end: caret, query: match[2] };
+}
+
+function moveMentionRanges(text: string, nextText: string, mentions: OutgoingMention[]) {
+  let prefix = 0;
+  while (prefix < text.length && prefix < nextText.length && text.charCodeAt(prefix) === nextText.charCodeAt(prefix)) prefix += 1;
+  let suffix = 0;
+  while (suffix < text.length - prefix && suffix < nextText.length - prefix &&
+    text.charCodeAt(text.length - suffix - 1) === nextText.charCodeAt(nextText.length - suffix - 1)) suffix += 1;
+  const oldEnd = text.length - suffix;
+  const delta = nextText.length - text.length;
+  return mentions.flatMap((mention) => {
+    const end = mention.start + mention.length;
+    if (oldEnd <= mention.start) return [{ ...mention, start: mention.start + delta }];
+    if (prefix >= end) return [mention];
+    return [];
+  });
+}
+
+function readBase64(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Não foi possível ler ${file.name}.`));
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
+    reader.readAsDataURL(file);
+  });
+}
+
+export function MessageComposer({
+  enabled,
+  chatId,
+  placeholder,
+  onSend,
+  onFormattingChange,
+}: {
+  enabled: boolean;
+  chatId: string | null;
+  placeholder: string;
+  onSend: (blocks: OutgoingBlock[], isImportant: boolean) => Promise<boolean>;
+  onFormattingChange?: (open: boolean) => void;
+}) {
+  const [blocks, setBlocks] = useState<OutgoingBlock[]>([{ kind: "text", text: "" }]);
+  const [isImportant, setIsImportant] = useState(false);
+  const priorityPolicy = useMessagePriorityPolicy(enabled);
+  const [issue, setIssue] = useState("");
+  const [formattingOpen, setFormattingOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState<MentionQuery | null>(null);
+  const [mentionRoster, setMentionRoster] = useState<{ chatId: string; members: ChatMember[] } | null>(null);
+  const [mentionRosterIssue, setMentionRosterIssue] = useState("");
+  const [loadingMentionRoster, setLoadingMentionRoster] = useState(false);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const primaryTextRef = useRef<HTMLTextAreaElement>(null);
+  const submitLockRef = useRef(false);
+  const rosterRequest = useRef(0);
+  const previousChatId = useRef(chatId);
+  const hasFiles = blocks.some((block) => block.kind === "file");
+  const primaryTextIndex = Math.max(0, blocks.findIndex((block) => block.kind === "text"));
+  const primaryText = blocks[primaryTextIndex];
+  const primaryTextValue = primaryText?.kind === "text" ? primaryText.text : "";
+
+  const updateBlock = (index: number, next: OutgoingBlock) => setBlocks((current) => current.map((block, i) => i === index ? next : block));
+  const removeBlock = (index: number) => setBlocks((current) => current.filter((_, i) => i !== index));
+
+  useEffect(() => {
+    if (previousChatId.current === chatId) return;
+    previousChatId.current = chatId;
+    setIsImportant(false);
+    setMentionQuery(null);
+    setMentionRoster(null);
+    setMentionRosterIssue("");
+    setBlocks((current) => current.map((block) => block.kind === "text" && block.mentions?.length
+      ? { ...block, mentions: [] }
+      : block));
+  }, [chatId]);
+
+  useLayoutEffect(() => {
+    const textarea = primaryTextRef.current;
+    if (!textarea) return;
+    if (formattingOpen) {
+      textarea.style.height = "";
+      textarea.style.overflowY = "";
+      return;
+    }
+    textarea.style.height = "auto";
+    const contentHeight = textarea.scrollHeight;
+    textarea.style.height = `${Math.min(contentHeight, MAX_PRIMARY_TEXT_HEIGHT)}px`;
+    textarea.style.overflowY = contentHeight > MAX_PRIMARY_TEXT_HEIGHT ? "auto" : "hidden";
+  }, [formattingOpen, primaryTextValue]);
+
+  const queryChatId = mentionQuery?.chatId === chatId && !hasFiles ? chatId : null;
+  useEffect(() => {
+    if (!mentionQuery || !queryChatId) return;
+    if (mentionRoster?.chatId === queryChatId) return;
+    let active = true;
+    const request = ++rosterRequest.current;
+    setLoadingMentionRoster(true);
+    setMentionRosterIssue("");
+    void invoke<ChatMember[]>("get_chat_members", { chatId: queryChatId }).then(
+      (members) => {
+        if (active && request === rosterRequest.current) setMentionRoster({ chatId: queryChatId, members });
+      },
+      () => {
+        if (active && request === rosterRequest.current) setMentionRosterIssue("Não foi possível carregar os participantes para sugerir menções.");
+      },
+    ).finally(() => {
+      if (active && request === rosterRequest.current) setLoadingMentionRoster(false);
+    });
+    return () => { active = false; };
+  }, [mentionQuery !== null && queryChatId !== null, queryChatId, mentionRoster?.chatId]);
+
+  const mentionCandidates: MentionCandidate[] = mentionRoster?.chatId === queryChatId && mentionQuery
+    ? mentionRoster.members.flatMap((member) => {
+      const userId = member.userId?.trim();
+      const displayName = member.displayName?.trim();
+      return userId && displayName ? [{ userId, displayName }] : [];
+    }).filter((member, index, all) => all.findIndex((item) => item.userId.toLowerCase() === member.userId.toLowerCase()) === index)
+      .filter((member) => member.displayName.toLocaleLowerCase().includes(mentionQuery.query.toLocaleLowerCase()))
+      .slice(0, 8)
+    : [];
+
+  function updatePrimaryText(text: string, caret: number) {
+    if (primaryText?.kind !== "text") return;
+    updateBlock(primaryTextIndex, {
+      ...primaryText,
+      text,
+      mentions: moveMentionRanges(primaryText.text, text, primaryText.mentions ?? []),
+    });
+    setMentionQuery(findMentionQuery(text, caret, chatId));
+    setActiveMentionIndex(0);
+  }
+
+  function chooseMention(candidate: MentionCandidate) {
+    if (primaryText?.kind !== "text" || !mentionQuery || mentionQuery.chatId !== chatId) return;
+    const inserted = `@${candidate.displayName}`;
+    const text = primaryText.text.slice(0, mentionQuery.start) + inserted + " " + primaryText.text.slice(mentionQuery.end);
+    const mentions = moveMentionRanges(primaryText.text, text, primaryText.mentions ?? []);
+    mentions.push({ start: mentionQuery.start, length: inserted.length, userId: candidate.userId });
+    updateBlock(primaryTextIndex, { ...primaryText, text, mentions: mentions.sort((a, b) => a.start - b.start) });
+    setMentionQuery(null);
+    setActiveMentionIndex(0);
+    setIssue("");
+    requestAnimationFrame(() => {
+      const caret = mentionQuery.start + inserted.length + 1;
+      primaryTextRef.current?.focus();
+      primaryTextRef.current?.setSelectionRange(caret, caret);
+    });
+  }
+
+  function handlePrimaryTextKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (!mentionQuery || mentionQuery.chatId !== chatId || hasFiles) return;
+    if (event.key === "ArrowDown" && mentionCandidates.length) {
+      event.preventDefault();
+      setActiveMentionIndex((index) => (index + 1) % mentionCandidates.length);
+    } else if (event.key === "ArrowUp" && mentionCandidates.length) {
+      event.preventDefault();
+      setActiveMentionIndex((index) => (index + mentionCandidates.length - 1) % mentionCandidates.length);
+    } else if (event.key === "Enter" && mentionCandidates[activeMentionIndex]) {
+      event.preventDefault();
+      chooseMention(mentionCandidates[activeMentionIndex]);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      setMentionQuery(null);
+    }
+  }
+
+  const addTextBlock = () => {
+    setBlocks((current) => [...current, { kind: "text", text: "" }]);
+    setMoreOpen(false);
+  };
+
+  const addCodeBlock = () => {
+    setBlocks((current) => [...current, { kind: "code", language: "typescript", code: "" }]);
+    setMoreOpen(false);
+  };
+
+  const addImages = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setIssue("");
+    if (blocks.some((block) => block.kind === "file")) {
+      setIssue("Envie imagens/GIFs em uma mensagem separada dos arquivos.");
+      return;
+    }
+    const selected = Array.from(files);
+    if (selected.some((file) => !file.type.startsWith("image/") || file.size > MAX_IMAGE_BYTES)) {
+      setIssue("Escolha imagens PNG, JPEG, GIF ou WebP de até 8 MB cada.");
+      return;
+    }
+    const currentBytes = blocks.reduce((sum, block) => sum + (block.kind === "image" ? Math.floor(block.base64.length * 0.75) : 0), 0);
+    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > MAX_IMAGE_BYTES) {
+      setIssue("O conjunto de anexos pode ter até 8 MB.");
+      return;
+    }
+    try {
+      const images = await Promise.all(selected.map(async (file) => ({ kind: "image" as const, name: file.name, mimeType: file.type, base64: await readBase64(file) })));
+      setBlocks((current) => [...current, ...images]);
+      setFormattingOpen(true);
+    } catch (error) { setIssue(error instanceof Error ? error.message : "Falha ao ler imagem."); }
+    if (imageInput.current) imageInput.current.value = "";
+  };
+
+  const addFiles = async () => {
+    if (primaryText?.kind === "text" && primaryText.mentions?.length) {
+      setIssue("Envie menções e arquivos em mensagens separadas.");
+      return;
+    }
+    if (blocks.some((block) => block.kind === "image")) {
+      setIssue("Envie arquivos em uma mensagem separada das imagens/GIFs.");
+      return;
+    }
+    setIssue("");
+    try {
+      const selection = await open({ multiple: true, directory: false, title: "Anexar arquivos à conversa" });
+      const paths = typeof selection === "string" ? [selection] : selection ?? [];
+      if (!paths.length) return;
+      const files = paths.map((path) => {
+        const segments = path.split(/[\\/]/).filter(Boolean);
+        return { kind: "file" as const, path, name: segments[segments.length - 1] ?? "Arquivo" };
+      });
+      setBlocks((current) => [...current, ...files]);
+      setFormattingOpen(true);
+    } catch (error) {
+      setIssue(error instanceof Error ? error.message : "Não foi possível abrir o seletor de arquivos.");
+    }
+  };
+
+  const insertEmoji = (emoji: string) => {
+    if (primaryText?.kind === "text") updateBlock(primaryTextIndex, { ...primaryText, text: `${primaryText.text}${emoji}` });
+    setEmojiOpen(false);
+  };
+
+  const toggleFormatting = () => {
+    const nextOpen = !formattingOpen;
+    onFormattingChange?.(nextOpen);
+    setFormattingOpen(nextOpen);
+    setMoreOpen(false);
+    setEmojiOpen(false);
+  };
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const payload = blocks.filter((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? block.text.trim().length > 0 : block.code.length > 0));
+    if (!enabled || submitLockRef.current || !payload.length) return;
+    submitLockRef.current = true;
+    setIssue("");
+    try {
+      if (await onSend(payload, isImportant)) {
+        setBlocks([{ kind: "text", text: "" }]);
+        setIsImportant(false);
+        setFormattingOpen(false);
+        setMoreOpen(false);
+        setEmojiOpen(false);
+      }
+    } finally {
+      submitLockRef.current = false;
+    }
+  };
+
+  const actionButton = "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50";
+  const formatToolButton = "inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50";
+
+  return (
+    <form className={`relative col-start-1 mx-3 mb-2 flex shrink-0 flex-col overflow-visible rounded-md border border-line bg-composer-bg font-chat lg:col-start-2 lg:mx-0 ${formattingOpen ? "min-h-44 border-b-2 border-b-brand-bright" : "focus-within:border-b-2 focus-within:border-b-brand-bright"}`} onSubmit={submit}>
+      {formattingOpen && <div className="flex min-h-10 items-center gap-0.5 border-b border-line px-2">
+        <button className={formatToolButton} type="button" aria-label="Negrito" title="Negrito"><Bold size={15} strokeWidth={2.5} /></button>
+        <button className={formatToolButton} type="button" aria-label="Itálico" title="Itálico"><Italic size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Sublinhado" title="Sublinhado"><Underline size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Tachado" title="Tachado"><Strikethrough size={15} /></button>
+        <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
+        <button className={formatToolButton} type="button" aria-label="Lista com marcadores" title="Lista com marcadores"><List size={16} /></button>
+        <button className={formatToolButton} type="button" aria-label="Lista numerada" title="Lista numerada"><ListOrdered size={16} /></button>
+        <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
+        <button className={formatToolButton} type="button" aria-label="Realce" title="Realce"><Highlighter size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Cor do texto" title="Cor do texto"><Type size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Tamanho do texto" title="Tamanho do texto"><ALargeSmall size={16} /></button>
+        <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
+        <button className={formatToolButton} type="button" aria-label="Citação" title="Citação"><Quote size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Inserir link" title="Inserir link"><Link2 size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label="Mais ferramentas de formatação" title="Mais ferramentas"><Plus size={16} /></button>
+        <button className={`${actionButton} ml-auto size-7 rounded-sm`} type="button" aria-label="Limpar mensagem" title="Limpar mensagem" onClick={() => { setBlocks([{ kind: "text", text: "" }]); setFormattingOpen(false); setIssue(""); }}><Trash2 size={15} /></button>
+      </div>}
+
+      {blocks.some((_, index) => index !== primaryTextIndex) && <div className="max-h-40 space-y-2 overflow-y-auto border-b border-line p-2">
+        {blocks.map((block, index) => index === primaryTextIndex ? null : <div className="group flex min-w-0 items-start gap-2" key={`${block.kind}-${index}`}>
+          {block.kind === "text" ? <textarea
+            className="min-h-10 max-h-28 min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm leading-5 text-app-text outline-none placeholder:text-muted"
+            value={block.text} onChange={(event) => updateBlock(index, { ...block, text: event.target.value })}
+            disabled={!enabled} placeholder="Texto adicional"
+            rows={Math.min(3, Math.max(1, block.text.split("\n").length))}
+          /> : block.kind === "code" ? <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line bg-surface-1">
+            <div className="flex items-center justify-between border-b border-line px-2 py-1">
+              <label className="flex items-center gap-2 text-xs text-muted"><Code2 size={14} />
+                <select className="rounded bg-surface-1 text-app-text outline-none" aria-label="Linguagem do código" value={block.language} onChange={(event) => updateBlock(index, { ...block, language: event.target.value })}>
+                  {LANGUAGES.map((language) => <option key={language} value={language}>{language}</option>)}
+                </select>
+              </label>
+              <span className="text-[10px] text-muted">Código</span>
+            </div>
+            <textarea className="min-h-28 w-full resize-y overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-5 text-app-text outline-none placeholder:text-muted" spellCheck={false} value={block.code} onChange={(event) => updateBlock(index, { ...block, code: event.target.value })} disabled={!enabled} placeholder="Cole ou digite o código" aria-label="Conteúdo do código" />
+          </div> : block.kind === "image" ? <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><img src={`data:${block.mimeType};base64,${block.base64}`} alt={`Prévia: ${block.name}`} className="h-auto max-h-16 w-auto max-w-24 rounded object-contain" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">{(block.base64.length * 0.75 / 1024).toFixed(0)} KB</span></div> : <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><File size={18} className="shrink-0" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">Arquivo</span></div>}
+          <button className="mt-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label="Remover bloco" onClick={() => removeBlock(index)}><Trash2 size={14} /></button>
+        </div>)}
+      </div>}
+
+      <div className={`relative flex min-w-0 ${formattingOpen ? "min-h-24 flex-1 px-1" : "min-h-12 items-center gap-1.5 px-2"}`}>
+        {primaryText?.kind === "text" && <textarea
+          ref={primaryTextRef}
+          className={`min-w-0 resize-none bg-transparent text-sm leading-5 text-app-text outline-none placeholder:text-muted [&::-webkit-scrollbar]:hidden [scrollbar-width:none] ${formattingOpen ? "min-h-24 max-h-40 w-full flex-1 px-2 py-2" : "min-h-8 max-h-40 flex-1 px-2 py-1.5 pr-40 overflow-y-hidden"}`}
+          value={primaryText.text} onChange={(event) => updatePrimaryText(event.target.value, event.currentTarget.selectionStart)}
+          onKeyDown={handlePrimaryTextKeyDown}
+          onKeyUp={(event) => setMentionQuery(findMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart, chatId))}
+          onClick={(event) => setMentionQuery(findMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart, chatId))}
+          aria-autocomplete="list"
+          aria-expanded={Boolean(mentionQuery && mentionQuery.chatId === chatId && !hasFiles)}
+          aria-controls={mentionQuery && mentionQuery.chatId === chatId && !hasFiles ? "chat-mention-options" : undefined}
+          aria-activedescendant={mentionCandidates[activeMentionIndex] ? `chat-mention-option-${activeMentionIndex}` : undefined}
+          disabled={!enabled} placeholder={placeholder} aria-label="Texto da mensagem"
+          rows={formattingOpen ? Math.min(6, Math.max(3, primaryText.text.split("\n").length)) : 1}
+        />}
+
+      </div>
+
+      <div className={`flex shrink-0 items-center gap-0.5 ${formattingOpen ? "relative min-h-11 justify-end px-2 pb-1.5" : "absolute bottom-1 right-2"}`}>
+          <button className={`${actionButton} relative ${formattingOpen ? "text-brand-bright" : ""}`} type="button" aria-label={formattingOpen ? "Ocultar opções de formatação" : "Mostrar opções de formatação"} title="Mostrar opções de formatação" aria-pressed={formattingOpen} onClick={toggleFormatting}>
+            <Type size={17} /><Pencil className="absolute bottom-1.5 right-1.5" size={11} strokeWidth={2.5} />
+          </button>
+          <button className={actionButton} type="button" aria-label="Inserir emoji" title="Emoji" aria-expanded={emojiOpen} onClick={() => { setEmojiOpen((open) => !open); setMoreOpen(false); }}><Smile size={18} /></button>
+          <button className={actionButton} type="button" aria-label="Anexar arquivo" title="Anexar arquivo" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={18} /></button>
+          <button className={actionButton} type="button" aria-label="Mais opções" title="Mais opções" aria-expanded={moreOpen} onClick={() => { setMoreOpen((open) => !open); setEmojiOpen(false); }}><Plus size={19} /></button>
+          <span className="mx-1 h-6 w-px bg-line" aria-hidden="true" />
+              <button className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50" type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code)))}><Send size={17} /></button>
+
+          {emojiOpen && <div className="absolute bottom-full right-16 z-20 mb-2 flex gap-1 rounded-lg border border-line bg-surface-1 p-2 shadow-lg" aria-label="Escolher emoji">{COMMON_EMOJI.map((emoji) => <button className="inline-flex size-8 items-center justify-center rounded hover:bg-surface-3" type="button" key={emoji} aria-label={`Inserir ${emoji}`} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}</div>}
+          {moreOpen && <div className="absolute bottom-full right-12 z-20 mb-2 flex min-w-44 flex-col rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="menu" aria-label="Mais opções de mensagem">
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addCodeBlock}><Code2 size={15} /> Adicionar código</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addTextBlock}><Type size={14} /> Adicionar texto</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => imageInput.current?.click()}><ImagePlus size={15} /> Imagens/GIFs</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={15} /> Anexar arquivo</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" aria-pressed={isImportant} disabled={!enabled || priorityPolicy === "loading" || priorityPolicy === "denied"} onClick={() => setIsImportant((value) => !value)}><Flag size={15} /> {isImportant ? "Remover importância" : "Marcar como importante"}</button>
+          </div>}
+      </div>
+      {mentionQuery && mentionQuery.chatId === chatId && !hasFiles && <div className="absolute bottom-full left-2 z-30 mb-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="listbox" id="chat-mention-options" aria-label="Participantes para mencionar">
+        {loadingMentionRoster ? <p className="flex items-center gap-2 px-3 py-2 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />Carregando participantes…</p>
+          : mentionRosterIssue ? <p className="px-3 py-2 text-xs text-warning" role="status">{mentionRosterIssue}</p>
+            : mentionCandidates.length ? mentionCandidates.map((candidate, index) => <button
+              key={candidate.userId}
+              id={`chat-mention-option-${index}`}
+              type="button"
+              role="option"
+              aria-selected={index === activeMentionIndex}
+              className={`flex min-h-9 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs text-app-text ${index === activeMentionIndex ? "bg-surface-3" : "hover:bg-surface-2"}`}
+              onMouseDown={(event) => event.preventDefault()}
+              onMouseMove={() => setActiveMentionIndex(index)}
+              onClick={() => chooseMention(candidate)}
+            ><AtSign size={14} className="shrink-0 text-brand-bright" /><span className="truncate">{candidate.displayName}</span></button>)
+              : <p className="px-3 py-2 text-xs text-muted" role="status">Nenhum participante corresponde à busca.</p>}
+      </div>}
+      {issue && <p className="px-3 pb-2 text-xs text-warning" role="alert">{issue}</p>}
+      <input ref={imageInput} className="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple onChange={(event) => void addImages(event.currentTarget.files)} />
+    </form>
+  );
+}

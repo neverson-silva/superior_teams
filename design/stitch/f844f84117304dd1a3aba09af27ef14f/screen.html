@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+
+<html class="h-full dark" lang="pt-BR"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Microsoft Teams - Somente Devs</title>
+<!-- Fontes Google Inter e Lucide Icons CDN -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<!-- Tailwind CSS v3 com plugins de formulários e container queries -->
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<!-- Configurações personalizadas do Tailwind para combinar com a nova paleta solicitada -->
+<script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Plus Jakarta Sans"', 'Inter', 'Segoe UI', 'sans-serif'],
+          },
+          colors: {
+            brand: {
+              top: '#2B2B2C',          /* 1. Top Panel e Left Rail */
+              rail: '#2B2B2C',
+              sidebar: '#232224',       /* 2 & 4. Chat list & Painel lateral direito */
+              canvas: '#1F1F1F',        /* 3. Central Content */
+              card: '#292929',          /* 6. Modais, cards e caixas */
+              border: '#39383A',        /* 5. Divisores e bordas 1px */
+              primary: '#5B5FC7',       /* 7. Botões primários, tabs, links */
+              hover: '#3D3D3D',         /* 8. Hover em cards e itens */
+              sent: '#5B5FC7',          /* 10. Balões de mensagem enviados */
+              recv: '#292929',          /* 10. Balões de mensagem recebidos */
+              muted: '#9DA0A8',         /* Texto secundário */
+            }
+          }
+        }
+      }
+    }
+  </script>
+<!-- BEGIN: CustomStyles -->
+<style data-purpose="scrollbar-styling">
+    /* Estilo de rolagem minimalista e discreto */
+    ::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #39383A;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #5B5FC7;
+    }
+  </style>
+<style data-purpose="mac-window-controls">
+    /* Decoração elegante de controles de janela macOS no topo */
+    .traffic-light {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+  </style>
+<!-- END: CustomStyles -->
+</head>
+<body class="h-full bg-brand-canvas text-gray-200 font-sans flex flex-col overflow-hidden select-none antialiased">
+<!-- BEGIN: DesktopTopBar -->
+<!-- Barra superior integrada de janela estilo macOS com pesquisa global e perfil (#2B2B2C) -->
+<header class="h-11 bg-brand-top border-b border-brand-border flex items-center justify-between px-3.5 z-30 shrink-0">
+<!-- Controles macOS e navegação histórica -->
+<div class="flex items-center space-x-4">
+<div class="flex items-center space-x-2 pl-1 pr-2">
+<span class="traffic-light bg-[#ff5f57] border border-[#e0443e]"></span>
+<span class="traffic-light bg-[#febc2e] border border-[#d89e24]"></span>
+<span class="traffic-light bg-[#28c840] border border-[#1aab29]"></span>
+</div>
+<div class="flex items-center space-x-1 text-brand-muted">
+<button class="p-1 hover:text-white hover:bg-brand-hover rounded transition-colors" title="Voltar">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M15 19l-7-7 7-7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+</button>
+<button class="p-1 hover:text-white hover:bg-brand-hover rounded transition-colors" title="Avançar">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+</button>
+</div>
+</div>
+<!-- Campo de Busca Global Centralizado -->
+<div class="flex-1 max-w-xl mx-4">
+<div class="relative flex items-center">
+<svg class="w-4 h-4 absolute left-3 text-brand-muted" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line>
+</svg>
+<input class="w-full bg-[#1F1F1F] hover:bg-[#232224] focus:bg-[#232224] text-xs text-gray-200 placeholder-brand-muted pl-9 pr-4 py-1.5 rounded-md border border-brand-border focus:border-brand-primary focus:ring-1 focus:ring-brand-primary outline-none transition-all" placeholder="Pesquisar (⌘ E)" type="text"/>
+</div>
+</div>
+<!-- Perfil de Usuário do Canto Superior Direito -->
+<div class="flex items-center space-x-3">
+<button class="p-1.5 text-brand-muted hover:text-gray-200 hover:bg-brand-hover rounded-md transition-colors">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+</button>
+<div class="relative cursor-pointer group">
+<div class="w-7 h-7 rounded-full bg-gradient-to-tr from-brand-primary to-indigo-400 text-white font-semibold flex items-center justify-center text-xs ring-1 ring-white/20">
+          NB
+        </div>
+<span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-top rounded-full" title="Disponível"></span>
+</div>
+</div>
+</header>
+<!-- END: DesktopTopBar -->
+<!-- BEGIN: MainDesktopLayout -->
+<div class="flex-1 flex overflow-hidden">
+<!-- BEGIN: LeftAppRail -->
+<!-- Trilho lateral estreito com background #2B2B2C e divisor #39383A -->
+<nav class="w-16 bg-brand-rail border-r border-brand-border flex flex-col justify-between items-center py-3 select-none z-20 shrink-0">
+<!-- Ícones Principais de Navegação -->
+<div class="flex flex-col items-center space-y-2 w-full">
+<!-- Atividade / Notificações -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover relative group transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><path d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[9px] mt-0.5 font-medium tracking-tight">Atividade</span>
+<span class="absolute top-1.5 right-2.5 w-2 h-2 bg-red-500 rounded-full ring-2 ring-brand-rail"></span>
+</button>
+<!-- Chat (Ativo com indicador e cor primária #5B5FC7) -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-primary bg-brand-hover relative transition font-semibold">
+<div class="absolute left-0 top-2 bottom-2 w-1 bg-brand-primary rounded-r-md"></div>
+<svg class="w-5 h-5" fill="currentColor" viewbox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"></path></svg>
+<span class="text-[9px] mt-0.5">Chat</span>
+</button>
+<!-- Equipes / Teams -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover relative group transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><path d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[9px] mt-0.5 font-medium">Equipes</span>
+</button>
+<!-- Calendário -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><rect height="18" rx="2" ry="2" width="18" x="3" y="4"></rect><line x1="16" x2="16" y1="2" y2="6"></line><line x1="8" x2="8" y1="2" y2="6"></line><line x1="3" x2="21" y1="10" y2="10"></line></svg>
+<span class="text-[9px] mt-0.5 font-medium">Calendário</span>
+</button>
+<!-- Chamadas -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><path d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[9px] mt-0.5 font-medium">Chamadas</span>
+</button>
+<!-- Arquivos OneDrive / Nuvem -->
+<button class="w-12 h-11 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[9px] mt-0.5 font-medium">Arquivos</span>
+</button>
+<!-- Mais Opções / Copilot -->
+<button class="w-12 h-10 rounded-lg flex flex-col items-center justify-center text-brand-muted hover:text-gray-100 hover:bg-brand-hover transition">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1.5"></circle><circle cx="6" cy="12" r="1.5"></circle><circle cx="18" cy="12" r="1.5"></circle></svg>
+</button>
+</div>
+<!-- Rodapé do App Rail -->
+<div class="flex flex-col items-center space-y-2 w-full pt-4 border-t border-brand-border">
+<button class="w-10 h-10 rounded-lg flex items-center justify-center text-brand-muted hover:text-white hover:bg-brand-hover transition" title="Aplicativos">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><rect height="7" width="7" x="3" y="3"></rect><rect height="7" width="7" x="14" y="3"></rect><rect height="7" width="7" x="14" y="14"></rect><rect height="7" width="7" x="3" y="14"></rect></svg>
+</button>
+<button class="w-10 h-10 rounded-lg flex items-center justify-center text-brand-muted hover:text-white hover:bg-brand-hover transition" title="Ajuda &amp; Configurações">
+<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewbox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3"></path><line x1="12" x2="12.01" y1="17" y2="17"></line></svg>
+</button>
+</div>
+</nav>
+<!-- END: LeftAppRail -->
+<!-- BEGIN: ChatListSidebar -->
+<!-- Coluna de listagem de conversas ativas com background #232224 e borda #39383A -->
+<aside class="w-80 bg-brand-sidebar border-r border-brand-border flex flex-col select-none shrink-0">
+<!-- Cabeçalho do Chat com Botão Criar e Filtros -->
+<div class="p-3.5 pb-2 border-b border-brand-border">
+<div class="flex items-center justify-between mb-3">
+<h1 class="text-lg font-bold text-gray-100 tracking-tight flex items-center space-x-1.5">
+<span>Chat</span>
+</h1>
+<div class="flex items-center space-x-1 text-brand-muted">
+<button class="p-1.5 hover:text-white hover:bg-brand-hover rounded-md transition" title="Filtrar">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>
+</button>
+<button class="p-1.5 hover:text-white hover:bg-brand-hover rounded-md transition" title="Nova Conversa">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
+</button>
+</div>
+</div>
+<!-- Chips de Filtragem Rápida -->
+<div class="flex items-center space-x-1.5 text-xs overflow-x-auto pb-1 text-brand-muted">
+<button class="px-2.5 py-1 rounded-md bg-brand-primary text-white font-medium transition">Não lido</button>
+<button class="px-2.5 py-1 rounded-md bg-brand-card hover:bg-brand-hover text-gray-300 border border-brand-border font-medium transition">Chats</button>
+<button class="px-2.5 py-1 rounded-md bg-brand-card hover:bg-brand-hover text-gray-300 border border-brand-border font-medium transition">Reuniões</button>
+</div>
+</div>
+<!-- Lista Rolável de Chats (Favoritos e Recentes) -->
+<div class="flex-1 overflow-y-auto px-2 py-2 space-y-4">
+<!-- Bloco de Seção: Copilot & Ferramentas -->
+<div class="space-y-0.5">
+<div class="flex items-center px-2 py-1 text-[11px] font-semibold tracking-wider text-brand-muted uppercase">
+<svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M19 9l-7 7-7-7"></path></svg>
+            Exibições rápidas
+          </div>
+<div class="flex items-center px-2.5 py-1.5 rounded-lg text-xs text-brand-muted hover:bg-brand-hover hover:text-gray-200 cursor-pointer transition">
+<svg class="w-4 h-4 mr-2.5 text-brand-primary" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M16 12a4 4 0 10-8 0 4 4 0 008 0zm0 0v1.5a2.5 2.5 0 005 0V12a9 9 0 10-9 9m4.5-1.206a8.959 8.959 0 01-4.5 1.207"></path></svg>
+<span>Menções</span>
+</div>
+<div class="flex items-center px-2.5 py-1.5 rounded-lg text-xs text-brand-muted hover:bg-brand-hover hover:text-gray-200 cursor-pointer transition">
+<svg class="w-4 h-4 mr-2.5 text-brand-muted" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z"></path></svg>
+<span>Salvo</span>
+</div>
+</div>
+<!-- Seção: Favoritos (Conversa ativa destacada) -->
+<div class="space-y-1">
+<div class="flex items-center justify-between px-2 py-1 text-[11px] font-semibold tracking-wider text-brand-muted uppercase">
+<div class="flex items-center">
+<svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M19 9l-7 7-7-7"></path></svg>
+              Favoritos
+            </div>
+</div>
+<!-- Item 1: Neverson Bento -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition group">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-emerald-600 flex items-center justify-center text-xs font-semibold text-white">NB</div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-sidebar rounded-full"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-200 truncate">Neverson Bento da Silva (Você)</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">16/11</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: hot-uau-new-1 | {"ts":"2026-11...</p>
+</div>
+</div>
+<!-- Item 2: Grupo Ativo "Somente Devs - Sem Líderes Tóxicos" -->
+<div class="flex items-center px-2.5 py-2 rounded-lg bg-brand-card hover:bg-brand-hover text-gray-100 cursor-pointer border-l-2 border-brand-primary border-t border-r border-b border-brand-border transition">
+<div class="relative mr-3 shrink-0">
+<!-- Avatar composto de grupo -->
+<div class="w-8 h-8 rounded-full bg-gradient-to-br from-indigo-500 to-brand-primary flex items-center justify-center font-bold text-[11px] text-white shadow-inner">
+                💻
+              </div>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-semibold text-white truncate">Somente Devs - Sem Líderes Tóxicos</span>
+<span class="text-[10px] text-brand-primary font-medium shrink-0 ml-1">27/10</span>
+</div>
+<p class="text-[11px] text-gray-300 font-medium truncate flex items-center">
+<span class="italic text-brand-muted mr-1">Usuário adicionado</span>
+</p>
+</div>
+</div>
+<!-- Item 3: Devs Plataforma -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-sky-700 flex items-center justify-center text-[10px] font-semibold text-white">DP</div>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Devs Plataforma Desenvolvedor</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">10:51</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: plataforma</p>
+</div>
+</div>
+<!-- Item 4: Bank -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-amber-600 flex items-center justify-center text-xs font-semibold text-white">BK</div>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Bank</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">06/11</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: hahaha 6 q criaram esse grupo...</p>
+</div>
+</div>
+</div>
+<!-- Seção: Chats Recentes -->
+<div class="space-y-1">
+<div class="flex items-center justify-between px-2 py-1 text-[11px] font-semibold tracking-wider text-brand-muted uppercase">
+<div class="flex items-center">
+<svg class="w-3 h-3 mr-1" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M19 9l-7 7-7-7"></path></svg>
+              Chats
+            </div>
+</div>
+<!-- Contato: Vitor Hugo -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-rose-700 flex items-center justify-center text-xs font-semibold text-white">VH</div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-sidebar rounded-full"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Vitor Hugo Arthuzo</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">10:59</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: hjahahah</p>
+</div>
+</div>
+<!-- Canal: GO Live Mensal -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-lg bg-brand-card border border-brand-border flex items-center justify-center text-brand-primary">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+</div>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-semibold text-gray-200 truncate">[GO] Live mensal | novembro...</span>
+<span class="text-[10px] text-brand-muted font-semibold shrink-0 ml-1">10:47</span>
+</div>
+<p class="text-[11px] text-brand-primary italic truncate">A gravação está pronta</p>
+</div>
+</div>
+<!-- Canal: Comunicados Corporativos -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-cyan-700 flex items-center justify-center text-xs font-semibold text-white">📢</div>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Comunicados</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">10:32</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">🏥 Atualização sobre o Plano de Saúde</p>
+</div>
+</div>
+<!-- Contato: Natan de Souza Costa -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-amber-700 flex items-center justify-center text-xs font-semibold text-white">NS</div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-red-500 border-2 border-brand-sidebar rounded-full"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Natan de Souza Costa</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">10:01</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: estou recebendo alguns erros numa consul...</p>
+</div>
+</div>
+<!-- Contato: Harley De Souza -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-teal-700 flex items-center justify-center text-xs font-semibold text-white">HV</div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-sidebar rounded-full"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Harley De Souza Venturini</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">09:39</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: suspeito q seja aqui, mas no have certeza</p>
+</div>
+</div>
+<!-- Contato: Rafael Ozelin -->
+<div class="flex items-center px-2.5 py-2 rounded-lg hover:bg-brand-hover cursor-pointer transition">
+<div class="relative mr-3 shrink-0">
+<div class="w-8 h-8 rounded-full bg-indigo-700 flex items-center justify-center text-xs font-semibold text-white">RO</div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-sidebar rounded-full"></span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between">
+<span class="text-xs font-medium text-gray-300 truncate">Rafael Ozelin</span>
+<span class="text-[10px] text-brand-muted shrink-0 ml-1">16/11</span>
+</div>
+<p class="text-[11px] text-brand-muted truncate">Você: cabou chega.</p>
+</div>
+</div>
+</div>
+</div>
+</aside>
+<!-- END: ChatListSidebar -->
+<!-- BEGIN: ActiveChatWindow -->
+<!-- Área principal e dinâmica do chat com background #1F1F1F -->
+<main class="flex-1 flex flex-col bg-brand-canvas overflow-hidden">
+<!-- Topo do Chat: Título do Grupo, Abas e Ações de Chamada -->
+<section class="h-14 border-b border-brand-border flex items-center justify-between px-5 bg-brand-canvas/95 backdrop-blur-md z-10 shrink-0" data-purpose="chat-header">
+<!-- Info do Grupo e Abas -->
+<div class="flex items-center space-x-4 min-w-0">
+<!-- Mini Avatar do Grupo -->
+<div class="relative shrink-0">
+<div class="w-9 h-9 rounded-full bg-gradient-to-br from-indigo-500 to-brand-primary flex items-center justify-center text-white shadow font-bold text-sm ring-1 ring-white/10">
+              💻
+            </div>
+</div>
+<!-- Título e Edição -->
+<div class="flex items-center space-x-2 truncate">
+<h2 class="text-sm font-semibold text-white tracking-tight truncate hover:underline hover:text-brand-primary cursor-pointer transition">
+              Somente Devs - Sem Líderes Tóxicos
+            </h2>
+<button class="text-brand-muted hover:text-white transition" title="Editar nome do grupo">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+</button>
+</div>
+<!-- Abas de Navegação Teams: Chat, Compartilhado, Notas -->
+<div class="hidden lg:flex items-center space-x-1 pl-4 border-l border-brand-border text-xs">
+<button class="px-3 py-1.5 font-semibold text-brand-primary border-b-2 border-brand-primary -mb-[1px]">Chat</button>
+<button class="px-3 py-1.5 font-medium text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded transition">Compartilhado</button>
+<button class="px-3 py-1.5 font-medium text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded transition">Notas</button>
+<button class="px-3 py-1.5 font-medium text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded transition">Recapitular</button>
+<button class="p-1.5 text-brand-muted hover:text-white hover:bg-brand-hover rounded transition" title="Adicionar uma guia">+</button>
+</div>
+</div>
+<!-- Ações do Canto Superior Direito (Reunir, Participantes, Opções) -->
+<div class="flex items-center space-x-2 shrink-0">
+<!-- Botão Reunir Agora com cor primária #5B5FC7 -->
+<div class="inline-flex rounded-md shadow-sm">
+<button class="flex items-center space-x-1.5 bg-brand-primary hover:bg-[#4E52BA] text-white px-3 py-1.5 rounded-l-md text-xs font-medium transition">
+<svg class="w-3.5 h-3.5" fill="currentColor" viewbox="0 0 24 24"><path d="M17 10.5V7a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h12a1 1 0 001-1v-3.5l4 4v-11l-4 4z"></path></svg>
+<span>Reunir agora</span>
+</button>
+<button class="bg-brand-primary hover:bg-[#4E52BA] text-white px-2 py-1.5 rounded-r-md border-l border-white/20 transition">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M19 9l-7 7-7-7"></path></svg>
+</button>
+</div>
+<!-- Quantidade de Membros com Ícone -->
+<button class="flex items-center space-x-1 px-2.5 py-1.5 text-xs text-brand-muted hover:text-gray-200 hover:bg-brand-hover rounded-md transition" title="Exibir participantes">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+<span class="font-medium text-xs">3</span>
+</button>
+<!-- Busca na Conversa -->
+<button class="p-1.5 text-brand-muted hover:text-gray-200 hover:bg-brand-hover rounded-md transition" title="Localizar nesta conversa">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
+</button>
+<!-- Mais Opções -->
+<button class="p-1.5 text-brand-muted hover:text-gray-200 hover:bg-brand-hover rounded-md transition" title="Mais opções">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1.5"></circle><circle cx="6" cy="12" r="1.5"></circle><circle cx="18" cy="12" r="1.5"></circle></svg>
+</button>
+</div>
+</section>
+<!-- BEGIN: MessageHistoryScroll -->
+<!-- Feed de Histórico de Mensagens com balões enviados #5B5FC7 e recebidos em #292929 com borda #39383A -->
+<div class="flex-1 overflow-y-auto px-6 py-4 space-y-6 bg-brand-canvas" data-purpose="chat-messages">
+<!-- Mensagem Anteriores / Carregar mais sutil -->
+<div class="text-center">
+<span class="text-[11px] text-brand-muted hover:text-brand-primary hover:underline cursor-pointer transition">Mensagens anteriores sincronizadas</span>
+</div>
+<!-- Mensagem Antiga Enviada pelo Usuário -->
+<div class="flex flex-col items-end space-y-1">
+<span class="text-[10px] text-brand-muted mr-1">17/08 15:48</span>
+<div class="bg-brand-sent text-white text-xs px-3.5 py-2 rounded-2xl rounded-tr-sm max-w-lg shadow-sm border border-brand-border">
+            ja era mandei pra ele, apagando o n
+          </div>
+</div>
+<!-- Resposta de Robert Frederico Antunes (Recebida em #292929 com borda #39383A) -->
+<div class="flex items-start space-x-3 group">
+<div class="relative shrink-0">
+<div class="w-8 h-8 rounded-full bg-gradient-to-tr from-cyan-600 to-blue-500 text-white font-semibold text-xs flex items-center justify-center shadow">
+              RF
+            </div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-canvas rounded-full"></span>
+</div>
+<div class="flex-1 max-w-xl">
+<div class="flex items-baseline space-x-2 mb-1">
+<span class="text-xs font-semibold text-gray-200">Robert Frederico Antunes Oliveira Santos</span>
+<span class="text-[10px] text-brand-muted">17/08 16:06</span>
+</div>
+<div class="bg-brand-recv text-gray-200 text-xs px-3.5 py-2.5 rounded-2xl rounded-tl-sm inline-block shadow-sm border border-brand-border space-y-1">
+<p>kkkkkkkkkkkkkk</p>
+<p>já tinha registrado no cartório o real</p>
+</div>
+</div>
+</div>
+<!-- Divisor de Data Estilizado: 6 de Outubro -->
+<div class="flex items-center my-6">
+<div class="flex-grow border-t border-brand-border"></div>
+<span class="flex-shrink mx-4 text-[11px] font-medium text-brand-muted bg-brand-card px-3 py-0.5 rounded-full border border-brand-border">
+            6 de outubro
+          </span>
+<div class="flex-grow border-t border-brand-border"></div>
+</div>
+<!-- Mensagem de Contexto Enviada pelo Usuário -->
+<div class="flex flex-col items-end space-y-1">
+<span class="text-[10px] text-brand-muted mr-1">06/10 14:01</span>
+<div class="bg-brand-sent text-white text-xs px-4 py-2.5 rounded-2xl rounded-tr-sm max-w-md shadow-sm border border-brand-border space-y-1 text-right">
+<p>vitor gerente, ta bem tóxico nao ta??</p>
+<p class="text-indigo-100">q q vcs tão achando??? pra mim ta nível nagasaki</p>
+</div>
+</div>
+<!-- Resposta de Robert com Reações em Emoji -->
+<div class="flex items-start space-x-3 group">
+<div class="relative shrink-0">
+<div class="w-8 h-8 rounded-full bg-gradient-to-tr from-cyan-600 to-blue-500 text-white font-semibold text-xs flex items-center justify-center shadow">
+              RF
+            </div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-canvas rounded-full"></span>
+</div>
+<div class="flex-1 max-w-xl">
+<div class="flex items-baseline space-x-2 mb-1">
+<span class="text-xs font-semibold text-gray-200">Robert Frederico Antunes Oliveira Santos</span>
+<span class="text-[10px] text-brand-muted">06/10 14:16</span>
+</div>
+<div class="relative inline-block">
+<div class="bg-brand-recv text-gray-200 text-xs px-3.5 py-2.5 rounded-2xl rounded-tl-sm shadow-sm border border-brand-border space-y-1">
+<p>Kkkkkkkkkkkkkkk</p>
+<p>Corrigindo nossos azuis</p>
+</div>
+<!-- Pílula de Reações Emojis sobreposta (#292929 com borda #39383A) -->
+<div class="flex items-center space-x-1 -mt-2 ml-3 bg-brand-card border border-brand-border px-2 py-0.5 rounded-full shadow text-xs">
+<span>🤪</span>
+<span>👀</span>
+<span class="text-[10px] text-brand-muted font-semibold ml-0.5">2</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Mensagem de Rafael Ozelin -->
+<div class="flex items-start space-x-3 group">
+<div class="relative shrink-0">
+<div class="w-8 h-8 rounded-full bg-gradient-to-tr from-emerald-600 to-teal-500 text-white font-semibold text-xs flex items-center justify-center shadow">
+              RO
+            </div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-canvas rounded-full"></span>
+</div>
+<div class="flex-1 max-w-xl">
+<div class="flex items-baseline space-x-2 mb-1">
+<span class="text-xs font-semibold text-gray-200">Rafael Ozelin</span>
+<span class="text-[10px] text-brand-muted">06/10 14:16</span>
+</div>
+<div class="bg-brand-recv text-gray-200 text-xs px-3.5 py-2 rounded-2xl rounded-tl-sm inline-block shadow-sm border border-brand-border">
+              pagode na conta \o/
+            </div>
+</div>
+</div>
+<!-- Resposta do Usuário com Risada -->
+<div class="flex flex-col items-end space-y-1">
+<span class="text-[10px] text-brand-muted mr-1">06/10 14:23</span>
+<div class="bg-brand-sent text-white text-xs px-3.5 py-2 rounded-2xl rounded-tr-sm max-w-md shadow-sm border border-brand-border">
+            HAHAHAHAH
+          </div>
+</div>
+<!-- Resposta Citada / Reply Quote de Robert Frederico -->
+<div class="flex items-start space-x-3 group">
+<div class="relative shrink-0">
+<div class="w-8 h-8 rounded-full bg-gradient-to-tr from-cyan-600 to-blue-500 text-white font-semibold text-xs flex items-center justify-center shadow">
+              RF
+            </div>
+<span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 border-2 border-brand-canvas rounded-full"></span>
+</div>
+<div class="flex-1 max-w-xl">
+<div class="flex items-baseline space-x-2 mb-1">
+<span class="text-xs font-semibold text-gray-200">Robert Frederico Antunes Oliveira Santos</span>
+<span class="text-[10px] text-brand-muted">06/10 14:30</span>
+</div>
+<div class="bg-brand-recv text-gray-200 text-xs p-3 rounded-2xl rounded-tl-sm inline-block shadow-sm border border-brand-border space-y-2">
+<!-- Quote / Bloco Citado de Rafael Ozelin -->
+<div class="bg-[#1F1F1F] border-l-2 border-brand-primary px-2.5 py-1.5 rounded text-[11px] text-brand-muted">
+<div class="flex items-center space-x-1.5 font-semibold text-gray-300 mb-0.5">
+<span>Rafael Ozelin</span>
+<span class="text-[9px] font-normal text-brand-muted">06/10/2026 14:16</span>
+</div>
+<p class="text-gray-300">pagode na conta \o/</p>
+</div>
+<p class="text-xs">Só até eu pagar todos os credores kkkkk</p>
+</div>
+</div>
+</div>
+<!-- Confirmação do Usuário com duplo check -->
+<div class="flex flex-col items-end space-y-1">
+<span class="text-[10px] text-brand-muted mr-1">06/10 15:17</span>
+<div class="bg-brand-sent text-white text-xs px-3.5 py-2 rounded-2xl rounded-tr-sm max-w-md shadow-sm border border-brand-border">
+            o meu caiu, ja sumiu
+          </div>
+<div class="flex items-center space-x-1.5">
+<div class="bg-brand-sent text-white text-xs px-3.5 py-2 rounded-2xl rounded-tr-sm max-w-md shadow-sm border border-brand-border">
+              paga automatico
+            </div>
+<!-- Ícone de Lida / Entregue -->
+<svg class="w-3.5 h-3.5 text-brand-primary" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9 13l2 2 4-4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+</div>
+</div>
+<!-- Divisor de Data Estilizado: 27 de Outubro -->
+<div class="flex items-center my-6">
+<div class="flex-grow border-t border-brand-border"></div>
+<span class="flex-shrink mx-4 text-[11px] font-medium text-brand-muted bg-brand-card px-3 py-0.5 rounded-full border border-brand-border">
+            27 de outubro
+          </span>
+<div class="flex-grow border-t border-brand-border"></div>
+</div>
+<!-- Eventos de Sistema / Chamadas & Adição de Membros -->
+<div class="space-y-3 py-1">
+<!-- Evento: Chamada Iniciada -->
+<div class="flex items-center justify-center space-x-2 text-xs text-brand-muted">
+<svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[11px]">27/10 13:53</span>
+<span class="font-medium text-gray-300">Chamada iniciada</span>
+</div>
+<!-- Evento: Membro Adicionado -->
+<div class="flex items-center justify-center space-x-2 text-xs text-brand-muted">
+<svg class="w-4 h-4 text-brand-primary" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-gray-300"><strong class="font-semibold text-gray-200">Rafael Ozelin</strong> adicionou Victor de Oliveira Gonçalves ao chat.</span>
+</div>
+<!-- Evento: Membro Removido -->
+<div class="flex items-center justify-center space-x-2 text-xs text-brand-muted">
+<svg class="w-4 h-4 text-amber-500" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M13 7a4 4 0 11-8 0 4 4 0 018 0zM9 14a6 6 0 00-6 6v1h12v-1a6 6 0 00-6-6zM21 12h-6" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-gray-300"><strong class="font-semibold text-gray-200">Robert Frederico Antunes Oliveira Santos</strong> removeu Victor de Oliveira Gonçalves do chat.</span>
+</div>
+<!-- Evento: Chamada Encerrada com Duração -->
+<div class="flex items-center justify-center space-x-2 text-xs text-brand-muted">
+<svg class="w-4 h-4 text-rose-400" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M16 8l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2M5 3a2 2 0 00-2 2v1c0 8.284 6.716 15 15 15h1a2 2 0 002-2v-3.28a1 1 0 00-.684-.948l-4.493-1.498a1 1 0 00-1.21.502l-1.13 2.257a11.042 11.042 0 01-5.516-5.517l2.257-1.128a1 1 0 00.502-1.21L9.228 3.684A1 1 0 008.279 3H5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<span class="text-[11px]">27/10 14:59</span>
+<span class="font-medium text-gray-300">Chamada encerrada: <strong class="text-white">1h 8min 11s</strong></span>
+</div>
+</div>
+</div>
+<!-- END: MessageHistoryScroll -->
+<!-- BEGIN: ChatComposerBox -->
+<!-- Barra de Input de Mensagem em #292929 com borda 1px #39383A -->
+<section class="p-4 pt-1 bg-brand-canvas shrink-0" data-purpose="chat-input-area">
+<div class="bg-brand-card border border-brand-border focus-within:border-brand-primary rounded-xl shadow-lg transition-all flex flex-col">
+<!-- Área de Digitação Expansível -->
+<div class="p-3 pb-1 min-h-[44px]">
+<textarea class="w-full bg-transparent text-sm text-gray-100 placeholder-brand-muted focus:outline-none resize-none border-none p-0 focus:ring-0 leading-relaxed overflow-hidden" placeholder="Digite uma mensagem" rows="1" style="min-height: 24px;"></textarea>
+</div>
+<!-- Barra de Ferramentas / Action Toolbar Inferior -->
+<div class="flex items-center justify-between px-3 py-2 border-t border-brand-border text-brand-muted">
+<!-- Ferramentas Rápidas (Formatação, Anexos, Emojis, Gifs, Loop) -->
+<div class="flex items-center space-x-1">
+<!-- Formatar Texto -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Formatar texto">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M4 7V4h16v3M9 20h6M12 4v16"></path></svg>
+</button>
+<!-- Anexar Arquivo -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Anexar arquivos">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+</button>
+<!-- Emojis -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Adicionar emoji">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" x2="9.01" y1="9" y2="9"></line><line x1="15" x2="15.01" y1="9" y2="9"></line></svg>
+</button>
+<!-- Figurinhas / Stickers -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Figurinhas">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M14 3v4a1 1 0 0 0 1 1h4"></path><path d="M17 21H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v11a2 2 0 0 1-2 2z"></path></svg>
+</button>
+<!-- Menções (@) -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Mencionar alguém">
+<span class="text-xs font-bold leading-none">@</span>
+</button>
+<!-- Loop Components -->
+<button class="p-1.5 hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Loop Component">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="7"></circle><path d="M12 9v6M9 12h6"></path></svg>
+</button>
+</div>
+<!-- Botão de Enviar Mensagem -->
+<div class="flex items-center space-x-1">
+<button class="p-1.5 text-white bg-brand-primary hover:bg-[#4E52BA] rounded-lg transition-all flex items-center justify-center shadow-sm" title="Enviar mensagem (Enter)">
+<svg class="w-4 h-4 transform rotate-45 -translate-y-0.5" fill="none" stroke="currentColor" stroke-width="2.2" viewbox="0 0 24 24">
+<path d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</button>
+</div>
+</div>
+</div>
+</section>
+<!-- END: ChatComposerBox -->
+</main>
+<!-- BEGIN: RightPanel (Histórico de Chamadas: background #232224 com borda 1px #39383A) -->
+<aside class="w-80 bg-brand-sidebar border-l border-brand-border flex flex-col shrink-0 select-none overflow-hidden z-20">
+<!-- Header do Painel -->
+<div class="border-b border-brand-border bg-brand-sidebar shrink-0">
+<div class="h-12 flex items-center justify-between px-4 border-b border-brand-border">
+<div class="flex items-center space-x-2">
+<svg class="w-4 h-4 text-brand-primary" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+<h3 class="text-xs font-semibold text-gray-100 tracking-tight uppercase">Histórico de Chamadas</h3>
+</div>
+<div class="flex items-center space-x-1">
+<button class="px-2 py-1 rounded bg-brand-primary hover:bg-[#4E52BA] text-white text-[11px] font-medium flex items-center space-x-1 shadow-sm transition" title="Iniciar ou Programar Chamada">
+<svg class="w-3 h-3" fill="currentColor" viewbox="0 0 24 24"><path d="M17 10.5V7a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h12a1 1 0 001-1v-3.5l4 4v-11l-4 4z"></path></svg>
+<span>Reunir</span>
+</button>
+<button class="p-1 text-brand-muted hover:text-white hover:bg-brand-hover rounded-md transition" title="Fechar">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><line x1="18" x2="6" y1="6" y2="18"></line><line x1="6" x2="18" y1="6" y2="18"></line></svg>
+</button>
+</div>
+</div>
+<div class="flex items-center px-3 pt-1 space-x-2 text-xs bg-brand-sidebar">
+<button class="pb-2 px-2 font-semibold text-brand-primary border-b-2 border-brand-primary text-[11px]">Chamadas (12)</button>
+<button class="pb-2 px-2 font-medium text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded text-[11px] transition">Detalhes</button>
+<button class="pb-2 px-2 font-medium text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded text-[11px] transition">Arquivos</button>
+</div>
+</div>
+<!-- Conteúdo com Rolagem -->
+<div class="flex-1 overflow-y-auto px-4 py-3 space-y-5 text-xs">
+<!-- Filtros Rápidos de Chamada e Contador -->
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<div class="flex items-center space-x-1.5 overflow-x-auto text-[11px]">
+<button class="px-2.5 py-1 rounded-full bg-brand-primary text-white font-medium border border-brand-primary shadow-sm">Todas (12)</button>
+<button class="px-2.5 py-1 rounded-full bg-brand-card hover:bg-brand-hover text-brand-muted hover:text-gray-200 transition border border-brand-border">Gravadas (5)</button>
+<button class="px-2.5 py-1 rounded-full bg-brand-card hover:bg-brand-hover text-brand-muted hover:text-gray-200 transition border border-brand-border">Perdidas</button>
+</div>
+<button class="p-1 text-brand-muted hover:text-brand-primary hover:bg-brand-hover rounded transition" title="Filtrar por data">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>
+</button>
+</div>
+<!-- Resumo Estatístico Rápido do Grupo (Card elevado #292929 com borda 1px #39383A) -->
+<div class="p-2.5 rounded-xl bg-brand-card border border-brand-border flex items-center justify-between">
+<div class="flex items-center space-x-2.5">
+<div class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center justify-center">
+<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+</div>
+<div>
+<p class="text-[11px] font-semibold text-gray-200">Tempo Total em Chamada</p>
+<p class="text-[10px] text-brand-muted">8h 45min neste mês • 3 membros</p>
+</div>
+</div>
+<span class="text-[10px] text-brand-primary font-semibold bg-brand-primary/10 px-1.5 py-0.5 rounded border border-brand-primary/30">+14% dev sync</span>
+</div>
+</div>
+<!-- Lista de Chamadas -->
+<div class="space-y-3">
+<div class="flex items-center justify-between text-[11px] font-semibold text-brand-muted uppercase tracking-wider">
+<span>Chamadas Recentes</span>
+<span class="text-[10px] normal-case text-brand-muted">Atualizado há pouco</span>
+</div>
+<!-- Chamada 1: Destaque recente vinculada ao chat (Card elevado #292929 com borda 1px #39383A e hover #3D3D3D) -->
+<div class="p-3 rounded-xl bg-brand-card hover:bg-brand-hover border border-brand-border shadow-md transition group space-y-2.5 relative">
+<div class="flex items-start justify-between">
+<div class="flex items-start space-x-2.5 min-w-0">
+<div class="w-7 h-7 rounded-lg bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center shrink-0 mt-0.5">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M17 10.5V7a1 1 0 00-1-1H4a1 1 0 00-1 1v10a1 1 0 001 1h12a1 1 0 001-1v-3.5l4 4v-11l-4 4z"></path></svg>
+</div>
+<div class="min-w-0">
+<div class="flex items-center space-x-1.5">
+<p class="font-semibold text-gray-100 text-xs truncate leading-tight group-hover:text-brand-primary transition">Alinhamento Hotfix Produção</p>
+</div>
+<p class="text-[10px] text-brand-muted mt-0.5">27 de out • 13:53 - 14:59 (1h 08min)</p>
+</div>
+</div>
+<button class="text-brand-muted hover:text-white p-0.5 rounded transition" title="Opções">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+</button>
+</div>
+<!-- Badges e Atalhos: Gravação + IA -->
+<div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+<span class="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-rose-700/20 text-rose-400 border border-rose-700/30 cursor-pointer hover:bg-rose-700/30 transition">
+<span class="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse"></span>
+<span>Gravação (1h 08m)</span>
+</span>
+<span class="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-brand-primary/20 text-indigo-200 border border-brand-primary/40 cursor-pointer hover:bg-brand-primary/30 transition">
+<svg class="w-3 h-3 text-brand-primary" fill="currentColor" viewbox="0 0 24 24"><path d="M12 2l2.4 7.2h7.6l-6 4.8 2.4 7.2-6.4-4.8-6.4 4.8 2.4-7.2-6-4.8h7.6z"></path></svg>
+<span>Resumo por IA</span>
+</span>
+</div>
+<!-- Participantes empilhados -->
+<div class="flex items-center justify-between pt-1 border-t border-brand-border text-[10px] text-brand-muted">
+<div class="flex items-center -space-x-1.5">
+<div class="w-5 h-5 rounded-full bg-emerald-600 text-white font-semibold text-[9px] flex items-center justify-center ring-1 ring-brand-sidebar" title="Neverson Bento (Você)">NB</div>
+<div class="w-5 h-5 rounded-full bg-cyan-700 text-white font-semibold text-[9px] flex items-center justify-center ring-1 ring-brand-sidebar" title="Robert Frederico">RF</div>
+<div class="w-5 h-5 rounded-full bg-indigo-700 text-white font-semibold text-[9px] flex items-center justify-center ring-1 ring-brand-sidebar" title="Rafael Ozelin">RO</div>
+</div>
+<button class="text-brand-primary hover:underline hover:text-white font-medium text-[10px] flex items-center space-x-1 transition">
+<span>Ver transcrição</span>
+<svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M9 5l7 7-7 7"></path></svg>
+</button>
+</div>
+</div>
+<!-- Chamada 2: Daily Devs Sync -->
+<div class="p-3 rounded-xl bg-brand-card hover:bg-brand-hover border border-brand-border transition group space-y-2">
+<div class="flex items-start justify-between">
+<div class="flex items-start space-x-2.5 min-w-0">
+<div class="w-7 h-7 rounded-lg bg-brand-hover text-brand-primary border border-brand-border flex items-center justify-center shrink-0 mt-0.5">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>
+</div>
+<div class="min-w-0">
+<p class="font-medium text-gray-200 text-xs truncate leading-tight group-hover:text-brand-primary transition">Daily - Sync Devs Sem Líderes</p>
+<p class="text-[10px] text-brand-muted mt-0.5">26 de out • 10:00 (24 min)</p>
+</div>
+</div>
+<button class="text-brand-muted hover:text-white p-0.5 rounded transition">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+</button>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-brand-border text-[10px] text-brand-muted">
+<div class="flex items-center space-x-1.5">
+<span class="text-emerald-400">● Concluída</span>
+<span>• 3 participantes</span>
+</div>
+<span class="text-[10px] text-brand-muted">Sem gravação</span>
+</div>
+</div>
+<!-- Chamada 3: Code Review & Refactor Architecture -->
+<div class="p-3 rounded-xl bg-brand-card hover:bg-brand-hover border border-brand-border transition group space-y-2">
+<div class="flex items-start justify-between">
+<div class="flex items-start space-x-2.5 min-w-0">
+<div class="w-7 h-7 rounded-lg bg-amber-600/20 text-amber-500 border border-amber-600/30 flex items-center justify-center shrink-0 mt-0.5">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"></path></svg>
+</div>
+<div class="min-w-0">
+<p class="font-medium text-gray-200 text-xs truncate leading-tight group-hover:text-brand-primary transition">Code Review &amp; Refactor Core</p>
+<p class="text-[10px] text-brand-muted mt-0.5">18 de out • 16:30 (45 min)</p>
+</div>
+</div>
+<button class="text-brand-muted hover:text-white p-0.5 rounded transition">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+</button>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-brand-border text-[10px] text-brand-muted">
+<span class="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[9px] bg-rose-700/20 text-rose-400 border border-rose-700/30">
+<span>Gravação (45m)</span>
+</span>
+<button class="text-brand-primary hover:underline hover:text-white font-medium text-[10px] transition">Reproduzir</button>
+</div>
+</div>
+<!-- Chamada 4: Reunião de Emergência / Nagasaki -->
+<div class="p-3 rounded-xl bg-brand-card hover:bg-brand-hover border border-brand-border transition group space-y-2">
+<div class="flex items-start justify-between">
+<div class="flex items-start space-x-2.5 min-w-0">
+<div class="w-7 h-7 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 flex items-center justify-center shrink-0 mt-0.5">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><path d="M16 8l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2M5 3a2 2 0 00-2 2v1c0 8.284 6.716 15 15 15h1a2 2 0 002-2v-3.28a1 1 0 00-.684-.948l-4.493-1.498a1 1 0 00-1.21.502l-1.13 2.257a11.042 11.042 0 01-5.516-5.517l2.257-1.128a1 1 0 00.502-1.21L9.228 3.684A1 1 0 008.279 3H5z"></path></svg>
+</div>
+<div class="min-w-0">
+<p class="font-medium text-gray-200 text-xs truncate leading-tight group-hover:text-brand-primary transition">Sync de Emergência Produção</p>
+<p class="text-[10px] text-brand-muted mt-0.5">06 de out • 14:35 (18 min)</p>
+</div>
+</div>
+<button class="text-brand-muted hover:text-white p-0.5 rounded transition">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></svg>
+</button>
+</div>
+<div class="flex items-center justify-between pt-1 border-t border-brand-border text-[10px] text-brand-muted">
+<span class="text-gray-400 text-[10px]">Robert, Neverson, Rafael</span>
+<span class="text-[10px] text-brand-primary font-medium hover:underline hover:text-white cursor-pointer transition">Notas da reunião</span>
+</div>
+</div>
+</div>
+<!-- Ação de Rodapé / Programar Próxima Chamada -->
+<div class="pt-2 pb-1">
+<button class="w-full py-2 px-3 rounded-lg bg-brand-card hover:bg-brand-hover border border-brand-border hover:border-brand-primary text-gray-200 text-xs font-medium flex items-center justify-center space-x-2 transition shadow-sm">
+<svg class="w-3.5 h-3.5 text-brand-primary" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24"><rect height="18" rx="2" ry="2" width="18" x="3" y="4"></rect><line x1="16" x2="16" y1="2" y2="6"></line><line x1="8" x2="8" y1="2" y2="6"></line><line x1="3" x2="21" y1="10" y2="10"></line></svg>
+<span>Programar Próxima Chamada</span>
+</button>
+</div></div>
+</aside>
+<!-- END: RightPanel -->
+</div>
+<!-- END: MainDesktopLayout -->
+<!-- BEGIN: AutoScrollScript -->
+<script data-purpose="chat-autoscroll">
+    // Garante que o scroll inicial fique na base das mensagens mais recentes
+    document.addEventListener("DOMContentLoaded", () => {
+      const chatMessages = document.querySelector('[data-purpose="chat-messages"]');
+      if (chatMessages) {
+        chatMessages.scrollTop = chatMessages.scrollHeight;
+      }
+    });
+  </script>
+<!-- END: AutoScrollScript -->
+</body></html>

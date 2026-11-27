@@ -1,0 +1,60 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Superior Teams",
+  "version": "0.1.0",
+  "identifier": "com.superiorteams.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Superior Teams",
+        "url": "splash.html",
+        "width": 460,
+        "height": 590,
+        "minWidth": 460,
+        "minHeight": 590,
+        "center": true,
+        "visible": true,
+        "focus": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "backgroundColor": "#F7F7FF",
+        "shadow": true
+      },
+      {
+        "label": "main",
+        "title": "Superior Teams",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 640,
+        "visible": false,
+        "decorations": false,
+        "resizable": true,
+        "transparent": true,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

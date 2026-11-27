@@ -1,0 +1,387 @@
+mod application;
+mod commands;
+mod domain;
+mod errors;
+mod infrastructure;
+
+use std::sync::Arc;
+use tauri::{AppHandle, Manager};
+
+use application::{
+    activity_engine::ActivityEngine, call_history_engine::CallHistoryEngine,
+    chat_sections::ChatSections, meeting_engine::MeetingEngine, message_engine::MessageEngine,
+    message_media::{self, MediaService},
+    teams_engine::TeamsEngine,
+};
+use commands::{activity, auth, calendar, call_history, chat, chat_sections, meeting, teams};
+use infrastructure::{
+    local::sqlite::Database,
+    remote::{
+        activity_feed::ChatServiceActivityClient, call_log::ChatServiceCallLogClient,
+        chat_sections::ChatServiceSections, graph::GraphClient, teams_realtime::TeamsRealtime,
+    },
+    security::auth_service::AuthService,
+};
+
+pub struct AppState {
+    pub database: Database,
+    pub(crate) media: MediaService,
+    pub engine: MessageEngine<GraphClient>,
+    pub meetings: MeetingEngine<GraphClient, GraphClient>,
+    pub teams: TeamsEngine<GraphClient>,
+    pub auth: Arc<AuthService>,
+    pub graph: GraphClient,
+    pub chat_sections: ChatSections<ChatServiceSections>,
+    pub call_history: CallHistoryEngine<ChatServiceCallLogClient>,
+    pub activity: ActivityEngine<ChatServiceActivityClient>,
+    pub realtime: TeamsRealtime,
+}
+
+#[tauri::command]
+fn finish_startup(app: AppHandle, authenticated: Option<bool>) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[startup-trace] native-finish-startup-authenticated={} wall_clock_ms={}",
+        authenticated.unwrap_or(false),
+        chrono::Utc::now().timestamp_millis()
+    );
+    let main_window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "A janela principal não está disponível.".to_string())?;
+    if authenticated.unwrap_or(false) {
+        show_authenticated_main_window(&main_window)?;
+    } else {
+        main_window.hide().map_err(|error| error.to_string())?;
+        if let Some(splash_window) = app.get_webview_window("splash") {
+            splash_window.hide().map_err(|error| error.to_string())?;
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn complete_startup_splash(app: AppHandle) -> Result<(), String> {
+    if let Some(splash_window) = app.get_webview_window("splash") {
+        splash_window.close().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn show_startup_splash(app: &AppHandle) {
+    if let Some(splash_window) = app.get_webview_window("splash") {
+        let _ = splash_window.center();
+        let _ = splash_window.show();
+        let _ = splash_window.set_focus();
+    }
+
+    // The renderer normally closes the splash after bounded local hydration,
+    // the initial presence wait, and the first visible chat frame. Keep a
+    // native fail-open in case its auth event or startup effect is lost.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Leave enough room for renderer auth restoration, bounded SQLite
+        // hydration, and the initial presence wait. This is only a last-resort
+        // native fail-open; the normal release comes from the renderer barrier.
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        let authenticated = app
+            .state::<AppState>()
+            .auth
+            .has_saved_session()
+            .await
+            .unwrap_or(false);
+        if !authenticated {
+            return;
+        }
+        let Some(splash_window) = app.get_webview_window("splash") else {
+            return;
+        };
+        if !splash_window.is_visible().unwrap_or(false) {
+            return;
+        }
+        if let Some(main_window) = app.get_webview_window("main")
+            && show_authenticated_main_window(&main_window).is_ok()
+        {
+            // Emergency release only: the normal path closes the splash after
+            // the renderer reports its first visible frame.
+            let _ = splash_window.close();
+        }
+    });
+}
+
+#[tauri::command]
+fn set_authenticated_window(app: AppHandle, authenticated: bool) -> Result<(), String> {
+    let main_window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "A janela principal não está disponível.".to_string())?;
+    if authenticated {
+        show_authenticated_main_window(&main_window)
+    } else {
+        main_window.hide().map_err(|error| error.to_string())
+    }
+}
+
+fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .set_size(tauri::LogicalSize::new(1440.0, 900.0))
+        .map_err(|error| error.to_string())?;
+    window.center().map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.set_focus();
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("message-media", |ctx, request, responder| {
+            if ctx.webview_label() != "main" {
+                responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).unwrap());
+                return;
+            }
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(message_media::local_response(app, request).await);
+            });
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let sqlite_opened_at = std::time::Instant::now();
+            let database = Database::open(data_dir.join("superior-teams.sqlite"))
+                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[startup-trace] sqlite-ready elapsed_ms={} wall_clock_ms={}",
+                sqlite_opened_at.elapsed().as_millis(),
+                chrono::Utc::now().timestamp_millis()
+            );
+            let auth = Arc::new(AuthService::new());
+            let graph = GraphClient::new(auth.clone());
+            let call_history = CallHistoryEngine::new(ChatServiceCallLogClient::new(auth.clone()));
+            let chat_sections =
+                ChatSections::new(ChatServiceSections::new(auth.clone()), database.clone());
+            let activity = ActivityEngine::new(ChatServiceActivityClient::new(auth.clone()));
+            let realtime = TeamsRealtime::new(auth.clone(), database.clone());
+            let engine = MessageEngine::new(database.clone(), graph.clone());
+            let meetings = MeetingEngine::new(graph.clone(), graph.clone());
+            app.manage(AppState {
+                database: database.clone(),
+                media: MediaService::default(),
+                engine,
+                meetings,
+                teams: TeamsEngine::new(database.clone(), graph.clone()),
+                auth,
+                graph,
+                chat_sections,
+                call_history,
+                activity,
+                realtime,
+            });
+            message_media::start_background_worker(app.handle().clone());
+            // The configured splash is visible while the main WebView starts
+            // hidden. Give native startup the same bounded fail-open used
+            // after sign-in, so a suspended hidden WebView cannot strand the
+            // user before React gets a chance to reveal the main window.
+            show_startup_splash(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            message_media::prepare_chat_media,
+            message_media::get_message_media_stats,
+            finish_startup,
+            complete_startup_splash,
+            set_authenticated_window,
+            auth::auth_status,
+            auth::validate_chat_session,
+            auth::start_teams_realtime,
+            auth::stop_teams_realtime,
+            auth::watch_chat_presence,
+            auth::get_cached_chat_presence,
+            auth::start_sign_in,
+            auth::show_startup_splash_after_sign_in,
+            auth::current_user_profile,
+            auth::get_cached_current_user_profile,
+            auth::current_user_presence,
+            auth::set_current_user_presence,
+            auth::set_current_user_status_message,
+            auth::set_current_user_work_location,
+            auth::current_user_photo,
+            auth::open_account_portal,
+            auth::clear_local_account_data,
+            auth::has_local_account_identity,
+            call_history::list_call_history,
+            activity::list_mentions,
+            activity::mark_mention_read,
+            activity::mark_all_mentions_read,
+            chat::list_cached_chats,
+            chat::list_cached_meeting_chats,
+            chat::get_cached_chat,
+            chat::refresh_chat_details,
+            chat::get_last_selected_chat_id,
+            chat::set_last_selected_chat_id,
+            chat::refresh_chats,
+            chat::get_chat_members,
+            chat::get_chat_call_link,
+            chat::get_chat_call_link_for_mode,
+            chat::get_chat_display_user_id,
+            chat::get_chat_avatar_members,
+            chat::get_chat_avatar_photos,
+            chat::get_chat_custom_avatar_photo,
+            chat::cache_chat_custom_avatar_thumbnail,
+            chat::get_cached_chat_avatar_photos,
+            chat::get_chat_unread_states,
+            chat::list_saved_messages,
+            chat::allow_priority_messages,
+            chat::set_saved_message,
+            chat_sections::list_chat_sections,
+            chat_sections::get_cached_chat_sections,
+            chat_sections::change_chat_sections,
+            chat_sections::load_section_chats,
+            chat::create_chat,
+            chat::rename_group_chat,
+            chat::remove_group_chat_member,
+            chat::add_group_chat_member,
+            chat::search_directory_people,
+            chat::get_chat_user_profile,
+            chat::get_chat_user_org_chart,
+            chat::load_more_chats,
+            chat::search_chat_messages,
+            chat::search_conversation_messages,
+            chat::load_chat_message_context,
+            chat::get_latest_messages,
+            chat::get_latest_message_ids,
+            chat::claim_notification_event,
+            chat::get_chat_notification_preferences,
+            chat::get_chat_notification_delivery_settings,
+            chat::get_messages_by_ids,
+            chat::get_message_cache_stats,
+            chat::get_chat_message_count,
+            chat::get_message_sync_stats,
+            chat::sync_chat_messages,
+            chat::sync_chat_messages_if_due,
+            chat::get_cached_chat_ids,
+            chat::sync_background_chat_catalog_page,
+            chat::restart_background_chat_catalog,
+            chat::sync_chat_message_ids,
+            chat::load_older_messages,
+            chat::load_older_message_ids,
+            chat::load_newer_message_ids,
+            chat::send_message,
+            chat::send_rich_message,
+            chat::mark_chat_read,
+            chat::mark_chat_unread_local,
+            chat::mark_chat_unread,
+            chat::mark_chat_unread_from_message,
+            chat::leave_chat,
+            chat::set_chat_muted,
+            chat::get_chat_muted,
+            chat::set_chat_hidden,
+            chat::list_pinned_chat_message_ids,
+            chat::list_cached_pinned_chat_message_ids,
+            chat::get_chat_message_by_id,
+            chat::refresh_chat_message_from_server,
+            chat::list_chat_tabs,
+            chat::add_chat_website_tab,
+            chat::delete_chat_tab,
+            chat::set_chat_message_pinned,
+            chat::set_message_important,
+            chat::change_message_reaction,
+            chat::edit_message,
+            chat::delete_message,
+            chat::restore_message,
+            calendar::list_calendar_range,
+            calendar::get_cached_calendar_range,
+            calendar::list_calendar_transcripts,
+            calendar::list_calendar_attendance_reports,
+            calendar::list_calendar_attendance_records,
+            calendar::get_calendar_event_attendees,
+            calendar::get_calendar_availability,
+            calendar::get_calendar_transcript_content,
+            calendar::schedule_calendar_meeting,
+            calendar::delete_calendar_event,
+            calendar::respond_to_calendar_event,
+            calendar::update_calendar_event,
+            calendar::list_calendar_categories,
+            calendar::update_calendar_personal_fields,
+            calendar::forward_calendar_event,
+            calendar::duplicate_calendar_event,
+            calendar::open_calendar_meeting,
+            meeting::create_instant_meeting,
+            teams::list_joined_teams,
+            teams::load_channel_reaction_image,
+            teams::create_team,
+            teams::update_team_details,
+            teams::set_team_archived,
+            teams::set_channel_archived,
+            teams::get_team_settings,
+            teams::update_team_settings,
+            teams::list_team_members,
+            teams::list_team_tags,
+            teams::list_team_tag_members,
+            teams::create_team_tag,
+            teams::update_team_tag,
+            teams::delete_team_tag,
+            teams::remove_team_tag_member,
+            teams::add_team_member,
+            teams::invite_team_guest,
+            teams::promote_team_member,
+            teams::remove_team_member,
+            teams::list_channel_members,
+            teams::list_shared_channel_teams,
+            teams::list_shared_channel_allowed_members,
+            teams::unshare_channel_from_team,
+            teams::add_channel_member,
+            teams::promote_channel_member,
+            teams::remove_channel_member,
+            teams::get_team_avatar_photos,
+            teams::list_team_channels,
+            teams::list_pinned_channels,
+            teams::set_channel_pinned,
+            teams::create_team_channel,
+            teams::rename_team_channel,
+            teams::delete_team_channel,
+            teams::list_channel_files,
+            teams::list_channel_tabs,
+            teams::delete_channel_tab,
+            teams::add_channel_website_tab,
+            teams::upload_channel_file,
+            teams::create_channel_folder,
+            teams::rename_channel_file,
+            teams::delete_channel_file,
+            teams::open_channel_file,
+            teams::open_external_url,
+            teams::open_channel_tab,
+            teams::open_workflows_portal,
+            teams::get_cached_channel_messages,
+            teams::sync_channel_messages,
+            teams::load_older_channel_messages,
+            teams::send_channel_message,
+            teams::send_channel_file_message,
+            teams::delete_channel_message,
+            teams::edit_channel_message,
+            teams::get_cached_channel_replies,
+            teams::sync_channel_replies,
+            teams::load_older_channel_replies,
+            teams::send_channel_reply,
+            teams::delete_channel_reply,
+            teams::edit_channel_reply,
+            teams::change_channel_message_reaction,
+            teams::change_channel_reply_reaction,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

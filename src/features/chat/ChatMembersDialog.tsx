@@ -1,0 +1,254 @@
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, LoaderCircle, UserRoundMinus, Users, UserRoundPlus, X } from "lucide-react";
+import { readAppError } from "../../lib/app-error";
+import type { AuthIssue } from "../../stores/auth.store";
+import type { DirectoryPerson } from "./chat-types";
+
+export type ChatMember = {
+  id: string | null;
+  userId: string | null;
+  displayName: string | null;
+  roles: string[];
+};
+
+export function ChatMembersDialog({
+  chatTitle,
+  members,
+  isLoading,
+  issue,
+  canManageMembers,
+  currentUserId,
+  removingUserId,
+  addingUserId,
+  actionIssue,
+  searchPeople,
+  onClose,
+  onRetry,
+  onRemove,
+  onAdd,
+}: {
+  chatTitle: string;
+  members: ChatMember[];
+  isLoading: boolean;
+  issue: AuthIssue | null;
+  canManageMembers: boolean;
+  currentUserId: string;
+  removingUserId: string | null;
+  addingUserId: string | null;
+  actionIssue: string | null;
+  searchPeople: (query: string) => Promise<DirectoryPerson[]>;
+  onClose: () => void;
+  onRetry: () => void;
+  onRemove: (userId: string) => void;
+  onAdd: (person: DirectoryPerson, shareHistory: boolean, addAsGuest: boolean) => Promise<boolean>;
+}) {
+  const dialogRef = useRef<HTMLElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [directoryQuery, setDirectoryQuery] = useState("");
+  const [shareHistory, setShareHistory] = useState(false);
+  const [addAsGuest, setAddAsGuest] = useState(false);
+  const [directoryPeople, setDirectoryPeople] = useState<DirectoryPerson[]>([]);
+  const [directoryIssue, setDirectoryIssue] = useState("");
+  const [isSearchingPeople, setIsSearchingPeople] = useState(false);
+  const [didSearchPeople, setDidSearchPeople] = useState(false);
+  const searchSequence = useRef(0);
+
+  useEffect(() => {
+    const query = directoryQuery.trim();
+    if (!canManageMembers || query.length < 2) {
+      searchSequence.current += 1;
+      setDirectoryPeople([]);
+      setDirectoryIssue("");
+      setIsSearchingPeople(false);
+      setDidSearchPeople(false);
+      return;
+    }
+    const sequence = ++searchSequence.current;
+    setDirectoryPeople([]);
+    setDirectoryIssue("");
+    setIsSearchingPeople(false);
+    setDidSearchPeople(false);
+    const timeout = window.setTimeout(() => {
+      setIsSearchingPeople(true);
+      void searchPeople(query).then((people) => {
+        if (sequence !== searchSequence.current) return;
+        setDirectoryPeople(people);
+        setDidSearchPeople(true);
+      }).catch((error: unknown) => {
+        if (sequence !== searchSequence.current) return;
+        const searchIssue = readAppError(error, "Não foi possível pesquisar no diretório.");
+        setDirectoryIssue(searchIssue.code === "graph_forbidden"
+          ? "Sua conta ou tenant não autorizou a busca no diretório."
+          : searchIssue.message);
+      }).finally(() => {
+        if (sequence === searchSequence.current) setIsSearchingPeople(false);
+      });
+    }, 300);
+    return () => {
+      window.clearTimeout(timeout);
+      if (sequence === searchSequence.current) searchSequence.current += 1;
+    };
+  }, [canManageMembers, directoryQuery, searchPeople]);
+
+  const addPerson = async (person: DirectoryPerson) => {
+    if (await onAdd(person, shareHistory, addAsGuest)) {
+      setDirectoryQuery("");
+      setDirectoryPeople([]);
+      setDidSearchPeople(false);
+      setAddAsGuest(false);
+    }
+  };
+
+  useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+      if (event.key !== "Tab") return;
+      const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      if (!focusable?.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      previousFocus?.focus();
+    };
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-[80] grid place-items-center bg-chat-members-backdrop-background p-5" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section ref={dialogRef} className="flex max-h-[min(560px,calc(100vh-40px))] w-[min(420px,100%)] flex-col overflow-hidden rounded-[14px] border border-line bg-surface-1 shadow-[0_18px_60px_var(--chat-members-dialog-box-shadow)]" role="dialog" aria-modal="true" aria-labelledby="chat-members-title">
+        <header className="flex min-h-[62px] shrink-0 items-center gap-3 border-b border-line px-4 py-3">
+          <div className="grid size-9 shrink-0 place-items-center rounded-full bg-brand/10 text-brand-bright"><Users size={17} /></div>
+          <div className="min-w-0 flex-1">
+            <h2 id="chat-members-title" className="m-0 text-sm font-semibold">Participantes</h2>
+            <p className="m-0 mt-0.5 truncate text-[11px] text-muted" title={chatTitle}>{chatTitle}</p>
+          </div>
+          <button ref={closeButtonRef} type="button" className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label="Fechar participantes" onClick={onClose}>
+            <X size={17} />
+          </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto p-3" aria-live="polite">
+          {isLoading ? (
+            <div className="flex min-h-24 items-center justify-center gap-2 text-xs text-muted"><LoaderCircle className="animate-spin" size={19} /><span>Carregando participantes…</span></div>
+          ) : issue ? (
+            <div className="flex min-h-24 flex-col items-center justify-center gap-2 text-center text-xs text-danger" role="alert">
+              <AlertCircle size={17} />
+              <span>{issue.message}</span>
+              <button type="button" className="min-h-8 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text hover:bg-surface-3" onClick={onRetry}>Tentar novamente</button>
+            </div>
+          ) : members.length === 0 && !canManageMembers ? (
+            <div className="flex min-h-24 items-center justify-center text-xs text-muted">Nenhum participante foi retornado.</div>
+          ) : (
+            <>
+              {canManageMembers && <section className="mb-4 rounded-md border border-line bg-surface-2 p-3" aria-label="Adicionar participante">
+                <label htmlFor="chat-member-directory-search" className="mb-1.5 block text-xs font-semibold text-app-text">Adicionar pessoa ao grupo</label>
+                <input
+                  id="chat-member-directory-search"
+                  type="search"
+                  value={directoryQuery}
+                  onChange={(event) => setDirectoryQuery(event.target.value)}
+                  placeholder="Buscar por nome ou e-mail"
+                  autoComplete="off"
+                  className="min-h-9 w-full rounded-md border border-line bg-surface-1 px-3 text-xs text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright"
+                />
+                <label className="mt-2 flex cursor-pointer items-start gap-2 text-[10px] text-app-text">
+                  <input
+                    type="checkbox"
+                    checked={shareHistory}
+                    onChange={(event) => setShareHistory(event.target.checked)}
+                    className="mt-0.5 size-3.5 accent-brand"
+                  />
+                  <span>Compartilhar todo o histórico do chat com a pessoa</span>
+                </label>
+                <p className="m-0 mt-1 text-[10px] text-muted">
+                  {shareHistory
+                    ? "A pessoa poderá ver todo o histórico anterior."
+                    : "Desmarcado: a pessoa não terá acesso ao histórico anterior."}
+                </p>
+                <label className="mt-2 flex cursor-pointer items-start gap-2 text-[10px] text-app-text">
+                  <input type="checkbox" checked={addAsGuest} onChange={(event) => setAddAsGuest(event.target.checked)} className="mt-0.5 size-3.5 accent-brand" />
+                  <span>Adicionar como convidado interno (papel guest no Graph)</span>
+                </label>
+                <p className="m-0 mt-1 text-[10px] text-muted">Marque somente para uma conta já existente como Guest no seu tenant. Membros e usuários externos usam owner.</p>
+                <div className="mt-1.5" aria-live="polite">
+                  {directoryQuery.trim().length > 0 && directoryQuery.trim().length < 2 && <p className="m-0 text-[10px] text-muted">Digite pelo menos 2 caracteres.</p>}
+                  {isSearchingPeople && <p className="m-0 inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />Buscando no diretório…</p>}
+                  {directoryIssue && <p className="m-0 text-[10px] text-warning" role="status">{directoryIssue}</p>}
+                  {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p className="m-0 text-[10px] text-muted">Nenhuma pessoa encontrada.</p>}
+                </div>
+                {directoryPeople.length > 0 && <ul className="mt-2 max-h-40 overflow-y-auto rounded-md border border-line bg-surface-1 p-1">
+                  {directoryPeople.map((person) => {
+                    const address = person.userPrincipalName || person.mail;
+                    const isCurrentUser = sameIdentity(person.id, currentUserId);
+                    const alreadyMember = isCurrentUser || members.some((member) => member.userId && sameIdentity(member.userId, person.id));
+                    return <li key={person.id} className="flex min-h-10 items-center gap-2 rounded px-2 py-1 hover:bg-surface-2">
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[11px] font-medium text-app-text">{person.displayName || address || "Pessoa"}</span>
+                        {address && <span className="block truncate text-[10px] text-muted">{address}</span>}
+                      </span>
+                      <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface-2 px-2 text-[10px] font-medium text-app-text hover:border-brand hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!address || alreadyMember || Boolean(addingUserId) || Boolean(removingUserId)} onClick={() => void addPerson(person)}>
+                        {addingUserId === person.id ? <LoaderCircle size={12} className="animate-spin" /> : alreadyMember ? null : <UserRoundPlus size={12} />}
+                        {isCurrentUser ? "Você já participa" : alreadyMember ? "Já participa" : addingUserId === person.id ? "Adicionando…" : addAsGuest ? "Adicionar guest" : "Adicionar"}
+                      </button>
+                    </li>;
+                  })}
+                </ul>}
+              </section>}
+              {members.length === 0 && <div className="flex min-h-16 items-center justify-center text-xs text-muted">Nenhum participante foi retornado.</div>}
+              <div className="mb-2 px-1 text-[10px] text-muted">{members.length} {members.length === 1 ? "participante" : "participantes"}</div>
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {members.map((member, index) => {
+                  const name = member.displayName?.trim() || "Participante do Teams";
+                  const role = member.roles.includes("owner") ? "Proprietário" : member.roles.includes("guest") ? "Convidado" : "";
+                  const isCurrentUser = member.userId ? sameIdentity(member.userId, currentUserId) : false;
+                  const canRemove = canManageMembers && member.userId && !isCurrentUser;
+                  return (
+                    <li key={member.id ?? member.userId ?? `${name}-${index}`} className="flex min-h-11 items-center gap-2 rounded-md px-2 hover:bg-surface-2">
+                      <span className="grid size-8 shrink-0 place-items-center rounded-full bg-avatar-blue text-[10px] font-semibold text-text-on-accent" aria-hidden="true">{initialsFor(name)}</span>
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-app-text">{name}</span>
+                      {role && <span className="shrink-0 rounded-full bg-surface-3 px-2 py-0.5 text-[9px] text-muted">{role}</span>}
+                      {canRemove && (confirmRemoveId === member.userId ? <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                        <span className="sr-only">Confirmar remoção de {name}</span>
+                        <button type="button" className="inline-flex min-h-7 items-center rounded-md bg-danger/10 px-2 text-[10px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => onRemove(member.userId!)}>
+                          {removingUserId === member.userId ? <LoaderCircle size={12} className="animate-spin" /> : "Confirmar"}
+                        </button>
+                        <button type="button" className="inline-flex min-h-7 items-center rounded-md px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(null)}>Cancelar</button>
+                      </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={`Remover ${name} do grupo`} title="Remover do grupo" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><UserRoundMinus size={14} /></button>)}
+                    </li>
+                  );
+                })}
+              </ul>
+              {actionIssue && <div className="mt-3 flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 p-2 text-[11px] text-danger" role="alert"><AlertCircle size={15} className="mt-0.5 shrink-0" /><span>{actionIssue}</span></div>}
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function sameIdentity(left: string, right: string) {
+  const normalize = (value: string) => value.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
+  return Boolean(normalize(left)) && normalize(left) === normalize(right);
+}
+
+function initialsFor(name: string) {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return (words[0] ?? "T").slice(0, 2).toUpperCase();
+  return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
+}

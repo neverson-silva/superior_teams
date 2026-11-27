@@ -1,0 +1,4544 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type SetStateAction, type UIEvent } from "react";
+import {
+  AtSign, Bookmark, Check, ChevronDown, CirclePlus,
+  Filter, Flag, GripVertical, LoaderCircle, Mail, MoreHorizontal, Pencil, Pin, Phone,
+  PanelRightClose, PanelRightOpen, Search, RefreshCw, Trash2, UserRoundMinus, UserRoundPlus, Users, Video, X,
+} from "lucide-react";
+import { ConversationAvatar } from "./ConversationAvatar";
+import { ChatTabs } from "./ChatTabs";
+import { ChatSectionsList } from "./ChatSectionsList";
+import { chatSectionsAvailability, includeFavoritesSelfChat, sectionChatLoadPolicy } from "./chat-sections-model";
+import { ChatContextMenu } from "./ChatContextMenu";
+import { ChatSectionDialog, type SectionDialog } from "./ChatSectionDialog";
+import { useChatSections } from "./useChatSections";
+import { useCurrentTeamsUserId } from "./useCurrentTeamsUserId";
+import { compareConversationsByActivity, compareConversationTimestamps, isGroupConversation, mergeConversationMetadata, type Conversation, type DirectoryPerson } from "./chat-types";
+import type { ChatSection, SectionChange } from "./useChatSections";
+import type { AppScreen } from "../../App";
+import { isReauthenticationIssue, useAuthStore, type AuthIssue } from "../../stores/auth.store";
+import { readAppError } from "../../lib/app-error";
+import { useAppStore } from "../../stores/app.store";
+import { ChatMembersDialog, type ChatMember } from "./ChatMembersDialog";
+import { NewChatDialog } from "./NewChatDialog";
+import { RenameGroupChatDialog } from "./RenameGroupChatDialog";
+import { MessageChangeDialog, type MessageChangeKind } from "./MessageChangeDialog";
+import { MessageReactionGlyph, MessageReactionList, MessageReactionPicker, REACTION_OPTIONS, reactionEmoji, type MessageReactionSummary } from "./MessageReactions";
+import { SavedMessagesDialog, type SavedMessage } from "./SavedMessagesDialog";
+import { PinnedMessagesDialog } from "./PinnedMessagesDialog";
+import { MentionsDialog, type Mention } from "./MentionsDialog";
+import { UserProfileDialog } from "./UserProfileDialog";
+import { MessageComposer, type OutgoingBlock } from "./MessageComposer";
+import { MessageContentView, type MessageBlock, type MessageContent } from "./MessageContentView";
+import { ChatSharedFiles, type SharedChatFile } from "./ChatSharedFiles";
+import { ConversationSearchPanel, type ConversationSearchResult } from "./ConversationSearchPanel";
+import { readSharedFile } from "./MessageContentView";
+import { usePresenceStore } from "../../stores/presence.store";
+import { PerformanceDiagnostics } from "../../components/PerformanceDiagnostics";
+import { finishChatOpenMeasurement, startChatOpenMeasurement } from "./chat-open-metrics";
+import { listenForChatCatalogReady, listenForChatSync, requestChatSyncScan } from "./chat-sync-service";
+import type { ChatStartupSnapshot } from "./chat-startup-sync";
+import { CallsSidebar } from "./CallsSidebar";
+import { formatMessagePreview } from "./message-preview";
+import { mergeBoundedMessageRecords, mergeMessageCursors, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
+import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy";
+import { applyOwnReactionIntent, mergeReactionsInOrder, reconcilePendingMessageReactions, restoreOwnReaction } from "./reaction-state";
+
+type ConversationPage = { items: Conversation[]; hasMore: boolean };
+type ChatUnreadState = { chatId: string; isUnread: boolean | null };
+type ChatListFilter = "unread" | "chats" | "meetings";
+type ChatMenuTarget = { chat: Conversation; x: number; y: number };
+
+export type Message = {
+  id: string;
+  chatId: string;
+  senderId: string | null;
+  senderName: string;
+  body: string;
+  createdAt: string;
+  isMine: boolean;
+  deliveryState: "pending" | "sent" | "failed" | "system" | string;
+  isImportant?: boolean;
+  isUrgent?: boolean;
+  reactions: MessageReactionSummary[];
+  content: MessageContent;
+  modifiedAt: string | null;
+};
+
+type MessageIdPage = { items: MessageCursor[]; hasMoreOlder: boolean; hasMoreNewer: boolean };
+type MessageContextPage = { chatId: string; targetMessageId: string; items: Message[]; hasMoreOlder: boolean; hasMoreNewer: boolean };
+type RealtimeSignal =
+  | { kind: "status"; state: "connecting" | "connected" | "disconnected" | "degraded" }
+  | { kind: "presence"; userId: string; availability: string; activity: string | null; outOfOffice?: boolean; observedAt: number }
+  | { kind: "typing"; conversationId: string; userId: string; displayName: string; active: boolean }
+  | { kind: "messageReceived"; conversationId: string; messageId: string; receivedAt: number }
+  | { kind: "conversationChanged"; conversationId: string; refreshList: boolean }
+  | { kind: "messageLoss" };
+type CallLaunch =
+  | { phase: "creating" }
+  | { phase: "opening"; joinUrl: string }
+  | { phase: "opened"; joinUrl: string }
+  | { phase: "open-failed"; joinUrl: string; message: string }
+  | { phase: "failed"; code?: string; message: string };
+type HeaderCallMode = "voice" | "video";
+type HeaderCallIntent = { conversationId: string; mode: HeaderCallMode; conversationKind: "direct" | "group" };
+
+const DEFAULT_CHAT_LIST_WIDTH = 353;
+const MIN_CHAT_LIST_WIDTH = 280;
+const MAX_CHAT_LIST_WIDTH = 500;
+const MAX_MESSAGE_WINDOW = 150;
+const MAX_MESSAGE_RECORDS = 80;
+const MAX_SHARED_FILE_REFERENCES = 500;
+const AVATAR_COLORS = ["var(--avatar-violet)", "var(--avatar-teal)", "var(--avatar-coral)", "var(--avatar-blue)", "var(--avatar-amber)", "var(--avatar-purple)"];
+
+function hasPendingReactionMutation(keys: Set<string>, chatId: string, messageId: string) {
+  const prefix = `${chatId}\u001f${messageId}\u001f`;
+  for (const key of keys) if (key.startsWith(prefix)) return true;
+  return false;
+}
+
+function getChatListWidthLimits(layout: HTMLElement | null) {
+  if (!layout) return { min: MIN_CHAT_LIST_WIDTH, max: MAX_CHAT_LIST_WIDTH };
+  const callPane = layout.querySelector<HTMLElement>(".call-history-pane");
+  const callPaneWidth = window.matchMedia("(max-width: 1250px)").matches
+    ? 0
+    : callPane?.getBoundingClientRect().width ?? 0;
+  const conversationMinWidth = window.matchMedia("(max-width: 900px)").matches
+    ? 310
+    : window.matchMedia("(max-width: 1250px)").matches ? 360 : 400;
+  const availableMax = layout.clientWidth - 1 - callPaneWidth - conversationMinWidth;
+  return { min: MIN_CHAT_LIST_WIDTH, max: Math.max(MIN_CHAT_LIST_WIDTH, Math.min(MAX_CHAT_LIST_WIDTH, availableMax)) };
+}
+
+function clampChatListWidth(width: number, layout: HTMLElement | null) {
+  const limits = getChatListWidthLimits(layout);
+  return Math.min(limits.max, Math.max(limits.min, width));
+}
+
+function readIssue(error: unknown, trackConnection = false): AuthIssue {
+  const issue = readAppError(error, "Não foi possível atualizar as conversas.");
+  if (trackConnection && issue.code === "connection_lost") {
+    useAuthStore.getState().setConnectionIssue(issue);
+  }
+  const message = issue.message.toLocaleLowerCase();
+  if (issue.code === "teams_chat_cursor" || message.includes("cursor não pertence à lista de conversas")) {
+    return {
+      code: "teams_chat_cursor",
+      message: "A paginação da lista ficou inválida. A sessão não precisa ser refeita; sincronize as conversas para reiniciar a lista.",
+    };
+  }
+  return issue;
+}
+
+async function refreshChatPageFromStart() {
+  // The Rust engine always requests the first page and clears its saved cursor.
+  // Repeating the same command on failure only duplicates a request and cannot
+  // repair a session or permission problem.
+  return invoke<ConversationPage>("refresh_chats");
+}
+
+function reportError(
+  error: unknown,
+  setIssue: (issue: AuthIssue | null) => void,
+  trackConnection = false,
+) {
+  const issue = readIssue(error, trackConnection);
+  if (isReauthenticationIssue(issue)) {
+    useAuthStore.getState().requireReauthentication(issue);
+    setIssue(null);
+  } else {
+    setIssue(issue);
+  }
+}
+
+function isMutationOutcomeUncertain(code?: string) {
+  return code === "write_interrupted" || code === "connection_lost" || code === "browser_protocol";
+}
+
+type ReactionMutationQueue = {
+  desiredMine: boolean;
+  confirmed: MessageReactionSummary | null;
+  running: boolean;
+  revision: number;
+};
+
+type MessageRetryPayload = {
+  chatId: string;
+  blocks: OutgoingBlock[];
+  isImportant: boolean;
+  estimatedBytes: number;
+};
+
+const MAX_RETRY_MESSAGE_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_RETRY_MESSAGE_PAYLOADS = 8;
+
+function estimateOutgoingPayloadBytes(blocks: OutgoingBlock[]) {
+  return blocks.reduce((total, block) => total + (block.kind === "image"
+    ? block.base64.length + block.name.length * 2
+    : block.kind === "file"
+      ? (block.path.length + block.name.length) * 2
+      : block.kind === "code"
+        ? (block.language.length + block.code.length) * 2
+        : (block.text.length + (block.mentions ?? []).reduce((sum, mention) => sum + mention.userId.length * 2 + 16, 0)) * 2), 0);
+}
+
+function recoverRetryPayload(message: Message): OutgoingBlock[] | null {
+  if (!message.id.startsWith("local:")) return null;
+  const blocks: OutgoingBlock[] = [];
+  for (const block of message.content.blocks) {
+    if (block.kind === "text") {
+      if (block.text.startsWith("📎 ")) return null;
+      blocks.push({ kind: "text", text: block.text });
+    } else if (block.kind === "code") {
+      blocks.push({ kind: "code", language: block.language, code: block.code });
+    } else {
+      // Image bytes and file paths are intentionally kept only in the bounded
+      // in-memory retry cache; the durable message record does not contain them.
+      return null;
+    }
+  }
+  return blocks.length ? blocks : null;
+}
+
+function mergeConversations(current: Conversation[], incoming: Conversation[]) {
+  const byId = new Map(current.map((chat) => [chat.id, chat]));
+  for (const chat of incoming) {
+    const previous = byId.get(chat.id);
+    byId.set(chat.id, previous ? mergeConversationMetadata(previous, chat) : chat);
+  }
+  return [...byId.values()].sort(compareConversationsByActivity);
+}
+
+function sharedFilesFromMessages(messages: Message[]): SharedChatFile[] {
+  const files: SharedChatFile[] = [];
+  for (const message of messages) {
+    for (const attachment of message.content.attachments) {
+      const file = readSharedFile(attachment);
+      if (!file) continue;
+      files.push({
+        ...file,
+        key: `${message.chatId}\u001f${message.id}\u001f${file.name}\u001f${file.url}`,
+        messageId: message.id,
+        senderName: message.senderName,
+        createdAt: message.createdAt,
+      });
+    }
+  }
+  return files;
+}
+
+function mergeSharedFiles(current: SharedChatFile[], incoming: SharedChatFile[]) {
+  const byKey = new Map(current.map((file) => [file.key, file]));
+  for (const file of incoming) byKey.set(file.key, file);
+  return [...byKey.values()]
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+    .slice(0, MAX_SHARED_FILE_REFERENCES);
+}
+
+function updateConversationPreview(chats: Conversation[], chatId: string, message: Message, confirmedSend = false) {
+  let changed = false;
+  const next = chats.map((chat) => {
+    if (chat.id !== chatId) return chat;
+    const previousActivity = chat.effectiveActivityAt ?? null;
+    const effectiveActivityAt = confirmedSend
+      && (previousActivity === null || compareConversationTimestamps(message.createdAt, previousActivity) > 0)
+      ? message.createdAt : previousActivity;
+    if (chat.lastMessageAt && compareConversationTimestamps(message.createdAt, chat.lastMessageAt) < 0) {
+      if (effectiveActivityAt === previousActivity) return chat;
+      changed = true;
+      return { ...chat, effectiveActivityAt };
+    }
+    const isGroup = isGroupConversation(chat);
+    const normalizedSenderId = message.senderId?.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
+    const fallbackSenderName = isGroup && normalizedSenderId
+      ? chat.avatarMembers.find((member) => member.userId.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase() === normalizedSenderId)?.displayName?.trim()
+      : undefined;
+    const previewMessage = fallbackSenderName && (!message.senderName.trim() || message.senderName.trim().toLocaleLowerCase() === "microsoft teams")
+      ? { ...message, senderName: fallbackSenderName }
+      : message;
+    const preview = formatMessagePreview(previewMessage, isGroup);
+    if (chat.preview === preview && chat.lastMessageAt === message.createdAt && effectiveActivityAt === previousActivity) return chat;
+    changed = true;
+    return { ...chat, preview, lastMessageAt: message.createdAt, effectiveActivityAt };
+  });
+  return changed ? mergeConversations([], next) : chats;
+}
+
+function initialsFor(title: string) {
+  const words = title.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return (words[0] ?? "ST").slice(0, 2).toUpperCase();
+  return `${words[0][0]}${words[words.length - 1]?.[0] ?? ""}`.toUpperCase();
+}
+
+function colorFor(id: string) {
+  let hash = 0;
+  for (const character of id) hash = (hash * 31 + character.charCodeAt(0)) | 0;
+  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+}
+
+function formatTime(value: string | null | undefined, includeDate = false) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("pt-BR", includeDate
+    ? { day: "2-digit", month: "2-digit" }
+    : { hour: "2-digit", minute: "2-digit" }).format(date);
+}
+
+function formatChatListTime(value: string | null | undefined, now = new Date()) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const isToday = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  return formatTime(value, !isToday);
+}
+
+function formatMessageTimestamp(value: string | null | undefined, now = new Date()) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const time = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(date);
+  const localDayNumber = (day: Date) => Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
+  const daysAgo = Math.floor((localDayNumber(now) - localDayNumber(date)) / 86_400_000);
+  if (daysAgo === 0) return time;
+  if (daysAgo === 1) return `Ontem, ${time}`;
+  return new Intl.DateTimeFormat("pt-BR", {
+    day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
+  }).format(date);
+}
+
+function formatMeetingRecordingDuration(value: string) {
+  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(value.trim());
+  if (!match) return null;
+  const hours = Number(match[1] ?? 0);
+  const minutes = Number(match[2] ?? 0);
+  const seconds = Math.floor(Number(match[3] ?? 0));
+  const totalMinutes = hours * 60 + minutes;
+  return totalMinutes > 0 ? `${totalMinutes}:${String(seconds).padStart(2, "0")}` : `0:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatChatEventDuration(value: string) {
+  const match = /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(value.trim());
+  if (!match) return null;
+  const totalSeconds = Math.round(Number(match[1] ?? 0) * 3600 + Number(match[2] ?? 0) * 60 + Number(match[3] ?? 0));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return [hours ? `${hours}h` : "", minutes ? `${minutes}min` : "", seconds || (!hours && !minutes) ? `${seconds}s` : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function formatDay(value: string | undefined) {
+  if (!value) return "Mensagens recentes";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Mensagens recentes";
+  return new Intl.DateTimeFormat("pt-BR", { day: "numeric", month: "long", year: "numeric" }).format(date);
+}
+
+function savedMessageKey(conversationId: string, messageId: string) {
+  return `${conversationId}\u0000${messageId}`;
+}
+
+export function ChatScreen({
+  onNavigate,
+  skipStartupCatalogRequest,
+  startupSnapshot,
+  skipInitialPresenceWatch,
+  onOpenChannelMention,
+  searchConversationRequest,
+  onSearchConversationRequestHandled,
+  showCallPanel,
+  onToggleCallPanel,
+  mainWindowPresented,
+}: {
+  onNavigate: (screen: AppScreen) => void;
+  skipStartupCatalogRequest: boolean;
+  startupSnapshot: ChatStartupSnapshot | null;
+  skipInitialPresenceWatch: boolean;
+  onOpenChannelMention: (channelId: string) => void;
+  searchConversationRequest: { chatId: string; requestId: string } | null;
+  onSearchConversationRequestHandled: (requestId: string) => void;
+  showCallPanel: boolean;
+  onToggleCallPanel: () => void;
+  mainWindowPresented: boolean;
+}) {
+  const skippedInitialPresenceWatch = useRef(false);
+  const mainWindowPresentedRef = useRef(mainWindowPresented);
+  mainWindowPresentedRef.current = mainWindowPresented;
+  const initialChatPage = startupSnapshot?.conversations ?? null;
+  const initialSelectedChatId = startupSnapshot?.selectedChatId
+    ?? new URLSearchParams(window.location.search).get("chat")
+    ?? "";
+  const initialMessagePage = startupSnapshot?.latestMessages?.chatId === initialSelectedChatId
+    ? startupSnapshot.latestMessages.page
+    : null;
+  const startupChatListApplied = useRef(Boolean(initialChatPage));
+  const [chats, setChats] = useState<Conversation[]>(() => initialChatPage?.items ?? []);
+  const [chatActionIssue, setChatActionIssue] = useState<AuthIssue | null>(null);
+  const [chatMenu, setChatMenu] = useState<ChatMenuTarget | null>(null);
+  const [contextSectionDialog, setContextSectionDialog] = useState<SectionDialog | null>(null);
+  const [mutedChatIds, setMutedChatIds] = useState<Set<string>>(() => new Set());
+  const [muteStateLoaded, setMuteStateLoaded] = useState<Set<string>>(() => new Set());
+  const muteStateLoadedRef = useRef(new Set<string>());
+  const muteStateRequestsRef = useRef(new Set<string>());
+  const muteStateRevisionRef = useRef(new Map<string, number>());
+  const [markingChatReadStateId, setMarkingChatReadStateId] = useState<string | null>(null);
+  const [fetchingSectionChats, setFetchingSectionChats] = useState(false);
+  const [hasMoreChats, setHasMoreChats] = useState(initialChatPage?.hasMore ?? false);
+  const [isLoadingMoreChats, setIsLoadingMoreChats] = useState(false);
+  const [selectedChatId, setSelectedChatIdState] = useState(initialSelectedChatId);
+  const selectedChatIdRef = useRef(initialSelectedChatId);
+  const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
+  const [searchTargetMessageId, setSearchTargetMessageId] = useState<string | null>(null);
+  const searchTriggerRef = useRef<HTMLButtonElement>(null);
+  const searchNavigationRequestRef = useRef(0);
+  const searchScrollPositionRequestRef = useRef(0);
+  const searchWindowSnapshotRef = useRef<{
+    chatId: string;
+    window: MessageCursor[];
+    records: Map<string, Message>;
+    hasOlder: boolean;
+    hasNewer: boolean;
+    scrollTop: number;
+    scrollMode: MessageScrollMode;
+  } | null>(null);
+  const searchScrollRestoreRef = useRef<{ chatId: string; scrollTop: number; scrollMode: MessageScrollMode } | null>(null);
+  const chatsRef = useRef<Conversation[]>(initialChatPage?.items ?? []);
+  const pendingChatMutationIdsRef = useRef(new Set<string>());
+  const sectionChatIdsRef = useRef(new Set<string>());
+  const sectionsHydratedRef = useRef(false);
+  const hasMoreChatsRef = useRef(initialChatPage?.hasMore ?? false);
+  const loadingMoreChatsRef = useRef(false);
+  const cachedMeetingOffsetRef = useRef(0);
+  const cachedMeetingScanInFlightRef = useRef(false);
+  const cachedMeetingScanCompleteRef = useRef(false);
+  const initialMessageCursors = initialMessagePage?.items.map((message) => ({
+    id: message.id,
+    createdAt: message.createdAt,
+  })) ?? [];
+  const [messageWindow, setMessageWindowState] = useState<MessageCursor[]>(initialMessageCursors);
+  const [conversationTab, setConversationTab] = useState<"chat" | "shared" | "apps">("chat");
+  const [sharedFiles, setSharedFiles] = useState<SharedChatFile[]>([]);
+  const [isLoadingSharedFiles, setIsLoadingSharedFiles] = useState(false);
+  const [isLoadingMoreSharedFiles, setIsLoadingMoreSharedFiles] = useState(false);
+  const [hasMoreSharedFiles, setHasMoreSharedFiles] = useState(false);
+  const [sharedFileCursor, setSharedFileCursor] = useState<MessageCursor | null>(null);
+  const [sharedFilesIssue, setSharedFilesIssue] = useState("");
+  const sharedFilesRequest = useRef(0);
+  const messageWindowRef = useRef<MessageCursor[]>(initialMessageCursors);
+  const messageRenderKeysRef = useRef(new Map<string, string>());
+  const retryMessagePayloadsRef = useRef(new Map<string, MessageRetryPayload>());
+  const sendingMessageIdsRef = useRef(new Set<string>());
+  const setMessageWindow = useCallback((update: SetStateAction<MessageCursor[]>) => {
+    const next = typeof update === "function" ? update(messageWindowRef.current) : update;
+    messageWindowRef.current = next;
+    const activeIds = new Set(next.map((cursor) => cursor.id));
+    for (const id of messageRenderKeysRef.current.keys()) if (!activeIds.has(id)) messageRenderKeysRef.current.delete(id);
+    setMessageWindowState(next);
+  }, []);
+  const messageRecordsRef = useRef<Map<string, Message>>(
+    new Map(initialMessagePage?.items.map((message) => [message.id, message]) ?? []),
+  );
+  const messageChatGenerationRef = useRef(0);
+  const pendingMessageRecordIdsRef = useRef(new Set<string>());
+  const startupMessagesRef = useRef(startupSnapshot?.latestMessages ?? null);
+  const [messageRecordsVersion, setMessageRecordsVersion] = useState(0);
+  const [messageRecordsRefreshVersion, setMessageRecordsRefreshVersion] = useState(0);
+  const previousVirtualMetricsRef = useRef(new Map<string, { start: number; size: number; end: number }>());
+  const [query, setQuery] = useState("");
+  const [chatListFilter, setChatListFilter] = useState<ChatListFilter>("chats");
+  const [isLoadingUnreadStates, setIsLoadingUnreadStates] = useState(false);
+  const [unreadStateIssue, setUnreadStateIssue] = useState<AuthIssue | null>(null);
+  const [savedMessagesOpen, setSavedMessagesOpen] = useState(false);
+  const [savedMessages, setSavedMessages] = useState<SavedMessage[]>([]);
+  const [savedMessageIds, setSavedMessageIds] = useState<Record<string, true>>({});
+  const [isLoadingSavedMessages, setIsLoadingSavedMessages] = useState(false);
+  const [savedMessagesIssue, setSavedMessagesIssue] = useState<AuthIssue | null>(null);
+  const [savingMessageKey, setSavingMessageKey] = useState<string | null>(null);
+  const [savedActionIssue, setSavedActionIssue] = useState<AuthIssue | null>(null);
+  const [mentionsOpen, setMentionsOpen] = useState(false);
+  const [mentions, setMentions] = useState<Mention[]>([]);
+  const [isLoadingMentions, setIsLoadingMentions] = useState(false);
+  const [mentionsIssue, setMentionsIssue] = useState<AuthIssue | null>(null);
+  const [markingMentionMessageId, setMarkingMentionMessageId] = useState<string | null>(null);
+  const [isMarkingAllMentionsRead, setIsMarkingAllMentionsRead] = useState(false);
+  const [openingMentionMessageId, setOpeningMentionMessageId] = useState<string | null>(null);
+  const [isLoadingChats, setIsLoadingChats] = useState(!initialChatPage);
+  const [isCheckingSession, setIsCheckingSession] = useState(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [pinnedMessageIds, setPinnedMessageIds] = useState<string[] | null>(null);
+  const [pinnedMessagesOpen, setPinnedMessagesOpen] = useState(false);
+  const [isLoadingPinnedMessages, setIsLoadingPinnedMessages] = useState(false);
+  const [pinnedMessagesIssue, setPinnedMessagesIssue] = useState("");
+  const [pinningMessageId, setPinningMessageId] = useState<string | null>(null);
+  const pinningMessageIdRef = useRef<string | null>(null);
+  const pinnedMessagesRequest = useRef(0);
+  const pinnedRevealRequest = useRef(0);
+  const pinnedMessagesLoadedChat = useRef("");
+  const pinnedMessagesLoadingChat = useRef("");
+  const [typingNames, setTypingNames] = useState<string[]>([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(initialMessagePage?.hasMoreOlder ?? false);
+  const [hasNewerMessages, setHasNewerMessages] = useState(false);
+  const [issue, setIssue] = useState<AuthIssue | null>(null);
+  const [messageIssue, setMessageIssue] = useState<AuthIssue | null>(null);
+  const authIssue = useAuthStore((state) => state.issue);
+  const authStatus = useAuthStore((state) => state.status);
+  const currentUserId = useCurrentTeamsUserId();
+  const showChatPreviews = useAppStore((state) => state.showChatPreviews);
+  const currentUserDisplayName = useAuthStore((state) => {
+    const profile = state.currentUserProfile;
+    return profile?.displayName?.trim()
+      || profile?.mail?.trim()
+      || profile?.userPrincipalName?.trim()
+      || "Conta";
+  });
+  const profileReady = useAuthStore((state) => state.profileReady);
+  const clearPresence = usePresenceStore((state) => state.clear);
+  const [presenceListenerReady, setPresenceListenerReady] = useState(false);
+  const presenceUserIds = useMemo(() => [...new Set([
+    currentUserId,
+    ...chats
+      .flatMap((chat) => chat.avatarMembers.map((member) => member.userId.trim())),
+  ].filter(Boolean))].sort((left, right) => left === currentUserId ? -1 : right === currentUserId ? 1 : left.localeCompare(right)).slice(0, 650), [chats, currentUserId]);
+  const presenceUserKey = presenceUserIds.join("|");
+  const profileCacheSafe = useAuthStore((state) => state.profileCacheSafe);
+  const dataRetryVersion = useAuthStore((state) => state.dataRetryVersion);
+  const dataRetrying = useAuthStore((state) => state.dataRetrying);
+  const lastDataRetryVersion = useRef(dataRetrying ? dataRetryVersion - 1 : dataRetryVersion);
+  const [membersDialogChatId, setMembersDialogChatId] = useState("");
+  const [chatMembers, setChatMembers] = useState<ChatMember[]>([]);
+  const [isLoadingMembers, setIsLoadingMembers] = useState(false);
+  const [membersIssue, setMembersIssue] = useState<AuthIssue | null>(null);
+  const [removingChatMemberId, setRemovingChatMemberId] = useState<string | null>(null);
+  const [addingChatMemberId, setAddingChatMemberId] = useState<string | null>(null);
+  const [chatMemberActionIssue, setChatMemberActionIssue] = useState<AuthIssue | null>(null);
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [mentionProfile, setMentionProfile] = useState<{ userId: string; displayName: string } | null>(null);
+  const closeMentionProfile = useCallback(() => setMentionProfile(null), []);
+  const [isCreatingChat, setIsCreatingChat] = useState(false);
+  const [newChatIssue, setNewChatIssue] = useState<AuthIssue | null>(null);
+  const [renameChatTarget, setRenameChatTarget] = useState<{ chatId: string; title: string } | null>(null);
+  const [isRenamingChat, setIsRenamingChat] = useState(false);
+  const [renameChatIssue, setRenameChatIssue] = useState<AuthIssue | null>(null);
+  const [messageChange, setMessageChange] = useState<{ message: Message; kind: MessageChangeKind } | null>(null);
+  const [messageChangeIssue, setMessageChangeIssue] = useState<AuthIssue | null>(null);
+  const [callLaunch, setCallLaunch] = useState<CallLaunch | null>(null);
+  const [headerCallMenuOpen, setHeaderCallMenuOpen] = useState(false);
+  const [isChangingMessage, setIsChangingMessage] = useState(false);
+  const [restoringMessageId, setRestoringMessageId] = useState<string | null>(null);
+  const [settingImportanceMessageId, setSettingImportanceMessageId] = useState<string | null>(null);
+  const settingImportanceMessageIdRef = useRef<string | null>(null);
+  const [pendingReactionKeys, setPendingReactionKeys] = useState<Set<string>>(() => new Set());
+  const [chatListWidth, setChatListWidth] = useState(() => {
+    const savedWidth = Number(window.localStorage.getItem("superior-teams.chat-list-width"));
+    return Number.isFinite(savedWidth) && savedWidth >= MIN_CHAT_LIST_WIDTH && savedWidth <= MAX_CHAT_LIST_WIDTH
+      ? savedWidth : DEFAULT_CHAT_LIST_WIDTH;
+  });
+  const [isResizingChatList, setIsResizingChatList] = useState(false);
+  const chatLayoutRef = useRef<HTMLElement>(null);
+  const messageStreamRef = useRef<HTMLDivElement>(null);
+  const typingUsersRef = useRef(new Map<string, string>());
+  const typingTimersRef = useRef(new Map<string, number>());
+  const resizeStart = useRef({ pointerX: 0, width: DEFAULT_CHAT_LIST_WIDTH });
+  const loadingOlderRef = useRef(false);
+  const loadingNewerRef = useRef(false);
+  const membersRequestId = useRef(0);
+  const unreadRequestId = useRef(0);
+  const savedMessagesRequestId = useRef(0);
+  const mentionsRequestId = useRef(0);
+  const savingMessageKeyRef = useRef<string | null>(null);
+  const creatingChatRef = useRef(false);
+  const renamingChatRef = useRef(false);
+  const callLaunchRef = useRef(false);
+  const headerCallMenuRef = useRef<HTMLDivElement>(null);
+  const headerCallTriggerRef = useRef<HTMLButtonElement>(null);
+  const changingMessageRef = useRef(false);
+  const restoringMessageRef = useRef(false);
+  const messageMutationTokensRef = useRef(new Map<string, string>());
+  const pendingReactionKeysRef = useRef(new Set<string>());
+  const reactionMutationQueuesRef = useRef(new Map<string, ReactionMutationQueue>());
+  const manualUnreadChatIdsRef = useRef(new Set<string>());
+  const messageChangeVersion = useRef(0);
+  const visibleChatSyncInFlight = useRef(false);
+  const loadedChatRef = useRef("");
+  const messageScrollModeRef = useRef<MessageScrollMode>("INITIALIZING");
+  const initialScrollChatRef = useRef("");
+  const prependAnchorRef = useRef<{ id: string; top: number } | null>(null);
+  const messageTouchYRef = useRef<number | null>(null);
+  const clearTypingIndicators = useCallback(() => {
+    for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
+    typingTimersRef.current.clear();
+    typingUsersRef.current.clear();
+    setTypingNames([]);
+  }, []);
+  const setSelectedChatId = useCallback((id: string) => {
+    if (selectedChatIdRef.current !== id) {
+      searchNavigationRequestRef.current += 1;
+      searchScrollPositionRequestRef.current += 1;
+      searchWindowSnapshotRef.current = null;
+      searchScrollRestoreRef.current = null;
+      setConversationSearchOpen(false);
+      setSearchTargetMessageId(null);
+      clearTypingIndicators();
+      messageChatGenerationRef.current += 1;
+      messageWindowRef.current = [];
+      messageRecordsRef.current.clear();
+      messageRenderKeysRef.current.clear();
+      pendingMessageRecordIdsRef.current.clear();
+      prependAnchorRef.current = null;
+      initialScrollChatRef.current = id;
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "OPEN_CHAT");
+      setMessageWindow([]);
+      setMessageRecordsVersion((version) => version + 1);
+    }
+    if (id && selectedChatIdRef.current !== id) startChatOpenMeasurement(id);
+    if (id) manualUnreadChatIdsRef.current.delete(id);
+    selectedChatIdRef.current = id;
+    setSelectedChatIdState(id);
+    window.dispatchEvent(new CustomEvent("superior-teams:selected-chat", { detail: { chatId: id || null } }));
+    if (id) void invoke<void>("set_last_selected_chat_id", { chatId: id }).catch(() => {});
+    if (id) requestChatSyncScan(id);
+  }, [clearTypingIndicators]);
+
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent("superior-teams:selected-chat", { detail: { chatId: selectedChatId || null } }));
+  }, [selectedChatId]);
+
+  useEffect(() => () => {
+    unreadRequestId.current += 1;
+    for (const timer of typingTimersRef.current.values()) window.clearTimeout(timer);
+    typingTimersRef.current.clear();
+    typingUsersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (isResizingChatList) return;
+    window.localStorage.setItem("superior-teams.chat-list-width", String(chatListWidth));
+  }, [chatListWidth, isResizingChatList]);
+
+  useEffect(() => {
+    const layout = chatLayoutRef.current;
+    if (!layout) return;
+    setChatListWidth((width) => clampChatListWidth(width, layout));
+  }, []);
+
+  const hasKnownUnreadState = chats.some((chat) => chat.isUnread !== null);
+  const unknownUnreadCount = chats.filter((chat) => chat.isUnread === null).length;
+  const selectedChat = chats.find((chat) => chat.id === selectedChatId);
+  const groupCallHeader = selectedChat ? isGroupConversation(selectedChat) : false;
+  const headerCallOptions: { mode: HeaderCallMode; label: string; icon: typeof Phone }[] = groupCallHeader
+    ? [{ mode: "voice", label: "Chamada de voz", icon: Phone }]
+    : [
+      { mode: "voice", label: "Chamada de voz", icon: Phone },
+      { mode: "video", label: "Chamada de vídeo", icon: Video },
+    ];
+
+  useEffect(() => {
+    setHeaderCallMenuOpen(false);
+  }, [selectedChatId]);
+
+  useEffect(() => {
+    if (!headerCallMenuOpen) return;
+    const closeOutside = (event: globalThis.PointerEvent) => {
+      if (event.target instanceof Node && !headerCallMenuRef.current?.contains(event.target)) {
+        setHeaderCallMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setHeaderCallMenuOpen(false);
+        headerCallTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [headerCallMenuOpen]);
+
+  const { cacheEnabled: sectionCacheEnabled, remoteEnabled: sectionRemoteEnabled } = chatSectionsAvailability(
+    authStatus,
+    profileReady,
+    profileCacheSafe,
+  );
+  const { enabled: sectionChatLoadingEnabled, allowRemote: sectionChatRemoteEnabled } = sectionChatLoadPolicy(authStatus, sectionCacheEnabled);
+  const chatSections = useChatSections(sectionRemoteEnabled, sectionCacheEnabled, startupSnapshot?.sections ?? null);
+  const { sections, refresh: refreshSections } = chatSections;
+  const sectionForChat = (chatId: string): ChatSection | undefined => sections?.find((section) => section.chatIds.includes(chatId));
+  const chatsWithFavoritesSelfChat = useMemo(
+    () => includeFavoritesSelfChat(chats, sections, currentUserDisplayName),
+    [chats, currentUserDisplayName, sections],
+  );
+  const filteredChats = useMemo(() => chatsWithFavoritesSelfChat.filter((chat) => {
+    const matchesQuery = chat.title.toLocaleLowerCase().includes(query.toLocaleLowerCase());
+    if (!matchesQuery) return false;
+    if (chatListFilter === "unread") return chat.isUnread === true;
+    if (chatListFilter === "meetings") return chat.chatType === "meeting";
+    // Teams shows meeting conversations in the regular Chats list by default.
+    // Keep the Meetings filter as an optional focused view, without hiding those
+    // conversations from Favorites or custom sections in the default view.
+    return true;
+  }), [chatListFilter, chatsWithFavoritesSelfChat, query]);
+
+  const loadChatMuteState = useCallback(async (chatId: string, reportIssue = false) => {
+    if (muteStateLoadedRef.current.has(chatId) || muteStateRequestsRef.current.has(chatId)) return;
+    if (useAuthStore.getState().status !== "authenticated") return;
+    muteStateRequestsRef.current.add(chatId);
+    const revision = muteStateRevisionRef.current.get(chatId) ?? 0;
+    try {
+      const muted = await invoke<boolean>("get_chat_muted", { chatId });
+      if (useAuthStore.getState().status !== "authenticated" || (muteStateRevisionRef.current.get(chatId) ?? 0) !== revision) return;
+      setMutedChatIds((current) => {
+        const next = new Set(current);
+        if (muted) next.add(chatId); else next.delete(chatId);
+        return next;
+      });
+      muteStateLoadedRef.current.add(chatId);
+      setMuteStateLoaded((current) => new Set(current).add(chatId));
+    } catch (error) {
+      if (reportIssue) setChatActionIssue(readIssue(error));
+    } finally {
+      muteStateRequestsRef.current.delete(chatId);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authStatus === "authenticated") return;
+    muteStateLoadedRef.current.clear();
+    muteStateRevisionRef.current.clear();
+    setMutedChatIds(new Set());
+    setMuteStateLoaded(new Set());
+  }, [authStatus]);
+
+  useEffect(() => {
+    if (!mainWindowPresented || !profileReady || !profileCacheSafe || authStatus !== "authenticated") return;
+    return listenForChatCatalogReady(() => {
+      if (useAuthStore.getState().status !== "authenticated") return;
+      // The first page also establishes the current user's Teams ID. This
+      // retries both auxiliary reads after the session and identity are warm.
+      if (!useAuthStore.getState().currentUserProfile) {
+        void useAuthStore.getState().loadCurrentUserProfile(true);
+      }
+      void refreshSections();
+    });
+  }, [authStatus, mainWindowPresented, profileCacheSafe, profileReady, refreshSections]);
+  const markContextChatRead = async (chat: Conversation) => {
+    if (pendingChatMutationIdsRef.current.has(chat.id)) return;
+    pendingChatMutationIdsRef.current.add(chat.id);
+    const previous = chatsRef.current.find((entry) => entry.id === chat.id);
+    const optimistic = chatsRef.current.map((entry) => entry.id === chat.id ? { ...entry, isUnread: false } : entry);
+    chatsRef.current = optimistic;
+    setChats(optimistic);
+    setChatActionIssue(null);
+    try {
+      await invoke<void>("mark_chat_read", { chatId: chat.id });
+    } catch (error) {
+      if (previous) {
+        const restored = chatsRef.current.map((entry) => entry.id === chat.id ? previous : entry);
+        chatsRef.current = restored;
+        setChats(restored);
+      }
+      const issue = readIssue(error);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setChatActionIssue(issue);
+    } finally {
+      pendingChatMutationIdsRef.current.delete(chat.id);
+    }
+  };
+  const setContextChatMuted = async (chat: Conversation) => {
+    if (pendingChatMutationIdsRef.current.has(chat.id)) return;
+    pendingChatMutationIdsRef.current.add(chat.id);
+    muteStateRevisionRef.current.set(chat.id, (muteStateRevisionRef.current.get(chat.id) ?? 0) + 1);
+    const muted = !mutedChatIds.has(chat.id);
+    const updateMuted = (value: boolean) => {
+      setMutedChatIds((current) => {
+        const next = new Set(current);
+        if (value) next.add(chat.id); else next.delete(chat.id);
+        return next;
+      });
+      muteStateLoadedRef.current.add(chat.id);
+      setMuteStateLoaded((current) => new Set(current).add(chat.id));
+    };
+    updateMuted(muted);
+    setChatActionIssue(null);
+    try {
+      await invoke<void>("set_chat_muted", { chatId: chat.id, muted });
+    } catch (error) {
+      const issue = readIssue(error);
+      let reconciled = false;
+      if (isMutationOutcomeUncertain(issue.code)) {
+        try {
+          const serverMuted = await invoke<boolean>("get_chat_muted", { chatId: chat.id });
+          updateMuted(serverMuted);
+          reconciled = serverMuted === muted;
+        } catch {
+          // The write and reconciliation both failed: restore the last known state
+          // and let the user retry instead of leaving an unconfirmed optimistic value.
+        }
+      }
+      if (reconciled) {
+        setChatActionIssue(null);
+        return;
+      }
+      updateMuted(!muted);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setChatActionIssue(issue);
+    } finally {
+      pendingChatMutationIdsRef.current.delete(chat.id);
+    }
+  };
+  const removeChatFromVisibleList = (chatId: string) => {
+    const next = chatsRef.current.filter((entry) => entry.id !== chatId);
+    chatsRef.current = next;
+    setChats(next);
+    if (selectedChatIdRef.current === chatId) setSelectedChatId(next[0]?.id ?? "");
+  };
+  const hideContextChat = async (chat: Conversation) => {
+    if (pendingChatMutationIdsRef.current.has(chat.id)) return;
+    pendingChatMutationIdsRef.current.add(chat.id);
+    const previousSelectedChatId = selectedChatIdRef.current;
+    removeChatFromVisibleList(chat.id);
+    setChatActionIssue(null);
+    try {
+      await invoke<void>("set_chat_hidden", { chatId: chat.id, hidden: true });
+      removeChatFromVisibleList(chat.id);
+    } catch (error) {
+      if (!chatsRef.current.some((entry) => entry.id === chat.id)) {
+        const restored = mergeConversations(chatsRef.current, [chat]);
+        chatsRef.current = restored;
+        setChats(restored);
+      }
+      if (previousSelectedChatId === chat.id && selectedChatIdRef.current !== chat.id) setSelectedChatId(chat.id);
+      const issue = readIssue(error);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setChatActionIssue(issue);
+    } finally {
+      pendingChatMutationIdsRef.current.delete(chat.id);
+    }
+  };
+  const leaveContextChat = async (chat: Conversation) => {
+    if (!window.confirm(`Sair de “${chat.title}”? Os outros participantes verão que você saiu.`)) return;
+    if (pendingChatMutationIdsRef.current.has(chat.id)) return;
+    pendingChatMutationIdsRef.current.add(chat.id);
+    const previousSelectedChatId = selectedChatIdRef.current;
+    removeChatFromVisibleList(chat.id);
+    setChatActionIssue(null);
+    try {
+      await invoke<void>("leave_chat", { chatId: chat.id });
+      removeChatFromVisibleList(chat.id);
+    } catch (error) {
+      if (!chatsRef.current.some((entry) => entry.id === chat.id)) {
+        const restored = mergeConversations(chatsRef.current, [chat]);
+        chatsRef.current = restored;
+        setChats(restored);
+      }
+      if (previousSelectedChatId === chat.id && selectedChatIdRef.current !== chat.id) setSelectedChatId(chat.id);
+      const issue = readIssue(error);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setChatActionIssue(issue);
+    } finally {
+      pendingChatMutationIdsRef.current.delete(chat.id);
+    }
+  };
+  const historyIssue = messageIssue ?? (isReauthenticationIssue(authIssue) ? authIssue : null);
+  const issueMessage = issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable"
+    ? "Não foi possível carregar a lista de conversas. Confira o status da sessão e tente sincronizar novamente."
+    : issue?.message;
+  const graphPermissionMissing = ["graph_scope_unavailable", "graph_forbidden"]
+    .includes(authIssue?.code ?? "") || ["graph_scope_unavailable", "graph_forbidden"]
+      .includes(issue?.code ?? "");
+  const teamsPermissionMissing = authIssue?.code === "teams_scope_unavailable"
+    || issue?.code === "teams_scope_unavailable";
+  const messageStateLabel = selectedChat
+    ? isLoadingMessages
+      ? "Carregando mensagens…"
+      : historyIssue
+        ? messageWindow.length
+          ? `${messageWindow.length} mensagens locais · sincronização pendente`
+          : "Mensagens não carregadas · tente novamente"
+        : messageWindow.length
+          ? `${messageWindow.length} mensagens recentes carregadas`
+        : "Consulta concluída · nenhuma mensagem retornada"
+    : isLoadingChats
+      ? "Mensagens aguardando a lista de conversas"
+      : chats.length
+        ? "Mensagens não carregadas · selecione uma conversa"
+        : issue
+          ? "Mensagens não carregadas · lista de conversas indisponível"
+          : "Mensagens não carregadas · nenhuma conversa disponível";
+  const connectionHelpText = (() => {
+    if (authStatus === "anonymous") {
+      return "Não há uma sessão Teams ativa no perfil gerenciado. Entre para conectar; depois o app sincronizará as conversas automaticamente.";
+    }
+    if (authStatus === "checking") {
+      return "O app está verificando a sessão salva do Teams antes de mostrar dados locais ou buscar conversas.";
+    }
+    if (graphPermissionMissing) {
+      return "Sua sessão do Teams está conectada. O Microsoft Graph recusou a leitura da lista; entrar novamente não resolve essa permissão. Mensagens só serão carregadas depois que a lista puder ser lida.";
+    }
+    if (teamsPermissionMissing) {
+      return "Sua sessão do Teams está conectada, mas o perfil não disponibilizou o escopo necessário para ler conversas. Entrar novamente não concede essa permissão.";
+    }
+    if (isReauthenticationIssue(authIssue)) {
+      return "A sessão Teams precisa ser confirmada novamente. Use Entrar; depois o app verificará a sessão e sincronizará as conversas.";
+    }
+    if (issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable") {
+      return authStatus === "authenticated"
+        ? "Sessão Teams confirmada. Não precisa entrar novamente: sincronize a lista. Quando ela retornar conversas, o app abrirá a primeira e carregará as mensagens recentes."
+        : "A lista não carregou e a sessão ainda não foi confirmada. Verifique a sessão; depois o app tentará sincronizar conversas e mensagens.";
+    }
+    if (issue) {
+      return authStatus === "authenticated"
+        ? `Sessão Teams confirmada. A sincronização da lista falhou: ${issueMessage ?? "tente sincronizar as conversas novamente."}`
+        : `A sessão ainda não foi confirmada. ${issueMessage ?? "Verifique a sessão Teams e sincronize as conversas."}`;
+    }
+    if (chats.length) return "Sessão Teams confirmada. Selecione uma conversa; ao abrir, o app carrega as mensagens recentes automaticamente.";
+    return "Sessão Teams confirmada, mas a lista retornou zero conversas. Não há mensagens para carregar enquanto nenhuma conversa estiver disponível.";
+  })();
+  const composerPlaceholder = selectedChat
+    ? "Digite uma mensagem"
+    : authStatus === "authenticated"
+      ? "Aguardando uma conversa para carregar mensagens"
+      : authStatus === "checking"
+        ? "Verificando a sessão Teams…"
+        : isReauthenticationIssue(authIssue)
+          ? "Entre novamente no Teams para carregar conversas"
+          : "Verifique a sessão Teams para carregar conversas";
+  const virtualizer = useVirtualizer({
+    count: messageWindow.length,
+    getScrollElement: () => messageStreamRef.current,
+    estimateSize: () => 92,
+    overscan: 6,
+    getItemKey: (index) => {
+      const id = messageWindow[index]?.id;
+      if (!id) throw new Error(`Missing stable message identity at virtual index ${index}`);
+      return stableMessageRenderKey(selectedChatId, id, messageRenderKeysRef.current);
+    },
+  });
+  const positionMessageIndex = useCallback((index: number, align: "start" | "center" | "end", reason: string, behavior: ScrollBehavior = "auto") => {
+    const stream = messageStreamRef.current;
+    if (!stream || index < 0 || index >= virtualizer.options.count) return;
+    if (import.meta.env.DEV) {
+      console.debug("[chat-scroll]", {
+        reason,
+        mode: messageScrollModeRef.current,
+        chatKeyLength: selectedChatIdRef.current.length,
+        messageIndex: index,
+        scrollTop: Math.round(stream.scrollTop),
+        scrollHeight: Math.round(stream.scrollHeight),
+        clientHeight: Math.round(stream.clientHeight),
+      });
+    }
+    virtualizer.scrollToIndex(index, { align, behavior });
+  }, [virtualizer]);
+  const openConversationSearch = useCallback(() => {
+    if (!selectedChatIdRef.current) return;
+    searchNavigationRequestRef.current += 1;
+    setSearchTargetMessageId(null);
+    setConversationTab("chat");
+    setConversationSearchOpen(true);
+  }, []);
+  const closeConversationSearch = useCallback(() => {
+    searchNavigationRequestRef.current += 1;
+    searchScrollPositionRequestRef.current += 1;
+    const snapshot = searchWindowSnapshotRef.current;
+    if (snapshot && snapshot.chatId === selectedChatIdRef.current) {
+      searchScrollRestoreRef.current = {
+        chatId: snapshot.chatId,
+        scrollTop: snapshot.scrollTop,
+        scrollMode: snapshot.scrollMode,
+      };
+      messageRecordsRef.current = new Map(snapshot.records);
+      messageRenderKeysRef.current.clear();
+      pendingMessageRecordIdsRef.current.clear();
+      setMessageWindow(snapshot.window);
+      setHasOlderMessages(snapshot.hasOlder);
+      setHasNewerMessages(snapshot.hasNewer);
+      setMessageRecordsVersion((version) => version + 1);
+    }
+    searchWindowSnapshotRef.current = null;
+    setSearchTargetMessageId(null);
+    setConversationSearchOpen(false);
+    window.requestAnimationFrame(() => searchTriggerRef.current?.focus());
+  }, [setMessageWindow]);
+  const openSearchResult = useCallback(async (result: ConversationSearchResult, isCurrent: () => boolean) => {
+    if (!isCurrent() || result.chatId !== selectedChatIdRef.current) return;
+    const request = ++searchNavigationRequestRef.current;
+    const chatGeneration = messageChatGenerationRef.current;
+    if (!searchWindowSnapshotRef.current) {
+      searchWindowSnapshotRef.current = {
+        chatId: result.chatId,
+        window: [...messageWindowRef.current],
+        records: new Map(messageRecordsRef.current),
+        hasOlder: hasOlderMessages,
+        hasNewer: hasNewerMessages,
+        scrollTop: messageStreamRef.current?.scrollTop ?? 0,
+        scrollMode: messageScrollModeRef.current,
+      };
+    }
+    setSearchTargetMessageId(null);
+    const context = await invoke<MessageContextPage>("load_chat_message_context", {
+      chatId: result.chatId,
+      messageId: result.messageId,
+    });
+    if (!isCurrent()
+      || request !== searchNavigationRequestRef.current
+      || chatGeneration !== messageChatGenerationRef.current
+      || selectedChatIdRef.current !== result.chatId
+      || context.chatId !== result.chatId
+      || context.targetMessageId !== result.messageId
+      || !context.items.some((message) => message.id === result.messageId)) return;
+
+    const boundedItems = context.items.length > MAX_MESSAGE_WINDOW
+      ? (() => {
+        const targetIndex = context.items.findIndex((message) => message.id === result.messageId);
+        const start = Math.max(0, Math.min(targetIndex - Math.floor(MAX_MESSAGE_WINDOW / 2), context.items.length - MAX_MESSAGE_WINDOW));
+        return context.items.slice(start, start + MAX_MESSAGE_WINDOW);
+      })()
+      : context.items;
+    messageRecordsRef.current = new Map(boundedItems.map((message) => [message.id, message]));
+    messageRenderKeysRef.current.clear();
+    pendingMessageRecordIdsRef.current.clear();
+    setMessageWindow(boundedItems.map((message) => ({ id: message.id, createdAt: message.createdAt })));
+    setHasOlderMessages(context.hasMoreOlder || boundedItems[0]?.id !== context.items[0]?.id);
+    const boundedLast = boundedItems[boundedItems.length - 1];
+    const contextLast = context.items[context.items.length - 1];
+    setHasNewerMessages(context.hasMoreNewer || boundedLast?.id !== contextLast?.id);
+    initialScrollChatRef.current = "";
+    messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "USER_SCROLL");
+    setMessageRecordsVersion((version) => version + 1);
+    setSearchTargetMessageId(result.messageId);
+  }, [hasNewerMessages, hasOlderMessages, setMessageWindow]);
+  useEffect(() => {
+    if (!selectedChatId) return;
+    const handleConversationSearchShortcut = (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        openConversationSearch();
+      }
+    };
+    window.addEventListener("keydown", handleConversationSearchShortcut);
+    return () => window.removeEventListener("keydown", handleConversationSearchShortcut);
+  }, [openConversationSearch, selectedChatId]);
+  useEffect(() => {
+    if (!conversationSearchOpen || !searchTargetMessageId || !selectedChatId) return;
+    const chatId = selectedChatId;
+    const messageId = searchTargetMessageId;
+    const request = ++searchScrollPositionRequestRef.current;
+    const index = messageWindow.findIndex((cursor) => cursor.id === messageId);
+    if (index < 0) return;
+
+    positionMessageIndex(index, "center", "conversation-search-result", "auto");
+    let frame = 0;
+    let attempts = 0;
+    const revealTarget = () => {
+      if (request !== searchScrollPositionRequestRef.current || selectedChatIdRef.current !== chatId) return;
+      const stream = messageStreamRef.current;
+      const row = stream && [...stream.querySelectorAll<HTMLElement>("[data-message-id]")]
+        .find((element) => element.dataset.messageId === messageId);
+      if (stream && row) {
+        const streamRect = stream.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+        stream.scrollTop += rowRect.top - streamRect.top - (stream.clientHeight - rowRect.height) / 2;
+        return;
+      }
+      if (attempts++ < 8) frame = window.requestAnimationFrame(revealTarget);
+    };
+    frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(revealTarget);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [conversationSearchOpen, messageRecordsVersion, messageWindow, positionMessageIndex, searchTargetMessageId, selectedChatId]);
+  const virtualItems = virtualizer.getVirtualItems();
+  useLayoutEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const stream = messageStreamRef.current;
+    const virtualList = stream?.querySelector<HTMLElement>(".virtual-messages");
+    const virtualListParent = virtualList?.parentElement;
+    const listGeometry = virtualList ? {
+      cssHeight: virtualList.style.height,
+      domHeight: virtualList.getBoundingClientRect().height,
+      flexShrink: getComputedStyle(virtualList).flexShrink,
+      scrollHeight: virtualList.scrollHeight,
+      parentHeight: virtualListParent?.getBoundingClientRect().height ?? null,
+      parentMinHeight: virtualListParent ? getComputedStyle(virtualListParent).minHeight : null,
+    } : null;
+    const previous = previousVirtualMetricsRef.current;
+    const metrics = virtualItems.map((item) => {
+      const cursor = messageWindow[item.index];
+      const messageId = cursor?.id ?? "<missing-cursor>";
+      const node = stream?.querySelector<HTMLElement>(`[data-index="${item.index}"]`);
+      const recordPresent = messageRecordsRef.current.has(messageId);
+      const domHeight = node?.getBoundingClientRect().height ?? null;
+      const metric = { start: item.start, size: item.size, end: item.end };
+      const prior = previous.get(messageId);
+      if (prior && (prior.start !== metric.start || prior.size !== metric.size || prior.end !== metric.end)) {
+        console.debug("[chat-virtual-measurement-change]", { messageId, index: item.index, previous: prior, next: metric, domHeight });
+      }
+      previous.set(messageId, metric);
+      return {
+        messageId,
+        index: item.index,
+        virtualKey: String(item.key),
+        start: item.start,
+        size: item.size,
+        end: item.end,
+        domHeight,
+        recordPresent,
+        contentPresent: Boolean(node?.querySelector("article,[role=note]")),
+      };
+    });
+    const range = virtualItems.length ? {
+      startIndex: virtualItems[0]?.index ?? null,
+      endIndex: virtualItems[virtualItems.length - 1]?.index ?? null,
+    } : null;
+    console.debug("[chat-virtual-window]", {
+      chatKeyLength: selectedChatId.length,
+      reactWindowCount: messageWindow.length,
+      recordCacheCount: messageRecordsRef.current.size,
+      virtualItemCount: virtualItems.length,
+      range,
+      totalVirtualHeight: virtualizer.getTotalSize(),
+      listGeometry,
+      scrollTop: stream ? Math.round(stream.scrollTop) : null,
+      scrollHeight: stream ? Math.round(stream.scrollHeight) : null,
+      clientHeight: stream ? Math.round(stream.clientHeight) : null,
+      items: metrics,
+    });
+  }, [messageRecordsVersion, messageWindow, selectedChatId, virtualItems, virtualizer]);
+  useEffect(() => {
+    if (!import.meta.env.DEV || !selectedChatId) return;
+    let active = true;
+    const chatId = selectedChatId;
+    const generation = messageChatGenerationRef.current;
+    void invoke<number>("get_chat_message_count", { chatId }).then((sqliteCount) => {
+      if (active && selectedChatIdRef.current === chatId && messageChatGenerationRef.current === generation) {
+        console.debug("[chat-virtual-sqlite-count]", {
+          chatKeyLength: chatId.length,
+          generation,
+          sqliteCount,
+          reactWindowCount: messageWindowRef.current.length,
+          recordCacheCount: messageRecordsRef.current.size,
+        });
+      }
+    }).catch((error: unknown) => console.debug("[chat-virtual-sqlite-count] failed", String(error)));
+    return () => { active = false; };
+  }, [selectedChatId]);
+  const visibleMessageIds = useMemo(() => {
+    const indices = virtualItems.map((item) => item.index);
+    if (indices.length && indices[0] > 0) indices.unshift(indices[0] - 1);
+    return [...new Set(indices.map((index) => messageWindow[index]?.id).filter((id): id is string => Boolean(id)))];
+  }, [messageWindow, virtualItems]);
+  const visibleMessageIdsKey = visibleMessageIds.join("\u001f");
+
+  const sharedWindowKey = messageWindow.map((message) => message.id).join("\u001f");
+  useEffect(() => {
+    if (conversationTab !== "shared" || !selectedChatId) return;
+    const request = ++sharedFilesRequest.current;
+    const ids = messageWindow.map((message) => message.id);
+    setSharedFiles([]);
+    setSharedFileCursor(messageWindow[0] ?? null);
+    setHasMoreSharedFiles(ids.length > 0 && hasOlderMessages);
+    if (!ids.length) {
+      setIsLoadingSharedFiles(false);
+      setSharedFilesIssue("");
+      return;
+    }
+    setIsLoadingSharedFiles(true);
+    setSharedFilesIssue("");
+    const chatId = selectedChatId;
+    const batches: string[][] = [];
+    for (let index = 0; index < ids.length; index += 40) batches.push(ids.slice(index, index + 40));
+    void Promise.all(batches.map((batch) => invoke<Message[]>("get_messages_by_ids", { chatId, ids: batch })))
+      .then((pages) => {
+        if (sharedFilesRequest.current !== request || selectedChatIdRef.current !== chatId) return;
+        setSharedFiles(mergeSharedFiles([], sharedFilesFromMessages(pages.flat())));
+      })
+      .catch(() => {
+        if (sharedFilesRequest.current === request && selectedChatIdRef.current === chatId) {
+          setSharedFilesIssue("Não foi possível ler os arquivos das mensagens locais. Tente novamente ao abrir esta aba.");
+          setSharedFiles([]);
+        }
+      })
+      .finally(() => {
+        if (sharedFilesRequest.current === request) setIsLoadingSharedFiles(false);
+      });
+    return () => { sharedFilesRequest.current += 1; };
+  }, [conversationTab, hasOlderMessages, selectedChatId, sharedWindowKey]);
+  useEffect(() => { setConversationTab("chat"); }, [selectedChatId]);
+
+  const loadMoreSharedFiles = useCallback(async () => {
+    if (!selectedChatId || !sharedFileCursor || !hasMoreSharedFiles || isLoadingMoreSharedFiles) return;
+    const request = ++sharedFilesRequest.current;
+    const chatId = selectedChatId;
+    setIsLoadingMoreSharedFiles(true);
+    setSharedFilesIssue("");
+    try {
+      const page = await invoke<MessageIdPage>("load_older_message_ids", {
+        chatId,
+        beforeCreatedAt: sharedFileCursor.createdAt,
+        beforeId: sharedFileCursor.id,
+      });
+      if (sharedFilesRequest.current !== request || selectedChatIdRef.current !== chatId) return;
+      if (!page.items.length) {
+        setHasMoreSharedFiles(false);
+        return;
+      }
+      const batches: string[][] = [];
+      for (let index = 0; index < page.items.length; index += 40) {
+        batches.push(page.items.slice(index, index + 40).map((message) => message.id));
+      }
+      const records = await Promise.all(batches.map((ids) =>
+        invoke<Message[]>("get_messages_by_ids", { chatId, ids }),
+      ));
+      if (sharedFilesRequest.current !== request || selectedChatIdRef.current !== chatId) return;
+      setSharedFiles((current) => mergeSharedFiles(current, sharedFilesFromMessages(records.flat())));
+      setSharedFileCursor(page.items[0] ?? null);
+      setHasMoreSharedFiles(page.hasMoreOlder);
+    } catch {
+      if (sharedFilesRequest.current === request && selectedChatIdRef.current === chatId) {
+        setSharedFilesIssue("Não foi possível consultar mensagens anteriores. Tente novamente.");
+      }
+    } finally {
+      if (sharedFilesRequest.current === request) setIsLoadingMoreSharedFiles(false);
+    }
+  }, [hasMoreSharedFiles, isLoadingMoreSharedFiles, selectedChatId, sharedFileCursor]);
+  const lastMessageRecordsRefreshVersionRef = useRef(messageRecordsRefreshVersion);
+  useEffect(() => {
+    if (!selectedChatId || visibleMessageIds.length === 0) return;
+    const chatId = selectedChatId;
+    const generation = messageChatGenerationRef.current;
+    const forceRefresh = lastMessageRecordsRefreshVersionRef.current !== messageRecordsRefreshVersion;
+    lastMessageRecordsRefreshVersionRef.current = messageRecordsRefreshVersion;
+    const requestedIds = [...visibleMessageIds];
+    const missingIds = requestedIds.filter((id) => {
+      const pendingKey = `${generation}\u001f${chatId}\u001f${id}`;
+      return (forceRefresh || !messageRecordsRef.current.has(id)) && !pendingMessageRecordIdsRef.current.has(pendingKey);
+    });
+    if (!missingIds.length) return;
+    if (import.meta.env.DEV) console.debug("[chat-hydration]", {
+      phase: "request",
+      chatKeyLength: chatId.length,
+      generation,
+      windowCount: messageWindow.length,
+      visibleCount: requestedIds.length,
+      cachedCount: messageRecordsRef.current.size,
+      requestedCount: missingIds.length,
+      forceRefresh,
+    });
+    for (let start = 0; start < missingIds.length; start += 40) {
+      const batch = missingIds.slice(start, start + 40);
+      const pendingKeys = batch.map((id) => `${generation}\u001f${chatId}\u001f${id}`);
+      pendingKeys.forEach((key) => pendingMessageRecordIdsRef.current.add(key));
+      void invoke<Message[]>("get_messages_by_ids", { chatId, ids: batch }).then((records) => {
+        if (selectedChatIdRef.current !== chatId || messageChatGenerationRef.current !== generation) {
+          if (import.meta.env.DEV) console.debug("[chat-hydration]", { phase: "discard-stale", generation, returnedCount: records.length });
+          return;
+        }
+        const returnedIds = new Set(records.map((message) => message.id));
+        const missingFromSqlite = batch.filter((id) => !returnedIds.has(id));
+        const reconciledRecords = reconcilePendingMessageReactions(records, messageRecordsRef.current, pendingReactionKeysRef.current);
+        messageRecordsRef.current = mergeBoundedMessageRecords(
+          messageRecordsRef.current,
+          reconciledRecords,
+          requestedIds,
+          MAX_MESSAGE_RECORDS,
+        );
+        if (import.meta.env.DEV) console.debug("[chat-hydration]", {
+          phase: "resolved",
+          generation,
+          requestedCount: batch.length,
+          returnedCount: records.length,
+          missingCount: missingFromSqlite.length,
+          cacheCount: messageRecordsRef.current.size,
+          missingIds: missingFromSqlite,
+        });
+        setMessageRecordsVersion((version) => version + 1);
+      }).catch((error: unknown) => {
+        if (selectedChatIdRef.current === chatId && messageChatGenerationRef.current === generation && import.meta.env.DEV) {
+          console.debug("[chat-hydration]", { phase: "failed", generation, requestedCount: batch.length, error: String(error) });
+        }
+      }).finally(() => pendingKeys.forEach((key) => pendingMessageRecordIdsRef.current.delete(key)));
+    }
+  }, [messageRecordsRefreshVersion, messageWindow.length, selectedChatId, visibleMessageIds, visibleMessageIdsKey]);
+  useEffect(() => { chatsRef.current = chats; }, [chats]);
+  useEffect(() => {
+    if (!mainWindowPresented) return;
+    if (skipInitialPresenceWatch && !skippedInitialPresenceWatch.current) {
+      skippedInitialPresenceWatch.current = true;
+      return;
+    }
+    if (authStatus !== "authenticated") {
+      clearPresence();
+      return;
+    }
+    if (!presenceListenerReady || !presenceUserIds.length) return;
+    let active = true;
+    let retryTimer: number | undefined;
+    let attempt = 0;
+    const retryDelays = [1_500, 5_000, 15_000];
+    const watch = () => {
+      void invoke("watch_chat_presence", { userIds: presenceUserIds })
+        .catch(() => {
+          if (!active || attempt >= retryDelays.length) return;
+          retryTimer = window.setTimeout(() => {
+            attempt += 1;
+            watch();
+          }, retryDelays[attempt]);
+        });
+    };
+    watch();
+    return () => {
+      active = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
+  // The stable joined key prevents refreshing previews from re-requesting the same roster.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authStatus, clearPresence, mainWindowPresented, presenceListenerReady, presenceUserKey, skipInitialPresenceWatch]);
+
+  const loadChatMembers = useCallback(async (chatId: string) => {
+    const requestId = ++membersRequestId.current;
+    setIsLoadingMembers(true);
+    setMembersIssue(null);
+    setChatMemberActionIssue(null);
+    try {
+      const members = await invoke<ChatMember[]>("get_chat_members", { chatId });
+      if (requestId === membersRequestId.current) setChatMembers(members);
+    } catch (error) {
+      if (requestId !== membersRequestId.current) return;
+      reportError(error, setMembersIssue);
+    } finally {
+      if (requestId === membersRequestId.current) setIsLoadingMembers(false);
+    }
+  }, []);
+
+  const openChatMembers = useCallback(() => {
+    if (!selectedChat) return;
+    setMembersDialogChatId(selectedChat.id);
+    setChatMembers([]);
+    void loadChatMembers(selectedChat.id);
+  }, [loadChatMembers, selectedChat]);
+
+  const closeChatMembers = useCallback(() => {
+    membersRequestId.current += 1;
+    setMembersDialogChatId("");
+    setChatMembers([]);
+    setMembersIssue(null);
+    setChatMemberActionIssue(null);
+    setRemovingChatMemberId(null);
+    setAddingChatMemberId(null);
+    setIsLoadingMembers(false);
+  }, []);
+
+  const removeGroupChatMember = useCallback(async (userId: string) => {
+    const chatId = membersDialogChatId;
+    if (!chatId || !userId || removingChatMemberId || addingChatMemberId) return;
+    setRemovingChatMemberId(userId);
+    setChatMemberActionIssue(null);
+    try {
+      await invoke<void>("remove_group_chat_member", { chatId, userId });
+      if (membersDialogChatId === chatId) {
+        const normalize = (value: string) => value.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
+        setChatMembers((current) => current.filter((member) => !member.userId || normalize(member.userId) !== normalize(userId)));
+      }
+    } catch (error) {
+      const actionIssue = readIssue(error);
+      if (isReauthenticationIssue(actionIssue)) useAuthStore.getState().requireReauthentication(actionIssue);
+      else if (membersDialogChatId === chatId) setChatMemberActionIssue(actionIssue);
+    } finally {
+      setRemovingChatMemberId(null);
+    }
+  }, [addingChatMemberId, membersDialogChatId, removingChatMemberId]);
+
+  const addGroupChatMember = useCallback(async (person: DirectoryPerson, shareHistory: boolean, addAsGuest: boolean) => {
+    const chatId = membersDialogChatId;
+    if (!chatId || !person.id || addingChatMemberId || removingChatMemberId) return false;
+    setAddingChatMemberId(person.id);
+    setChatMemberActionIssue(null);
+    try {
+      await invoke<void>("add_group_chat_member", { chatId, userId: person.id, shareHistory, addAsGuest });
+      if (membersDialogChatId === chatId) {
+        const normalize = (value: string) => value.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
+        setChatMembers((current) => current.some((member) => member.userId && normalize(member.userId) === normalize(person.id))
+          ? current
+          : [...current, { id: null, userId: person.id, displayName: person.displayName, roles: addAsGuest ? ["guest"] : ["owner"] }]);
+      }
+      return true;
+    } catch (error) {
+      const actionIssue = readIssue(error);
+      if (isReauthenticationIssue(actionIssue)) useAuthStore.getState().requireReauthentication(actionIssue);
+      else if (membersDialogChatId === chatId) setChatMemberActionIssue(actionIssue);
+      return false;
+    } finally {
+      setAddingChatMemberId(null);
+    }
+  }, [addingChatMemberId, membersDialogChatId, removingChatMemberId]);
+
+  const closeNewChat = useCallback(() => setNewChatOpen(false), []);
+
+  const loadSavedMessages = useCallback(async () => {
+    const requestId = ++savedMessagesRequestId.current;
+    setIsLoadingSavedMessages(true);
+    setSavedMessagesIssue(null);
+    try {
+      const items = await invoke<SavedMessage[]>("list_saved_messages");
+      if (requestId !== savedMessagesRequestId.current) return;
+      setSavedMessages(items);
+      setSavedMessageIds(Object.fromEntries(
+        items.map((item) => [savedMessageKey(item.conversationId, item.messageId), true]),
+      ));
+      return items;
+    } catch (error) {
+      if (requestId !== savedMessagesRequestId.current) return;
+      reportError(error, setSavedMessagesIssue);
+      return null;
+    } finally {
+      if (requestId === savedMessagesRequestId.current) setIsLoadingSavedMessages(false);
+    }
+  }, []);
+
+  const openSavedMessages = useCallback(() => {
+    setSavedMessagesOpen(true);
+    void loadSavedMessages();
+  }, [loadSavedMessages]);
+
+  const closeSavedMessages = useCallback(() => {
+    savedMessagesRequestId.current += 1;
+    setSavedMessagesOpen(false);
+    setSavedMessages([]);
+    setSavedMessagesIssue(null);
+    setIsLoadingSavedMessages(false);
+  }, []);
+
+  const loadMentions = useCallback(async () => {
+    const requestId = ++mentionsRequestId.current;
+    setIsLoadingMentions(true);
+    setMentionsIssue(null);
+    try {
+      const items = await invoke<Mention[]>("list_mentions");
+      if (requestId === mentionsRequestId.current) setMentions(items);
+    } catch (error) {
+      if (requestId === mentionsRequestId.current) reportError(error, setMentionsIssue);
+    } finally {
+      if (requestId === mentionsRequestId.current) setIsLoadingMentions(false);
+    }
+  }, []);
+
+  const openMentions = useCallback(() => {
+    setMentionsOpen(true);
+    void loadMentions();
+  }, [loadMentions]);
+
+  const closeMentions = useCallback(() => {
+    mentionsRequestId.current += 1;
+    setMentionsOpen(false);
+    setMentions([]);
+    setMentionsIssue(null);
+    setIsLoadingMentions(false);
+    setMarkingMentionMessageId(null);
+    setIsMarkingAllMentionsRead(false);
+    setOpeningMentionMessageId(null);
+  }, []);
+
+  const markMentionRead = useCallback(async (mention: Mention) => {
+    if (markingMentionMessageId) return;
+    setMarkingMentionMessageId(mention.messageId);
+    setMentionsIssue(null);
+    try {
+      await invoke<void>("mark_mention_read", { messageId: mention.messageId });
+      setMentions((current) => current.map((item) => item.messageId === mention.messageId
+        ? { ...item, isRead: true }
+        : item));
+    } catch (error) {
+      reportError(error, setMentionsIssue);
+    } finally {
+      setMarkingMentionMessageId(null);
+    }
+  }, [markingMentionMessageId]);
+
+  const markAllMentionsRead = useCallback(async () => {
+    if (isMarkingAllMentionsRead) return;
+    setIsMarkingAllMentionsRead(true);
+    setMentionsIssue(null);
+    try {
+      await invoke<void>("mark_all_mentions_read");
+      setMentions((current) => current.map((item) => ({ ...item, isRead: true })));
+    } catch (error) {
+      reportError(error, setMentionsIssue);
+    } finally {
+      setIsMarkingAllMentionsRead(false);
+    }
+  }, [isMarkingAllMentionsRead]);
+
+  const setMessageSaved = useCallback(async (
+    conversationId: string,
+    rootId: string,
+    messageId: string,
+    saved: boolean,
+  ) => {
+    const key = savedMessageKey(conversationId, messageId);
+    if (savingMessageKeyRef.current || messageMutationTokensRef.current.has(messageId)
+      || hasPendingReactionMutation(pendingReactionKeysRef.current, conversationId, messageId)) return;
+    const wasSaved = Boolean(savedMessageIds[key]);
+    if (wasSaved === saved) return;
+    const mutationToken = crypto.randomUUID();
+    const removedItems = saved ? [] : savedMessages.filter((item) =>
+      savedMessageKey(item.conversationId, item.messageId) === key,
+    );
+    savingMessageKeyRef.current = key;
+    messageMutationTokensRef.current.set(messageId, mutationToken);
+    setSavingMessageKey(key);
+    setSavedActionIssue(null);
+    setSavedMessageIds((current) => {
+      if (saved) return { ...current, [key]: true };
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    if (!saved) {
+      setSavedMessages((current) => current.filter((item) =>
+        savedMessageKey(item.conversationId, item.messageId) !== key,
+      ));
+    }
+    const rollbackSavedState = () => {
+      setSavedMessageIds((current) => {
+        if (wasSaved) return { ...current, [key]: true };
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      if (removedItems.length) {
+        setSavedMessages((current) => {
+          const byKey = new Map(current.map((item) => [savedMessageKey(item.conversationId, item.messageId), item]));
+          for (const item of removedItems) byKey.set(savedMessageKey(item.conversationId, item.messageId), item);
+          return [...byKey.values()].sort((left, right) => right.savedAt.localeCompare(left.savedAt));
+        });
+      }
+    };
+    try {
+      await invoke<void>("set_saved_message", { conversationId, rootId, messageId, saved });
+      if (saved && savedMessagesOpen) {
+        await loadSavedMessages();
+      }
+    } catch (error) {
+      const actionIssue = readIssue(error);
+      if (isMutationOutcomeUncertain(actionIssue.code)) {
+        const serverItems = await loadSavedMessages();
+        if (serverItems) {
+          const serverSaved = serverItems.some((item) =>
+            savedMessageKey(item.conversationId, item.messageId) === key,
+          );
+          if (serverSaved === saved) {
+            setSavedActionIssue(null);
+            return;
+          }
+          setSavedActionIssue(actionIssue);
+          return;
+        }
+        rollbackSavedState();
+        setSavedActionIssue({
+          code: "saved_message_unconfirmed",
+          message: "Não foi possível confirmar se a mensagem foi salva. O estado local foi restaurado; abra a lista de salvos antes de tentar novamente.",
+        });
+        return;
+      }
+      rollbackSavedState();
+      if (isReauthenticationIssue(actionIssue)) useAuthStore.getState().requireReauthentication(actionIssue);
+      setSavedActionIssue(actionIssue);
+    } finally {
+      savingMessageKeyRef.current = null;
+      if (messageMutationTokensRef.current.get(messageId) === mutationToken) {
+        messageMutationTokensRef.current.delete(messageId);
+      }
+      setSavingMessageKey(null);
+    }
+  }, [loadSavedMessages, savedMessageIds, savedMessages, savedMessagesOpen]);
+
+  const createChat = useCallback(async (recipients: string[], guestRecipients: string[], topic: string | null) => {
+    if (creatingChatRef.current) return;
+    creatingChatRef.current = true;
+    setIsCreatingChat(true);
+    setNewChatIssue(null);
+    try {
+      const created = await invoke<Conversation>("create_chat", { input: { recipients, guestRecipients, topic } });
+      const existing = chatsRef.current.find((chat) => chat.id === created.id);
+      const nextChats = mergeConversations(chatsRef.current, [
+        existing
+          ? { ...created, preview: existing.preview, lastMessageAt: existing.lastMessageAt }
+          : created,
+      ]);
+      chatsRef.current = nextChats;
+      setChats(nextChats);
+      requestChatSyncScan();
+      setSelectedChatId(created.id);
+      setQuery("");
+      setNewChatOpen(false);
+      setIssue(null);
+    } catch (error) {
+      reportError(error, setNewChatIssue, true);
+    } finally {
+      creatingChatRef.current = false;
+      setIsCreatingChat(false);
+    }
+  }, [setSelectedChatId]);
+
+  const createProfileChat = useCallback(async (userId: string, openConversation: boolean) => {
+    const created = await invoke<Conversation>("create_chat", { input: { recipients: [userId], guestRecipients: [], topic: null } });
+    const existing = chatsRef.current.find((chat) => chat.id === created.id);
+    const nextChats = mergeConversations(chatsRef.current, [
+      existing ? { ...created, preview: existing.preview, lastMessageAt: existing.lastMessageAt } : created,
+    ]);
+    chatsRef.current = nextChats;
+    setChats(nextChats);
+    requestChatSyncScan();
+    if (openConversation) setSelectedChatId(created.id);
+    return created.id;
+  }, [setSelectedChatId]);
+
+  const openProfileChat = useCallback(async (userId: string) => {
+    await createProfileChat(userId, true);
+    closeMentionProfile();
+  }, [createProfileChat, closeMentionProfile]);
+
+  const startProfileCall = useCallback(async (userId: string, withVideo: boolean) => {
+    const chatId = await createProfileChat(userId, false);
+    const url = await invoke<string>("get_chat_call_link_for_mode", { chatId, withVideo });
+    await invoke("open_external_url", { url });
+    closeMentionProfile();
+  }, [createProfileChat, closeMentionProfile]);
+
+  const renameGroupChat = useCallback(async (topic: string) => {
+    const target = renameChatTarget;
+    if (!target || renamingChatRef.current || pendingChatMutationIdsRef.current.has(target.chatId)) return;
+    const previous = chatsRef.current.find((chat) => chat.id === target.chatId);
+    if (!previous) return;
+    pendingChatMutationIdsRef.current.add(target.chatId);
+    renamingChatRef.current = true;
+    const optimistic = chatsRef.current.map((chat) => chat.id === target.chatId ? { ...chat, title: topic } : chat);
+    chatsRef.current = optimistic;
+    setChats(optimistic);
+    setIsRenamingChat(true);
+    setRenameChatIssue(null);
+    try {
+      const updated = await invoke<Conversation>("rename_group_chat", { chatId: target.chatId, topic });
+      const nextChats = chatsRef.current.map((chat) => chat.id === updated.id ? { ...chat, title: updated.title } : chat);
+      chatsRef.current = nextChats;
+      setChats(nextChats);
+      setRenameChatTarget(null);
+    } catch (error) {
+      const issue = readIssue(error);
+      if (isMutationOutcomeUncertain(issue.code)) {
+        try {
+          const confirmed = await invoke<Conversation>("refresh_chat_details", { chatId: target.chatId });
+          const reconciled = chatsRef.current.map((chat) => chat.id === confirmed.id
+            ? { ...chat, title: confirmed.title, preview: confirmed.preview || chat.preview, lastMessageAt: confirmed.lastMessageAt ?? chat.lastMessageAt }
+            : chat);
+          chatsRef.current = reconciled;
+          setChats(reconciled);
+          if (confirmed.title === topic) {
+            setRenameChatTarget(null);
+            setRenameChatIssue(null);
+            return;
+          }
+          setRenameChatIssue(issue);
+          return;
+        } catch (reconciliationError) {
+          const reconciliationIssue = readIssue(reconciliationError, true);
+          if (isReauthenticationIssue(reconciliationIssue)) useAuthStore.getState().requireReauthentication(reconciliationIssue);
+        }
+      }
+      const restored = chatsRef.current.map((chat) => chat.id === target.chatId && chat.title === topic ? previous : chat);
+      chatsRef.current = restored;
+      setChats(restored);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      else setRenameChatIssue(issue);
+    } finally {
+      renamingChatRef.current = false;
+      pendingChatMutationIdsRef.current.delete(target.chatId);
+      setIsRenamingChat(false);
+    }
+  }, [renameChatTarget]);
+
+  const searchDirectoryPeople = useCallback(async (query: string) => {
+    try {
+      return await invoke<DirectoryPerson[]>("search_directory_people", { query });
+    } catch (error) {
+      const searchIssue = readIssue(error);
+      if (isReauthenticationIssue(searchIssue)) {
+        useAuthStore.getState().requireReauthentication(searchIssue);
+      }
+      throw error;
+    }
+  }, []);
+
+  const prepareHeaderCall = useCallback((mode: HeaderCallMode): HeaderCallIntent | null => {
+    if (!selectedChat) return null;
+    setHeaderCallMenuOpen(false);
+    // TODO: pass this typed intent to the future call orchestration service.
+    // The header is intentionally presentation-only until real calling is in scope.
+    return {
+      conversationId: selectedChat.id,
+      mode,
+      conversationKind: isGroupConversation(selectedChat) ? "group" : "direct",
+    };
+  }, [selectedChat]);
+
+  const startDirectCall = useCallback(async () => {
+    if (!selectedChat || callLaunchRef.current) return;
+    callLaunchRef.current = true;
+    setCallLaunch({ phase: "creating" });
+    try {
+      const joinUrl = await invoke<string>("get_chat_call_link", { chatId: selectedChat.id });
+      setCallLaunch({ phase: "opening", joinUrl });
+      try {
+        await invoke("open_external_url", { url: joinUrl });
+        setCallLaunch({ phase: "opened", joinUrl });
+      } catch (error) {
+        setCallLaunch({ phase: "open-failed", joinUrl, message: readIssue(error).message });
+      }
+    } catch (error) {
+      const issue = readIssue(error);
+      if (isReauthenticationIssue(issue)) {
+        useAuthStore.getState().requireReauthentication(issue);
+        setCallLaunch(null);
+      } else {
+        setCallLaunch({ phase: "failed", code: issue.code, message: issue.message });
+      }
+    } finally {
+      callLaunchRef.current = false;
+    }
+  }, [selectedChat]);
+
+  const reopenDirectCall = useCallback(async (joinUrl: string) => {
+    if (callLaunchRef.current) return;
+    callLaunchRef.current = true;
+    setCallLaunch({ phase: "opening", joinUrl });
+    try {
+      await invoke("open_external_url", { url: joinUrl });
+      setCallLaunch({ phase: "opened", joinUrl });
+    } catch (error) {
+      setCallLaunch({ phase: "open-failed", joinUrl, message: readIssue(error).message });
+    } finally {
+      callLaunchRef.current = false;
+    }
+  }, []);
+
+  const applyChatList = useCallback((page: ConversationPage, replace = false, preferredChatId?: string | null, preserveRemoteHasMore = false) => {
+    const previousById = new Map(chatsRef.current.map((chat) => [chat.id, chat]));
+    const items = page.items.map((chat) => {
+      const previous = previousById.get(chat.id);
+      if (!previous) return chat;
+      const preservesPeer = chat.chatType === "oneOnOne"
+        && chat.title === "Chat individual"
+        && previous.avatarMembers[0]?.displayName
+        && previous.avatarMembers[0].userId === chat.avatarMembers[0]?.userId;
+      return {
+        ...mergeConversationMetadata(previous, chat),
+        isUnread: chat.isUnread ?? previous.isUnread,
+        ...(preservesPeer ? { title: previous.title, avatarMembers: previous.avatarMembers } : {}),
+      };
+    });
+    const retained = replace
+      ? chatsRef.current.filter((chat) => !sectionsHydratedRef.current || sectionChatIdsRef.current.has(chat.id))
+      : chatsRef.current;
+    const nextChats = mergeConversations(retained, items);
+    chatsRef.current = nextChats;
+    setChats(nextChats);
+    if (!preserveRemoteHasMore) {
+      hasMoreChatsRef.current = page.hasMore;
+      setHasMoreChats(page.hasMore);
+    }
+    const current = selectedChatIdRef.current;
+    if (preferredChatId && nextChats.some((chat) => chat.id === preferredChatId)) setSelectedChatId(preferredChatId);
+    else if (!current && nextChats[0]) setSelectedChatId(nextChats[0].id);
+    else if (current && !nextChats.some((chat) => chat.id === current) && nextChats[0]) setSelectedChatId(nextChats[0].id);
+  }, [setSelectedChatId]);
+
+  useEffect(() => {
+    if (!skipStartupCatalogRequest || !mainWindowPresented || !profileCacheSafe || authStatus !== "authenticated") return;
+    let active = true;
+    const unlisten = listenForChatCatalogReady(() => {
+      void invoke<ConversationPage>("list_cached_chats").then((page) => {
+        if (active) applyChatList(page);
+      }).catch(() => {});
+    });
+    return () => { active = false; unlisten(); };
+  }, [applyChatList, authStatus, mainWindowPresented, profileCacheSafe, skipStartupCatalogRequest]);
+
+  const markChatUnread = useCallback(async (chatId: string, lastMessageReadDateTime?: string) => {
+    if (markingChatReadStateId) return;
+    setChatActionIssue(null);
+    setMarkingChatReadStateId(chatId);
+    const previousUnread = chatsRef.current.find((chat) => chat.id === chatId)?.isUnread ?? null;
+    const previousSelectedChatId = selectedChatIdRef.current;
+    manualUnreadChatIdsRef.current.add(chatId);
+    const optimisticChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: true } : chat);
+    chatsRef.current = optimisticChats;
+    setChats(optimisticChats);
+    let movedToChatId = "";
+    if (previousSelectedChatId === chatId) {
+      movedToChatId = optimisticChats.find((chat) => chat.id !== chatId)?.id ?? "";
+      setSelectedChatId(movedToChatId);
+    }
+    try {
+      if (lastMessageReadDateTime) {
+        await invoke<void>("mark_chat_unread_from_message", { chatId, lastMessageReadDateTime });
+      } else {
+        await invoke<void>("mark_chat_unread", { chatId });
+      }
+    } catch (error) {
+      const issue = readIssue(error);
+      let serverUnread: boolean | undefined;
+      if (isMutationOutcomeUncertain(issue.code)) {
+        try {
+          const states = await invoke<ChatUnreadState[]>("get_chat_unread_states", { chatIds: [chatId] });
+          const state = states.find((item) => item.chatId === chatId);
+          serverUnread = state?.isUnread ?? undefined;
+        } catch (reconciliationError) {
+          const reconciliationIssue = readIssue(reconciliationError);
+          if (isReauthenticationIssue(reconciliationIssue)) useAuthStore.getState().requireReauthentication(reconciliationIssue);
+        }
+      }
+
+      if (issue.code === "local_store" || serverUnread === true) {
+        // Graph accepted the mark-unread operation, or its authoritative read
+        // confirms it, so preserve the optimistic unread state.
+        if (serverUnread === true) setChatActionIssue(null);
+        else setChatActionIssue({ ...issue, message: `O Teams marcou a conversa como não lida, mas o cache local não foi atualizado. ${issue.message}` });
+        return;
+      }
+
+      const rolledBackChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: previousUnread } : chat);
+      chatsRef.current = rolledBackChats;
+      setChats(rolledBackChats);
+      manualUnreadChatIdsRef.current.delete(chatId);
+      if (previousSelectedChatId === chatId && selectedChatIdRef.current === movedToChatId) {
+        setSelectedChatId(chatId);
+      }
+      if (isReauthenticationIssue(issue)) {
+        useAuthStore.getState().requireReauthentication(issue);
+        setChatActionIssue(null);
+      } else if (isMutationOutcomeUncertain(issue.code)) {
+        setChatActionIssue({
+          code: "chat_unread_unconfirmed",
+          message: serverUnread === false
+            ? "O Teams não marcou a conversa como não lida. O estado anterior foi restaurado."
+            : "Não foi possível confirmar se a conversa foi marcada como não lida. O estado anterior foi restaurado; sincronize antes de tentar novamente.",
+        });
+      } else {
+        setChatActionIssue({ ...issue, message: `Não foi possível marcar a conversa como não lida. ${issue.message}` });
+      }
+    } finally {
+      setMarkingChatReadStateId(null);
+    }
+  }, [markingChatReadStateId, setSelectedChatId]);
+
+  const openMentionConversation = useCallback(async (mention: Mention) => {
+    if (openingMentionMessageId) return;
+    if (mention.kind === "channel" || mention.kind === "team") {
+      if (!mention.threadId.startsWith("19:") || !mention.threadId.endsWith("@thread.tacv2")) return;
+      setOpeningMentionMessageId(mention.messageId);
+      setMentionsIssue(null);
+      closeMentions();
+      onOpenChannelMention(mention.threadId);
+      return;
+    }
+    if (mention.threadId.endsWith("@thread.tacv2")) return;
+    setOpeningMentionMessageId(mention.messageId);
+    setMentionsIssue(null);
+    let conversation = chatsRef.current.find((chat) => chat.id === mention.threadId);
+    let acquiredPaginationLock = false;
+    try {
+      if (!conversation && hasMoreChatsRef.current) {
+        if (loadingMoreChatsRef.current) {
+          setMentionsIssue({ code: "chat_list_busy", message: "A lista está sendo carregada. Tente abrir esta menção novamente em instantes." });
+          return;
+        }
+        loadingMoreChatsRef.current = true;
+        acquiredPaginationLock = true;
+        setIsLoadingMoreChats(true);
+        for (let pageIndex = 0; pageIndex < 10 && hasMoreChatsRef.current && !conversation; pageIndex += 1) {
+          const page = await invoke<ConversationPage>("load_more_chats");
+          applyChatList(page);
+          requestChatSyncScan();
+          conversation = page.items.find((chat) => chat.id === mention.threadId);
+          if (page.items.length === 0) break;
+        }
+      }
+      if (!conversation) {
+        setMentionsIssue({
+          code: "mention_conversation_not_loaded",
+          message: "A conversa desta menção não está entre as páginas carregadas. Carregue mais conversas e tente novamente.",
+        });
+        return;
+      }
+      setQuery("");
+      closeMentions();
+      setSelectedChatId(conversation.id);
+    } catch (error) {
+      reportError(error, setMentionsIssue);
+    } finally {
+      if (acquiredPaginationLock) {
+        loadingMoreChatsRef.current = false;
+        setIsLoadingMoreChats(false);
+      }
+      setOpeningMentionMessageId(null);
+    }
+  }, [applyChatList, closeMentions, onOpenChannelMention, openingMentionMessageId, setSelectedChatId]);
+
+  const loadChatUnreadStates = useCallback(async () => {
+    if (isLoadingUnreadStates) return;
+    const unknownChats = chatsRef.current.filter((chat) => chat.isUnread === null).slice(0, 200);
+    if (unknownChats.length === 0) {
+      setUnreadStateIssue(null);
+      return;
+    }
+    const session = useAuthStore.getState();
+    if (session.status !== "authenticated") {
+      setUnreadStateIssue({
+        code: "unread_session_unconfirmed",
+        message: session.status === "checking"
+          ? "A sessão Teams ainda está sendo verificada. Tente consultar o filtro novamente em instantes."
+          : "A sessão Teams não está confirmada. Entre para consultar o estado de leitura.",
+      });
+      return;
+    }
+
+    const requestId = ++unreadRequestId.current;
+    setIsLoadingUnreadStates(true);
+    setUnreadStateIssue(null);
+    try {
+      const states = await invoke<ChatUnreadState[]>("get_chat_unread_states", {
+        chatIds: unknownChats.map((chat) => chat.id),
+      });
+      if (requestId !== unreadRequestId.current) return;
+      const stateByChatId = new Map(states.map((item) => [item.chatId, item.isUnread]));
+      const nextChats = chatsRef.current.map((chat) => {
+        const isUnread = stateByChatId.get(chat.id);
+        return chat.isUnread === null && isUnread != null ? { ...chat, isUnread } : chat;
+      });
+      chatsRef.current = nextChats;
+      setChats(nextChats);
+      if (nextChats.some((chat) => chat.isUnread === null)) {
+        setUnreadStateIssue({
+          code: "unread_state_partial",
+          message: "O Graph retornou apenas parte do estado de leitura. Consulte novamente para completar o filtro.",
+        });
+      }
+    } catch (error) {
+      if (requestId !== unreadRequestId.current) return;
+      const issue = readAppError(error, "Não foi possível consultar o estado de leitura no Microsoft Graph.");
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setUnreadStateIssue(issue);
+    } finally {
+      if (requestId === unreadRequestId.current) setIsLoadingUnreadStates(false);
+    }
+  }, [isLoadingUnreadStates]);
+
+  useEffect(() => {
+    if (startupChatListApplied.current) return;
+    if (!profileReady || !profileCacheSafe) {
+      unreadRequestId.current += 1;
+      setIsLoadingUnreadStates(false);
+      setUnreadStateIssue(null);
+      chatsRef.current = [];
+      setChatActionIssue(null);
+      setMarkingChatReadStateId(null);
+      manualUnreadChatIdsRef.current.clear();
+      messageWindowRef.current = [];
+      messageRecordsRef.current.clear();
+      setChats([]);
+      setMessageWindow([]);
+      setSelectedChatId("");
+      setHasOlderMessages(false);
+      setHasNewerMessages(false);
+      setIsLoadingChats(!profileReady);
+      setIssue(profileReady ? useAuthStore.getState().profileIssue ?? {
+        code: "account_cache_unavailable",
+        message: "Não foi possível confirmar a conta nem limpar o cache local. Tente entrar novamente.",
+      } : null);
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        // Render the account-scoped SQLite snapshot immediately, then refresh it
+        // from Teams below. The profile request is auxiliary and must not gate the cache.
+        try {
+          const cached = startupSnapshot?.conversations;
+          const [initialPage, lastSelectedChatId] = cached
+            ? [cached, startupSnapshot.selectedChatId]
+            : await Promise.all([
+              invoke<ConversationPage>("list_cached_chats"),
+              invoke<string | null>("get_last_selected_chat_id"),
+            ]);
+          const cachedSelection = !cached && lastSelectedChatId && !initialPage.items.some((chat) => chat.id === lastSelectedChatId)
+            ? await invoke<Conversation | null>("get_cached_chat", { chatId: lastSelectedChatId }).catch(() => null)
+            : null;
+          const resolvedPage = cachedSelection
+            ? { ...initialPage, items: [...initialPage.items, cachedSelection] }
+            : initialPage;
+          if (active) {
+            applyChatList(resolvedPage, true, lastSelectedChatId);
+            startupChatListApplied.current = true;
+            setIsLoadingChats(false);
+          }
+        } catch (error) {
+          if (active) reportError(error, setIssue);
+        }
+
+        // `auth_status` checks whether a durable refresh credential exists. Probe the
+        // conversation service here so connectivity failures stay distinct
+        // from login and Graph permission state.
+        const authState = useAuthStore.getState();
+        if (!skipStartupCatalogRequest && !authState.dataRetrying && !isReauthenticationIssue(authState.issue)) {
+          try {
+            const updated = await refreshChatPageFromStart();
+            if (active) {
+              applyChatList(updated);
+              requestChatSyncScan();
+              // The remote chat catalog establishes the current user's Teams ID.
+              // Retry the auxiliary identity lookup only after that ID is known,
+              // and refresh folders against the now-warm Teams session.
+              void useAuthStore.getState().loadCurrentUserProfile(true);
+              void refreshSections();
+              setIssue(null);
+              useAuthStore.getState().setConnectionIssue(null);
+              useAuthStore.getState().clearReauthentication();
+            }
+          } catch (error) {
+            if (active) reportError(error, setIssue, true);
+          }
+        }
+      } finally {
+        if (active) setIsLoadingChats(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [applyChatList, profileCacheSafe, profileReady, refreshSections, skipStartupCatalogRequest, startupSnapshot]);
+
+  useEffect(() => {
+    setChats((current) => current.map((chat) =>
+      chat.id === "48:notes" && chat.title !== currentUserDisplayName
+        ? { ...chat, title: currentUserDisplayName }
+        : chat,
+    ));
+  }, [currentUserDisplayName]);
+
+  useEffect(() => {
+    const assigned = new Set(sections?.flatMap((section) => section.chatIds));
+    sectionChatIdsRef.current = assigned;
+    sectionsHydratedRef.current = sections !== null;
+    if (!mainWindowPresented || isLoadingChats || !sectionChatLoadingEnabled) {
+      setFetchingSectionChats(false);
+      return;
+    }
+    const knownIds = new Set(chatsRef.current.map((chat) => chat.id));
+    const missing = [...assigned].filter((id) => !knownIds.has(id));
+    setFetchingSectionChats(missing.length > 0);
+    if (!missing.length) return;
+    let active = true;
+    void (async () => {
+      try {
+        const unresolvedIds = new Set<string>();
+        for (let index = 0; active && index < missing.length; index += 6) {
+          const result = await invoke<{ items: Conversation[]; unresolvedChatIds: string[] }>("load_section_chats", {
+            chatIds: missing.slice(index, index + 6),
+            allowRemote: sectionChatRemoteEnabled,
+          });
+          if (!active) return;
+          result.unresolvedChatIds.forEach((id) => unresolvedIds.add(id));
+          if (!result.items.length) continue;
+          const known = new Set(chatsRef.current.map((chat) => chat.id));
+          const items = result.items.map((chat) => chat.id === "48:notes"
+            ? { ...chat, title: currentUserDisplayName }
+            : chat);
+          applyChatList({ items: items.filter((chat) => !known.has(chat.id)), hasMore: hasMoreChatsRef.current });
+          requestChatSyncScan();
+        }
+        if (active && unresolvedIds.size > 0) {
+          setChatActionIssue({
+            code: "section_chats_unavailable",
+            message: `${unresolvedIds.size} conversa(s) da seção não puderam ser carregadas. Use Atualizar conversas para tentar novamente.`,
+          });
+        }
+      } catch (error) {
+        if (active) setChatActionIssue(readIssue(error));
+      } finally {
+        if (active) setFetchingSectionChats(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [applyChatList, currentUserDisplayName, isLoadingChats, mainWindowPresented, sectionChatLoadingEnabled, sectionChatRemoteEnabled, sections]);
+
+  useEffect(() => {
+    if (dataRetryVersion === lastDataRetryVersion.current) return;
+    lastDataRetryVersion.current = dataRetryVersion;
+    let active = true;
+    setIsLoadingChats(true);
+    void (async () => {
+      let retrySucceeded = false;
+      let retryMessage: string | undefined;
+      try {
+        const updated = await refreshChatPageFromStart();
+        if (active) {
+          applyChatList(updated, true);
+          requestChatSyncScan();
+          setIssue(null);
+          useAuthStore.getState().setConnectionIssue(null);
+        }
+        retrySucceeded = true;
+      } catch (error) {
+        const retryIssue = readIssue(error, true);
+        retryMessage = retryIssue.message;
+        if (active) reportError(error, setIssue, true);
+      } finally {
+        useAuthStore.getState().finishDataRetry(retrySucceeded, retryMessage);
+        if (active) setIsLoadingChats(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [applyChatList, dataRetryVersion]);
+
+  const loadMoreChats = useCallback(async () => {
+    if (!hasMoreChats || isLoadingChats || loadingMoreChatsRef.current) return;
+    loadingMoreChatsRef.current = true;
+    setIsLoadingMoreChats(true);
+    try {
+      const page = await invoke<ConversationPage>("load_more_chats");
+      applyChatList(page);
+      // The background catalog worker persists/sweeps these pages itself.
+      // Requesting a full cached-chat scan after every page while the Meetings
+      // filter drains the catalog would repeatedly restart expensive message
+      // work and compete with the initial meeting history load.
+      if (chatListFilter !== "meetings") requestChatSyncScan();
+    } catch (error) {
+      const loadIssue = readIssue(error);
+      if (loadIssue.code === "teams_chat_cursor") {
+        try {
+          const firstPage = await refreshChatPageFromStart();
+          applyChatList(firstPage, true);
+          requestChatSyncScan();
+          setIssue(null);
+        } catch (refreshError) {
+          reportError(refreshError, setIssue, true);
+        }
+      } else {
+        reportError(error, setIssue, true);
+      }
+    } finally {
+      loadingMoreChatsRef.current = false;
+      setIsLoadingMoreChats(false);
+    }
+  }, [applyChatList, chatListFilter, hasMoreChats, isLoadingChats]);
+
+  // The Meetings filter is a view over the conversation catalog, not a separate
+  // server query. Continue the same bounded catalog cursor while this view is
+  // active so older meeting threads are not hidden behind the first chat page.
+  // This fetches conversation metadata only; message histories remain on-demand
+  // and are loaded through the Message Engine when a meeting chat is opened.
+  useEffect(() => {
+    if (
+      chatListFilter !== "meetings"
+      || !mainWindowPresented
+      || authStatus !== "authenticated"
+      || isLoadingChats
+      || isLoadingMoreChats
+      || !hasMoreChats
+    ) return;
+    const timer = window.setTimeout(() => { void loadMoreChats(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [authStatus, chatListFilter, hasMoreChats, isLoadingChats, isLoadingMoreChats, loadMoreChats, mainWindowPresented]);
+
+  // The remote catalog cursor can finish before all locally persisted meeting
+  // threads are represented in the current UI list. Walk the SQLite meeting
+  // index independently; this loads metadata only and merges by conversation ID.
+  useEffect(() => {
+    if (chatListFilter !== "meetings" || !mainWindowPresented || authStatus !== "authenticated"
+      || isLoadingChats || cachedMeetingScanInFlightRef.current || cachedMeetingScanCompleteRef.current) return;
+    let active = true;
+    cachedMeetingScanInFlightRef.current = true;
+    void (async () => {
+      try {
+        while (active) {
+          const offset = cachedMeetingOffsetRef.current;
+          const page = await invoke<ConversationPage>("list_cached_meeting_chats", { offset, limit: 50 });
+          if (!active) break;
+          if (page.items.length) {
+            cachedMeetingOffsetRef.current += page.items.length;
+            applyChatList(page, false, undefined, true);
+          }
+          if (!page.hasMore || page.items.length === 0) {
+            cachedMeetingScanCompleteRef.current = true;
+            break;
+          }
+          // Yield between bounded SQLite pages so chat rendering remains responsive.
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      } catch (error) {
+        if (active) reportError(error, setIssue, true);
+      } finally {
+        cachedMeetingScanInFlightRef.current = false;
+      }
+    })();
+    return () => { active = false; };
+  }, [applyChatList, authStatus, chatListFilter, isLoadingChats, mainWindowPresented]);
+
+  useEffect(() => {
+    const request = searchConversationRequest;
+    if (!request || isLoadingChats || !profileReady || !profileCacheSafe) return;
+    let active = true;
+    void (async () => {
+      let conversation = chatsRef.current.find((chat) => chat.id === request.chatId);
+      let pagesLoaded = 0;
+      let recoveredCursor = false;
+      try {
+        if (!conversation && hasMoreChatsRef.current && !loadingMoreChatsRef.current) {
+          loadingMoreChatsRef.current = true;
+          setIsLoadingMoreChats(true);
+          while (!conversation && hasMoreChatsRef.current && pagesLoaded < 10) {
+            let page: ConversationPage;
+            try {
+              page = await invoke<ConversationPage>("load_more_chats");
+            } catch (error) {
+              if (readIssue(error).code !== "teams_chat_cursor" || recoveredCursor) throw error;
+              page = await refreshChatPageFromStart();
+              if (!active) return;
+              applyChatList(page, true);
+              requestChatSyncScan();
+              setIssue(null);
+              recoveredCursor = true;
+              pagesLoaded = 0;
+              conversation = page.items.find((chat) => chat.id === request.chatId);
+              continue;
+            }
+            if (!active) return;
+            applyChatList(page);
+            requestChatSyncScan();
+            pagesLoaded += 1;
+            conversation = page.items.find((chat) => chat.id === request.chatId);
+            if (!page.items.length || !page.hasMore) break;
+          }
+        }
+        if (!active) return;
+        if (conversation) {
+          setIssue(null);
+          setQuery("");
+          setSelectedChatId(conversation.id);
+        } else {
+          const loadedCount = chatsRef.current.length;
+          setIssue({
+            code: "chat_search_result_not_loaded",
+            message: `A busca encontrou uma mensagem, mas a conversa não está entre as ${loadedCount} conversas carregadas. Atualize a lista e tente novamente.`,
+          });
+        }
+      } catch (error) {
+        if (active) reportError(error, setIssue, true);
+      } finally {
+        loadingMoreChatsRef.current = false;
+        if (active) setIsLoadingMoreChats(false);
+        onSearchConversationRequestHandled(request.requestId);
+      }
+    })();
+    return () => { active = false; };
+  }, [
+    applyChatList,
+    isLoadingChats,
+    onSearchConversationRequestHandled,
+    profileCacheSafe,
+    profileReady,
+    searchConversationRequest?.requestId,
+  ]);
+
+  const refreshChats = useCallback(async () => {
+    const accountState = useAuthStore.getState();
+    if (!accountState.profileCacheSafe) {
+      setIssue(accountState.profileIssue ?? {
+        code: "account_cache_unavailable",
+        message: "Não foi possível confirmar a conta nem limpar o cache local. Tente entrar novamente.",
+      });
+      return;
+    }
+    if (loadingMoreChatsRef.current) return;
+    setIsLoadingChats(true);
+    setIssue(null);
+    try {
+      const page = await refreshChatPageFromStart();
+      applyChatList(page, true);
+      requestChatSyncScan();
+      // Warm the Teams session and establish the user's ID before reloading
+      // profile metadata and the folder roster.
+      void useAuthStore.getState().loadCurrentUserProfile(true);
+      void refreshSections();
+      useAuthStore.getState().setConnectionIssue(null);
+      useAuthStore.getState().clearReauthentication();
+    } catch (error) {
+      reportError(error, setIssue, true);
+    } finally {
+      setIsLoadingChats(false);
+    }
+  }, [applyChatList, refreshSections]);
+
+  const verifySessionAndLoadChats = useCallback(async () => {
+    setIsCheckingSession(true);
+    try {
+      const session = await useAuthStore.getState().verifySession();
+      if (!session?.authenticated) return;
+      const accountState = useAuthStore.getState();
+      if (!accountState.profileReady || !accountState.profileCacheSafe) {
+        await accountState.loadCurrentUserProfile();
+      }
+      await refreshChats();
+    } finally {
+      setIsCheckingSession(false);
+    }
+  }, [refreshChats]);
+
+  const handleChatListScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    const list = event.currentTarget;
+    if (list.scrollHeight - list.scrollTop - list.clientHeight < 180) void loadMoreChats();
+  }, [loadMoreChats]);
+
+  const markChatAsRead = useCallback(async (chatId: string) => {
+    // Marking read requires Graph identity and write scopes. It is an optional
+    // side effect and must never make a successfully loaded message history
+    // look unavailable when the Teams session itself is still valid.
+    if (!useAuthStore.getState().currentUserProfile || manualUnreadChatIdsRef.current.has(chatId)) return;
+    try {
+      await invoke<void>("mark_chat_read", { chatId });
+      const nextChats = chatsRef.current.map((chat) => chat.id === chatId ? { ...chat, isUnread: false } : chat);
+      chatsRef.current = nextChats;
+      setChats(nextChats);
+    } catch {
+      // Read markers are best-effort; their permissions are independent from
+      // permission to list conversations and read message history.
+    }
+  }, []);
+
+  const setChatMessagePinned = useCallback(async (message: Message, pinned: boolean) => {
+    if (pinningMessageIdRef.current || messageMutationTokensRef.current.has(message.id)
+      || hasPendingReactionMutation(pendingReactionKeysRef.current, message.chatId, message.id)) return;
+    const chatId = message.chatId;
+    const messageId = message.id;
+    const wasPinned = pinnedMessageIds?.includes(messageId) ?? false;
+    const mutationToken = crypto.randomUUID();
+    const request = ++pinnedMessagesRequest.current;
+    messageMutationTokensRef.current.set(messageId, mutationToken);
+    pinningMessageIdRef.current = messageId;
+    setPinningMessageId(messageId);
+    setPinnedMessagesIssue("");
+    setPinnedMessageIds((current) => {
+      const ids = current ?? [];
+      return pinned
+        ? ids.includes(messageId) ? ids : [...ids, messageId]
+        : ids.filter((id) => id !== messageId);
+    });
+    try {
+      await invoke<void>("set_chat_message_pinned", { chatId, messageId, pinned });
+    } catch (error) {
+      if (selectedChatIdRef.current === chatId) {
+        if (request === pinnedMessagesRequest.current) {
+          setPinnedMessageIds((current) => {
+            const ids = current ?? [];
+            return wasPinned
+              ? ids.includes(messageId) ? ids : [...ids, messageId]
+              : ids.filter((id) => id !== messageId);
+          });
+        }
+        setPinnedMessagesIssue(readAppError(error, "Não foi possível alterar a mensagem fixada.").message);
+        // A timeout can happen after Graph accepted the change. Re-read its
+        // authoritative state so the rollback never leaves a false indicator.
+        try {
+          const ids = await invoke<string[]>("list_pinned_chat_message_ids", { chatId });
+          if (selectedChatIdRef.current === chatId && request === pinnedMessagesRequest.current) {
+            setPinnedMessageIds(ids);
+          }
+        } catch { /* Keep the rolled-back SQLite snapshot and the visible error. */ }
+      }
+    } finally {
+      if (pinningMessageIdRef.current === messageId) pinningMessageIdRef.current = null;
+      if (messageMutationTokensRef.current.get(messageId) === mutationToken) {
+        messageMutationTokensRef.current.delete(messageId);
+      }
+      setPinningMessageId((current) => current === messageId ? null : current);
+    }
+  }, [pinnedMessageIds]);
+
+  const ensurePinnedChatMessagesLoaded = useCallback(async (chatId: string) => {
+    if (pinnedMessagesLoadedChat.current === chatId || pinnedMessagesLoadingChat.current === chatId) return;
+    const request = ++pinnedMessagesRequest.current;
+    pinnedMessagesLoadingChat.current = chatId;
+    setIsLoadingPinnedMessages(true);
+    setPinnedMessagesIssue("");
+    try {
+      try {
+        const cached = await invoke<string[]>("list_cached_pinned_chat_message_ids", { chatId });
+        if (request === pinnedMessagesRequest.current && selectedChatIdRef.current === chatId) {
+          setPinnedMessageIds(cached);
+        }
+      } catch { /* SQLite cache is a fast path; Graph remains authoritative. */ }
+      const ids = await invoke<string[]>("list_pinned_chat_message_ids", { chatId });
+      if (request === pinnedMessagesRequest.current && selectedChatIdRef.current === chatId) {
+        pinnedMessagesLoadedChat.current = chatId;
+        setPinnedMessageIds(ids);
+      }
+    } catch (error) {
+      if (selectedChatIdRef.current === chatId) {
+        setPinnedMessagesIssue(readAppError(error, "Não foi possível consultar as mensagens fixadas.").message);
+      }
+    } finally {
+      if (pinnedMessagesLoadingChat.current === chatId) pinnedMessagesLoadingChat.current = "";
+      if (request === pinnedMessagesRequest.current) setIsLoadingPinnedMessages(false);
+    }
+  }, []);
+
+  const revealPinnedMessage = useCallback(async (messageId: string) => {
+    const chatId = selectedChatIdRef.current;
+    if (!chatId) return;
+    const request = ++pinnedRevealRequest.current;
+    setPinnedMessagesOpen(false);
+    let cursors = messageWindowRef.current;
+    const currentIndex = cursors.findIndex((cursor) => cursor.id === messageId);
+    if (currentIndex >= 0) {
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "USER_SCROLL");
+      positionMessageIndex(currentIndex, "center", "reveal-pinned-message", "smooth");
+      return;
+    }
+    if (!cursors.length) {
+      setPinnedMessagesIssue("Carregue o histórico desta conversa antes de abrir a mensagem fixada.");
+      return;
+    }
+    try {
+      for (let pageNumber = 0; pageNumber < 20; pageNumber += 1) {
+        const oldest = cursors[0];
+        if (!oldest) break;
+        const page = await invoke<MessageIdPage>("load_older_message_ids", {
+          chatId,
+          beforeCreatedAt: oldest.createdAt,
+          beforeId: oldest.id,
+        });
+        if (request !== pinnedRevealRequest.current || selectedChatIdRef.current !== chatId) return;
+        if (!page.items.length) break;
+        cursors = mergeMessageCursors(cursors, page.items);
+        const targetIndex = cursors.findIndex((cursor) => cursor.id === messageId);
+        if (targetIndex >= 0) {
+          const start = Math.max(0, targetIndex - 60);
+          const end = Math.min(cursors.length, targetIndex + 90);
+          setMessageWindow(cursors.slice(start, end));
+          setHasOlderMessages(start > 0 || page.hasMoreOlder);
+          setHasNewerMessages(true);
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (request !== pinnedRevealRequest.current || selectedChatIdRef.current !== chatId) return;
+            const index = messageWindowRef.current.findIndex((cursor) => cursor.id === messageId);
+            if (index >= 0) {
+              messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "USER_SCROLL");
+              positionMessageIndex(index, "center", "reveal-pinned-message", "smooth");
+            }
+          }));
+          return;
+        }
+        cursors = cursors.slice(0, MAX_MESSAGE_WINDOW);
+        if (!page.hasMoreOlder) break;
+      }
+      if (request === pinnedRevealRequest.current && selectedChatIdRef.current === chatId) {
+        setPinnedMessagesIssue("A mensagem fixada não está nas páginas locais consultadas. Tente carregar mais histórico.");
+      }
+    } catch (error) {
+      if (request === pinnedRevealRequest.current && selectedChatIdRef.current === chatId) {
+        setPinnedMessagesIssue(readAppError(error, "Não foi possível abrir a mensagem fixada.").message);
+      }
+    }
+  }, [positionMessageIndex]);
+
+  const refreshCachedConversation = useCallback(async (chatId: string) => {
+    const updated = await invoke<Conversation | null>("get_cached_chat", { chatId });
+    if (!updated || !chatsRef.current.some((chat) => chat.id === chatId)) return;
+    const next = chatsRef.current.map((chat) => chat.id === chatId
+      ? { ...mergeConversationMetadata(chat, updated), isUnread: updated.isUnread ?? chat.isUnread }
+      : chat);
+    chatsRef.current = next;
+    setChats(next);
+  }, []);
+
+  const refreshActiveChat = useCallback(async (chatId: string, allowScroll = false) => {
+    const version = messageChangeVersion.current;
+    try {
+      const page = await invoke<MessageIdPage>("get_latest_message_ids", { chatId });
+      if (selectedChatIdRef.current !== chatId || version !== messageChangeVersion.current) return;
+      setMessageRecordsRefreshVersion((current) => current + 1);
+      setHasOlderMessages(page.hasMoreOlder);
+      const stream = messageStreamRef.current;
+    const atBottom = messageScrollModeRef.current === "FOLLOWING_LATEST"
+      || (stream ? stream.scrollHeight - stream.scrollTop - stream.clientHeight < 100 : allowScroll);
+      const hasNewMessages = page.items.some((message) => !messageWindowRef.current.some((current) => current.id === message.id));
+      if (atBottom || allowScroll) {
+        setMessageWindow((current) => mergeMessageCursors(current, page.items).slice(-MAX_MESSAGE_WINDOW));
+        if (allowScroll || atBottom) messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+        setHasNewerMessages(false);
+      } else {
+        if (hasNewMessages) {
+          setHasNewerMessages(true);
+        }
+      }
+      setMessageIssue(null);
+      useAuthStore.getState().setConnectionIssue(null);
+      void refreshCachedConversation(chatId).catch(() => {});
+      if (allowScroll || (atBottom && hasNewMessages)) void markChatAsRead(chatId);
+    } catch (error) {
+      reportError(error, setMessageIssue, true);
+    }
+  }, [refreshCachedConversation]);
+
+  const syncOpenedChatInBackground = useCallback((chatId: string, allowScrollOnFailure = false) => {
+    if (!mainWindowPresentedRef.current || !navigator.onLine) return;
+    void invoke<void>("sync_chat_messages", { chatId }).then(async () => {
+      if (selectedChatIdRef.current !== chatId) return;
+      await refreshActiveChat(chatId);
+      await refreshCachedConversation(chatId);
+    }).catch(async (error) => {
+      if (selectedChatIdRef.current !== chatId) return;
+      await refreshActiveChat(chatId, allowScrollOnFailure);
+      await refreshCachedConversation(chatId);
+      reportError(error, setMessageIssue, true);
+    });
+  }, [refreshActiveChat, refreshCachedConversation]);
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = listenForChatSync((chatId) => {
+      if (selectedChatIdRef.current === chatId) void refreshActiveChat(chatId);
+      if (!chatsRef.current.some((chat) => chat.id === chatId)) return;
+      void invoke<Conversation | null>("get_cached_chat", { chatId }).then((updated) => {
+        if (!active || !updated) return;
+        const current = chatsRef.current;
+        if (!current.some((chat) => chat.id === chatId)) return;
+        const next = current.map((chat) => chat.id === chatId
+          ? { ...mergeConversationMetadata(chat, updated), isUnread: updated.isUnread ?? chat.isUnread }
+          : chat);
+        chatsRef.current = next;
+        setChats(next);
+      }).catch(() => {});
+    });
+    const unlistenRepair = listen<string>("message-media-reference-repaired", ({ payload: chatId }) => {
+      if (active && selectedChatIdRef.current === chatId) void refreshActiveChat(chatId);
+    });
+    return () => {
+      active = false;
+      unlisten();
+      void unlistenRepair.then((dispose) => dispose()).catch(() => {});
+    };
+  }, [refreshActiveChat, refreshCachedConversation]);
+
+  const loadChatMessages = useCallback(async (chatId: string, allowScroll = true) => {
+    // Opening a conversation is a local SQLite read. Network synchronization is
+    // owned by the app-wide background service and never awaited by navigation.
+    setIsLoadingMessages(false);
+    setMessageIssue(null);
+    const startupMessages = startupMessagesRef.current;
+    if (startupMessages?.chatId === chatId) {
+      startupMessagesRef.current = null;
+      const { page } = startupMessages;
+      const cursors = page.items.map((message) => ({ id: message.id, createdAt: message.createdAt }));
+      messageWindowRef.current = cursors;
+      messageRecordsRef.current = new Map(page.items.map((message) => [message.id, message]));
+      setMessageWindow(cursors);
+      setMessageRecordsVersion((version) => version + 1);
+      setHasOlderMessages(page.hasMoreOlder);
+      if (allowScroll) messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+      loadedChatRef.current = chatId;
+      void refreshCachedConversation(chatId).catch(() => {});
+      // Show the preloaded SQLite page first, then reconcile this selected
+      // conversation as soon as the main window is visible. The account-wide
+      // worker may have synced only a sparse page, so it cannot replace this
+      // per-chat recent-window fill.
+      syncOpenedChatInBackground(chatId);
+      return;
+    }
+    try {
+      const page = await invoke<MessageIdPage>("get_latest_message_ids", { chatId });
+      if (selectedChatIdRef.current !== chatId) return;
+      setMessageWindow(page.items);
+      setHasOlderMessages(page.hasMoreOlder);
+      if (allowScroll) messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+      loadedChatRef.current = chatId;
+      void refreshCachedConversation(chatId).catch(() => {});
+      syncOpenedChatInBackground(chatId, true);
+    } catch (error) {
+      if (selectedChatIdRef.current === chatId) {
+        reportError(error, setMessageIssue);
+        if (isReauthenticationIssue(readIssue(error))) return;
+      }
+    } finally {
+      if (selectedChatIdRef.current === chatId) setIsLoadingMessages(false);
+    }
+  }, [refreshActiveChat, refreshCachedConversation, syncOpenedChatInBackground]);
+
+  const syncChatNow = useCallback(async (chatId: string) => {
+    setIsLoadingMessages(true);
+    setMessageIssue(null);
+    try {
+      await invoke<void>("sync_chat_messages", { chatId });
+      if (selectedChatIdRef.current === chatId) await refreshActiveChat(chatId, true);
+    } catch (error) {
+      if (selectedChatIdRef.current === chatId) {
+        await refreshActiveChat(chatId, true);
+        await refreshCachedConversation(chatId);
+        reportError(error, setMessageIssue, true);
+      }
+    } finally {
+      if (selectedChatIdRef.current === chatId) setIsLoadingMessages(false);
+    }
+  }, [refreshActiveChat, refreshCachedConversation]);
+
+  const syncVisibleChat = useCallback(async (chatId: string) => {
+    if (!mainWindowPresented || visibleChatSyncInFlight.current || !navigator.onLine) return;
+    visibleChatSyncInFlight.current = true;
+    try {
+      await invoke<void>("sync_chat_messages", { chatId });
+      if (selectedChatIdRef.current === chatId) {
+        await refreshActiveChat(chatId);
+        await refreshCachedConversation(chatId);
+      }
+    } catch (error) {
+      if (selectedChatIdRef.current === chatId) {
+        await refreshActiveChat(chatId);
+        reportError(error, setMessageIssue, true);
+      }
+    } finally {
+      visibleChatSyncInFlight.current = false;
+    }
+  }, [mainWindowPresented, refreshActiveChat, refreshCachedConversation]);
+
+  useEffect(() => {
+    if (!selectedChatId) {
+      initialScrollChatRef.current = "";
+      setMessageWindow([]);
+      messageRecordsRef.current.clear();
+      setMessageIssue(null);
+      setIsLoadingMessages(false);
+      setHasOlderMessages(false);
+      setHasNewerMessages(false);
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "OPEN_CHAT");
+      loadingOlderRef.current = false;
+      loadingNewerRef.current = false;
+      return;
+    }
+    initialScrollChatRef.current = selectedChatId;
+    loadedChatRef.current = "";
+    prependAnchorRef.current = null;
+    messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "OPEN_CHAT");
+    loadingOlderRef.current = false;
+    loadingNewerRef.current = false;
+    setMessageWindow([]);
+    messageRecordsRef.current.clear();
+    setMessageIssue(null);
+    setIsLoadingMessages(false);
+    setHasNewerMessages(false);
+    void loadChatMessages(selectedChatId, true);
+  }, [selectedChatId, loadChatMessages]);
+
+  useEffect(() => {
+    pinnedMessagesRequest.current += 1;
+    pinnedRevealRequest.current += 1;
+    pinnedMessagesLoadingChat.current = "";
+    pinnedMessagesLoadedChat.current = "";
+    setPinnedMessagesOpen(false);
+    setPinnedMessageIds(null);
+    setPinnedMessagesIssue("");
+    setIsLoadingPinnedMessages(false);
+  }, [selectedChatId]);
+
+  useEffect(() => {
+    if (!mainWindowPresented || !selectedChatId) return;
+    const refresh = () => {
+      if (document.visibilityState === "visible") void syncVisibleChat(selectedChatId);
+    };
+    // Trouter is the primary live path. Keep a short visible-chat recovery
+    // window so a missed/late source-inferred event does not wait a full minute.
+    const interval = window.setInterval(refresh, 10_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [mainWindowPresented, selectedChatId, syncVisibleChat]);
+
+  useLayoutEffect(() => {
+    if (!selectedChatId || loadedChatRef.current !== selectedChatId) return;
+    const renderedMessages = messageWindow.filter((cursor) => messageRecordsRef.current.has(cursor.id)).length;
+    if (messageWindow.length > 0 && renderedMessages === 0) return;
+    finishChatOpenMeasurement(selectedChatId, renderedMessages);
+  }, [messageRecordsVersion, messageWindow, selectedChatId]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    let refreshTimer: number | undefined;
+    let restartTimer: number | undefined;
+    let refreshConversationList = false;
+    let refreshConversationId = "";
+
+    if (!mainWindowPresented) return () => { active = false; };
+    if (authStatus !== "authenticated") {
+      clearPresence();
+      return () => { active = false; };
+    }
+
+    const scheduleRefresh = () => {
+      if (refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (!active) return;
+        if (refreshConversationList) {
+          refreshConversationList = false;
+          void refreshChats();
+        }
+        const conversationId = refreshConversationId;
+        refreshConversationId = "";
+        if (conversationId) {
+          void invoke<void>("sync_chat_messages", { chatId: conversationId })
+            .then(() => {
+              if (selectedChatIdRef.current === conversationId) void refreshActiveChat(conversationId);
+            })
+            .catch(() => {
+              if (selectedChatIdRef.current === conversationId) void refreshActiveChat(conversationId);
+            });
+        }
+      }, 350);
+    };
+
+    const startRealtime = async () => {
+      if (!active) return;
+      try {
+        await invoke<void>("start_teams_realtime");
+      } catch {
+        if (active) {
+          restartTimer = window.setTimeout(() => void startRealtime(), 30_000);
+        }
+      }
+    };
+
+    void (async () => {
+      try {
+        unlisten = await listen<RealtimeSignal>("teams-realtime", ({ payload }) => {
+          if (!active) return;
+          if (payload.kind === "status") {
+            return;
+          }
+          if (payload.kind === "presence") {
+            return;
+          }
+          if (payload.kind === "typing") {
+            if (!payload.conversationId || payload.conversationId !== selectedChatIdRef.current) return;
+            const previousTimer = typingTimersRef.current.get(payload.userId);
+            if (previousTimer !== undefined) window.clearTimeout(previousTimer);
+            if (payload.active) {
+              typingUsersRef.current.set(payload.userId, payload.displayName.trim() || "Alguém");
+              setTypingNames([...typingUsersRef.current.values()]);
+              const timer = window.setTimeout(() => {
+                typingTimersRef.current.delete(payload.userId);
+                typingUsersRef.current.delete(payload.userId);
+                setTypingNames([...typingUsersRef.current.values()]);
+              }, 5_000);
+              typingTimersRef.current.set(payload.userId, timer);
+            } else {
+              typingTimersRef.current.delete(payload.userId);
+              typingUsersRef.current.delete(payload.userId);
+              setTypingNames([...typingUsersRef.current.values()]);
+            }
+            return;
+          }
+          if (payload.kind === "messageReceived") return;
+          if (payload.kind === "messageLoss") {
+            refreshConversationList = true;
+            refreshConversationId = selectedChatIdRef.current;
+          } else {
+            refreshConversationList ||= payload.refreshList;
+            if (payload.conversationId === selectedChatIdRef.current) {
+              refreshConversationId = payload.conversationId;
+            }
+          }
+          scheduleRefresh();
+        });
+        if (!active) {
+          unlisten();
+          return;
+        }
+        setPresenceListenerReady(true);
+        await startRealtime();
+      } catch { /* Keep live-sync failures out of the chat layout. */ }
+    })();
+
+    return () => {
+      active = false;
+      setPresenceListenerReady(false);
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      if (restartTimer !== undefined) window.clearTimeout(restartTimer);
+      unlisten?.();
+    };
+  }, [authStatus, clearPresence, mainWindowPresented, refreshActiveChat, refreshChats]);
+
+  useLayoutEffect(() => {
+    const searchRestore = searchScrollRestoreRef.current;
+    if (searchRestore) {
+      searchScrollRestoreRef.current = null;
+      const stream = messageStreamRef.current;
+      if (stream && searchRestore.chatId === selectedChatIdRef.current) {
+        stream.scrollTop = searchRestore.scrollTop;
+        messageScrollModeRef.current = searchRestore.scrollMode;
+        return;
+      }
+    }
+    const anchor = prependAnchorRef.current;
+    if (anchor) {
+      prependAnchorRef.current = null;
+      const stream = messageStreamRef.current;
+      const row = stream && [...stream.querySelectorAll<HTMLElement>("[data-message-id]")]
+        .find((element) => element.dataset.messageId === anchor.id);
+      if (stream && row) {
+        if (import.meta.env.DEV) console.debug("[chat-scroll]", {
+          reason: "restore-prepend-anchor",
+          mode: messageScrollModeRef.current,
+          chatKeyLength: selectedChatIdRef.current.length,
+          anchorIndex: messageWindow.findIndex((cursor) => cursor.id === anchor.id),
+          scrollTop: Math.round(stream.scrollTop),
+          scrollHeight: Math.round(stream.scrollHeight),
+          clientHeight: Math.round(stream.clientHeight),
+        });
+        stream.scrollTop += row.getBoundingClientRect().top - anchor.top;
+      }
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
+      return;
+    }
+    if (!selectedChatId || messageWindow.length === 0) return;
+    if (initialScrollChatRef.current === selectedChatId) {
+      initialScrollChatRef.current = "";
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "INITIAL_POSITIONED");
+      positionMessageIndex(messageWindow.length - 1, "end", "open-chat", "auto");
+      return;
+    }
+    if (messageScrollModeRef.current === "FOLLOWING_LATEST") {
+      positionMessageIndex(messageWindow.length - 1, "end", "follow-latest-update", "auto");
+    }
+  }, [messageWindow, positionMessageIndex, selectedChatId, messageRecordsVersion]);
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!selectedChatId || !hasOlderMessages || loadingOlderRef.current || messageWindow.length === 0) return;
+    loadingOlderRef.current = true;
+    const version = messageChangeVersion.current;
+    const chatId = selectedChatId;
+    const before = messageWindow[0];
+    try {
+      const page = await invoke<MessageIdPage>("load_older_message_ids", {
+        chatId,
+        beforeCreatedAt: before.createdAt,
+        beforeId: before.id,
+      });
+      if (selectedChatIdRef.current !== chatId || version !== messageChangeVersion.current) {
+        prependAnchorRef.current = null;
+        messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
+        return;
+      }
+      setHasOlderMessages(page.hasMoreOlder);
+      if (page.items.length) {
+        // Capture the row that is visible now, after the request completes. The
+        // user may keep scrolling while the page is in flight; anchoring to the
+        // row from request start makes that motion jump when the page is prepended.
+        const stream = messageStreamRef.current;
+        const currentWindow = messageWindowRef.current;
+        const scrollTop = stream?.scrollTop ?? 0;
+        const viewportBottom = scrollTop + (stream?.clientHeight ?? 0);
+        const firstVisible = virtualizer.getVirtualItems().find((item) =>
+          item.end > scrollTop && item.start < viewportBottom,
+        );
+        const anchorMessage = firstVisible && currentWindow[firstVisible.index];
+        const anchorRow = anchorMessage && [...(stream?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])]
+          .find((element) => element.dataset.messageId === anchorMessage.id);
+        if (anchorMessage && anchorRow) {
+          prependAnchorRef.current = { id: anchorMessage.id, top: anchorRow.getBoundingClientRect().top };
+          messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "BEGIN_ANCHOR_RESTORE");
+        }
+        const combined = mergeMessageCursors(currentWindow, page.items);
+        setMessageWindow(combined.slice(0, MAX_MESSAGE_WINDOW));
+        if (combined.length > MAX_MESSAGE_WINDOW) setHasNewerMessages(true);
+      } else {
+        prependAnchorRef.current = null;
+        messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
+      }
+    } catch (error) {
+      prependAnchorRef.current = null;
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "ANCHOR_RESTORED");
+      reportError(error, setMessageIssue, true);
+    } finally {
+      loadingOlderRef.current = false;
+    }
+  }, [hasOlderMessages, messageWindow, selectedChatId, virtualizer]);
+
+  const loadNewerMessages = useCallback(async () => {
+    if (!selectedChatId || !hasNewerMessages || loadingNewerRef.current || messageWindow.length === 0) return;
+    loadingNewerRef.current = true;
+    const chatId = selectedChatId;
+    const version = messageChangeVersion.current;
+    try {
+      const last = messageWindow[messageWindow.length - 1];
+      const page = await invoke<MessageIdPage>("load_newer_message_ids", {
+        chatId,
+        afterCreatedAt: last.createdAt,
+        afterId: last.id,
+      });
+      if (selectedChatIdRef.current !== chatId || version !== messageChangeVersion.current) {
+        prependAnchorRef.current = null;
+        return;
+      }
+      if (!page.items.length) {
+        prependAnchorRef.current = null;
+        setHasNewerMessages(false);
+        return;
+      }
+      setMessageWindow((current) => {
+        const combined = mergeMessageCursors(current, page.items);
+        return combined.slice(-MAX_MESSAGE_WINDOW);
+      });
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+      setHasNewerMessages(page.hasMoreNewer || messageWindow.length + page.items.length > MAX_MESSAGE_WINDOW);
+    } catch (error) {
+      prependAnchorRef.current = null;
+      reportError(error, setMessageIssue, true);
+    } finally {
+      loadingNewerRef.current = false;
+    }
+  }, [hasNewerMessages, messageWindow, selectedChatId, virtualizer]);
+
+  const noteMessageScrollInput = useCallback((towardOlder = false) => {
+    initialScrollChatRef.current = "";
+    messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "USER_SCROLL");
+    const stream = messageStreamRef.current;
+    if (towardOlder && stream && stream.scrollTop <= 140 && hasOlderMessages && !loadingOlderRef.current) {
+      void loadOlderMessages();
+    }
+  }, [hasOlderMessages, loadOlderMessages]);
+
+  const handleMessageStreamScroll = useCallback(() => {
+    const stream = messageStreamRef.current;
+    if (!stream) return;
+    const distanceToBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+    const wasReadingHistory = messageScrollModeRef.current === "READING_HISTORY"
+      || messageScrollModeRef.current === "RESTORING_ANCHOR";
+    if (messageScrollModeRef.current !== "INITIALIZING") {
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "SCROLL_POSITION_CHANGED", distanceToBottom);
+    }
+    if (
+      stream.scrollTop <= 140
+      && hasOlderMessages
+      && (wasReadingHistory || messageScrollModeRef.current === "READING_HISTORY")
+      && !loadingOlderRef.current
+    ) {
+      void loadOlderMessages();
+    }
+    if (distanceToBottom <= 100 && hasNewerMessages && !loadingNewerRef.current) {
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+      void loadNewerMessages();
+    }
+  }, [hasNewerMessages, hasOlderMessages, loadNewerMessages, loadOlderMessages]);
+
+  const jumpToLatest = async () => {
+    const chatId = selectedChatId;
+    if (!chatId) return;
+    try {
+      const page = await invoke<MessageIdPage>("get_latest_message_ids", { chatId });
+      if (selectedChatIdRef.current !== chatId) return;
+      setMessageWindow(page.items);
+      setHasOlderMessages(page.hasMoreOlder);
+      setHasNewerMessages(false);
+      messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+      void refreshCachedConversation(chatId).catch(() => {});
+      if (navigator.onLine) {
+        void invoke<void>("sync_chat_messages", { chatId }).then(async () => {
+          if (selectedChatIdRef.current === chatId) {
+            await refreshActiveChat(chatId, true);
+            await refreshCachedConversation(chatId);
+          }
+        }).catch(async (error) => {
+          if (selectedChatIdRef.current !== chatId) return;
+          await refreshActiveChat(chatId, true);
+          await refreshCachedConversation(chatId);
+          reportError(error, setMessageIssue, true);
+        });
+      }
+    } catch (error) {
+      reportError(error, setMessageIssue, true);
+    }
+  };
+
+  const transmitMessage = async (chatId: string, clientMessageId: string, blocks: OutgoingBlock[], isImportant: boolean) => {
+    if (sendingMessageIdsRef.current.has(clientMessageId)) return;
+    sendingMessageIdsRef.current.add(clientMessageId);
+    try {
+      const sent = await invoke<Message>("send_rich_message", { chatId, blocks, clientMessageId, isImportant });
+      retryMessagePayloadsRef.current.delete(clientMessageId);
+      if (selectedChatIdRef.current === chatId) {
+        const stableRenderKey = messageRenderKeysRef.current.get(clientMessageId) ?? clientMessageId;
+        messageRenderKeysRef.current.set(sent.id, stableRenderKey);
+        messageRenderKeysRef.current.delete(clientMessageId);
+        messageRecordsRef.current.delete(clientMessageId);
+        messageRecordsRef.current.set(sent.id, sent);
+        setMessageWindow((current) => mergeMessageCursors(current.filter((cursor) => cursor.id !== clientMessageId), [{ id: sent.id, createdAt: sent.createdAt }]).slice(-MAX_MESSAGE_WINDOW));
+        setMessageRecordsVersion((version) => version + 1);
+        setMessageIssue(null);
+      }
+      setChats((current) => updateConversationPreview(current, chatId, sent, true));
+    } catch (error) {
+      const estimatedBytes = estimateOutgoingPayloadBytes(blocks);
+      if (estimatedBytes <= MAX_RETRY_MESSAGE_PAYLOAD_BYTES) {
+        retryMessagePayloadsRef.current.delete(clientMessageId);
+        while (retryMessagePayloadsRef.current.size >= MAX_RETRY_MESSAGE_PAYLOADS
+          || [...retryMessagePayloadsRef.current.values()].reduce((sum, payload) => sum + payload.estimatedBytes, 0) + estimatedBytes > MAX_RETRY_MESSAGE_PAYLOAD_BYTES) {
+          const oldestId = retryMessagePayloadsRef.current.keys().next().value as string | undefined;
+          if (!oldestId) break;
+          retryMessagePayloadsRef.current.delete(oldestId);
+        }
+        retryMessagePayloadsRef.current.set(clientMessageId, { chatId, blocks, isImportant, estimatedBytes });
+      }
+      const issue = readIssue(error, true);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      if (selectedChatIdRef.current === chatId) {
+        const failed = messageRecordsRef.current.get(clientMessageId);
+        if (failed) messageRecordsRef.current.set(clientMessageId, { ...failed, deliveryState: "failed" });
+        setMessageRecordsVersion((version) => version + 1);
+      }
+    } finally {
+      sendingMessageIdsRef.current.delete(clientMessageId);
+    }
+  };
+
+  const sendMessage = async (blocks: OutgoingBlock[], isImportant: boolean): Promise<boolean> => {
+    const chatId = selectedChatId;
+    if (!blocks.length || !chatId) return false;
+    const body = blocks.map((block) => block.kind === "text" ? block.text : block.kind === "code" ? "Bloco de código" : block.kind === "file" ? `📎 ${block.name}` : "Imagem").join("\n");
+    const clientMessageId = `local:${crypto.randomUUID()}`;
+    messageRenderKeysRef.current.set(clientMessageId, clientMessageId);
+    const optimistic: Message = {
+      id: clientMessageId,
+      chatId,
+      senderId: null,
+      senderName: "Você",
+      body,
+      createdAt: new Date().toISOString(),
+      isMine: true,
+      deliveryState: "pending",
+      isImportant,
+      reactions: [],
+      content: {
+        blocks: blocks.map((block): MessageBlock => block.kind === "image"
+          ? { kind: "image", source: { kind: "unavailable" }, alt: block.name, width: null, height: null }
+          : block.kind === "file" ? { kind: "text", text: `📎 ${block.name}` }
+            : block.kind === "text" ? { kind: "text", text: block.text } : block),
+        attachments: [],
+        mentions: [],
+      },
+      modifiedAt: null,
+    };
+    setMessageWindow((current) => mergeMessageCursors(current, [{ id: optimistic.id, createdAt: optimistic.createdAt }]).slice(-MAX_MESSAGE_WINDOW));
+    messageRecordsRef.current.set(optimistic.id, optimistic);
+    setMessageRecordsVersion((version) => version + 1);
+    setChats((current) => updateConversationPreview(current, chatId, optimistic));
+    setMessageIssue(null);
+    messageScrollModeRef.current = transitionMessageScroll(messageScrollModeRef.current, "JUMP_TO_LATEST");
+
+    // Give the composer its success acknowledgement as soon as the local row is
+    // queued. Network latency stays on the message's delivery status, not the UI.
+    void transmitMessage(chatId, clientMessageId, blocks, isImportant);
+    return true;
+  };
+
+  const retryMessage = (message: Message) => {
+    if (message.deliveryState !== "failed" || sendingMessageIdsRef.current.has(message.id)) return;
+    const cached = retryMessagePayloadsRef.current.get(message.id);
+    const blocks = cached?.blocks ?? recoverRetryPayload(message);
+    if (!blocks?.length) return;
+    const isImportant = cached?.isImportant ?? message.isImportant ?? false;
+    retryMessagePayloadsRef.current.delete(message.id);
+    messageRecordsRef.current.set(message.id, { ...message, deliveryState: "pending" });
+    setMessageRecordsVersion((version) => version + 1);
+    if (selectedChatIdRef.current === message.chatId) setMessageIssue(null);
+    void transmitMessage(message.chatId, message.id, blocks, isImportant);
+  };
+
+  async function saveMessageChange(
+    target: { message: Message; kind: MessageChangeKind },
+    body: string,
+    setIssue: (issue: AuthIssue | null) => void,
+    onSuccess: () => void,
+  ) {
+    if (changingMessageRef.current || messageMutationTokensRef.current.has(target.message.id)
+      || hasPendingReactionMutation(pendingReactionKeysRef.current, target.message.chatId, target.message.id)) return;
+    changingMessageRef.current = true;
+    setIsChangingMessage(true);
+    setIssue(null);
+    const { message, kind } = target;
+    const ids = { chatId: message.chatId, messageId: message.id };
+    const original = messageRecordsRef.current.get(message.id) ?? message;
+    const mutationToken = crypto.randomUUID();
+    const optimisticAt = new Date().toISOString();
+    const optimistic: Message = kind === "edit"
+      ? {
+        ...original,
+        body,
+        content: { blocks: [{ kind: "text", text: body }], attachments: [], mentions: [] },
+        modifiedAt: optimisticAt,
+      }
+      : { ...original, body: "Essa mensagem foi excluída", deliveryState: "deleted", modifiedAt: optimisticAt };
+    messageMutationTokensRef.current.set(message.id, mutationToken);
+    messageChangeVersion.current += 1;
+    if (selectedChatIdRef.current === message.chatId) {
+      messageRecordsRef.current.set(message.id, optimistic);
+      setMessageRecordsVersion((version) => version + 1);
+    }
+    setChats((current) => updateConversationPreview(current, message.chatId, optimistic));
+    try {
+      const updated = kind === "edit"
+        ? await invoke<Message>("edit_message", { ...ids, body })
+        : await invoke<Message>("delete_message", ids);
+      messageChangeVersion.current += 1;
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        const latest = messageRecordsRef.current.get(updated.id) ?? optimistic;
+        const confirmed = {
+          ...latest,
+          body: updated.body,
+          content: updated.content,
+          deliveryState: updated.deliveryState,
+          modifiedAt: updated.modifiedAt,
+        };
+        if (selectedChatIdRef.current === updated.chatId) {
+          messageRecordsRef.current.set(updated.id, confirmed);
+          setMessageRecordsVersion((version) => version + 1);
+        }
+        setChats((current) => updateConversationPreview(current, updated.chatId, confirmed));
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      onSuccess();
+    } catch (error) {
+      messageChangeVersion.current += 1;
+      const issue = readAppError(error);
+      const serverConfirmed = issue.code === "message_cache_update_failed";
+      const outcomeMayBeUnknown = isMutationOutcomeUncertain(issue.code);
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        if (serverConfirmed) {
+          onSuccess();
+        } else if (outcomeMayBeUnknown) {
+          try {
+            const refreshed = await invoke<Message>("refresh_chat_message_from_server", ids);
+            if (selectedChatIdRef.current === refreshed.chatId) {
+              messageRecordsRef.current.set(refreshed.id, refreshed);
+              setMessageRecordsVersion((version) => version + 1);
+            }
+            setChats((current) => updateConversationPreview(current, refreshed.chatId, refreshed));
+            const desiredStateConfirmed = kind === "edit"
+              ? refreshed.body.trim() === body.trim()
+              : refreshed.deliveryState === "deleted";
+            if (desiredStateConfirmed) {
+              onSuccess();
+              setIssue(null);
+              return;
+            }
+          } catch (reconciliationError) {
+            const latest = messageRecordsRef.current.get(message.id) ?? optimistic;
+            if (latest.body === optimistic.body && latest.modifiedAt === optimistic.modifiedAt) {
+              const restored = { ...latest, ...original };
+              if (selectedChatIdRef.current === message.chatId) {
+                messageRecordsRef.current.set(message.id, restored);
+                setMessageRecordsVersion((version) => version + 1);
+              }
+              setChats((current) => updateConversationPreview(current, message.chatId, restored));
+            }
+            const reconciliationIssue = readIssue(reconciliationError, true);
+            if (isReauthenticationIssue(reconciliationIssue)) {
+              reportError(reconciliationError, setIssue, true);
+            } else {
+              setIssue({
+                code: "message_change_unconfirmed",
+                message: "Não foi possível confirmar se a alteração foi aplicada. O estado local foi restaurado; atualize a conversa antes de tentar novamente.",
+              });
+            }
+            return;
+          }
+        } else {
+          const latest = messageRecordsRef.current.get(message.id) ?? optimistic;
+          if (latest.body === optimistic.body && latest.modifiedAt === optimistic.modifiedAt) {
+            const restored = {
+              ...latest,
+              body: original.body,
+              content: original.content,
+              deliveryState: original.deliveryState,
+              modifiedAt: original.modifiedAt,
+            };
+            if (selectedChatIdRef.current === message.chatId) {
+              messageRecordsRef.current.set(message.id, restored);
+              setMessageRecordsVersion((version) => version + 1);
+            }
+            setChats((current) => updateConversationPreview(current, message.chatId, restored));
+          }
+        }
+        if (outcomeMayBeUnknown) reportError(error, setIssue, true);
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      if (!outcomeMayBeUnknown) reportError(error, setIssue, true);
+    } finally {
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      changingMessageRef.current = false;
+      setIsChangingMessage(false);
+    }
+  }
+
+  async function setMessageImportant(message: Message, important: boolean) {
+    const current = messageRecordsRef.current.get(message.id) ?? message;
+    if (settingImportanceMessageIdRef.current || current.isUrgent || current.isImportant === important
+      || messageMutationTokensRef.current.has(message.id)
+      || hasPendingReactionMutation(pendingReactionKeysRef.current, message.chatId, message.id)) return;
+    const mutationToken = crypto.randomUUID();
+    messageMutationTokensRef.current.set(message.id, mutationToken);
+    settingImportanceMessageIdRef.current = message.id;
+    messageChangeVersion.current += 1;
+    setSettingImportanceMessageId(message.id);
+    messageRecordsRef.current.set(message.id, { ...current, isImportant: important });
+    setMessageRecordsVersion((version) => version + 1);
+    try {
+      const updated = await invoke<Message>("set_message_important", {
+        chatId: message.chatId,
+        messageId: message.id,
+        important,
+      });
+      messageChangeVersion.current += 1;
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        const latest = messageRecordsRef.current.get(message.id) ?? current;
+        messageRecordsRef.current.set(message.id, { ...latest, isImportant: updated.isImportant });
+        if (selectedChatIdRef.current === message.chatId) {
+          setMessageRecordsVersion((version) => version + 1);
+        }
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      setMessageIssue(null);
+    } catch (error) {
+      messageChangeVersion.current += 1;
+      const issue = readAppError(error);
+      const ownsMutation = messageMutationTokensRef.current.get(message.id) === mutationToken;
+      if (issue.code !== "message_cache_update_failed" && ownsMutation) {
+        if (isMutationOutcomeUncertain(issue.code)) {
+          try {
+            const refreshed = await invoke<Message>("refresh_chat_message_from_server", {
+              chatId: message.chatId,
+              messageId: message.id,
+            });
+            if (selectedChatIdRef.current === message.chatId) {
+              messageRecordsRef.current.set(message.id, refreshed);
+              setMessageRecordsVersion((version) => version + 1);
+            }
+            if (refreshed.isImportant === important) {
+              setMessageIssue(null);
+              return;
+            }
+          } catch (reconciliationError) {
+            if (selectedChatIdRef.current === message.chatId) {
+              const latest = messageRecordsRef.current.get(message.id) ?? current;
+              if (latest.isImportant === important) {
+                messageRecordsRef.current.set(message.id, { ...latest, isImportant: current.isImportant });
+                setMessageRecordsVersion((version) => version + 1);
+              }
+            }
+            const reconciliationIssue = readIssue(reconciliationError, true);
+            if (isReauthenticationIssue(reconciliationIssue)) {
+              reportError(reconciliationError, setMessageIssue, true);
+            } else {
+              setMessageIssue({
+                code: "message_importance_unconfirmed",
+                message: "Não foi possível confirmar se a importância foi alterada. O estado local foi restaurado; atualize a conversa antes de tentar novamente.",
+              });
+            }
+            return;
+          }
+        } else if (selectedChatIdRef.current === message.chatId) {
+          const latest = messageRecordsRef.current.get(message.id) ?? current;
+          if (latest.isImportant === important) {
+            messageRecordsRef.current.set(message.id, { ...latest, isImportant: current.isImportant });
+            setMessageRecordsVersion((version) => version + 1);
+          }
+        }
+      }
+      reportError(error, setMessageIssue, true);
+    } finally {
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      if (settingImportanceMessageIdRef.current === message.id) settingImportanceMessageIdRef.current = null;
+      setSettingImportanceMessageId((pending) => pending === message.id ? null : pending);
+    }
+  }
+
+  async function changeMessageReaction(message: Message, reactionType: string, remove: boolean) {
+    const key = `${message.chatId}\u001f${message.id}\u001f${reactionType}`;
+    if (messageMutationTokensRef.current.has(message.id)) return;
+    const currentMessage = messageRecordsRef.current.get(message.id) ?? message;
+    const previousReaction = currentMessage.reactions.find((reaction) => reaction.reactionType === reactionType) ?? null;
+    const currentUser = useAuthStore.getState().currentUserProfile;
+    let queue = reactionMutationQueuesRef.current.get(key);
+    if (!queue) {
+      queue = { desiredMine: Boolean(previousReaction?.isMine), confirmed: previousReaction, running: false, revision: 0 };
+      reactionMutationQueuesRef.current.set(key, queue);
+    }
+    const desiredMine = !remove;
+    if (queue.desiredMine === desiredMine) return;
+    queue.desiredMine = desiredMine;
+    queue.revision += 1;
+    const chatGeneration = messageChatGenerationRef.current;
+    const updateVisibleMessage = (update: (current: Message) => Message) => {
+      if (selectedChatIdRef.current !== message.chatId || messageChatGenerationRef.current !== chatGeneration) return;
+      const current = messageRecordsRef.current.get(message.id) ?? message;
+      messageRecordsRef.current.set(message.id, update(current));
+      setMessageRecordsVersion((version) => version + 1);
+    };
+    const mergeServerReactions = (current: Message, incoming: Message) => {
+      const prefix = `${message.chatId}\u001f${message.id}\u001f`;
+      const pendingTypes = new Set([...pendingReactionKeysRef.current]
+        .filter((pendingKey) => pendingKey.startsWith(prefix) && pendingKey !== key)
+        .map((pendingKey) => pendingKey.slice(prefix.length)));
+      return mergeReactionsInOrder(current.reactions, incoming.reactions, pendingTypes);
+    };
+
+    pendingReactionKeysRef.current.add(key);
+    setPendingReactionKeys(new Set(pendingReactionKeysRef.current));
+    updateVisibleMessage((current) => ({
+      ...current,
+      reactions: applyOwnReactionIntent(current.reactions, reactionType, desiredMine, currentUser),
+    }));
+    if (queue.running) return;
+    queue.running = true;
+
+    void (async () => {
+      let lastError: unknown = null;
+      try {
+        // One operation per reaction at a time. New clicks update desiredMine immediately;
+        // the drain reconciles them in order after the in-flight server response.
+        while (Boolean(queue!.confirmed?.isMine) !== queue!.desiredMine) {
+          const operationMine = queue!.desiredMine;
+          const operationRevision = queue!.revision;
+          try {
+            const updated = await invoke<Message>("change_message_reaction", {
+              chatId: message.chatId,
+              messageId: message.id,
+              reactionType,
+              remove: !operationMine,
+            });
+            messageChangeVersion.current += 1;
+            queue!.confirmed = updated.reactions.find((reaction) => reaction.reactionType === reactionType) ?? null;
+            updateVisibleMessage((current) => {
+              const serverMerged = mergeServerReactions(current, updated);
+              return { ...current, reactions: applyOwnReactionIntent(serverMerged, reactionType, queue!.desiredMine, currentUser) };
+            });
+            lastError = null;
+          } catch (error) {
+            lastError = error;
+            const issue = readAppError(error);
+            const outcomeMayBeUnknown = issue.code === "message_cache_update_failed"
+              || ["write_interrupted", "connection_lost", "browser_protocol"].includes(issue.code ?? "");
+            if (outcomeMayBeUnknown) {
+              try {
+                const refreshed = await invoke<Message>("refresh_chat_message_from_server", {
+                  chatId: message.chatId,
+                  messageId: message.id,
+                });
+                queue!.confirmed = refreshed.reactions.find((reaction) => reaction.reactionType === reactionType) ?? null;
+                updateVisibleMessage((current) => {
+                  const serverMerged = mergeServerReactions(current, refreshed);
+                  return { ...current, reactions: applyOwnReactionIntent(serverMerged, reactionType, queue!.desiredMine, currentUser) };
+                });
+                lastError = null;
+              } catch (reconciliationError) {
+                lastError = reconciliationError;
+                break;
+              }
+            } else if (queue!.revision === operationRevision) {
+              break;
+            }
+            // A newer intent arrived while this request was in flight. Reconcile once
+            // against its latest desired state; never replay an old click after a newer one.
+            if (queue!.revision === operationRevision) break;
+          }
+        }
+
+        if (lastError && Boolean(queue!.confirmed?.isMine) !== queue!.desiredMine) {
+          updateVisibleMessage((current) => ({
+            ...current,
+            reactions: restoreOwnReaction(current.reactions, reactionType, queue!.confirmed, currentUser),
+          }));
+          const issue = readIssue(lastError, true);
+          if (isReauthenticationIssue(issue)) reportError(lastError, setMessageIssue, true);
+          else if (readAppError(lastError).code === "message_cache_update_failed"
+            || ["write_interrupted", "connection_lost", "browser_protocol"].includes(readAppError(lastError).code ?? "")) {
+            setMessageIssue({
+              code: "message_reaction_unconfirmed",
+              message: "Não foi possível confirmar a reação. O estado confirmado foi restaurado; tente novamente quando a conexão voltar.",
+            });
+          } else reportError(lastError, setMessageIssue, true);
+        } else {
+          setMessageIssue(null);
+        }
+      } finally {
+        queue!.running = false;
+        pendingReactionKeysRef.current.delete(key);
+        setPendingReactionKeys(new Set(pendingReactionKeysRef.current));
+        if (reactionMutationQueuesRef.current.get(key) === queue) reactionMutationQueuesRef.current.delete(key);
+      }
+    })();
+  }
+
+  async function restoreMessage(message: Message) {
+    if (restoringMessageRef.current || messageMutationTokensRef.current.has(message.id)
+      || hasPendingReactionMutation(pendingReactionKeysRef.current, message.chatId, message.id)) return;
+    const original = messageRecordsRef.current.get(message.id) ?? message;
+    if (original.deliveryState !== "deleted") return;
+    restoringMessageRef.current = true;
+    const mutationToken = crypto.randomUUID();
+    messageMutationTokensRef.current.set(message.id, mutationToken);
+    setRestoringMessageId(message.id);
+    setMessageIssue(null);
+    const optimistic: Message = {
+      ...original,
+      body: original.content.blocks.length ? original.body : "Restaurando mensagem…",
+      deliveryState: "sent",
+      modifiedAt: new Date().toISOString(),
+    };
+    if (selectedChatIdRef.current === message.chatId) {
+      messageRecordsRef.current.set(message.id, optimistic);
+      setMessageRecordsVersion((version) => version + 1);
+    }
+    setChats((current) => updateConversationPreview(current, message.chatId, optimistic));
+    try {
+      const restored = await invoke<Message>("restore_message", { chatId: message.chatId, messageId: message.id });
+      messageChangeVersion.current += 1;
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        if (selectedChatIdRef.current === restored.chatId) {
+          messageRecordsRef.current.set(restored.id, restored);
+          setMessageRecordsVersion((version) => version + 1);
+        }
+        setChats((current) => updateConversationPreview(current, restored.chatId, restored));
+        setMessageIssue(null);
+      }
+    } catch (error) {
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        const issue = readAppError(error);
+        if (issue.code === "message_cache_update_failed") {
+          // Graph confirmed the restore; retain the confirmed state if SQLite failed.
+          reportError(error, setMessageIssue, true);
+          return;
+        }
+        if (isMutationOutcomeUncertain(issue.code)) {
+          try {
+            const refreshed = await invoke<Message>("refresh_chat_message_from_server", {
+              chatId: message.chatId,
+              messageId: message.id,
+            });
+            if (selectedChatIdRef.current === refreshed.chatId) {
+              messageRecordsRef.current.set(refreshed.id, refreshed);
+              setMessageRecordsVersion((version) => version + 1);
+            }
+            setChats((current) => updateConversationPreview(current, refreshed.chatId, refreshed));
+            if (refreshed.deliveryState !== "deleted") {
+              setMessageIssue(null);
+              return;
+            }
+            setMessageIssue(issue);
+            return;
+          } catch (reconciliationError) {
+            if (selectedChatIdRef.current === message.chatId) {
+              messageRecordsRef.current.set(message.id, original);
+              setMessageRecordsVersion((version) => version + 1);
+            }
+            setChats((current) => updateConversationPreview(current, message.chatId, original));
+            const reconciliationIssue = readIssue(reconciliationError, true);
+            if (isReauthenticationIssue(reconciliationIssue)) {
+              reportError(reconciliationError, setMessageIssue, true);
+            } else {
+              setMessageIssue({
+                code: "message_restore_unconfirmed",
+                message: "Não foi possível confirmar a restauração. A mensagem voltou ao estado excluído; atualize a conversa antes de tentar novamente.",
+              });
+            }
+            return;
+          }
+        }
+        if (selectedChatIdRef.current === message.chatId) {
+          messageRecordsRef.current.set(message.id, original);
+          setMessageRecordsVersion((version) => version + 1);
+        }
+        setChats((current) => updateConversationPreview(current, message.chatId, original));
+        reportError(error, setMessageIssue, true);
+      }
+    } finally {
+      if (messageMutationTokensRef.current.get(message.id) === mutationToken) {
+        messageMutationTokensRef.current.delete(message.id);
+      }
+      restoringMessageRef.current = false;
+      setRestoringMessageId((current) => current === message.id ? null : current);
+    }
+  }
+
+  const startChatListResize = (event: PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    resizeStart.current = { pointerX: event.clientX, width: chatListWidth };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setIsResizingChatList(true);
+  };
+  const moveChatListResize = (event: PointerEvent<HTMLButtonElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    setChatListWidth(clampChatListWidth(resizeStart.current.width + event.clientX - resizeStart.current.pointerX, chatLayoutRef.current));
+  };
+  const stopChatListResize = (event: PointerEvent<HTMLButtonElement>) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    setIsResizingChatList(false);
+  };
+  const handleChatListResizeKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    let nextWidth: number;
+    if (event.key === "ArrowLeft") nextWidth = chatListWidth - 12;
+    else if (event.key === "ArrowRight") nextWidth = chatListWidth + 12;
+    else if (event.key === "Home") nextWidth = MIN_CHAT_LIST_WIDTH;
+    else if (event.key === "End") nextWidth = MAX_CHAT_LIST_WIDTH;
+    else return;
+    event.preventDefault();
+    setChatListWidth(clampChatListWidth(nextWidth, chatLayoutRef.current));
+  };
+  const resetChatListWidth = () => setChatListWidth(clampChatListWidth(DEFAULT_CHAT_LIST_WIDTH, chatLayoutRef.current));
+  const handleComposerFormattingChange = () => {
+    const stream = messageStreamRef.current;
+    if (!stream || messageScrollModeRef.current !== "FOLLOWING_LATEST" || messageWindow.length === 0) return;
+    positionMessageIndex(messageWindow.length - 1, "end", "composer-resize");
+  };
+
+  return (
+    <section
+      ref={chatLayoutRef}
+      className={`relative grid h-full min-h-0 w-full grid-cols-[var(--chat-list-width)_8px_minmax(400px,1fr)_var(--call-pane-width)] overflow-hidden bg-chat-list transition-[grid-template-columns] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:grid-cols-[var(--chat-list-width)_8px_minmax(360px,1fr)] max-[900px]:grid-cols-[var(--chat-list-width)_8px_minmax(310px,1fr)] max-[740px]:grid-cols-[minmax(0,1fr)]${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
+      style={{ "--chat-list-width": `${chatListWidth}px`, "--call-pane-width": showCallPanel ? "330px" : "0px" } as CSSProperties}
+      aria-label="Chat"
+    >
+      <aside className="flex min-h-0 min-w-0 flex-col bg-chat-list max-[740px]:hidden" id="chat-list-pane">
+        <div className="flex h-12 shrink-0 items-center justify-between pl-3 pr-2.5">
+          <div className="min-w-0">
+            <h1 className="m-0 text-[17px] font-semibold tracking-[-0.04em]">Chat</h1>
+          </div>
+          <div className="flex gap-[3px]">
+            <button className="inline-flex h-8 min-w-8 items-center justify-center rounded-md px-2 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:cursor-wait disabled:opacity-60" aria-label="Atualizar conversas" title="Atualizar conversas" onClick={() => void refreshChats()} disabled={isLoadingChats}><RefreshCw size={16} className={isLoadingChats ? "animate-spin" : ""} /></button>
+            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Filtrar chats"><Filter size={18} /></button>
+            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Nova mensagem" onClick={() => { setNewChatIssue(null); setNewChatOpen(true); }}><CirclePlus size={18} /></button>
+          </div>
+        </div>
+        <label className="mx-3 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-md border border-line bg-chat-search-background px-[9px] text-muted-2"><Search size={15} /><input className="w-full min-w-0 border-0 bg-transparent text-[11px] text-app-text outline-none placeholder:text-muted-2" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Localizar um chat" aria-label="Localizar um chat" /></label>
+        <div className="flex gap-[7px] border-b border-line px-3 pb-2">
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "unread" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "unread"} onClick={() => { setChatListFilter("unread"); void loadChatUnreadStates(); }} title={hasKnownUnreadState ? "Filtrar conversas não lidas" : "Consultar o estado de leitura no Microsoft Graph."}>Não lido</button>
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "chats" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "chats"} onClick={() => setChatListFilter("chats")}>Chats</button>
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "meetings" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "meetings"} onClick={() => setChatListFilter("meetings")}>Reuniões</button>
+        </div>
+        {chatActionIssue && <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-line bg-surface-1 px-3 py-2 text-xs text-muted" role="status" aria-live="polite">
+          <span className="min-w-0 truncate">{chatActionIssue.message}</span>
+          {chatActionIssue && <button className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Fechar aviso de ação na conversa" onClick={() => setChatActionIssue(null)}><X size={13} /></button>}
+        </div>}
+        {chatListFilter === "unread" && (isLoadingUnreadStates || unreadStateIssue || unknownUnreadCount > 0) && <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-line bg-surface-1 px-3 py-2 text-xs text-muted" role="status" aria-live="polite">
+          <span className="min-w-0">{isLoadingUnreadStates
+            ? "Consultando estado de leitura…"
+            : unreadStateIssue?.code === "graph_scope_unavailable" || unreadStateIssue?.code === "graph_forbidden"
+              ? "Sessão Teams conectada. O Graph não concedeu Chat.ReadBasic; entrar novamente não libera essa permissão."
+              : unreadStateIssue?.message ?? `${unknownUnreadCount} conversa(s) ainda sem estado de leitura.`}</span>
+          {!isLoadingUnreadStates && unknownUnreadCount > 0 && <button className="shrink-0 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-app-text transition-colors hover:bg-surface-3" type="button" onClick={() => void loadChatUnreadStates()}>Consultar</button>}
+        </div>}
+        <div className="min-h-0 flex-1 overflow-y-auto px-[7px] pb-4 pt-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" onScroll={handleChatListScroll}>
+          <div className="flex items-center gap-1.5 px-[7px] pb-[7px] pt-3 text-[10px] font-semibold tracking-[0.07em] text-muted"><ChevronDown size={14} /> EXIBIÇÕES RÁPIDAS</div>
+          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openMentions}><AtSign size={17} /> Menções</button>
+          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openSavedMessages}><Bookmark size={17} /> Salvo</button>
+          <ChatSectionsList
+            state={chatSections}
+            chats={filteredChats}
+            fetchingChats={fetchingSectionChats}
+            searching={Boolean(query.trim())}
+            renderChat={(chat) => (
+              <ChatRow
+                chat={chat}
+                active={chat.id === selectedChatId}
+                showPreview={showChatPreviews}
+                muted={mutedChatIds.has(chat.id)}
+                authStatus={authStatus}
+                onEnsureMuteState={loadChatMuteState}
+                onClick={() => setSelectedChatId(chat.id)}
+                onOpenContextMenu={(x, y) => {
+                  setChatMenu({ chat, x, y });
+                  if (!muteStateLoaded.has(chat.id)) void loadChatMuteState(chat.id, true);
+                }}
+              />
+            )}
+          />
+          {chatMenu && <ChatContextMenu
+            chat={chatMenu.chat}
+            x={chatMenu.x}
+            y={chatMenu.y}
+            sections={sections ?? []}
+            currentSection={sectionForChat(chatMenu.chat.id)}
+            muted={mutedChatIds.has(chatMenu.chat.id)}
+            muteReady={muteStateLoaded.has(chatMenu.chat.id)}
+            onClose={() => setChatMenu(null)}
+            onOpenWindow={() => {
+              const url = new URL(window.location.href);
+              url.searchParams.set("chat", chatMenu.chat.id);
+              const popout = new WebviewWindow(`chat-${Date.now()}`, {
+                url: url.toString(),
+                title: chatMenu.chat.title,
+                width: 1000,
+                height: 720,
+                focus: true,
+              });
+              void popout.once("tauri://error", () => setChatActionIssue({ code: "chat_window", message: "Não foi possível abrir outra janela do chat." }));
+            }}
+            onMarkUnread={() => void markChatUnread(chatMenu.chat.id)}
+            onMarkRead={() => void markContextChatRead(chatMenu.chat)}
+            onMove={(sectionId) => void chatSections.change({ kind: "moveChat", chatId: chatMenu.chat.id, sectionId })}
+            onCreateSection={() => setContextSectionDialog({ kind: "create" })}
+            onMute={() => void setContextChatMuted(chatMenu.chat)}
+            onManageApps={() => { setSelectedChatId(chatMenu.chat.id); setConversationTab("apps"); }}
+            onWorkflows={() => {
+              void invoke<void>("open_workflows_portal").catch((error) => setChatActionIssue(readIssue(error)));
+            }}
+            onCopyLink={() => {
+              const context = encodeURIComponent(JSON.stringify({ contextType: "chat" }));
+              void navigator.clipboard.writeText(`https://teams.microsoft.com/l/chat/${chatMenu.chat.id}/conversations?context=${context}`)
+                .then(() => setChatActionIssue(null))
+                .catch((error) => setChatActionIssue(readIssue(error)));
+            }}
+            onLeave={() => void leaveContextChat(chatMenu.chat)}
+            onHide={() => void hideContextChat(chatMenu.chat)}
+          />}
+          {contextSectionDialog && <ChatSectionDialog
+            key={`context-${contextSectionDialog.kind}`}
+            dialog={contextSectionDialog}
+            sections={sections ?? []}
+            saving={chatSections.saving}
+            issue={chatSections.issue}
+            onClose={() => setContextSectionDialog(null)}
+            onChange={(change: SectionChange) => {
+              void chatSections.change(change).then((saved) => { if (saved) setContextSectionDialog(null); });
+            }}
+            onAction={setContextSectionDialog}
+          />}
+          {hasMoreChats && chatListFilter !== "meetings" && <button className="load-more-chats block [width:100%] [min-height:34px] [margin:8px_0] [border:1px_solid_var(--line)] [border-radius:7px] text-muted bg-transparent [font-size:11px] cursor-pointer" type="button" onClick={() => void loadMoreChats()} disabled={isLoadingMoreChats}>{isLoadingMoreChats ? "Carregando conversas…" : "Carregar mais conversas"}</button>}
+          {!filteredChats.length && <p className="empty-search [padding:16px_10px] text-muted [font-size:12px]">{isLoadingChats
+            ? profileReady ? "Carregando conversas do Teams…" : "Confirmando a conta e protegendo o cache local…"
+            : query ? "Nenhum chat encontrado"
+              : chatListFilter === "unread" ? unknownUnreadCount === 0
+                ? hasKnownUnreadState ? "Nenhuma conversa não lida" : "Nenhuma conversa disponível para filtrar."
+                : isLoadingUnreadStates ? "Consultando conversas não lidas…"
+                  : unreadStateIssue?.code === "graph_scope_unavailable" || unreadStateIssue?.code === "graph_forbidden"
+                    ? "O Graph não concedeu Chat.ReadBasic para filtrar conversas não lidas."
+                    : unreadStateIssue?.message ?? "O estado de leitura destas conversas ainda não foi consultado."
+                : chatListFilter === "meetings" ? isLoadingMoreChats ? "Procurando conversas de reunião…" : "Nenhuma conversa de reunião"
+              : isReauthenticationIssue(authIssue) ? "A sessão precisa de atenção. Use Entrar acima."
+                : issue ? authStatus === "authenticated"
+                  ? "Sessão Teams confirmada. Sincronize a lista; não precisa entrar novamente."
+                  : "A sessão ainda não foi confirmada. Verifique o status acima antes de entrar novamente."
+                  : "A lista do Teams ainda não foi sincronizada."}</p>}
+          {!filteredChats.length && !isLoadingChats && chatListFilter === "unread" && unknownUnreadCount > 0 && <button
+            className="mx-4 mt-2 inline-flex min-h-8 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
+            type="button"
+            onClick={() => void loadChatUnreadStates()}
+            disabled={isLoadingUnreadStates}
+          ><RefreshCw size={13} className={isLoadingUnreadStates ? "animate-spin" : ""} /> {isLoadingUnreadStates ? "Consultando estado…" : "Consultar estado de leitura"}</button>}
+          {!filteredChats.length && !isLoadingChats && chatListFilter !== "unread" && <button
+            className="mx-4 mt-2 inline-flex min-h-8 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
+            type="button"
+            onClick={() => void refreshChats()}
+            disabled={isLoadingChats}
+          ><RefreshCw size={13} /> Atualizar conversas</button>}
+        </div>
+      </aside>
+
+      <button
+        type="button"
+        className="group relative z-[2] flex min-h-0 w-full touch-none cursor-col-resize items-stretch justify-center border-0 bg-transparent p-0 outline-none max-[740px]:hidden"
+        role="separator"
+        aria-label="Redimensionar lista de chats"
+        aria-controls="chat-list-pane conversation-pane"
+        aria-orientation="vertical"
+        aria-valuemin={MIN_CHAT_LIST_WIDTH}
+        aria-valuemax={getChatListWidthLimits(chatLayoutRef.current).max}
+        aria-valuenow={Math.round(chatListWidth)}
+        aria-valuetext={`${Math.round(chatListWidth)} pixels`}
+        tabIndex={0}
+        title="Arraste para ajustar a largura da lista de chats"
+        onPointerDown={startChatListResize}
+        onPointerMove={moveChatListResize}
+        onPointerUp={stopChatListResize}
+        onPointerCancel={stopChatListResize}
+        onLostPointerCapture={() => setIsResizingChatList(false)}
+        onKeyDown={handleChatListResizeKey}
+        onDoubleClick={resetChatListWidth}
+      >
+        <span className="h-full w-px bg-divider transition-colors group-hover:bg-brand-bright group-focus-visible:bg-brand-bright" aria-hidden="true" />
+        <span className="pointer-events-none absolute left-1/2 top-1/2 z-[2] inline-flex h-8 w-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface-2 text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100">
+          <GripVertical size={12} strokeWidth={2.25} aria-hidden="true" />
+        </span>
+      </button>
+
+      <section className="relative flex min-h-0 min-w-0 flex-col bg-surface-1" id="conversation-pane">
+        <header className="relative flex h-14 shrink-0 items-center gap-2 border-b border-line pl-3 pr-3 max-[1250px]:gap-[7px] max-[1250px]:pl-2.5 max-[1250px]:pr-3 max-[680px]:h-[54px]">
+          {selectedChat ? <ConversationAvatar
+            chatId={selectedChat.id}
+            initials={initialsFor(selectedChat.title)}
+            color={colorFor(selectedChat.id)}
+            size="md"
+            group={isGroupConversation(selectedChat)}
+            meeting={selectedChat.chatType === "meeting"}
+            members={selectedChat.avatarMembers}
+            hasCustomAvatar={selectedChat.hasCustomAvatar}
+            avatarPhotoRef={selectedChat.avatarPhotoRef}
+          /> : <span className="size-avatar-chat-header shrink-0 rounded-full bg-surface-3" aria-hidden="true" />}
+          <div className="flex min-w-[130px] flex-col gap-0.5 max-[680px]:min-w-0 max-[680px]:flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="m-0 min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-semibold">{selectedChat?.title ?? "Selecione uma conversa"}</h2>
+              {selectedChat?.chatType === "group" && <button
+                type="button"
+                className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
+                aria-label="Renomear conversa em grupo"
+                title="Renomear grupo"
+                onClick={() => {
+                  setRenameChatIssue(null);
+                  setRenameChatTarget({ chatId: selectedChat.id, title: selectedChat.title });
+                }}
+              ><Pencil size={13} /></button>}
+            </div>
+            {(isLoadingMessages || historyIssue) && <span className="text-xs text-muted max-[680px]:hidden" role="status" aria-live="polite">{isLoadingMessages
+              ? "Carregando mensagens…"
+              : messageWindow.length ? "Mensagens locais · sincronização pendente" : "Mensagens não carregadas"}</span>}
+            {typingNames.length > 0 && <span className="flex items-center gap-1.5 text-xs font-medium text-good" role="status" aria-live="polite" aria-atomic="true">
+              <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-good" aria-hidden="true" />
+              {typingNames.length === 1 ? `${typingNames[0]} está digitando…` : `${typingNames.length} pessoas estão digitando…`}
+            </span>}
+            {pinnedMessagesIssue && <span className="max-w-full truncate text-[10px] text-warning" role="status" aria-live="polite" title={pinnedMessagesIssue}>{pinnedMessagesIssue}</span>}
+          </div>
+          <div className="conversation-tabs ml-2 flex shrink-0 [align-self:stretch] [gap:4px] max-[1250px]:ml-1 max-[680px]:ml-0 max-[680px]:gap-0" role="group" aria-label="Conteúdo da conversa">
+            <button type="button" aria-pressed={conversationTab === "chat"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] ${conversationTab === "chat" ? "is-active" : ""}`} onClick={() => setConversationTab("chat")}>Chat</button>
+            <button type="button" aria-pressed={conversationTab === "shared"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] max-[680px]:px-1 ${conversationTab === "shared" ? "is-active" : ""}`} onClick={() => setConversationTab("shared")} disabled={!selectedChat}><span className="max-[680px]:hidden">Compartilhado</span><span className="hidden max-[680px]:inline">Arquivos</span></button>
+            <button type="button" aria-pressed={conversationTab === "apps"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] max-[680px]:px-1 ${conversationTab === "apps" ? "is-active" : ""}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">Apps</span><span className="hidden max-[680px]:inline">Apps</span></button>
+          </div>
+          <div className="min-w-2 flex-1" aria-hidden="true" />
+          <div ref={headerCallMenuRef} className="relative z-20 shrink-0">
+            {groupCallHeader ? <button
+              ref={headerCallTriggerRef}
+              type="button"
+              className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] border-0 bg-transparent px-2.5 text-[13px] font-medium text-muted focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed"
+              disabled={!selectedChat}
+              aria-label="Reunir agora"
+              aria-haspopup="menu"
+              aria-expanded={headerCallMenuOpen}
+              title="Reunir agora"
+              onClick={() => setHeaderCallMenuOpen((open) => !open)}
+            ><Video size={16} /><span className="max-[680px]:hidden">Reunir agora</span><ChevronDown size={14} /></button> : <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!selectedChat}
+                aria-label="Chamada de voz"
+                title="Chamada de voz"
+                onClick={() => { void prepareHeaderCall("voice"); }}
+              ><Phone size={17} /></button>
+              <button
+                ref={headerCallTriggerRef}
+                type="button"
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!selectedChat}
+                aria-label="Mais opções de chamada"
+                aria-haspopup="menu"
+                aria-expanded={headerCallMenuOpen}
+                title="Opções de chamada"
+                onClick={() => setHeaderCallMenuOpen((open) => !open)}
+              ><ChevronDown size={14} /></button>
+            </div>}
+            {headerCallMenuOpen && <div role="menu" aria-label={groupCallHeader ? "Opções de reunião" : "Opções de chamada"} className="absolute right-0 top-full mt-1 min-w-48 overflow-hidden rounded-lg border border-line bg-chat-menu-background p-1 text-app-text shadow-lg">
+              {headerCallOptions.map((option) => {
+                const Icon = option.icon;
+                const label = option.label;
+                return <button key={option.mode} type="button" role="menuitem" className="group flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-2.5 text-left text-[13px] text-app-text transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand" onClick={() => { void prepareHeaderCall(option.mode); }}>
+                  <span className="grid size-6 shrink-0 place-items-center rounded-md text-muted transition-colors group-hover:bg-brand group-hover:text-text-on-accent group-focus-visible:bg-brand group-focus-visible:text-text-on-accent"><Icon size={15} /></span>
+                  <span>{label}</span>
+                </button>;
+              })}
+            </div>}
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5" aria-label="Ações da conversa">
+            <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Participantes e adicionar pessoas" disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
+            <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Buscar na conversa" aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title="Buscar nesta conversa" disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
+            <button className="header-only inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} aria-pressed={showCallPanel} title={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} onClick={onToggleCallPanel}>{showCallPanel ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</button>
+          </div>
+        </header>
+        {conversationSearchOpen && selectedChat && <ConversationSearchPanel
+          key={selectedChat.id}
+          chatId={selectedChat.id}
+          onClose={closeConversationSearch}
+          onSelect={openSearchResult}
+        />}
+        {issue && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${issue.code === "teams_chat_cursor" || issue.code === "teams_chat_list_unavailable" ? "border-line bg-surface-2 text-app-text" : "border-warning/30 bg-warning/10 text-warning"}`} role="status" aria-live="polite">
+          <span className="min-w-0">{graphPermissionMissing
+            ? `Sessão Teams: conectada. O Graph não autorizou carregar conversas. Mensagens: ${messageStateLabel}. Entrar novamente não concede essa permissão.`
+            : issue.code === "teams_chat_cursor" || issue.code === "teams_chat_list_unavailable"
+              ? authStatus === "authenticated"
+                ? `Sessão Teams: conectada. A lista de conversas falhou. Mensagens: ${messageStateLabel}. Não precisa entrar novamente; tente carregar a lista.`
+                : authStatus === "checking"
+                  ? `Sessão Teams: verificando. Mensagens: ${messageStateLabel}. Verifique a sessão; entre apenas se o app solicitar.`
+                  : `Sessão Teams: não confirmada. Mensagens: ${messageStateLabel}. Verifique a sessão; entre apenas se o app solicitar.`
+              : authStatus === "authenticated"
+                ? `Sessão Teams: conectada. A lista de conversas falhou. Mensagens: ${messageStateLabel}. ${issueMessage}`
+                : `Sessão Teams: não confirmada. Mensagens: ${messageStateLabel}. ${issueMessage}`}</span>
+          {!isReauthenticationIssue(issue) && <button
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 py-1.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
+            type="button"
+            onClick={() => void (authStatus === "authenticated" ? refreshChats() : verifySessionAndLoadChats())}
+            disabled={isLoadingChats || isCheckingSession}
+          ><RefreshCw size={13} className={isCheckingSession || isLoadingChats ? "animate-spin" : ""} /> {isCheckingSession ? "Verificando sessão…" : isLoadingChats ? "Carregando conversas…" : authStatus === "authenticated" ? "Tentar carregar conversas" : "Verificar sessão e sincronizar"}</button>}
+        </div>}
+        {callLaunch && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${callLaunch.phase === "failed" ? "border-warning/30 bg-warning/10 text-warning" : "border-line bg-surface-2 text-app-text"}`} role="status" aria-live="polite">
+          <span className="min-w-0">{callLaunch.phase === "creating"
+            ? "Preparando uma chamada direta do Teams…"
+            : callLaunch.phase === "opening"
+              ? "Abrindo a chamada direta no Teams…"
+              : callLaunch.phase === "opened"
+                ? "Chamada direta aberta no Teams. Confirme a chamada no cliente Microsoft Teams."
+                : callLaunch.phase === "open-failed"
+                  ? `O Teams não abriu a chamada automaticamente. ${callLaunch.message}`
+                  : callLaunch.code === "graph_scope_unavailable" || callLaunch.code === "graph_forbidden"
+                    ? "O Graph não autorizou ler os participantes desta conversa (Chat.ReadBasic)."
+                    : callLaunch.message}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {callLaunch.phase === "open-failed" && <button
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
+              type="button"
+              onClick={() => void reopenDirectCall(callLaunch.joinUrl)}
+              disabled={callLaunchRef.current}
+            >Abrir chamada</button>}
+            <button className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label="Fechar aviso da chamada" onClick={() => setCallLaunch(null)}><X size={15} /></button>
+          </div>
+        </div>}
+        {selectedChat && messageIssue && <div className="flex min-h-10 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-2 text-sm text-warning" role="alert" aria-live="assertive">
+          <span className="min-w-0">{messageWindow.length
+            ? `Mostrando ${messageWindow.length} mensagens locais; a sincronização com o Teams falhou. ${messageIssue.message}`
+            : `Ainda não foi possível carregar mensagens desta conversa. ${messageIssue.message}`}</span>
+          <button
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-warning/30 bg-surface-2 px-3 py-1.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
+            type="button"
+            disabled={isLoadingMessages}
+            onClick={() => void syncChatNow(selectedChat.id)}
+          ><RefreshCw size={13} className={isLoadingMessages ? "animate-spin" : ""} /> Tentar sincronizar</button>
+        </div>}
+        {savedActionIssue && <div className="flex min-h-9 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-sm text-warning" role="status" aria-live="polite">
+          <span className="min-w-0">Não foi possível atualizar a mensagem salva. {savedActionIssue.message}</span>
+          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-surface-2" type="button" aria-label="Fechar aviso de mensagem salva" onClick={() => setSavedActionIssue(null)}><X size={14} /></button>
+        </div>}
+        <div className="flex min-h-0 flex-1 flex-col gap-4 pb-1">
+        {selectedChat && conversationTab === "apps" ? (
+          <ChatTabs chatId={selectedChat.id} />
+        ) : selectedChat && conversationTab === "shared" ? (
+          <ChatSharedFiles
+            files={sharedFiles}
+            loading={isLoadingSharedFiles}
+            hasMore={hasMoreSharedFiles && sharedFiles.length < MAX_SHARED_FILE_REFERENCES}
+            reachedLimit={sharedFiles.length >= MAX_SHARED_FILE_REFERENCES}
+            loadingMore={isLoadingMoreSharedFiles}
+            issue={sharedFilesIssue}
+            onLoadMore={() => void loadMoreSharedFiles()}
+          />
+        ) : <div
+          className="message-stream flex font-chat [min-height:0] [flex:1] [flex-direction:column] [overflow-y:auto] [overflow-anchor:none] px-3 pt-2 pb-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent] focus-visible:outline-2 focus-visible:outline-brand-bright"
+          ref={messageStreamRef}
+          onScroll={handleMessageStreamScroll}
+          onWheel={(event) => noteMessageScrollInput(event.deltaY < 0)}
+          onTouchStart={(event) => { messageTouchYRef.current = event.touches[0]?.clientY ?? null; }}
+          onTouchEnd={() => { messageTouchYRef.current = null; }}
+          onTouchMove={(event) => {
+            const currentY = event.touches[0]?.clientY;
+            const previousY = messageTouchYRef.current;
+            messageTouchYRef.current = currentY ?? null;
+            noteMessageScrollInput(currentY !== undefined && previousY !== null && currentY > previousY);
+          }}
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget) noteMessageScrollInput();
+          }}
+          onKeyDown={(event) => {
+            if (["ArrowUp", "PageUp", "Home"].includes(event.key)) noteMessageScrollInput(true);
+          }}
+          tabIndex={0}
+          aria-label="Histórico de mensagens"
+        >
+          <div className="mx-auto flex min-h-full w-full max-w-[1024px] min-w-0 flex-col px-4 sm:px-8">
+            {messageWindow.length > 0 && (
+              <div className={`${!searchTargetMessageId && (initialScrollChatRef.current === selectedChatId || messageScrollModeRef.current === "FOLLOWING_LATEST") ? "mt-auto" : ""} flex min-w-0 shrink-0 flex-col`}>
+                {!selectedChatId.startsWith("19:meeting_") && <div className="day-divider"><span>{formatDay(messageWindow[messageWindow.length - 1]?.createdAt)}</span></div>}
+                <div className="virtual-messages relative shrink-0" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+              {virtualItems.map((item) => {
+                const cursor = messageWindow[item.index];
+                if (!cursor) {
+                  if (import.meta.env.DEV) console.error("[chat-virtual-invariant] missing cursor for virtual item", {
+                    index: item.index,
+                    virtualKey: String(item.key),
+                    windowCount: messageWindow.length,
+                  });
+                  return null;
+                }
+                const message = cursor && messageRecordsRef.current.get(cursor.id);
+                const previousCursor = messageWindow[item.index - 1];
+                const previous = previousCursor && messageRecordsRef.current.get(previousCursor.id);
+                const nextCursor = messageWindow[item.index + 1];
+                const nextMessage = nextCursor && messageRecordsRef.current.get(nextCursor.id);
+                if (!message) return <div
+                  key={stableMessageRenderKey(selectedChatId, cursor.id, messageRenderKeysRef.current)}
+                  ref={virtualizer.measureElement}
+                  data-index={item.index}
+                  data-message-id={cursor?.id}
+                  data-message-state="hydrating"
+                  className="virtual-message-row absolute left-0 top-0 w-full pb-1.5"
+                  style={{ transform: `translateY(${item.start}px)` }}
+                  role="status"
+                  aria-label="Carregando mensagem do cache local"
+                ><span className="inline-block px-2 text-xs leading-5 text-muted">Carregando mensagem…</span></div>;
+                const continuesSenderGroup = continuesMessageGroup(previous, message);
+                const continuesNextGroup = continuesMessageGroup(message, nextMessage);
+                const spacingAfterMessage = messageRowSpacingClass(message, nextMessage);
+                return (
+                  <div
+                    key={stableMessageRenderKey(selectedChatId, cursor.id, messageRenderKeysRef.current)}
+                    ref={virtualizer.measureElement}
+                    data-index={item.index}
+                    data-message-id={cursor.id}
+                    data-message-state="loaded"
+                    className={`virtual-message-row absolute left-0 top-0 w-full ${spacingAfterMessage} ${searchTargetMessageId === cursor.id ? "z-10 rounded-lg outline outline-2 outline-offset-2 outline-brand-bright" : ""}`}
+                    style={{ transform: `translateY(${item.start}px)` }}
+                    data-search-target={searchTargetMessageId === cursor.id ? "true" : undefined}
+                  >
+                    <MessageRow
+                      message={message}
+                      renderKey={stableMessageRenderKey(selectedChatId, message.id, messageRenderKeysRef.current)}
+                      isPinned={pinnedMessageIds?.includes(message.id) ?? false}
+                      isLoadingPinned={isLoadingPinnedMessages}
+                      isPinning={pinningMessageId === message.id}
+                      previousMine={continuesSenderGroup}
+                      continuesNextGroup={continuesNextGroup}
+                      isSelfChat={selectedChatId === "48:notes"}
+                      pendingReactionTypes={[...pendingReactionKeys]
+                        .filter((key) => key.startsWith(`${message.chatId}\u001f${message.id}\u001f`))
+                        .map((key) => key.slice(`${message.chatId}\u001f${message.id}\u001f`.length))}
+                      isSaved={savedMessageIds[savedMessageKey(message.chatId, message.id)] === true}
+                      isSaving={savingMessageKey === savedMessageKey(message.chatId, message.id)}
+                      isChangingMessage={isChangingMessage}
+                      isSettingImportant={settingImportanceMessageId === message.id}
+                      isRestoring={restoringMessageId === message.id}
+                    canRetry={message.deliveryState === "failed" && (retryMessagePayloadsRef.current.has(message.id) || recoverRetryPayload(message) !== null)}
+                      onOpenActions={() => void ensurePinnedChatMessagesLoaded(message.chatId)}
+                    onRetry={() => retryMessage(message)}
+                      onChangeReaction={(reactionType, remove) => void changeMessageReaction(message, reactionType, remove)}
+                      onSetSaved={(saved) => void setMessageSaved(message.chatId, message.id, message.id, saved)}
+                      onSetImportant={(important) => void setMessageImportant(message, important)}
+                      onTogglePin={(pinned) => void setChatMessagePinned(message, pinned)}
+                      onMarkUnreadFromMessage={() => void markChatUnread(message.chatId, message.createdAt)}
+                      onChange={(kind) => {
+                        setMessageChangeIssue(null);
+                        if (kind === "delete") setMessageChange({ message, kind });
+                      }}
+                      onSaveEdit={(body, setIssue, onSuccess) => void saveMessageChange({ message, kind: "edit" }, body, setIssue, onSuccess)}
+                      onRestore={() => void restoreMessage(message)}
+                      onOpenMentionProfile={(userId, displayName) => setMentionProfile({ userId, displayName })}
+                    />
+                  </div>
+                );
+              })}
+                </div>
+              </div>
+            )}
+          {!selectedChat && !isLoadingChats && (
+            <div className="conversation-empty">
+              {authStatus === "authenticated" || graphPermissionMissing ? <Check size={27} className="text-good" /> : <Search size={27} />}
+              <b>{graphPermissionMissing
+                ? "Permissão Graph indisponível"
+                : teamsPermissionMissing
+                  ? "Acesso à lista do Teams não confirmado"
+                : authStatus === "checking"
+                  ? "Verificando a sessão Teams"
+                  : authStatus === "anonymous"
+                    ? "Sessão Teams desconectada"
+                    : authStatus === "needs-attention"
+                      ? "A sessão Teams precisa de atenção"
+                : isReauthenticationIssue(authIssue)
+                  ? "É necessário entrar novamente no Teams"
+                  : issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable"
+                    ? "Lista de conversas precisa sincronizar"
+                  : issue
+                    ? "Falha ao carregar conversas"
+                    : chats.length === 0
+                      ? "Nenhuma conversa retornada"
+                      : "Escolha uma conversa para carregar mensagens"}</b>
+              <span>{connectionHelpText}</span>
+              {authStatus === "authenticated" && (issue || chats.length === 0) && (
+                <button
+                  className="mt-1 inline-flex min-h-9 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
+                  type="button"
+                  onClick={() => void refreshChats()}
+                  disabled={isLoadingChats}
+                >
+                  <RefreshCw className={isLoadingChats ? "animate-spin" : ""} size={14} />
+                  {issue ? "Sincronizar conversas" : "Atualizar lista de conversas"}
+                </button>
+              )}
+            </div>
+          )}
+          {!selectedChat && isLoadingChats && (
+            <div className="conversation-empty" role="status" aria-live="polite">
+              <LoaderCircle className="spin" size={22} />
+              <b>{profileReady ? "Carregando conversas do Teams" : "Confirmando a conta"}</b>
+              <span>{profileReady
+                ? "A sessão foi validada. Sincronizando sua lista de conversas."
+                : "Vamos associar o cache à conta ativa antes de exibir conversas salvas."}</span>
+            </div>
+          )}
+          {selectedChat && isLoadingMessages && messageWindow.length === 0 && (
+            <div className="conversation-empty" role="status" aria-live="polite">
+              <LoaderCircle className="spin" size={22} />
+              <b>Carregando o histórico desta conversa</b>
+              <span>Lendo mensagens locais e sincronizando a página mais recente do Teams.</span>
+            </div>
+          )}
+          {selectedChat && !isLoadingMessages && messageWindow.length === 0 && (
+            <div className="conversation-empty">
+              <b>{historyIssue ? "As mensagens ainda não foram carregadas" : selectedChat.chatType === "meeting" ? "Nenhuma atividade carregada nesta reunião" : "Nenhuma mensagem nesta conversa"}</b>
+              <span>{historyIssue?.message ?? (selectedChat.chatType === "meeting"
+                ? "O Teams não retornou mensagens ou eventos para esta conversa. Você pode tentar sincronizar novamente."
+                : "O histórico foi consultado, mas não retornou mensagens. Você pode tentar carregar novamente.")}</span>
+              <button className="load-more-chats" type="button" onClick={() => void syncChatNow(selectedChat.id)} disabled={isLoadingMessages}>
+                {historyIssue ? "Carregar mensagens novamente" : "Atualizar mensagens"}
+              </button>
+            </div>
+          )}
+          </div>
+        </div>}
+        {hasNewerMessages && (
+          <div className="relative z-3 mx-auto h-0 w-full max-w-[1024px] shrink-0 px-4 sm:px-8 lg:w-[calc(100%-24px)]">
+            <button
+              className="absolute bottom-2 right-4 inline-flex min-h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-brand px-2.5 text-xs font-medium text-text-on-accent shadow-md transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright sm:right-8"
+              type="button"
+              onClick={() => void jumpToLatest()}
+            >
+              <ChevronDown size={15} aria-hidden="true" /> Novas mensagens
+            </button>
+          </div>
+        )}
+        <div className="mx-auto grid w-full max-w-[1024px] shrink-0 grid-cols-1 px-4 sm:px-8 lg:w-[calc(100%-24px)] lg:grid-cols-[30px_minmax(0,1fr)] lg:gap-x-[9px]">
+          <MessageComposer chatId={selectedChatId} enabled={Boolean(selectedChat)} placeholder={composerPlaceholder} onSend={sendMessage} onFormattingChange={handleComposerFormattingChange} />
+        </div>
+        </div>
+      </section>
+
+      <CallsSidebar
+        ready={mainWindowPresented}
+        open={showCallPanel}
+        chats={chats}
+        canStartMeeting={Boolean(selectedChat)}
+        meetingPending={callLaunch?.phase === "creating" || callLaunch?.phase === "opening"}
+        meetingLink={callLaunch && "joinUrl" in callLaunch ? callLaunch.joinUrl : null}
+        onStartMeeting={() => void startDirectCall()}
+        onOpenChat={setSelectedChatId}
+        onClose={onToggleCallPanel}
+        onNavigate={() => onNavigate("calendar")}
+      />
+      {membersDialogChatId && (
+        <ChatMembersDialog
+          chatTitle={chats.find((chat) => chat.id === membersDialogChatId)?.title ?? "Conversa"}
+          members={chatMembers}
+          isLoading={isLoadingMembers}
+          issue={membersIssue}
+          canManageMembers={chats.find((chat) => chat.id === membersDialogChatId)?.chatType === "group"}
+          currentUserId={currentUserId}
+          removingUserId={removingChatMemberId}
+          addingUserId={addingChatMemberId}
+          actionIssue={chatMemberActionIssue?.message ?? null}
+          searchPeople={searchDirectoryPeople}
+          onClose={closeChatMembers}
+          onRetry={() => void loadChatMembers(membersDialogChatId)}
+          onRemove={(userId) => void removeGroupChatMember(userId)}
+          onAdd={addGroupChatMember}
+        />
+      )}
+      {newChatOpen && (
+        <NewChatDialog
+          isCreating={isCreatingChat}
+          issue={newChatIssue}
+          searchPeople={searchDirectoryPeople}
+          onClose={closeNewChat}
+          onCreate={(recipients, guestRecipients, topic) => void createChat(recipients, guestRecipients, topic)}
+        />
+      )}
+      {renameChatTarget && (
+        <RenameGroupChatDialog
+          currentTopic={renameChatTarget.title}
+          isSaving={isRenamingChat}
+          issue={renameChatIssue?.message ?? null}
+          onClose={() => {
+            if (isRenamingChat) return;
+            setRenameChatTarget(null);
+            setRenameChatIssue(null);
+          }}
+          onSave={(topic) => void renameGroupChat(topic)}
+        />
+      )}
+      {messageChange?.kind === "delete" && (
+        <MessageChangeDialog
+          kind="delete"
+          originalBody={messageChange.message.body}
+          isSaving={isChangingMessage}
+          issue={messageChangeIssue?.message ?? null}
+          onClose={() => setMessageChange(null)}
+          onSave={(body) => void saveMessageChange(messageChange, body, setMessageChangeIssue, () => setMessageChange(null))}
+        />
+      )}
+      {savedMessagesOpen && (
+        <SavedMessagesDialog
+          items={savedMessages}
+          isLoading={isLoadingSavedMessages}
+          issue={savedMessagesIssue?.message ?? null}
+          pendingMessageKey={savingMessageKey}
+          onClose={closeSavedMessages}
+          onRetry={() => void loadSavedMessages()}
+          onRemove={(item) => void setMessageSaved(item.conversationId, item.rootId, item.messageId, false)}
+        />
+      )}
+      {pinnedMessagesOpen && selectedChat && (
+        <PinnedMessagesDialog
+          chatId={selectedChat.id}
+          chatTitle={selectedChat.title}
+          messageIds={pinnedMessageIds ?? []}
+          isLoadingPins={isLoadingPinnedMessages}
+          pinsIssue={pinnedMessagesIssue}
+          onClose={() => setPinnedMessagesOpen(false)}
+          onOpenMessage={(messageId) => void revealPinnedMessage(messageId)}
+        />
+      )}
+      {mentionsOpen && (
+        <MentionsDialog
+          items={mentions}
+          isLoading={isLoadingMentions}
+          issue={mentionsIssue?.message ?? null}
+          isMarkingAllRead={isMarkingAllMentionsRead}
+          markingMessageId={markingMentionMessageId}
+          openingMessageId={openingMentionMessageId}
+          onClose={closeMentions}
+          onRetry={() => void loadMentions()}
+          onMarkRead={(mention) => void markMentionRead(mention)}
+          onMarkAllRead={() => void markAllMentionsRead()}
+          onOpenConversation={(mention) => void openMentionConversation(mention)}
+        />
+      )}
+      {mentionProfile && <UserProfileDialog
+        userId={mentionProfile.userId}
+        mentionName={mentionProfile.displayName}
+        onClose={closeMentionProfile}
+        onOpenChat={openProfileChat}
+        onStartCall={startProfileCall}
+      />}
+      <PerformanceDiagnostics />
+    </section>
+  );
+}
+
+function ChatRow({
+  chat,
+  active,
+  showPreview,
+  muted,
+  authStatus,
+  onEnsureMuteState,
+  onClick,
+  onOpenContextMenu,
+}: {
+  chat: Conversation;
+  active: boolean;
+  showPreview: boolean;
+  muted: boolean;
+  authStatus: string;
+  onEnsureMuteState: (chatId: string) => void;
+  onClick: () => void;
+  onOpenContextMenu: (x: number, y: number) => void;
+}) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearLongPress = () => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    longPressTimer.current = null;
+  };
+  const unread = chat.isUnread === true;
+  useEffect(() => {
+    const row = rowRef.current;
+    if (!row) return;
+    if (typeof IntersectionObserver === "undefined") {
+      onEnsureMuteState(chat.id);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      onEnsureMuteState(chat.id);
+      observer.disconnect();
+    }, { rootMargin: "64px" });
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [authStatus, chat.id, onEnsureMuteState]);
+  return (
+    <div ref={rowRef} className={`group flex min-h-12 cursor-pointer items-center gap-1 rounded-lg border px-1 py-1.5 transition-colors ${active ? "border-transparent bg-chat-row-selected hover:border-chat-row-hover-border" : "border-transparent bg-transparent hover:border-chat-row-hover-border"}`}>
+      <button
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-brand"
+        onClick={onClick}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onOpenContextMenu(event.clientX, event.clientY);
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+          event.preventDefault();
+          const bounds = event.currentTarget.getBoundingClientRect();
+          onOpenContextMenu(bounds.left + 24, bounds.top + bounds.height / 2);
+        }}
+        onPointerDown={(event) => {
+          if (event.pointerType !== "touch") return;
+          clearLongPress();
+          const x = event.clientX;
+          const y = event.clientY;
+          longPressTimer.current = setTimeout(() => onOpenContextMenu(x, y), 550);
+        }}
+        onPointerUp={clearLongPress}
+        onPointerCancel={clearLongPress}
+        onPointerLeave={clearLongPress}
+        type="button"
+        aria-label={`${chat.title}${chat.isUnread === true ? ", não lido" : ""}`}
+      >
+        <ConversationAvatar
+          chatId={chat.id}
+          initials={initialsFor(chat.title)}
+          color={colorFor(chat.id)}
+          size="list"
+          group={isGroupConversation(chat)}
+          meeting={chat.chatType === "meeting"}
+          members={chat.avatarMembers}
+          hasCustomAvatar={chat.hasCustomAvatar}
+          avatarPhotoRef={chat.avatarPhotoRef}
+          muted={muted}
+          presenceRingClassName={active ? "border-chat-row-selected" : "border-surface-1"}
+        />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <b className={`truncate text-sm leading-[18px] ${unread ? "font-semibold text-chat-row-unread" : "font-normal text-chat-row-read"}`} title={chat.title}>{chat.title}</b>
+          {showPreview && chat.preview.trim() && <small className={`truncate text-[13px] leading-[17px] ${unread ? "font-medium text-chat-row-unread" : "font-normal text-chat-row-read"}`}>{chat.preview}</small>}
+        </span>
+        <span className="flex h-9 shrink-0 flex-col items-end justify-between text-xs font-medium text-muted">
+          <small className="text-xs text-muted">{formatChatListTime(chat.lastMessageAt)}</small>
+          {chat.isUnread === true && <span className="inline-flex h-2 w-2 rounded-full bg-brand-bright" role="img" aria-label="Não lido" title="Não lido" />}
+        </span>
+      </button>
+    </div>
+  );
+}
+
+function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, previousMine, continuesNextGroup, isSelfChat, pendingReactionTypes, isSaved, isSaving, isChangingMessage, isSettingImportant, isRestoring, canRetry, onOpenActions, onRetry, onChangeReaction, onSetSaved, onSetImportant, onTogglePin, onMarkUnreadFromMessage, onChange, onSaveEdit, onRestore, onOpenMentionProfile }: {
+  message: Message;
+  renderKey: string;
+  isPinned: boolean;
+  isLoadingPinned: boolean;
+  isPinning: boolean;
+  previousMine: boolean;
+  continuesNextGroup: boolean;
+  isSelfChat: boolean;
+  pendingReactionTypes: string[];
+  isSaved: boolean;
+  isSaving: boolean;
+  isChangingMessage: boolean;
+  isSettingImportant: boolean;
+  isRestoring: boolean;
+  canRetry: boolean;
+  onOpenActions: () => void;
+  onRetry: () => void;
+  onChangeReaction: (reactionType: string, remove: boolean) => void;
+  onSetSaved: (saved: boolean) => void;
+  onSetImportant: (important: boolean) => void;
+  onTogglePin: (pinned: boolean) => void;
+  onMarkUnreadFromMessage: () => void;
+  onChange: (kind: MessageChangeKind) => void;
+  onSaveEdit: (body: string, setIssue: (issue: AuthIssue | null) => void, onSuccess: () => void) => void;
+  onRestore: () => void;
+  onOpenMentionProfile: (userId: string, displayName: string) => void;
+}) {
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    console.debug("[chat-message-row]", { phase: "mount", messageId: message.id, renderKey });
+    return () => console.debug("[chat-message-row]", { phase: "unmount", messageId: message.id, renderKey });
+  }, []);
+  const [actionsMenu, setActionsMenu] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editBody, setEditBody] = useState(message.body);
+  const [editIssue, setEditIssue] = useState<AuthIssue | null>(null);
+  const editBodyRef = useRef<HTMLTextAreaElement>(null);
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isEditing) editBodyRef.current?.focus();
+  }, [isEditing]);
+  function beginEditing() {
+    setActionsMenu(false);
+    setEditBody(message.body);
+    setEditIssue(null);
+    setIsEditing(true);
+  }
+  function cancelEditing() {
+    if (isChangingMessage) return;
+    setIsEditing(false);
+    setEditIssue(null);
+  }
+  function submitEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isChangingMessage || !editBody.trim() || editBody.trim() === message.body) return;
+    setEditIssue(null);
+    onSaveEdit(editBody, setEditIssue, () => setIsEditing(false));
+  }
+  useEffect(() => {
+    if (!actionsMenu) return;
+    const closeMenu = (event: Event) => {
+      if (!actionsMenuRef.current?.contains(event.target as Node)) setActionsMenu(false);
+    };
+    window.addEventListener("pointerdown", closeMenu);
+    return () => window.removeEventListener("pointerdown", closeMenu);
+  }, [actionsMenu]);
+  const isSystem = message.deliveryState === "system";
+  if (isSystem) {
+    const meetingEvent = message.content?.meetingEvent;
+    const eventDetail = meetingEvent?.detail ?? {};
+    const callDetailType = typeof eventDetail["@odata.type"] === "string" ? eventDetail["@odata.type"] : "";
+    const isMeetingCall = meetingEvent?.kind === "call"
+      && (eventDetail.callEventType === "meeting" || message.chatId.startsWith("19:meeting_"));
+    const callDuration = typeof eventDetail.callDuration === "string"
+      ? formatChatEventDuration(eventDetail.callDuration)
+      : null;
+    const eventBody = meetingEvent?.kind === "call"
+      ? callDetailType.endsWith("callStartedEventMessageDetail")
+        ? `${isMeetingCall ? "Reunião" : "Chamada"} iniciada`
+        : callDetailType.endsWith("callEndedEventMessageDetail")
+          ? `${isMeetingCall ? "Reunião" : "Chamada"} encerrada${callDuration ? `: ${callDuration}` : ""}`
+          : message.body
+      : message.body;
+    const recordingStatus = typeof eventDetail.callRecordingStatus === "string" ? eventDetail.callRecordingStatus : "";
+    const recordingUrl = typeof eventDetail.callRecordingUrl === "string" ? eventDetail.callRecordingUrl : "";
+    const recordingName = typeof eventDetail.callRecordingDisplayName === "string" && eventDetail.callRecordingDisplayName.trim()
+      ? eventDetail.callRecordingDisplayName.trim()
+      : "Gravação da reunião";
+    const recordingDuration = typeof eventDetail.callRecordingDuration === "string"
+      ? formatMeetingRecordingDuration(eventDetail.callRecordingDuration)
+      : null;
+    const eventAuthor = message.senderName.trim() && message.senderName.trim().toLocaleLowerCase() !== "microsoft teams"
+      ? message.senderName.trim()
+      : "";
+    if (meetingEvent?.kind === "recording" && recordingStatus === "success") {
+      return <div className="flex w-full justify-start py-1 text-left" role="note">
+        <div className="w-full max-w-[min(100%,640px)] rounded-xl border border-line bg-surface-2 px-3 py-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-surface-3 text-muted"><Video size={18} aria-hidden="true" /></span>
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-app-text" title={recordingName}>{recordingName}</div>
+                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted">
+                  {eventAuthor && <span className="truncate">{eventAuthor}</span>}
+                  {eventAuthor && <span aria-hidden="true">·</span>}
+                  <time className="shrink-0">{formatMessageTimestamp(message.createdAt)}</time>
+                  {recordingDuration && <><span aria-hidden="true">·</span><span className="shrink-0">{recordingDuration}</span></>}
+                </div>
+              </div>
+            </div>
+            {recordingUrl && <button
+              type="button"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright"
+              onClick={() => void invoke("open_external_url", { url: recordingUrl })}
+            ><Video size={14} aria-hidden="true" /> Abrir gravação</button>}
+          </div>
+        </div>
+      </div>;
+    }
+    const EventIcon = isMeetingCall
+      ? Video
+      : message.body.includes(" adicionou ")
+      ? UserRoundPlus
+      : message.body.includes(" removeu ") || message.body.includes(" saiu ")
+        ? UserRoundMinus
+        : message.body.startsWith("Chamada")
+          ? Phone
+          : Users;
+    return (
+      <div className="flex w-full min-w-0 items-center justify-start gap-2 py-0.5 text-left text-chat-event text-chat-event-text" role="note">
+        <span className="flex w-[30px] shrink-0 justify-center">
+          <EventIcon size={14} className="shrink-0 text-chat-event-text" aria-hidden="true" />
+        </span>
+        <time className="shrink-0">{formatMessageTimestamp(message.createdAt)}</time>
+        <span className="min-w-0">{eventBody}</span>
+      </div>
+    );
+  }
+  const avatar = initialsFor(message.senderName || "ST");
+  const canChange = message.isMine && message.deliveryState === "sent" && message.senderId !== null;
+  const canSetImportant = canChange && !message.isUrgent;
+  const canReact = message.deliveryState === "sent";
+  const canPin = canReact;
+  const canSave = canReact && /^\d+$/.test(message.id);
+  const isDeleted = message.deliveryState === "deleted";
+  const bubbleRadius = messageBubbleRadiusClass(message.isMine, previousMine, continuesNextGroup);
+  const visibleBlocks = message.content?.blocks.filter((block) => block.kind !== "text" || block.text.trim().length > 0) ?? [];
+  const mediaOnly = visibleBlocks.length > 0 && visibleBlocks.every((block) => block.kind === "image" && !block.inlineEmoji);
+  return (
+    <article className={`group @container ${message.isMine ? "flex justify-end" : "grid grid-cols-[30px_minmax(0,1fr)] grid-rows-[auto_auto] items-start gap-x-[9px]"}`}>
+      {!message.isMine && !previousMine && <div className="col-start-1 row-start-2 pt-0.5">
+        <ConversationAvatar
+          chatId={message.chatId}
+          initials={avatar}
+          color={colorFor(message.senderId ?? message.senderName)}
+          size="md"
+          group={false}
+          members={message.senderId ? [{ userId: message.senderId, displayName: message.senderName }] : []}
+        />
+      </div>}
+      {!message.isMine && previousMine && <span className="col-start-1 row-start-2 h-avatar-chat w-avatar-chat shrink-0" aria-hidden="true" />}
+      {!message.isMine && !previousMine && <div className="col-start-2 row-start-1 mb-chat-header-gap flex min-w-0 max-w-full flex-row items-baseline gap-2 text-chat-meta"><span className="truncate text-chat-sender font-medium text-chat-message-sender">{message.senderName}</span><time className="shrink-0 text-muted">{formatMessageTimestamp(message.createdAt)}</time></div>}
+      <div className={`relative flex min-w-0 max-w-[min(84%,800px)] flex-col ${message.isMine ? "items-end" : "col-start-2 row-start-2 items-start"}`}>
+        {message.isMine && (!previousMine || isSelfChat) && <time className={`${isSelfChat ? "mb-1.5" : "mb-0.5"} self-end text-chat-meta text-muted`}>{formatMessageTimestamp(message.createdAt)}</time>}
+        <div className={`group/message relative w-fit max-w-full ${message.isMine ? "self-end" : "self-start"}`}>
+          {(canReact || canSave || canPin || canChange) && <div className="pointer-events-none absolute bottom-full right-0 z-20 mb-1 flex h-9 items-center gap-0.5 rounded-lg border border-line bg-chat-menu-background px-1.5 text-app-text opacity-0 shadow-md transition-opacity duration-100 after:absolute after:-bottom-1 after:left-0 after:h-1 after:w-full after:content-[''] group-hover/message:pointer-events-auto group-hover/message:opacity-100 group-focus-within/message:pointer-events-auto group-focus-within/message:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+            {canReact && REACTION_OPTIONS.slice(0, 4).map((reaction) => {
+              const currentReaction = message.reactions.find((item) => reactionEmoji(item.reactionType) === reaction.type);
+              const pending = pendingReactionTypes.includes(reaction.type);
+              return <button
+                key={reaction.type}
+                className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md leading-none transition-transform hover:scale-110 hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50 ${currentReaction?.isMine ? "bg-brand-wash" : ""}`}
+                type="button"
+                aria-label={reaction.label}
+                aria-pressed={currentReaction?.isMine ?? false}
+                title={reaction.label}
+                disabled={pending}
+                onClick={() => onChangeReaction(reaction.type, currentReaction?.isMine ?? false)}
+              ><MessageReactionGlyph type={reaction.type} /></button>;
+            })}
+            {canReact && <MessageReactionPicker
+              disabled={false}
+              pendingReactionTypes={pendingReactionTypes}
+              onReact={(reactionType) => onChangeReaction(reactionType, false)}
+              toolbar
+            />}
+            {canChange && <span className="mx-0.5 h-5 w-px bg-line" aria-hidden="true" />}
+            {canChange && <button
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
+              type="button"
+              aria-label="Editar mensagem"
+              title="Editar mensagem"
+              onClick={beginEditing}
+            ><Pencil size={15} /></button>}
+            {(canSave || canPin || canChange) && <button
+              type="button"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
+              aria-label="Mais ações da mensagem"
+              aria-expanded={actionsMenu}
+              title="Mais ações"
+              onClick={() => {
+                const next = !actionsMenu;
+                setActionsMenu(next);
+                if (next) onOpenActions();
+              }}
+            ><MoreHorizontal size={12} /></button>}
+          </div>}
+          <div
+          className={`${mediaOnly ? `relative w-fit max-w-full self-start border-0 bg-transparent p-0 ${message.isMine ? "self-end" : ""}` : `relative max-w-full rounded-chat-message border-0 bg-message-incoming px-chat-message-inline pt-chat-message-top pb-chat-message-bottom text-chat-body text-message-incoming-text [&_p]:m-0 ${bubbleRadius} ${message.isMine ? "bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "failed" ? "border border-danger" : ""}`} ${isDeleted ? "italic" : ""}`}
+          onContextMenu={(event) => {
+            if (!canChange && !canSave && !canPin) return;
+            event.preventDefault();
+            setActionsMenu(true);
+            onOpenActions();
+          }}
+        >
+          <div className="flex flex-col gap-1">
+          {isPinned && <span className="inline-flex items-center gap-1 self-start text-[10px] font-medium text-brand-bright"><Pin size={11} aria-hidden="true" /> Fixada</span>}
+          {message.isImportant && <span className="inline-flex items-center gap-1 self-start text-[10px] font-semibold text-warning" aria-label="Mensagem importante"><Flag size={11} aria-hidden="true" />Importante</span>}
+          {isEditing && <form className="flex w-full min-w-[min(300px,75vw)] flex-col gap-2" onSubmit={submitEdit}>
+            <label className="sr-only" htmlFor={`edit-message-${renderKey}`}>Editar texto da mensagem</label>
+            <textarea
+              ref={editBodyRef}
+              id={`edit-message-${renderKey}`}
+              className="min-h-20 w-full resize-y rounded-md border border-line bg-surface-1 px-2.5 py-2 text-chat-body text-app-text outline-none focus-visible:border-brand-bright focus-visible:ring-1 focus-visible:ring-brand-bright"
+              value={editBody}
+              onChange={(event) => setEditBody(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") { event.preventDefault(); cancelEditing(); }
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
+              }}
+              aria-describedby={editIssue ? `edit-message-issue-${renderKey}` : `edit-message-help-${renderKey}`}
+            />
+            <span id={`edit-message-help-${renderKey}`} className="text-chat-meta text-muted">A edição substitui a mensagem por texto simples; anexos, links e menções não podem ser editados.</span>
+            {editIssue && <span id={`edit-message-issue-${renderKey}`} className="text-chat-meta text-danger" role="alert">{editIssue.message}</span>}
+            <div className="flex justify-end gap-2">
+              <button className="rounded-md px-2.5 py-1.5 text-xs text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" type="button" onClick={cancelEditing} disabled={isChangingMessage}>Cancelar</button>
+              <button className="inline-flex items-center gap-1.5 rounded-md bg-brand px-2.5 py-1.5 text-xs font-medium text-on-brand hover:bg-brand-bright focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" type="submit" disabled={isChangingMessage || !editBody.trim() || editBody.trim() === message.body}>
+                {isChangingMessage && <LoaderCircle className="animate-spin" size={13} aria-hidden="true" />}{isChangingMessage ? "Salvando…" : "Salvar"}
+              </button>
+            </div>
+          </form>}
+          {!isEditing && isDeleted
+            ? <div><span>Essa mensagem foi excluída</span>{message.isMine && message.senderId && <button className="ml-1 text-sm font-medium text-brand-bright underline-offset-2 hover:underline disabled:cursor-wait disabled:opacity-60" type="button" onClick={onRestore} disabled={isRestoring} aria-busy={isRestoring}>{isRestoring ? "Restaurando…" : "Desfazer"}</button>}</div>
+            : !isEditing && <MessageContentView chatId={message.chatId} messageId={message.id} content={message.content} fallback={message.body} isMine={message.isMine} onOpenMentionProfile={onOpenMentionProfile} />}
+          </div>
+          {message.isMine && message.deliveryState === "sent" && (
+            <span className="absolute -right-4 bottom-1 text-muted" title="Enviada">
+              <Check size={13} aria-label="Enviada" />
+            </span>
+          )}
+          </div>
+          {/* Zero inline width keeps chips out of the bubble's intrinsic width.
+              Their actual height is included in the virtual row. */}
+          {canReact && message.reactions.length > 0 && <div className={`relative z-10 -mt-chat-reaction-overlap flex w-0 min-w-0 ${message.isMine ? "ml-auto justify-end" : "justify-start"}`}>
+            <div className="w-max max-w-[min(77cqw,800px)] shrink-0">
+              <MessageReactionList className={`flex flex-wrap ${message.isMine ? "justify-end" : "justify-start"}`} reactions={message.reactions} chatId={message.chatId} messageId={message.id} disabled={false} pendingReactionTypes={pendingReactionTypes} onReact={(reactionType, remove) => onChangeReaction(reactionType, remove)} onAdd={(reactionType) => onChangeReaction(reactionType, false)} />
+            </div>
+          </div>}
+        </div>
+        {actionsMenu && <>
+          <div ref={actionsMenuRef} className="absolute right-0 top-0 z-50 min-w-44 rounded-lg border border-line bg-surface-1 p-1.5 shadow-lg" role="menu" aria-label="Ações da mensagem" tabIndex={-1} autoFocus onKeyDown={(event) => { if (event.key === "Escape") setActionsMenu(false); }}>
+            {canReact && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" type="button" role="menuitem" onClick={() => { setActionsMenu(false); onMarkUnreadFromMessage(); }}><Mail size={14} /> Marcar não lidas após esta mensagem</button>}
+            {canSave && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:opacity-50" type="button" role="menuitem" disabled={isSaving} onClick={() => { setActionsMenu(false); onSetSaved(!isSaved); }}>
+              {isSaving ? <LoaderCircle className="animate-spin" size={14} /> : <Bookmark size={14} fill={isSaved ? "currentColor" : "none"} />}
+              {isSaved ? "Remover dos salvos" : "Salvar mensagem"}
+            </button>}
+            {canPin && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-50" type="button" role="menuitem" disabled={isPinning || isLoadingPinned} onClick={() => { setActionsMenu(false); onTogglePin(!isPinned); }}>
+              {isPinning || isLoadingPinned ? <LoaderCircle className="animate-spin" size={14} /> : <Pin size={14} />}
+              {isPinning ? "Atualizando…" : isLoadingPinned ? "Carregando fixadas…" : isPinned ? "Desafixar mensagem" : "Fixar mensagem"}
+            </button>}
+            {canSetImportant && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-50" type="button" role="menuitem" disabled={isSettingImportant} onClick={() => onSetImportant(!message.isImportant)}>
+              {isSettingImportant ? <LoaderCircle className="animate-spin" size={14} /> : <Flag size={14} />}
+              {isSettingImportant ? "Atualizando…" : message.isImportant ? "Remover importância" : "Marcar como importante"}
+            </button>}
+            {canChange && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" type="button" role="menuitem" onClick={beginEditing}><Pencil size={14} /> Editar mensagem</button>}
+            {canChange && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-danger hover:bg-surface-3" type="button" role="menuitem" onClick={() => { setActionsMenu(false); onChange("delete"); }}><Trash2 size={14} /> Excluir mensagem</button>}
+          </div>
+        </>}
+        {message.isMine && message.deliveryState === "failed" && (canRetry
+          ? <button className="mx-0.5 mt-[3px] inline-flex items-center gap-1 text-[10px] text-danger hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" type="button" onClick={onRetry} aria-label="Mensagem não enviada. Tentar novamente"><RefreshCw size={11} aria-hidden="true" /> Tentar novamente</button>
+          : <small className="mx-0.5 mt-[3px] text-[9px] text-danger" role="status">Não enviado</small>)}
+      </div>
+    </article>
+  );
+}
+
