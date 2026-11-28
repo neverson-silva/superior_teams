@@ -18,7 +18,7 @@ use crate::{
     infrastructure::{
         local::{
             message_media::{MediaReady, MediaReference, MediaStorageStats},
-            sqlite::Database,
+            database::Database,
         },
         remote::graph::detected_image_type,
     },

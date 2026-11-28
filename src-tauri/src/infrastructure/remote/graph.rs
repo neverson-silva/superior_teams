@@ -2715,7 +2715,7 @@ impl MessageRemote for GraphClient {
                     Ok(page) => Ok(page),
                     // Graph Chat.Read is an optional recovery path. If its
                     // grant is missing/revoked, stop this cursor cleanly and
-                    // keep the already-persisted ChatSvc/SQLite window usable.
+                    // keep the already-persisted ChatSvc/Turso window usable.
                     Err(error)
                         if error.code == "graph_forbidden"
                             || error.code == "graph_scope_unavailable" =>

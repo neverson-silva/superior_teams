@@ -1,22 +1,57 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
+import type { ChatStartupStatus } from "./chat-startup-sync";
 
 export function ChatStartupSplash() {
-  const [status, setStatus] = useState("Sincronizando sua agenda e preparando conversas…");
+  const [status, setStatus] = useState("Conectando ao Teams e preparando suas conversas…");
+  const [syncFailed, setSyncFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
+    let receivedStatus = false;
     let unlisten: (() => void) | undefined;
-    void listen<{ status: "started" | "ready" | "degraded" }>("calendar-startup-sync-status", ({ payload }) => {
+    let handshakeTimer: number | undefined;
+    void listen<ChatStartupStatus>("chat-startup-sync-status", ({ payload }) => {
       if (!active) return;
-      setStatus(payload.status === "started"
-        ? "Sincronizando sua agenda e preparando conversas…"
-        : "Preparando suas conversas…");
+      receivedStatus = true;
+      if (payload.status === "started") {
+        setSyncFailed(false);
+        setStatus(payload.message ?? "Atualizando sua lista de conversas…");
+      } else if (payload.status === "progress" && payload.phase === "catalog") {
+        setStatus(payload.catalogPages && payload.catalogPages > 1
+          ? `Atualizando sua lista de conversas… (${payload.catalogPages} páginas)`
+          : "Atualizando sua lista de conversas…");
+      } else if (payload.status === "progress" && payload.phase === "messages") {
+        setStatus(payload.total
+          ? `Sincronizando conversas recentes… ${payload.completed ?? 0} de ${payload.total}`
+          : "Finalizando a sincronização das conversas…");
+      } else if (payload.status === "ready") {
+        setStatus("Preparando sua janela de conversas…");
+      } else if (payload.status === "degraded") {
+        setSyncFailed(true);
+        setStatus(payload.message ?? "Não foi possível sincronizar as conversas.");
+      }
     }).then((dispose) => {
       unlisten = dispose;
-      if (!active) dispose();
+      if (!active) {
+        dispose();
+        return;
+      }
+      void emit("chat-startup-splash-ready").catch(() => {});
+      handshakeTimer = window.setInterval(() => {
+        if (receivedStatus) {
+          if (handshakeTimer !== undefined) window.clearInterval(handshakeTimer);
+          handshakeTimer = undefined;
+          return;
+        }
+        void emit("chat-startup-splash-ready").catch(() => {});
+      }, 350);
     }).catch(() => {});
-    return () => { active = false; unlisten?.(); };
+    return () => {
+      active = false;
+      unlisten?.();
+      if (handshakeTimer !== undefined) window.clearInterval(handshakeTimer);
+    };
   }, []);
 
   return (
@@ -36,10 +71,21 @@ export function ChatStartupSplash() {
       <section className="motion-safe:animate-startup-fade-in relative z-10 flex w-full flex-col items-center px-10 text-center">
         <TeamsLikeMark />
         <h1 className="mb-0 mt-5 text-[26px] font-medium tracking-[-0.04em] text-startup-ink">Superior Teams</h1>
-        <div className="mt-14 h-[6px] w-full max-w-[258px] overflow-hidden rounded-full bg-startup-lavender" aria-hidden="true">
+        {!syncFailed && <div className="mt-14 h-[6px] w-full max-w-[258px] overflow-hidden rounded-full bg-startup-lavender" aria-hidden="true">
           <div className="motion-safe:animate-startup-progress h-full w-[36%] rounded-full bg-gradient-to-r from-startup-brand to-startup-brand-soft" />
-        </div>
+        </div>}
         <span className="mt-3 text-[11px] text-startup-ink/70" aria-live="polite">{status}</span>
+        {syncFailed && <button
+          type="button"
+          className="mt-5 rounded-md border border-startup-ink/20 px-4 py-2 text-xs text-startup-ink transition-colors hover:bg-startup-ink/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-startup-brand"
+          onClick={() => {
+            setSyncFailed(false);
+            setStatus("Tentando sincronizar suas conversas novamente…");
+            void emit("chat-startup-retry").catch(() => {});
+          }}
+        >
+          Tentar novamente
+        </button>}
       </section>
     </main>
   );

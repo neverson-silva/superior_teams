@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use super::turso_adapter::{Connection, Error as DatabaseError, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use super::sqlite::Database;
+use super::database::{Database, normalize_search_text};
 use crate::{
     domain::{
         message::{Message, MessageReaction},
@@ -15,11 +15,11 @@ use crate::{
     },
 };
 
-pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+pub(super) fn migrate(connection: &Connection) -> Result<(), DatabaseError> {
     connection.execute_batch(include_str!("message_media_v1.sql"))?;
     let migrated = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='media_schema' AND value='3')",
-        [],
+        (),
         |row| row.get::<_, bool>(0),
     )?;
     if !migrated {
@@ -31,8 +31,9 @@ pub(super) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     if tx.execute(
         "INSERT INTO app_metadata VALUES ('media_emoji_recovery','3')
          ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
-        [],
-    )? > 0 {
+        (),
+    )? > 0
+    {
         tx.execute(
             "UPDATE media_resources SET next_attempt=0 WHERE hash IS NULL AND last_error IS NOT NULL
              AND resource_key IN (SELECT resource_key FROM media_refs WHERE selector=?1)",
@@ -166,7 +167,7 @@ fn references(
         .collect()
 }
 
-fn report_refs(connection: &Connection, key: &str) -> rusqlite::Result<Vec<MediaReady>> {
+fn report_refs(connection: &Connection, key: &str) -> Result<Vec<MediaReady>, DatabaseError> {
     let mut rows = connection.prepare_cached(
         "SELECT DISTINCT chat_id,message_id FROM media_refs WHERE resource_key=?1",
     )?;
@@ -186,15 +187,28 @@ fn repair_sources<'a>(
     let mut changed = false;
     for block in blocks {
         match block {
-            MessageBlock::Image { source, alt, inline_emoji, .. } => {
-                if let Some(MessageBlock::Image { source: candidate, alt: candidate_alt, inline_emoji: candidate_emoji, .. }) = sources.next()
-                    && (!candidate_emoji || alt.trim_matches(':') == candidate_alt.trim_matches(':'))
+            MessageBlock::Image {
+                source,
+                alt,
+                inline_emoji,
+                ..
+            } => {
+                if let Some(MessageBlock::Image {
+                    source: candidate,
+                    alt: candidate_alt,
+                    inline_emoji: candidate_emoji,
+                    ..
+                }) = sources.next()
+                    && (!candidate_emoji
+                        || alt.trim_matches(':') == candidate_alt.trim_matches(':'))
                 {
                     if *candidate_emoji && !*inline_emoji {
                         *inline_emoji = true;
                         changed = true;
                     }
-                    if matches!(source, ImageSource::Unavailable) && !matches!(candidate, ImageSource::Unavailable) {
+                    if matches!(source, ImageSource::Unavailable)
+                        && !matches!(candidate, ImageSource::Unavailable)
+                    {
                         *source = candidate.clone();
                         changed = true;
                     }
@@ -223,7 +237,7 @@ impl Database {
                  WHERE length(p.user_id)=36 AND (f.user_id IS NULL OR (f.data_url IS NULL AND f.updated_at<unixepoch()-600))
                  ORDER BY p.user_id LIMIT 16",
             )?;
-            Ok(query.query_map([], |row| row.get::<_,String>(0))?
+            Ok(query.query_map((), |row| row.get::<_,String>(0))?
                 .collect::<Result<Vec<_>,_>>()?.into_iter().filter(|id| uuid::Uuid::parse_str(id).is_ok()).collect())
         }).await
     }
@@ -254,10 +268,10 @@ impl Database {
     ) -> Result<Vec<MediaReady>, AppError> {
         self.run(move |connection| {
             let tx = connection.transaction()?;
-            let account: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id')", [], |r| r.get(0))?;
+            let account: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id')", (), |r| r.get(0))?;
             if !account { return Ok(Vec::new()); }
             tx.execute("INSERT OR IGNORE INTO app_metadata VALUES ('media_epoch',?1)", [uuid::Uuid::new_v4().to_string()])?;
-            let cursor: Option<String> = tx.query_row("SELECT value FROM app_metadata WHERE key='media_scan_v4'", [], |r| r.get(0)).optional()?;
+            let cursor: Option<String> = tx.query_row("SELECT value FROM app_metadata WHERE key='media_scan_v4'", (), |r| r.get(0)).optional()?;
             if priority_chat.is_none() && cursor.as_deref() != Some("done") {
                 let after = cursor.as_deref().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
                 let next: Option<i64> = tx.query_row(
@@ -277,7 +291,7 @@ impl Database {
             }
             if priority_chat.is_none() {
                 let replies: Option<String> = tx.query_row(
-                    "SELECT value FROM app_metadata WHERE key='media_reply_scan_v3'", [], |row| row.get(0),
+                    "SELECT value FROM app_metadata WHERE key='media_reply_scan_v3'", (), |row| row.get(0),
                 ).optional()?;
                 if replies.as_deref() != Some("done") {
                     let after = replies.as_deref().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
@@ -318,7 +332,7 @@ impl Database {
                     && recover_attachment_media(&mut existing)
                     && let Ok(updated) = serde_json::to_string(&existing)
                 {
-                    tx.execute("UPDATE messages SET content_json=?1 WHERE chat_id=?2 AND id=?3",params![updated,chat_id,message_id])?;
+                    tx.execute("UPDATE messages SET content_json=?1,search_content_json=?2 WHERE chat_id=?3 AND id=?4",params![updated,normalize_search_text(&updated),chat_id,message_id])?;
                     content = updated;
                 }
                 tx.execute("DELETE FROM media_refs WHERE chat_id=?1 AND message_id=?2", params![chat_id,message_id])?;
@@ -343,13 +357,13 @@ impl Database {
                 "DELETE FROM media_resources WHERE resource_key IN (
                     SELECT r.resource_key FROM media_resources r WHERE NOT EXISTS
                     (SELECT 1 FROM media_refs f WHERE f.resource_key=r.resource_key) LIMIT 128
-                )", [],
+                )", (),
             )?;
             tx.execute(
                 "DELETE FROM media_blobs WHERE hash IN (
                     SELECT b.hash FROM media_blobs b WHERE NOT EXISTS
                     (SELECT 1 FROM media_resources r WHERE r.hash=b.hash) LIMIT 128
-                )", [],
+                )", (),
             )?;
             tx.commit()?;
             Ok(ready)
@@ -404,7 +418,7 @@ impl Database {
             let changed = repair_sources(&mut existing.blocks, &mut sources.into_iter());
             if changed {
                 let content = serde_json::to_string(&existing).map_err(|_| AppError::new("media_encode", "Não foi possível salvar as referências de imagem."))?;
-                connection.execute("UPDATE messages SET content_json=?1 WHERE chat_id=?2 AND id=?3", params![content,chat,message])?;
+                connection.execute("UPDATE messages SET content_json=?1,search_content_json=?2 WHERE chat_id=?3 AND id=?4", params![content,normalize_search_text(&content),chat,message])?;
             }
             Ok(changed)
         }).await
@@ -488,8 +502,8 @@ impl Database {
                 return Ok(Some((mime, bytes)));
             }
             let tx = connection.transaction()?;
-            tx.execute("UPDATE media_resources SET hash=NULL,next_attempt=0,last_error='corrupt' WHERE hash=?1", [&hash])?;
-            tx.execute("DELETE FROM media_blobs WHERE hash=?1", [&hash])?;
+            tx.execute("UPDATE media_resources SET hash=NULL,next_attempt=0,last_error='corrupt' WHERE hash=?1", [hash.as_str()])?;
+            tx.execute("DELETE FROM media_blobs WHERE hash=?1", [hash.as_str()])?;
             tx.commit()?;
             Err(AppError::new("local_media_corrupt", "A cópia local da imagem está inválida."))
         }).await
@@ -500,34 +514,34 @@ impl Database {
             let cursor: Option<String> = connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='media_scan_v4'",
-                    [],
+                    (),
                     |r| r.get(0),
                 )
                 .optional()?;
             Ok(MediaStorageStats {
                 resources: connection.query_row(
                     "SELECT count(*) FROM media_resources WHERE hash IS NOT NULL",
-                    [],
+                    (),
                     |r| r.get(0),
                 )?,
                 pending: connection.query_row(
                     "SELECT count(*) FROM media_resources WHERE hash IS NULL",
-                    [],
+                    (),
                     |r| r.get(0),
                 )?,
                 failed: connection.query_row(
                     "SELECT count(*) FROM media_resources WHERE last_error IS NOT NULL",
-                    [],
+                    (),
                     |r| r.get(0),
                 )?,
                 bytes: connection.query_row(
                     "SELECT coalesce(sum(byte_len),0) FROM media_blobs",
-                    [],
+                    (),
                     |r| r.get(0),
                 )?,
                 queued_messages: connection.query_row(
                     "SELECT count(*) FROM media_dirty",
-                    [],
+                    (),
                     |r| r.get(0),
                 )?,
                 backfill_cursor: cursor

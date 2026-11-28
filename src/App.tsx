@@ -8,13 +8,20 @@ import { AppRail } from "./components/AppRail";
 import { TopBar } from "./components/TopBar";
 import { AuthScreen } from "./features/auth/AuthScreen";
 import { startChatSyncService } from "./features/chat/chat-sync-service";
-import { prepareChatStartup, type ChatStartupSnapshot } from "./features/chat/chat-startup-sync";
+import {
+  prepareChatStartup,
+  syncInitialChatData,
+  type ChatStartupStatus,
+  type InitialChatSyncProgress,
+  type ChatStartupSnapshot,
+} from "./features/chat/chat-startup-sync";
 import { syncPreferredCalendarRangeToCache } from "./features/calendar/calendar";
 import { beginStartupCycle, markStartupMilestone } from "./features/chat/startup-metrics";
 import { ConnectionBanner } from "./features/auth/ConnectionBanner";
 import { classifyNotificationCategory, decideChatNotification, notificationChatIdFromAction } from "./features/notifications/notification-policy";
 import { ReauthBanner } from "./features/auth/ReauthBanner";
 import { isReauthenticationIssue, useAuthStore } from "./stores/auth.store";
+import { readAppError } from "./lib/app-error";
 import { usePresenceStore } from "./stores/presence.store";
 import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "./features/search/search-types";
 
@@ -32,7 +39,6 @@ type SearchProfileRequest = { person: GlobalSearchPerson; requestId: string };
 type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
 const MINIMUM_SPLASH_DURATION_MS = 600;
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
-const INITIAL_PRESENCE_WAIT_MS = 1_800;
 
 export default function App() {
   const startupCycleInitialized = useRef(false);
@@ -53,13 +59,14 @@ export default function App() {
   mainWindowPresentedRef.current = mainWindowPresented;
   const [mainFirstFramePresented, setMainFirstFramePresented] = useState(false);
   const [startupChatSnapshot, setStartupChatSnapshot] = useState<ChatStartupSnapshot | null>(null);
-  const [presenceEventsReady, setPresenceEventsReady] = useState(false);
   const startupFinished = useRef(false);
   const startupWorkStarted = useRef(false);
+  const startupStatusRef = useRef<ChatStartupStatus>({ status: "started", message: "Restaurando sua sessão…" });
   const syncServiceCleanup = useRef<(() => void) | null>(null);
   const startupCycleStartedAt = useRef(performance.now());
   const activeChatIdRef = useRef("");
   const [activeChatId, setActiveChatId] = useState("");
+  const [chatStartupRetryVersion, setChatStartupRetryVersion] = useState(0);
   const searchReturnScreenRef = useRef<AppScreen>("chat");
   const [searchPageRequest, setSearchPageRequest] = useState<SearchPageRequest | null>(null);
   useEffect(() => {
@@ -99,9 +106,41 @@ export default function App() {
     setMainStartupReady(true);
   }, []);
 
+  const publishChatStartupStatus = useCallback((status: ChatStartupStatus) => {
+    startupStatusRef.current = status;
+    void emit("chat-startup-sync-status", status).catch(() => {});
+  }, []);
+
   useEffect(() => {
     void initializeAuth();
   }, [initializeAuth]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    const retry = () => {
+      if (!startupFinished.current) setChatStartupRetryVersion((version) => version + 1);
+    };
+    void listen("chat-startup-retry", retry).then((dispose) => { unlisten = dispose; });
+    window.addEventListener("online", retry);
+    return () => {
+      unlisten?.();
+      window.removeEventListener("online", retry);
+    };
+  }, []);
+
+  // The splash and main window are separate webviews. Replay the latest state
+  // when the splash is ready so its first status never depends on event timing.
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen("chat-startup-splash-ready", () => {
+      if (active) void emit("chat-startup-sync-status", startupStatusRef.current).catch(() => {});
+    }).then((dispose) => {
+      unlisten = dispose;
+      if (!active) dispose();
+    }).catch(() => {});
+    return () => { active = false; unlisten?.(); };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -117,8 +156,7 @@ export default function App() {
       }]);
     }).then((dispose) => {
       unlisten = dispose;
-      if (active) setPresenceEventsReady(true);
-    }).catch(() => { if (active) setPresenceEventsReady(true); });
+    }).catch(() => {});
     return () => { active = false; unlisten?.(); };
   }, [applyPresenceUpdates]);
 
@@ -434,6 +472,7 @@ export default function App() {
     if (startupFinished.current && previous !== "authenticated" && authStatus === "authenticated") {
       startupFinished.current = false;
       startupWorkStarted.current = false;
+      startupStatusRef.current = { status: "started", message: "Restaurando sua sessão…" };
       signInLaunchAttempted.current = false;
       startupCycleStartedAt.current = performance.now();
       beginStartupCycle("post-login");
@@ -538,93 +577,12 @@ export default function App() {
   }, [authStatus, mainFirstFramePresented, profileCacheSafe, profileReady, validateChatSession]);
 
   useEffect(() => {
-    if (mainStartupReady) return;
-    const fallback = window.setTimeout(() => {
-      markStartupMilestone("startup-fail-open");
-      finishStartup();
-    }, 12_000);
-    return () => window.clearTimeout(fallback);
-  }, [finishStartup, mainStartupReady]);
-
-  useEffect(() => {
     const accountReady = authStatus !== "checking"
       && (authStatus !== "authenticated" || profileReady);
     if (!accountReady || startupWorkStarted.current) return;
-    if (authStatus === "authenticated" && !presenceEventsReady) return;
     startupWorkStarted.current = true;
     let active = true;
     let revealTimer: number | undefined;
-    if (authStatus === "authenticated" && profileCacheSafe) {
-      void emit("calendar-startup-sync-status", { status: "started" }).catch(() => {});
-    }
-    const calendarSync = authStatus === "authenticated" && profileCacheSafe
-      ? syncPreferredCalendarRangeToCache().then((summary) => {
-        void emit("calendar-startup-sync-status", { status: "ready" }).catch(() => {});
-        if (active) markStartupMilestone("calendar-cache-ready", {
-          events: summary.eventCount,
-          skippedFreshCache: summary.skippedFreshCache,
-        });
-      }).catch(() => {
-        void emit("calendar-startup-sync-status", { status: "degraded" }).catch(() => {});
-        if (active) markStartupMilestone("calendar-cache-degraded");
-      })
-      : Promise.resolve();
-    const prepareLocalData = authStatus === "authenticated" && profileCacheSafe
-      ? prepareChatStartup()
-        .then((snapshot) => {
-          if (active) {
-            applyPresenceUpdates(snapshot.cachedPresence);
-            if (!syncServiceCleanup.current) {
-              syncServiceCleanup.current = startChatSyncService(snapshot.selectedChatId ?? undefined);
-              markStartupMilestone("remote-sync-started", { restoredConversation: snapshot.selectedChatId !== null });
-            }
-            setStartupChatSnapshot(snapshot);
-            markStartupMilestone("local-snapshot-ready", {
-              conversations: snapshot.conversations?.items.length ?? 0,
-              latestMessages: snapshot.latestMessages?.page.items.length ?? 0,
-              localReadFailed: snapshot.localReadFailed,
-            });
-            if (snapshot.localReadFailed) markStartupMilestone("local-snapshot-degraded");
-            markStartupMilestone("sections-cache-ready", { sections: snapshot.sections?.length ?? 0 });
-            markStartupMilestone("presence-cache-applied", { contacts: snapshot.cachedPresence.length });
-            const userIds = [...new Set(snapshot.conversations?.items.flatMap((chat) => chat.avatarMembers.map((member) => member.userId.trim())) ?? [])].filter(Boolean).slice(0, 650);
-            if (userIds.length) {
-              void invoke("start_teams_realtime").catch(() => {});
-              const request = invoke<{
-                presence: Parameters<typeof applyPresenceUpdates>[0];
-                requested: number;
-                returned: number;
-                cached: number;
-                fetched: number;
-                elapsedMs: number;
-              }>("watch_chat_presence", { userIds });
-              void request.then((snapshot) => {
-                // Apply the initial snapshot before the startup barrier reveals
-                // the main window; realtime events handle later changes.
-                applyPresenceUpdates(snapshot.presence);
-                markStartupMilestone("presence-initial-ready", {
-                  requested: snapshot.requested,
-                  returned: snapshot.returned,
-                  cached: snapshot.cached,
-                  fetched: snapshot.fetched,
-                  requestMs: snapshot.elapsedMs,
-                });
-              })
-                .catch(() => markStartupMilestone("presence-initial-degraded", { requested: userIds.length }));
-              return settleWithin(request, INITIAL_PRESENCE_WAIT_MS).then((settled) => {
-                if (active) {
-                  markStartupMilestone("presence-wait-settled");
-                  if (!settled) markStartupMilestone("presence-initial-timeout", { waitMs: INITIAL_PRESENCE_WAIT_MS });
-                }
-              });
-            }
-            markStartupMilestone("presence-initial-ready");
-          }
-        })
-        .catch(() => {})
-      : Promise.resolve().then(() => {
-        if (active) markStartupMilestone("local-snapshot-ready");
-      });
     const chatImport = authStatus === "authenticated"
       ? import("./features/chat/ChatScreen").then((module) => {
         if (active) markStartupMilestone("chat-module-ready");
@@ -634,22 +592,112 @@ export default function App() {
     const preloadChatScreen = authStatus === "authenticated"
       ? settleWithin(chatImport!, CHAT_SCREEN_PRELOAD_DEADLINE_MS)
       : Promise.resolve();
+    void (authStatus === "authenticated" && profileCacheSafe
+      ? syncPreferredCalendarRangeToCache().then((summary) => {
+        if (active) markStartupMilestone("calendar-cache-ready", {
+          events: summary.eventCount,
+          skippedFreshCache: summary.skippedFreshCache,
+        });
+      }).catch(() => {
+        if (active) markStartupMilestone("calendar-cache-degraded");
+      })
+      : Promise.resolve());
 
-    void Promise.all([prepareLocalData, preloadChatScreen, settleWithin(calendarSync, 4_500)]).finally(() => {
-      if (!active) return;
-      const remainingSplashTime = Math.max(
-        0,
-        MINIMUM_SPLASH_DURATION_MS - (performance.now() - startupCycleStartedAt.current),
-      );
-      revealTimer = window.setTimeout(finishStartup, remainingSplashTime);
-    });
+    void (async () => {
+      if (authStatus !== "authenticated") {
+        await preloadChatScreen;
+        if (active) finishStartup();
+        return;
+      }
+
+      const reportChatProgress = (progress: InitialChatSyncProgress) => {
+        publishChatStartupStatus({ status: "progress", ...progress });
+      };
+      publishChatStartupStatus({ status: "started", message: "Atualizando suas conversas recentes…" });
+      markStartupMilestone("remote-sync-started");
+      try {
+        const [chatSyncSummary] = await Promise.all([
+          syncInitialChatData(reportChatProgress),
+          preloadChatScreen,
+        ]);
+        if (!active) return;
+        markStartupMilestone("remote-sync-ready", {
+          conversations: chatSyncSummary.conversationCount,
+          catalogPages: chatSyncSummary.catalogPages,
+        });
+
+        const snapshot = await prepareChatStartup();
+        if (!active) return;
+        if (snapshot.localReadFailed || !snapshot.conversations) {
+          throw new Error("A sincronização terminou, mas não foi possível hidratar as conversas salvas.");
+        }
+        applyPresenceUpdates(snapshot.cachedPresence);
+        setStartupChatSnapshot(snapshot);
+        markStartupMilestone("local-snapshot-ready", {
+          conversations: snapshot.conversations.items.length,
+          latestMessages: snapshot.latestMessages?.page.items.length ?? 0,
+          localReadFailed: false,
+        });
+        markStartupMilestone("sections-cache-ready", { sections: snapshot.sections?.length ?? 0 });
+        markStartupMilestone("presence-cache-applied", { contacts: snapshot.cachedPresence.length });
+
+        const userIds = [...new Set(
+          snapshot.conversations.items.flatMap((chat) => chat.avatarMembers.map((member) => member.userId.trim())),
+        )].filter(Boolean).slice(0, 650);
+        if (userIds.length) {
+          void invoke("start_teams_realtime").catch(() => {});
+          void invoke<{
+            presence: Parameters<typeof applyPresenceUpdates>[0];
+            requested: number;
+            returned: number;
+            cached: number;
+            fetched: number;
+            elapsedMs: number;
+          }>("watch_chat_presence", { userIds }).then((presenceSnapshot) => {
+            applyPresenceUpdates(presenceSnapshot.presence);
+            markStartupMilestone("presence-initial-ready", {
+              requested: presenceSnapshot.requested,
+              returned: presenceSnapshot.returned,
+              cached: presenceSnapshot.cached,
+              fetched: presenceSnapshot.fetched,
+              requestMs: presenceSnapshot.elapsedMs,
+            });
+          }).catch(() => markStartupMilestone("presence-initial-degraded", { requested: userIds.length }));
+        } else {
+          markStartupMilestone("presence-initial-ready");
+        }
+
+        if (active && !syncServiceCleanup.current) {
+          syncServiceCleanup.current = startChatSyncService(snapshot.selectedChatId ?? undefined);
+        }
+        if (active) {
+          publishChatStartupStatus({ status: "ready" });
+          const remainingSplashTime = Math.max(
+            0,
+            MINIMUM_SPLASH_DURATION_MS - (performance.now() - startupCycleStartedAt.current),
+          );
+          revealTimer = window.setTimeout(finishStartup, remainingSplashTime);
+        }
+      } catch (error) {
+        if (!active) return;
+        const issue = readAppError(error, "Não foi possível sincronizar suas conversas.");
+        if (isReauthenticationIssue(issue)) {
+          useAuthStore.getState().requireReauthentication(issue);
+          return;
+        }
+        useAuthStore.getState().setConnectionIssue(issue);
+        publishChatStartupStatus({ status: "degraded", message: issue.message });
+        markStartupMilestone("remote-sync-degraded", { message: issue.message });
+        startupWorkStarted.current = false;
+      }
+    })();
 
     return () => {
       active = false;
       if (!startupFinished.current) startupWorkStarted.current = false;
       if (revealTimer !== undefined) window.clearTimeout(revealTimer);
     };
-  }, [applyPresenceUpdates, authStatus, finishStartup, presenceEventsReady, profileCacheSafe, profileReady]);
+  }, [applyPresenceUpdates, authStatus, chatStartupRetryVersion, finishStartup, profileCacheSafe, profileReady, publishChatStartupStatus]);
 
   const openSearchConversation = useCallback((chatId: string, messageId?: string) => {
     if (chatId.startsWith("channel:")) {
@@ -791,9 +839,9 @@ export default function App() {
             <Suspense fallback={<div className="auth-loading flex [min-height:0] [flex:1] [align-items:center] [justify-content:center] [gap:11px] text-muted bg-app-bg [font-size:13px]" role="status" aria-live="polite"><span className="auth-loader" />Carregando esta área…</div>}>
               {screen === "chat" && <ChatScreen
                 onNavigate={navigateScreen}
-                skipStartupCatalogRequest={Boolean(startupChatSnapshot?.conversations?.items.length)}
+                skipStartupCatalogRequest={Boolean(startupChatSnapshot)}
                 startupSnapshot={startupChatSnapshot}
-                skipInitialPresenceWatch={Boolean(startupChatSnapshot?.conversations?.items.length)}
+                skipInitialPresenceWatch={Boolean(startupChatSnapshot)}
                 onOpenChannelMention={openTeamChannelMention}
                 searchConversationRequest={searchConversationRequest}
                 searchProfileRequest={searchProfileRequest}

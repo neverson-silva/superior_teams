@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 use crate::{
     domain::chat_section::{ChatSection, SectionChange},
     errors::AppError,
-    infrastructure::local::sqlite::Database,
+    infrastructure::local::database::Database,
 };
 
 pub type SectionsFuture<'a> =
@@ -114,7 +114,7 @@ fn validate_id(id: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{domain::chat_section::SectionKind, infrastructure::local::sqlite::Database};
+    use crate::{domain::chat_section::SectionKind, infrastructure::local::database::Database};
 
     struct StaticSections(Vec<ChatSection>);
 
@@ -141,7 +141,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_remote_snapshot_does_not_erase_nonempty_local_sections() {
         let path = std::env::temp_dir().join(format!(
-            "superior-teams-sections-{}.sqlite",
+            "superior-teams-sections-{}.turso",
             uuid::Uuid::new_v4()
         ));
         let database = Database::open(&path).unwrap();

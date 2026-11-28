@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, oneshot};
 use crate::{
     errors::AppError,
     infrastructure::{
-        local::sqlite::{CachedPresence, Database},
+        local::database::{CachedPresence, Database},
         security::auth_service::AuthService,
     },
 };
@@ -257,7 +257,7 @@ impl TeamsRealtime {
         if !fetched_any && !valid_cache.is_empty() {
             #[cfg(debug_assertions)]
             eprintln!(
-                "[presence] initial-snapshot served from account-scoped SQLite cache; live subscription retained"
+                "[presence] initial-snapshot served from account-scoped Turso cache; live subscription retained"
             );
         }
         Ok(PresenceSnapshotSummary {

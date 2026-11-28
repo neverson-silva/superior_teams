@@ -44,7 +44,7 @@ struct State {
     skipped_oversize: u64,
 }
 
-/// A process-local decoded-message cache. SQLite remains the durable source of truth.
+/// A process-local decoded-message cache. Turso remains the durable source of truth.
 pub struct MessageLru {
     budget_bytes: usize,
     state: Mutex<State>,

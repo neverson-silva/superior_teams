@@ -13,7 +13,7 @@ CREATE TABLE media_refs_v3 (
     selector TEXT NOT NULL,
     resource_key TEXT NOT NULL REFERENCES media_resources(resource_key) ON DELETE CASCADE,
     PRIMARY KEY(chat_id,message_id,selector)
-) WITHOUT ROWID;
+);
 INSERT INTO media_refs_v3 SELECT * FROM media_refs;
 DROP TABLE media_refs;
 ALTER TABLE media_refs_v3 RENAME TO media_refs;
@@ -24,7 +24,7 @@ CREATE TABLE media_dirty_v3 (
     message_id TEXT NOT NULL,
     priority INTEGER NOT NULL,
     PRIMARY KEY(chat_id,message_id)
-) WITHOUT ROWID;
+);
 INSERT INTO media_dirty_v3 SELECT * FROM media_dirty;
 DROP TABLE media_dirty;
 ALTER TABLE media_dirty_v3 RENAME TO media_dirty;

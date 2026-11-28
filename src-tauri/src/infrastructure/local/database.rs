@@ -4,6 +4,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use super::turso_adapter::{
+    Connection, Error as DatabaseError, OptionalExtension, Row, Transaction, params,
+};
 use crate::{
     domain::{
         calendar::{CachedCalendarRange, CalendarRange},
@@ -22,9 +25,9 @@ use crate::{
     },
     errors::AppError,
 };
-use rusqlite::functions::FunctionFlags;
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use tauri::async_runtime::RuntimeHandle;
+use turso::{Value, params_from_iter};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +43,8 @@ pub struct CachedPresence {
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
 }
+
+const LOCAL_SCHEMA_VERSION: i64 = 1;
 
 // Match the observed Teams timeline: member-left notices are omitted, and a
 // completed call is represented by its ended event rather than both endpoints.
@@ -78,27 +83,46 @@ fn normalize_presence_id(value: &str) -> String {
 
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
-        let mut connection = Connection::open(path)?;
-        // SQLite's built-in lower() only handles ASCII unless SQLite is built
-        // with ICU. Search must compare Unicode text consistently with Rust's
-        // lowercase normalization (for example, "AÇÃO" vs "ação").
-        connection.create_scalar_function(
-            "unicode_lower",
-            1,
-            FunctionFlags::SQLITE_DETERMINISTIC,
-            |context| {
-                let value: String = context.get(0)?;
-                Ok(value.to_lowercase())
-            },
-        )?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "NORMAL")?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
+        let path = path.as_ref().to_path_buf();
+        let runtime = tauri::async_runtime::handle();
+        std::thread::Builder::new()
+            .name("turso-local-bootstrap".into())
+            .spawn(move || Self::open_blocking(path, runtime))
+            .map_err(|error| {
+                AppError::new(
+                    "local_store",
+                    format!("Não foi possível iniciar o bootstrap do banco local: {error}"),
+                )
+            })?
+            .join()
+            .map_err(|_| {
+                AppError::new(
+                    "local_store",
+                    "O bootstrap do banco local foi interrompido.",
+                )
+            })?
+    }
+
+    fn open_blocking(path: impl AsRef<Path>, runtime: RuntimeHandle) -> Result<Self, AppError> {
+        let connection = Connection::open(path, runtime)?;
+        let schema_version: i64 =
+            connection.query_row("PRAGMA user_version", (), |row| row.get(0))?;
+        if schema_version > LOCAL_SCHEMA_VERSION {
+            return Err(AppError::new(
+                "local_store_schema",
+                format!(
+                    "O banco local usa o schema {schema_version}, mais novo que o suportado ({LOCAL_SCHEMA_VERSION})."
+                ),
+            ));
+        }
+        connection.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                search_title TEXT NOT NULL DEFAULT '',
                 preview TEXT NOT NULL DEFAULT '',
+                search_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT,
                 chat_type TEXT NOT NULL DEFAULT 'group',
                 is_unread INTEGER,
@@ -114,12 +138,15 @@ impl Database {
                 id TEXT NOT NULL,
                 sender_id TEXT,
                 sender_name TEXT NOT NULL,
+                search_sender_name TEXT NOT NULL DEFAULT '',
                 body TEXT NOT NULL,
+                search_body TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 is_mine INTEGER NOT NULL DEFAULT 0,
                 delivery_state TEXT NOT NULL DEFAULT 'sent',
                 reactions_json TEXT NOT NULL DEFAULT '[]',
                 content_json TEXT NOT NULL DEFAULT '{}',
+                search_content_json TEXT NOT NULL DEFAULT '',
                 modified_at TEXT,
                 is_important INTEGER NOT NULL DEFAULT 0,
                 is_urgent INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +231,20 @@ impl Database {
                 saved_at INTEGER NOT NULL,
                 PRIMARY KEY(account_id, starts_at, ends_at)
             );
+            CREATE TABLE IF NOT EXISTS calendar_search_entries (
+                account_id TEXT NOT NULL,
+                range_start TEXT NOT NULL,
+                range_end TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                location TEXT,
+                search_text TEXT NOT NULL,
+                PRIMARY KEY(account_id,range_start,range_end,event_id)
+            );
+            CREATE INDEX IF NOT EXISTS calendar_search_by_account_start
+                ON calendar_search_entries(account_id,starts_at DESC);
             CREATE TABLE IF NOT EXISTS global_search_history (
                 account_id TEXT NOT NULL,
                 query_key TEXT NOT NULL,
@@ -215,81 +256,12 @@ impl Database {
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS global_search_history_recent
                  ON global_search_history(account_id, searched_at DESC);
-             CREATE VIRTUAL TABLE IF NOT EXISTS global_message_search USING fts5(
-                 chat_id UNINDEXED,
-                 message_id UNINDEXED,
-                 sender_name,
-                 created_at UNINDEXED,
-                 body,
-                 content_json,
-                 tokenize='unicode61 remove_diacritics 2'
-             );
-             CREATE TRIGGER IF NOT EXISTS global_message_search_insert
-             AFTER INSERT ON messages BEGIN
-                 DELETE FROM global_message_search WHERE chat_id=new.chat_id AND message_id=new.id;
-                 INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
-                 VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
-             END;
-             CREATE TRIGGER IF NOT EXISTS global_message_search_delete
-             AFTER DELETE ON messages BEGIN
-                 DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
-             END;
-             CREATE TRIGGER IF NOT EXISTS global_message_search_update
-             AFTER UPDATE OF chat_id,id,sender_name,created_at,body,content_json ON messages BEGIN
-                 DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
-                 INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
-                 VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
-             END;",
+             CREATE INDEX IF NOT EXISTS global_message_search_idx
+                 ON messages USING fts(search_sender_name,search_body,search_content_json);",
         )?;
-        let has_global_search_index_v2: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='global_search_fts_version' AND value='2')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_global_search_index_v2 {
-            // Version 2 adds sender-name terms and makes the triggers key
-            // updates by the stable (chat_id,message_id) pair. REPLACE can
-            // allocate a new rowid, so rowid-only cleanup left stale terms.
-            connection.execute_batch(
-                "DROP TRIGGER IF EXISTS global_message_search_insert;
-                 DROP TRIGGER IF EXISTS global_message_search_delete;
-                 DROP TRIGGER IF EXISTS global_message_search_update;
-                 DROP TABLE IF EXISTS global_message_search;
-                 CREATE VIRTUAL TABLE global_message_search USING fts5(
-                     chat_id UNINDEXED, message_id UNINDEXED, sender_name, created_at UNINDEXED,
-                     body, content_json, tokenize='unicode61 remove_diacritics 2'
-                 );
-                 CREATE TRIGGER global_message_search_insert AFTER INSERT ON messages BEGIN
-                     DELETE FROM global_message_search WHERE chat_id=new.chat_id AND message_id=new.id;
-                     INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
-                     VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
-                 END;
-                 CREATE TRIGGER global_message_search_delete AFTER DELETE ON messages BEGIN
-                     DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
-                 END;
-                 CREATE TRIGGER global_message_search_update AFTER UPDATE OF chat_id,id,sender_name,created_at,body,content_json ON messages BEGIN
-                     DELETE FROM global_message_search WHERE chat_id=old.chat_id AND message_id=old.id;
-                     INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
-                     VALUES(new.rowid,new.chat_id,new.id,new.sender_name,new.created_at,new.body,new.content_json);
-                 END;",
-            )?;
-            let transaction = connection.transaction()?;
-            transaction.execute("DELETE FROM global_message_search", [])?;
-            transaction.execute(
-                "INSERT INTO global_message_search(rowid,chat_id,message_id,sender_name,created_at,body,content_json)
-                 SELECT rowid,chat_id,id,sender_name,created_at,body,content_json FROM messages",
-                [],
-            )?;
-            transaction.execute(
-                "INSERT INTO app_metadata(key,value) VALUES('global_search_fts_version','2')
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
-            )?;
-            transaction.commit()?;
-        }
         let has_catalog_order: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='catalog_order')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_catalog_order {
@@ -298,7 +270,7 @@ impl Database {
         }
         let has_sidebar_activity: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='sidebar_activity_at')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_sidebar_activity {
@@ -323,7 +295,7 @@ impl Database {
         connection.execute(
             "DELETE FROM messages
              WHERE delivery_state='system' AND body='A atividade do chat foi atualizada.'",
-            [],
+            (),
         )?;
         connection.execute(
             "UPDATE conversations
@@ -338,7 +310,7 @@ impl Database {
                      ORDER BY created_at DESC,id DESC LIMIT 1
                  )
              WHERE preview='A atividade do chat foi atualizada.'",
-            [],
+            (),
         )?;
         // Older chat-list mapping used the meeting thread's creation timestamp
         // as activity when no lastMessage existed. That made empty meeting
@@ -350,21 +322,21 @@ impl Database {
              WHERE chat_type='meeting'
                AND trim(preview)=''
                AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id=conversations.id)",
-            [],
+            (),
         )?;
         // Older versions inserted a visible placeholder row while a chat's first
         // message page was being saved. Keep its messages for the foreign key, but
         // exclude the synthetic identity from all chat-list and sync enumeration.
         connection.execute(
             "UPDATE conversations SET chat_type='pending' WHERE title='Conversa em sincronização' AND chat_type != 'channel'",
-            [],
+            (),
         )?;
         let has_older_pagination_state: bool = connection.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM pragma_table_info('conversation_sync')
                 WHERE name='older_pagination_initialized'
             )",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_older_pagination_state {
@@ -377,7 +349,7 @@ impl Database {
         }
         let has_delta_checkpoint: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_sync') WHERE name='delta_checkpoint_at')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_delta_checkpoint {
@@ -388,7 +360,7 @@ impl Database {
         }
         let has_delta_cursor: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_sync') WHERE name='delta_next_link')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_delta_cursor {
@@ -400,7 +372,7 @@ impl Database {
                 SELECT 1 FROM pragma_table_info('messages')
                 WHERE name='reactions_json'
             )",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_reactions {
@@ -433,12 +405,12 @@ impl Database {
             ("messages", "is_urgent"),
             ("channel_replies", "is_urgent"),
         ] {
-            // Table and column names come only from this fixed migration list. SQLite's
-            // table-valued PRAGMA does not reliably bind its table name as a parameter.
+            // Table and column names come only from this fixed migration list. Turso's
+            // Turso's table-valued PRAGMA does not reliably bind its table name as a parameter.
             let column_exists_query = format!(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{name}')"
             );
-            let exists: bool = connection.query_row(&column_exists_query, [], |row| row.get(0))?;
+            let exists: bool = connection.query_row(&column_exists_query, (), |row| row.get(0))?;
             if !exists {
                 connection.execute_batch(&format!(
                     "ALTER TABLE {table} ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0;"
@@ -450,7 +422,7 @@ impl Database {
                 SELECT 1 FROM pragma_table_info('conversations')
                 WHERE name='is_unread'
             )",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_conversation_unread_state {
@@ -458,15 +430,17 @@ impl Database {
         }
         let has_conversation_unread_override: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='is_unread_override')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_conversation_unread_override {
-            connection.execute_batch("ALTER TABLE conversations ADD COLUMN is_unread_override INTEGER;")?;
+            connection.execute_batch(
+                "ALTER TABLE conversations ADD COLUMN is_unread_override INTEGER;",
+            )?;
         }
         let has_avatar_members: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='avatar_members_json')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_avatar_members {
@@ -476,7 +450,7 @@ impl Database {
         }
         let has_custom_avatar: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='has_custom_avatar')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_custom_avatar {
@@ -486,7 +460,7 @@ impl Database {
         }
         let has_avatar_photo_ref: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='avatar_photo_ref')",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_avatar_photo_ref {
@@ -498,7 +472,7 @@ impl Database {
                 SELECT 1 FROM pragma_table_info('channel_replies')
                 WHERE name='reactions_json'
             )",
-            [],
+            (),
             |row| row.get(0),
         )?;
         if !has_channel_reply_reactions {
@@ -507,6 +481,12 @@ impl Database {
             )?;
         }
         super::message_media::migrate(&connection)?;
+        // The idempotent baseline and additive upgrades above must all succeed
+        // before recording the schema version. A newer app can then introduce
+        // versioned steps without silently opening a database it cannot read.
+        if schema_version < LOCAL_SCHEMA_VERSION {
+            connection.execute_batch(&format!("PRAGMA user_version = {LOCAL_SCHEMA_VERSION};"))?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -553,7 +533,7 @@ impl Database {
             let transaction = connection.transaction()?;
             transaction.execute(
                 "DELETE FROM pinned_chat_messages WHERE chat_id=?1",
-                [&chat_id],
+                [chat_id.as_str()],
             )?;
             let now = chrono::Utc::now().to_rfc3339();
             for message_id in message_ids {
@@ -677,7 +657,7 @@ impl Database {
                  WHERE chat_type NOT IN ('channel','pending') AND id != '48:notes'
                  ORDER BY (sidebar_activity_at IS NULL),sidebar_activity_at DESC,(catalog_order IS NULL),catalog_order,id",
             )?;
-            let ids = statement.query_map([], |row| row.get(0))?
+            let ids = statement.query_map((), |row| row.get(0))?
                 .collect::<Result<Vec<String>, _>>()?;
             Ok(ids)
         })
@@ -729,14 +709,16 @@ impl Database {
                 .query_row(
                     "SELECT id,chat_id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent
                      FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
-                    [&chat_id],
+                    [chat_id.as_str()],
                     map_message,
                 )
                 .optional()?;
             if let Some(message) = latest_message {
+                let preview = message_preview_for_chat(&transaction, &chat_id, &message)?;
+                let search_preview = normalize_search_text(&preview);
                 transaction.execute(
-                    "UPDATE conversations SET preview=?2,last_message_at=?3 WHERE id=?1",
-                    params![chat_id, message_preview_for_chat(&transaction, &chat_id, &message)?, message.created_at],
+                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3 WHERE id=?1",
+                    params![chat_id, preview, message.created_at, search_preview],
                 )?;
             }
             transaction.commit()?;
@@ -766,14 +748,16 @@ impl Database {
                 .query_row(
                     "SELECT id,chat_id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent
                      FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
-                    [&chat_id],
+                    [chat_id.as_str()],
                     map_message,
                 )
                 .optional()?;
             if let Some(message) = latest_message {
+                let preview = message_preview_for_chat(&transaction, &chat_id, &message)?;
+                let search_preview = normalize_search_text(&preview);
                 transaction.execute(
-                    "UPDATE conversations SET preview=?2,last_message_at=?3 WHERE id=?1",
-                    params![chat_id, message_preview_for_chat(&transaction, &chat_id, &message)?, message.created_at],
+                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3 WHERE id=?1",
+                    params![chat_id, preview, message.created_at, search_preview],
                 )?;
             }
             let now = chrono::Utc::now().to_rfc3339();
@@ -823,17 +807,18 @@ impl Database {
     pub async fn clear_account_data(&self) -> Result<(), AppError> {
         self.run(|connection| {
             let transaction = connection.transaction()?;
-            transaction.execute("DELETE FROM conversations", [])?;
-            transaction.execute("DELETE FROM media_resources", [])?;
-            transaction.execute("DELETE FROM media_blobs", [])?;
-            transaction.execute("DELETE FROM calendar_range_cache", [])?;
-            transaction.execute("DELETE FROM global_search_history", [])?;
+            transaction.execute("DELETE FROM conversations", ())?;
+            transaction.execute("DELETE FROM media_resources", ())?;
+            transaction.execute("DELETE FROM media_blobs", ())?;
+            transaction.execute("DELETE FROM calendar_search_entries", ())?;
+            transaction.execute("DELETE FROM calendar_range_cache", ())?;
+            transaction.execute("DELETE FROM global_search_history", ())?;
             transaction.execute(
                 "DELETE FROM app_metadata WHERE key IN ('current_user_id','last_selected_chat_id','chat_sections_snapshot','current_user_profile','media_scan_v1','media_scan_v2','media_scan_v4','media_reply_scan_v3','media_epoch')",
-                [],
+                (),
             )?;
-            transaction.execute("DELETE FROM profile_photos", [])?;
-            transaction.execute("DELETE FROM presence_snapshots", [])?;
+            transaction.execute("DELETE FROM profile_photos", ())?;
+            transaction.execute("DELETE FROM presence_snapshots", ())?;
             transaction.commit()?;
             Ok(())
         })
@@ -855,7 +840,7 @@ impl Database {
             }
             let account_id = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
+                (),
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else { return Ok(None) };
@@ -927,19 +912,33 @@ impl Database {
                 .map_err(|error| AppError::new("calendar_cache", error.to_string()))?;
             let requested_end = chrono::DateTime::parse_from_rfc3339(&ends_at)
                 .map_err(|error| AppError::new("calendar_cache", error.to_string()))?;
-            if requested_start >= requested_end { return Ok(false); }
-            let account_id = connection.query_row(
-                "SELECT value FROM app_metadata WHERE key='current_user_id'", [], |row| row.get::<_, String>(0),
-            ).optional()?;
-            let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else { return Ok(false) };
+            if requested_start >= requested_end {
+                return Ok(false);
+            }
+            let account_id = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
+                return Ok(false);
+            };
             let mut statement = connection.prepare(
                 "SELECT starts_at,ends_at,saved_at FROM calendar_range_cache
                  WHERE account_id=?1 AND starts_at < ?3 AND ends_at > ?2
                  ORDER BY saved_at DESC LIMIT 8",
             )?;
-            let rows = statement.query_map(params![account_id, starts_at, ends_at], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-            })?.collect::<Result<Vec<_>, _>>()?;
+            let rows = statement
+                .query_map(params![account_id, starts_at, ends_at], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
             let mut intervals = Vec::with_capacity(rows.len());
             let mut newest_saved_at = 0_i64;
             for (start, end, saved_at) in rows {
@@ -947,19 +946,32 @@ impl Database {
                 if let (Ok(start), Ok(end)) = (
                     chrono::DateTime::parse_from_rfc3339(&start),
                     chrono::DateTime::parse_from_rfc3339(&end),
-                ) { intervals.push((start, end)); }
+                ) {
+                    intervals.push((start, end));
+                }
             }
             intervals.sort_by_key(|(start, _)| *start);
             let mut covered_until = requested_start;
             for (start, end) in intervals {
-                if end <= covered_until { continue; }
-                if start > covered_until { break; }
+                if end <= covered_until {
+                    continue;
+                }
+                if start > covered_until {
+                    break;
+                }
                 covered_until = end;
-                if covered_until >= requested_end { break; }
+                if covered_until >= requested_end {
+                    break;
+                }
             }
             let covered = covered_until >= requested_end;
-            Ok(covered && newest_saved_at >= chrono::Utc::now().timestamp_millis().saturating_sub(5 * 60 * 1000))
-        }).await
+            Ok(covered
+                && newest_saved_at
+                    >= chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_sub(5 * 60 * 1000))
+        })
+        .await
     }
 
     pub async fn save_calendar_range(
@@ -971,7 +983,7 @@ impl Database {
         self.run(move |connection| {
             let account_id = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
+                (),
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
@@ -984,17 +996,44 @@ impl Database {
                 .map_err(|error| AppError::new("calendar_cache", error.to_string()))?;
             let transaction = connection.transaction()?;
             transaction.execute(
+                "DELETE FROM calendar_search_entries WHERE account_id=?1 AND range_start=?2 AND range_end=?3",
+                params![account_id, starts_at, ends_at],
+            )?;
+            transaction.execute(
                 "INSERT INTO calendar_range_cache(account_id,starts_at,ends_at,data_json,saved_at)
                  VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(account_id,starts_at,ends_at) DO UPDATE SET data_json=excluded.data_json,saved_at=excluded.saved_at",
                 params![account_id, starts_at, ends_at, json, chrono::Utc::now().timestamp_millis()],
             )?;
+            for event in range.events {
+                let searchable = normalize_search_text(&format!(
+                    "{} {} {}",
+                    event.title,
+                    event.location.as_deref().unwrap_or_default(),
+                    event.description.as_deref().unwrap_or_default(),
+                ));
+                transaction.execute(
+                    "INSERT INTO calendar_search_entries(account_id,range_start,range_end,event_id,title,starts_at,ends_at,location,search_text)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![account_id, starts_at, ends_at, event.id, event.title, event.starts_at,
+                        event.ends_at, event.location, searchable],
+                )?;
+            }
             transaction.execute(
                 "DELETE FROM calendar_range_cache WHERE account_id=?1 AND (starts_at,ends_at) IN (
                     SELECT starts_at,ends_at FROM calendar_range_cache WHERE account_id=?1
                     ORDER BY saved_at DESC LIMIT -1 OFFSET 16
                  )",
-                [&account_id],
+                [account_id.as_str()],
+            )?;
+            transaction.execute(
+                "DELETE FROM calendar_search_entries WHERE account_id=?1 AND NOT EXISTS(
+                    SELECT 1 FROM calendar_range_cache cache
+                    WHERE cache.account_id=calendar_search_entries.account_id
+                      AND cache.starts_at=calendar_search_entries.range_start
+                      AND cache.ends_at=calendar_search_entries.range_end
+                 )",
+                [account_id.as_str()],
             )?;
             transaction.commit()?;
             Ok(())
@@ -1009,7 +1048,7 @@ impl Database {
         self.run(move |connection| {
             let account_id = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
+                (),
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(account_id) = account_id else { return Ok(Vec::new()) };
@@ -1036,7 +1075,7 @@ impl Database {
         self.run(move |connection| {
             let transaction = connection.transaction()?;
             let account_id = transaction.query_row(
-                "SELECT value FROM app_metadata WHERE key='current_user_id'", [], |row| row.get::<_, String>(0),
+                "SELECT value FROM app_metadata WHERE key='current_user_id'", (), |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(account_id) = account_id else { return Ok(()) };
             for snapshot in snapshots {
@@ -1061,7 +1100,7 @@ impl Database {
             let snapshot = connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='chat_sections_snapshot'",
-                    [],
+                    (),
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
@@ -1083,7 +1122,7 @@ impl Database {
             connection.execute(
                 "INSERT INTO app_metadata(key,value) VALUES('chat_sections_snapshot',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [&snapshot],
+                [snapshot.as_str()],
             )?;
             Ok(())
         })
@@ -1117,10 +1156,12 @@ impl Database {
                          SET preview='',last_message_at=NULL
                          WHERE id=?1
                            AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id=conversations.id)",
-                        [&conversation.id],
+                        [conversation.id.as_str()],
                     )?;
                 }
                 merge_conversation_preview(&transaction, &mut conversation)?;
+                let search_title = normalize_search_text(&conversation.title);
+                let search_preview = normalize_search_text(&conversation.preview);
                 if let Some(photo_ref) = conversation.avatar_photo_ref.as_deref() {
                     transaction.execute(
                         "DELETE FROM profile_photos WHERE user_id=?1 AND EXISTS(
@@ -1135,12 +1176,15 @@ impl Database {
                     )?;
                 }
                 transaction.execute(
-                    "INSERT INTO conversations(id,title,preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                    "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                      ON CONFLICT(id) DO UPDATE SET
                      title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
                          THEN conversations.title ELSE excluded.title END,
+                     search_title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
+                         THEN conversations.search_title ELSE excluded.search_title END,
                      preview=excluded.preview,
+                     search_preview=excluded.search_preview,
                      last_message_at=excluded.last_message_at, chat_type=excluded.chat_type,
                      is_unread=CASE
                          WHEN conversations.is_unread_override IS NOT NULL
@@ -1162,7 +1206,9 @@ impl Database {
                     params![
                         conversation.id,
                         conversation.title,
+                        search_title,
                         conversation.preview,
+                        search_preview,
                         conversation.last_message_at,
                         conversation.chat_type,
                         conversation.is_unread.map(i64::from),
@@ -1194,7 +1240,7 @@ impl Database {
             if reset_snapshot {
                 transaction.execute(
                     "UPDATE conversations SET catalog_order=catalog_order+1000000 WHERE catalog_order IS NOT NULL",
-                    [],
+                    (),
                 )?;
             }
             let mut next = if reset_snapshot {
@@ -1202,7 +1248,7 @@ impl Database {
             } else {
                 transaction.query_row(
                     "SELECT COALESCE(MAX(catalog_order)+1,0) FROM conversations WHERE catalog_order < 1000000",
-                    [],
+                    (),
                     |row| row.get::<_, i64>(0),
                 )?
             };
@@ -1238,7 +1284,7 @@ impl Database {
                     .query_row(
                         "SELECT id,title,preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,sidebar_activity_at,catalog_order
                          FROM conversations WHERE id=?1",
-                        [&id],
+                        [id.as_str()],
                         |row| Ok(Conversation {
                             id: row.get(0)?,
                             title: row.get(1)?,
@@ -1298,10 +1344,10 @@ impl Database {
             let transaction = connection.transaction()?;
             for conversation in conversations {
                 transaction.execute(
-                    "INSERT INTO conversations(id,title,preview,last_message_at,chat_type)
-                     VALUES(?1,?2,'',NULL,'channel')
-                     ON CONFLICT(id) DO UPDATE SET title=excluded.title,chat_type='channel'",
-                    params![conversation.id, conversation.title],
+                    "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type)
+                     VALUES(?1,?2,?3,'','',NULL,'channel')
+                     ON CONFLICT(id) DO UPDATE SET title=excluded.title,search_title=excluded.search_title,chat_type='channel'",
+                    params![conversation.id, conversation.title, normalize_search_text(&conversation.title)],
                 )?;
             }
             transaction.commit()?;
@@ -1605,7 +1651,7 @@ impl Database {
             values.extend(ids.into_iter().map(Value::Text));
             let mut statement = connection.prepare(&sql)?;
             let messages = statement
-                .query_map(params_from_iter(values.iter()), map_message)?
+                .query_map(params_from_iter(values), map_message)?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(messages)
         })
@@ -1618,14 +1664,17 @@ impl Database {
             if !insert_graph_message(&transaction, &message)? {
                 return Ok(());
             }
+            let preview = message_preview_for_chat(&transaction, &message.chat_id, &message)?;
+            let search_preview = normalize_search_text(&preview);
             transaction.execute(
-                "UPDATE conversations SET preview=?2 WHERE id=?1 AND last_message_at=?3
+                "UPDATE conversations SET preview=?2,search_preview=?5 WHERE id=?1 AND last_message_at=?3
                  AND ?4=(SELECT id FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1)",
                 params![
                     message.chat_id,
-                    message_preview_for_chat(&transaction, &message.chat_id, &message)?,
+                    preview,
                     message.created_at,
-                    message.id
+                    message.id,
+                    search_preview,
                 ],
             )?;
             transaction.commit()?;
@@ -1653,7 +1702,7 @@ impl Database {
             messages.reverse();
             let has_remote_older: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM conversation_sync WHERE chat_id=?1 AND older_next_link IS NOT NULL)",
-                [&chat_id], |row| row.get(0),
+                [chat_id.as_str()], |row| row.get(0),
             )?;
             Ok(MessagePage { items: messages, has_more_older: has_local_older || has_remote_older })
         }).await
@@ -1682,12 +1731,14 @@ impl Database {
         self.run(move |connection| {
             let limit = limit.clamp(1, 250) as i64;
             let offset = offset.min(i64::MAX as usize) as i64;
+            let normalized_query = normalize_search_text(&query);
+            let normalized_sender = filters.sender.as_deref().map(normalize_search_text).unwrap_or_default();
             // Limit and offset follow the sender/date/filter parameters (?3–?7).
             let sql = format!("SELECT m.id, m.chat_id, m.sender_name, substr(m.body, 1, 500), m.created_at, m.is_mine
                  FROM messages AS m
                  WHERE m.chat_id=?1 AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
-                   AND (instr(unicode_lower(m.body), ?2) > 0 OR instr(unicode_lower(m.content_json), ?2) > 0)
-                   AND (?3='' OR instr(unicode_lower(m.sender_name), unicode_lower(?3)) > 0)
+                   AND (instr(m.search_body, ?2) > 0 OR instr(m.search_content_json, ?2) > 0)
+                   AND (?3='' OR instr(m.search_sender_name, ?3) > 0)
                    AND (?4='' OR m.created_at >= ?4) AND (?5='' OR m.created_at < ?5)
                    AND (?6=0 OR (
                      CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0
@@ -1699,7 +1750,7 @@ impl Database {
                    AND (?7=0 OR CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.mentions'),'[]')) ELSE 0 END > 0)
                  ORDER BY m.created_at DESC, m.id DESC LIMIT ?8 OFFSET ?9");
             let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(params![chat_id, query.to_lowercase(), filters.sender.unwrap_or_default(), filters.after.unwrap_or_default(), filters.before.unwrap_or_default(), filters.attachments_only, filters.mentions_only, limit, offset], |row| {
+            let rows = statement.query_map(params![chat_id, normalized_query, normalized_sender, filters.after.unwrap_or_default(), filters.before.unwrap_or_default(), filters.attachments_only, filters.mentions_only, limit, offset], |row| {
                 let body: String = row.get(3)?;
                 Ok(ConversationMessageSearchResult {
                     message_id: row.get(0)?,
@@ -1718,7 +1769,7 @@ impl Database {
         self.run(|connection| {
             let account_id = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
+                (),
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
@@ -1730,7 +1781,7 @@ impl Database {
                     "SELECT query FROM global_search_history WHERE account_id=?1
                      ORDER BY searched_at DESC LIMIT 6",
                 )?;
-                statement.query_map([&account_id], |row| row.get::<_, String>(0))?
+                statement.query_map([account_id.as_str()], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             let recent_conversations = {
@@ -1740,7 +1791,7 @@ impl Database {
                      ORDER BY COALESCE(sidebar_activity_at,last_message_at,'') DESC,title COLLATE NOCASE
                      LIMIT 3",
                 )?;
-                statement.query_map([], |row| Ok(GlobalSearchConversationResult {
+                statement.query_map((), |row| Ok(GlobalSearchConversationResult {
                     id: row.get(0)?, title: row.get(1)?, chat_type: row.get(2)?,
                     preview: row.get(3)?, last_message_at: row.get(4)?,
                 }))?.collect::<Result<Vec<_>, _>>()?
@@ -1761,7 +1812,7 @@ impl Database {
                        GROUP BY lower(replace(trim(json_extract(member.value,'$.userId')),'8:orgid:',''))
                      ) ORDER BY recent_at DESC LIMIT 7",
                 )?;
-                statement.query_map([&account_id], |row| Ok(GlobalSearchPerson {
+                statement.query_map([account_id.as_str()], |row| Ok(GlobalSearchPerson {
                     id: row.get(0)?,
                     display_name: row.get(1)?,
                 }))?.collect::<Result<Vec<_>, _>>()?
@@ -1774,12 +1825,15 @@ impl Database {
         let query = query.trim().to_owned();
         let length = query.chars().count();
         if !(1..=256).contains(&length) || query.chars().any(char::is_control) {
-            return Err(AppError::new("search_query_invalid", "A pesquisa precisa ter entre 1 e 256 caracteres."));
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa precisa ter entre 1 e 256 caracteres.",
+            ));
         }
         self.run(move |connection| {
             let Some(account_id) = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
+                (),
                 |row| row.get::<_, String>(0),
             ).optional()? else {
                 return Ok(());
@@ -1795,7 +1849,7 @@ impl Database {
                 "DELETE FROM global_search_history WHERE account_id=?1 AND query_key NOT IN (
                    SELECT query_key FROM global_search_history WHERE account_id=?1 ORDER BY searched_at DESC LIMIT 20
                  )",
-                [&account_id],
+                [account_id.as_str()],
             )?;
             Ok(())
         }).await
@@ -1804,31 +1858,43 @@ impl Database {
     pub async fn remove_global_search_history(&self, query: String) -> Result<(), AppError> {
         let query_key = query.trim().to_lowercase();
         self.run(move |connection| {
-            let account_id = connection.query_row(
-                "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
-                |row| row.get::<_, String>(0),
-            ).optional()?;
-            let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else { return Ok(()) };
+            let account_id = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
+                return Ok(());
+            };
             connection.execute(
                 "DELETE FROM global_search_history WHERE account_id=?1 AND query_key=?2",
                 params![account_id, query_key],
             )?;
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn clear_global_search_history(&self) -> Result<(), AppError> {
         self.run(|connection| {
-            if let Some(account_id) = connection.query_row(
-                "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                [],
-                |row| row.get::<_, String>(0),
-            ).optional()? {
-                connection.execute("DELETE FROM global_search_history WHERE account_id=?1", [account_id])?;
+            if let Some(account_id) = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                connection.execute(
+                    "DELETE FROM global_search_history WHERE account_id=?1",
+                    [account_id],
+                )?;
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn search_global_cached_messages(
@@ -1844,34 +1910,69 @@ impl Database {
     ) -> Result<Vec<GlobalSearchMessageResult>, AppError> {
         let query = query.trim().to_owned();
         if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
-            return Err(AppError::new("search_query_invalid", "A pesquisa está vazia ou contém caracteres inválidos."));
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa está vazia ou contém caracteres inválidos.",
+            ));
         }
-        let sender = sender.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
-        if sender.as_ref().is_some_and(|value| value.chars().count() > 100 || value.chars().any(char::is_control)) {
-            return Err(AppError::new("search_filter_invalid", "O filtro de remetente é inválido."));
+        let sender = sender
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if sender
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 100 || value.chars().any(char::is_control))
+        {
+            return Err(AppError::new(
+                "search_filter_invalid",
+                "O filtro de remetente é inválido.",
+            ));
         }
         for boundary in [after.as_deref(), before.as_deref()].into_iter().flatten() {
             if boundary.chars().count() > 40 || boundary.chars().any(char::is_control) {
-                return Err(AppError::new("search_filter_invalid", "O filtro de data é inválido."));
+                return Err(AppError::new(
+                    "search_filter_invalid",
+                    "O filtro de data é inválido.",
+                ));
             }
-            chrono::DateTime::parse_from_rfc3339(boundary)
-                .map_err(|_| AppError::new("search_filter_invalid", "O filtro de data é inválido."))?;
+            chrono::DateTime::parse_from_rfc3339(boundary).map_err(|_| {
+                AppError::new("search_filter_invalid", "O filtro de data é inválido.")
+            })?;
         }
-        let chat_id = chat_id.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
-        if chat_id.as_ref().is_some_and(|value| value.chars().count() > 512 || value.chars().any(char::is_control)) {
-            return Err(AppError::new("search_filter_invalid", "O filtro de conversa é inválido."));
+        let chat_id = chat_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if chat_id
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 512 || value.chars().any(char::is_control))
+        {
+            return Err(AppError::new(
+                "search_filter_invalid",
+                "O filtro de conversa é inválido.",
+            ));
         }
-        let Some(fts_query) = global_fts_query(&query) else { return Ok(Vec::new()) };
+        let Some(fts_query) = global_fts_query(&query) else {
+            return Ok(Vec::new());
+        };
+        let normalized_sender = sender.as_deref().map(normalize_search_text);
         let filter = match category.as_str() {
-            "files" => "(CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1))",
-            "images" => "(EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))",
+            "files" => {
+                "(CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1))"
+            }
+            "images" => {
+                "(EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))"
+            }
             "messages" | "all" => "1=1",
-            _ => return Err(AppError::new("search_category_invalid", "A categoria de pesquisa não é válida.")),
+            _ => {
+                return Err(AppError::new(
+                    "search_category_invalid",
+                    "A categoria de pesquisa não é válida.",
+                ));
+            }
         };
         self.run(move |connection| {
             let has_account: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND trim(value)<>'')",
-                [],
+                (),
                 |row| row.get(0),
             )?;
             if !has_account { return Ok(Vec::new()); }
@@ -1881,19 +1982,18 @@ impl Database {
                 "SELECT m.id,m.chat_id,c.title,c.chat_type,substr(m.body,1,500),m.sender_name,m.created_at,m.is_mine,
                         (CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1)),
                         (EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))
-                 FROM global_message_search
-                 JOIN messages m ON m.chat_id=global_message_search.chat_id AND m.id=global_message_search.message_id
+                 FROM messages m
                  JOIN conversations c ON c.id=m.chat_id
-                 WHERE global_message_search MATCH ?1 AND {filter}
+                 WHERE fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1) AND {filter}
                    AND m.delivery_state='sent' AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
-                   AND (?4 IS NULL OR instr(unicode_lower(m.sender_name),unicode_lower(?4))>0)
+                   AND (?4 IS NULL OR instr(m.search_sender_name,?4)>0)
                    AND (?5 IS NULL OR m.created_at>=?5)
                    AND (?6 IS NULL OR m.created_at<?6)
                    AND (?7 IS NULL OR m.chat_id=?7)
-                 ORDER BY bm25(global_message_search),m.created_at DESC,m.id DESC LIMIT ?2 OFFSET ?3"
+                 ORDER BY fts_score(m.search_sender_name,m.search_body,m.search_content_json,?1) DESC,m.created_at DESC,m.id DESC LIMIT ?2 OFFSET ?3"
             );
             let mut statement = connection.prepare(&sql)?;
-            statement.query_map(params![fts_query, limit, offset, sender, after, before, chat_id], |row| {
+            statement.query_map(params![fts_query, limit, offset, normalized_sender, after, before, chat_id], |row| {
                 let mut summary: String = row.get(4)?;
                 if summary.trim().is_empty() { summary = "Conteúdo da mensagem".into(); }
                 Ok(GlobalSearchMessageResult {
@@ -1913,30 +2013,39 @@ impl Database {
     ) -> Result<Vec<GlobalSearchConversationResult>, AppError> {
         let query = query.trim().to_owned();
         if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
-            return Err(AppError::new("search_query_invalid", "A pesquisa está vazia ou contém caracteres inválidos."));
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa está vazia ou contém caracteres inválidos.",
+            ));
         }
         let filter = match category.as_str() {
             "all" | "chats" => "c.chat_type IN ('oneOnOne','group')",
             "groups" => "c.chat_type='group'",
             "channels" => "c.chat_type='channel'",
             "meetings" => "c.chat_type='meeting'",
-            _ => return Err(AppError::new("search_category_invalid", "A categoria de pesquisa não é válida.")),
+            _ => {
+                return Err(AppError::new(
+                    "search_category_invalid",
+                    "A categoria de pesquisa não é válida.",
+                ));
+            }
         };
+        let normalized_query = normalize_search_text(&query);
         self.run(move |connection| {
             let has_account: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND trim(value)<>'')",
-                [],
+                (),
                 |row| row.get(0),
             )?;
             if !has_account { return Ok(Vec::new()); }
             let limit = limit.clamp(1, 50) as i64;
             let sql = format!(
                 "SELECT id,title,chat_type,preview,last_message_at FROM conversations c
-                 WHERE {filter} AND (instr(unicode_lower(c.title),unicode_lower(?1))>0 OR instr(unicode_lower(c.preview),unicode_lower(?1))>0)
+                 WHERE {filter} AND (instr(c.search_title,?1)>0 OR instr(c.search_preview,?1)>0)
                  ORDER BY COALESCE(c.sidebar_activity_at,c.last_message_at,'') DESC,c.title COLLATE NOCASE LIMIT ?2"
             );
             let mut statement = connection.prepare(&sql)?;
-            statement.query_map(params![query, limit], |row| Ok(GlobalSearchConversationResult {
+            statement.query_map(params![normalized_query, limit], |row| Ok(GlobalSearchConversationResult {
                 id: row.get(0)?, title: row.get(1)?, chat_type: row.get(2)?, preview: row.get(3)?, last_message_at: row.get(4)?,
             }))?.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
         }).await
@@ -1949,26 +2058,45 @@ impl Database {
     ) -> Result<Vec<GlobalSearchCalendarResult>, AppError> {
         let query = query.trim().to_owned();
         if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
-            return Err(AppError::new("search_query_invalid", "A pesquisa está vazia ou contém caracteres inválidos."));
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa está vazia ou contém caracteres inválidos.",
+            ));
         }
+        let normalized_query = normalize_search_text(&query);
         self.run(move |connection| {
-            let Some(account_id) = connection.query_row(
-                "SELECT value FROM app_metadata WHERE key='current_user_id'", [], |row| row.get::<_, String>(0)
-            ).optional()? else { return Ok(Vec::new()) };
+            let Some(account_id) = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(Vec::new());
+            };
             let mut statement = connection.prepare(
-                "SELECT DISTINCT json_extract(event.value,'$.id'),json_extract(event.value,'$.title'),
-                        json_extract(event.value,'$.startsAt'),json_extract(event.value,'$.endsAt'),json_extract(event.value,'$.location')
-                 FROM calendar_range_cache cache,json_each(cache.data_json,'$.events') event
-                 WHERE cache.account_id=?1 AND (
-                   instr(unicode_lower(COALESCE(json_extract(event.value,'$.title'),'')),unicode_lower(?2))>0 OR
-                   instr(unicode_lower(COALESCE(json_extract(event.value,'$.location'),'')),unicode_lower(?2))>0 OR
-                   instr(unicode_lower(COALESCE(json_extract(event.value,'$.description'),'')),unicode_lower(?2))>0
-                 ) ORDER BY json_extract(event.value,'$.startsAt') DESC LIMIT ?3",
+                "SELECT DISTINCT event_id,title,starts_at,ends_at,location
+                 FROM calendar_search_entries WHERE account_id=?1 AND instr(search_text,?2)>0
+                 ORDER BY starts_at DESC LIMIT ?3",
             )?;
-            statement.query_map(params![account_id, query, limit.clamp(1, 50) as i64], |row| Ok(GlobalSearchCalendarResult {
-                id: row.get(0)?, title: row.get(1)?, starts_at: row.get(2)?, ends_at: row.get(3)?, location: row.get(4)?,
-            }))?.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
-        }).await
+            statement
+                .query_map(
+                    params![account_id, normalized_query, limit.clamp(1, 50) as i64],
+                    |row| {
+                        Ok(GlobalSearchCalendarResult {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            starts_at: row.get(2)?,
+                            ends_at: row.get(3)?,
+                            location: row.get(4)?,
+                        })
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(AppError::from)
+        })
+        .await
     }
 
     pub async fn oldest_message_cursor(
@@ -1978,7 +2106,7 @@ impl Database {
         self.run(move |connection| {
             connection.query_row(
                 "SELECT id, created_at FROM messages WHERE chat_id=?1 ORDER BY created_at ASC, id ASC LIMIT 1",
-                [&chat_id],
+                [chat_id.as_str()],
                 |row| Ok(MessageWindowCursor { id: row.get(0)?, created_at: row.get(1)? }),
             ).optional().map_err(AppError::from)
         }).await
@@ -2007,7 +2135,7 @@ impl Database {
             messages.reverse();
             let has_remote_older: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM conversation_sync WHERE chat_id=?1 AND older_next_link IS NOT NULL)",
-                [&chat_id], |row| row.get(0),
+                [chat_id.as_str()], |row| row.get(0),
             )?;
             Ok(MessagePage { items: messages, has_more_older: has_local_older || has_remote_older })
         }).await
@@ -2043,7 +2171,7 @@ impl Database {
             connection
                 .query_row(
                     "SELECT older_next_link FROM conversation_sync WHERE chat_id=?1",
-                    [&chat_id],
+                    [chat_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -2058,7 +2186,7 @@ impl Database {
             connection
                 .query_row(
                     "SELECT older_pagination_initialized FROM conversation_sync WHERE chat_id=?1",
-                    [&chat_id],
+                    [chat_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()
@@ -2093,7 +2221,7 @@ impl Database {
             connection.execute(
                 "INSERT INTO app_metadata(key,value) VALUES('current_user_id',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [&id],
+                [id.as_str()],
             )?;
             Ok(())
         })
@@ -2105,7 +2233,7 @@ impl Database {
             connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                    [],
+                    (),
                     |row| row.get(0),
                 )
                 .optional()
@@ -2124,7 +2252,7 @@ impl Database {
             connection.execute(
                 "INSERT INTO app_metadata(key,value) VALUES('current_user_profile',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [&value],
+                [value.as_str()],
             )?;
             Ok(())
         })
@@ -2138,14 +2266,14 @@ impl Database {
             let current_user_id = connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='current_user_id'",
-                    [],
+                    (),
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
             let value = connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='current_user_profile'",
-                    [],
+                    (),
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
@@ -2171,7 +2299,7 @@ impl Database {
                     "SELECT sender_name FROM messages
                      WHERE is_mine=1 AND trim(sender_name) != ''
                      ORDER BY created_at DESC LIMIT 1",
-                    [],
+                    (),
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
@@ -2190,7 +2318,7 @@ impl Database {
             connection.execute(
                 "INSERT INTO app_metadata(key,value) VALUES('last_selected_chat_id',?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [&chat_id],
+                [chat_id.as_str()],
             )?;
             Ok(())
         })
@@ -2202,7 +2330,7 @@ impl Database {
             connection
                 .query_row(
                     "SELECT value FROM app_metadata WHERE key='last_selected_chat_id'",
-                    [],
+                    (),
                     |row| row.get(0),
                 )
                 .optional()
@@ -2217,14 +2345,13 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, Option<String>>, AppError> {
         self.run(move |connection| {
             let mut photos = std::collections::HashMap::with_capacity(user_ids.len());
-            let mut statement =
-                connection.prepare_cached(
-                    "SELECT data_url FROM profile_photos WHERE user_id=?1
-                     AND (data_url IS NOT NULL OR updated_at >= unixepoch()-600)"
-                )?;
+            let mut statement = connection.prepare_cached(
+                "SELECT data_url FROM profile_photos WHERE user_id=?1
+                     AND (data_url IS NOT NULL OR updated_at >= unixepoch()-600)",
+            )?;
             for user_id in user_ids {
                 if let Some(photo) = statement
-                    .query_row([&user_id], |row| row.get::<_, Option<String>>(0))
+                    .query_row([user_id.as_str()], |row| row.get::<_, Option<String>>(0))
                     .optional()?
                 {
                     photos.insert(user_id, photo);
@@ -2338,9 +2465,9 @@ impl Database {
                 .transpose()?
                 .unwrap_or(preview);
             connection.execute(
-                "UPDATE conversations SET preview=?2,last_message_at=?3
+                "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3
                  WHERE id=?1 AND (last_message_at IS NULL OR ?3 >= last_message_at OR (last_message_at=?3 AND trim(preview)=''))",
-                params![chat_id, effective_preview, created_at],
+                params![chat_id, effective_preview, created_at, normalize_search_text(&effective_preview)],
             )?;
             Ok(())
         })
@@ -2387,7 +2514,7 @@ impl Database {
                 "DELETE FROM notification_receipts WHERE event_key IN (
                     SELECT event_key FROM notification_receipts ORDER BY claimed_at DESC LIMIT -1 OFFSET 2000
                 )",
-                [],
+                (),
             )?;
             Ok(inserted == 1)
         }).await
@@ -2395,7 +2522,7 @@ impl Database {
 }
 
 fn ensure_conversation_parent(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Transaction<'_>,
     chat_id: &str,
 ) -> Result<(), AppError> {
     transaction.execute(
@@ -2407,7 +2534,7 @@ fn ensure_conversation_parent(
 }
 
 fn message_preview_for_chat(
-    connection: &rusqlite::Connection,
+    connection: &Connection,
     chat_id: &str,
     message: &Message,
 ) -> Result<String, AppError> {
@@ -2436,7 +2563,7 @@ fn message_preview_for_chat(
 }
 
 fn ensure_channel_thread_parent(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Transaction<'_>,
     channel_history_id: &str,
     parent_message_id: &str,
 ) -> Result<(), AppError> {
@@ -2455,17 +2582,39 @@ fn ensure_channel_thread_parent(
 }
 
 fn global_fts_query(query: &str) -> Option<String> {
-    let terms = query
+    let normalized = normalize_search_text(query);
+    let terms = normalized
         .split(|character: char| !character.is_alphanumeric())
         .filter(|term| !term.is_empty())
         .collect::<Vec<_>>();
     if terms.is_empty() {
         return None;
     }
-    Some(terms.iter().enumerate().map(|(index, term)| {
-        let escaped = term.replace('"', "\"\"");
-        format!("\"{escaped}\"{}", if index + 1 == terms.len() { "*" } else { "" })
-    }).collect::<Vec<_>>().join(" AND "))
+    Some(
+        terms
+            .iter()
+            .enumerate()
+            .map(|(index, term)| {
+                format!(
+                    "{term}{}",
+                    if index + 1 == terms.len() && term.chars().count() >= 2 {
+                        "*"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
+}
+
+pub(super) fn normalize_search_text(value: &str) -> String {
+    value
+        .nfd()
+        .filter(|character| !unicode_normalization::char::is_combining_mark(*character))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 #[cfg(test)]
@@ -2479,13 +2628,26 @@ mod tests {
 
     fn temp_db() -> (Database, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
-            "superior-teams-message-{}.sqlite",
+            "superior-teams-message-{}.turso",
             uuid::Uuid::new_v4()
         ));
         (
-            Database::open(&path).expect("create temp SQLite database"),
+            Database::open(&path).expect("create temp Turso database"),
             path,
         )
+    }
+
+    #[tokio::test]
+    async fn fresh_database_records_supported_schema_version() {
+        let (database, _path) = temp_db();
+        let schema_version = database
+            .run(|connection| {
+                Ok(connection.query_row("PRAGMA user_version", (), |row| row.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(schema_version, LOCAL_SCHEMA_VERSION);
     }
 
     fn conversation() -> Conversation {
@@ -2560,66 +2722,180 @@ mod tests {
     #[tokio::test]
     async fn global_search_uses_persistent_fts_and_removes_stale_terms() {
         let (database, path) = temp_db();
-        database.save_current_user_id("user-1".into()).await.unwrap();
-        database.save_conversations(vec![conversation()]).await.unwrap();
-        database.save_channel_conversations(vec![Conversation {
-            id: "channel:team-1:channel-1".into(),
-            title: "Geral".into(),
-            preview: String::new(),
-            last_message_at: None,
-            effective_activity_at: None,
-            catalog_order: None,
-            chat_type: "channel".into(),
-            is_unread: None,
-            avatar_members: vec![],
-            has_custom_avatar: false,
-            avatar_photo_ref: None,
-            activity_moves_chat: None,
-        }]).await.unwrap();
+        database
+            .save_current_user_id("user-1".into())
+            .await
+            .unwrap();
+        database
+            .save_conversations(vec![conversation()])
+            .await
+            .unwrap();
+        database
+            .save_channel_conversations(vec![Conversation {
+                id: "channel:team-1:channel-1".into(),
+                title: "Geral".into(),
+                preview: String::new(),
+                last_message_at: None,
+                effective_activity_at: None,
+                catalog_order: None,
+                chat_type: "channel".into(),
+                is_unread: None,
+                avatar_members: vec![],
+                has_custom_avatar: false,
+                avatar_photo_ref: None,
+                activity_moves_chat: None,
+            }])
+            .await
+            .unwrap();
         let mut item = message("global-search-message");
         item.sender_name = "Ação da Ana".into();
         item.body = "Reunião sobre orçamento".into();
-        database.save_graph_messages(vec![item.clone()]).await.unwrap();
+        database
+            .save_graph_messages(vec![item.clone()])
+            .await
+            .unwrap();
         let mut channel_message = message("channel-search-message");
         channel_message.chat_id = "channel:team-1:channel-1".into();
         channel_message.body = "canal de pagamentos".into();
-        database.save_graph_messages(vec![channel_message]).await.unwrap();
+        database
+            .save_graph_messages(vec![channel_message])
+            .await
+            .unwrap();
 
-        let initial = database.search_global_cached_messages(
-            "orcamento".into(), "all".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert_eq!(initial.len(), 1, "diacritics are ignored by the persistent FTS index");
+        let initial = database
+            .search_global_cached_messages(
+                "orcamento".into(),
+                "all".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            initial.len(),
+            1,
+            "diacritics are ignored by the persistent FTS index"
+        );
         assert_eq!(initial[0].sender_name, "Ação da Ana");
-        let image_results = database.search_global_cached_messages(
-            "orcamento".into(), "images".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert_eq!(image_results.len(), 1, "ordinary image blocks are searchable in the image scope");
+        let image_results = database
+            .search_global_cached_messages(
+                "orcamento".into(),
+                "images".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            image_results.len(),
+            1,
+            "ordinary image blocks are searchable in the image scope"
+        );
 
-        let by_sender = database.search_global_cached_messages(
-            "ana".into(), "all".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert_eq!(by_sender.len(), 2, "sender names are searchable across chats and channels too");
+        let by_sender = database
+            .search_global_cached_messages(
+                "ana".into(),
+                "all".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_sender.len(),
+            2,
+            "sender names are searchable across chats and channels too"
+        );
 
-        let by_filter = database.search_global_cached_messages(
-            "orcamento".into(), "messages".into(), 0, 10,
-            Some("ana".into()), Some("2026-11-18T12:00:00Z".into()),
-            Some("2026-11-19T00:00:00Z".into()), None,
-        ).await.unwrap();
-        assert_eq!(by_filter.len(), 1, "sender and inclusive local-date filters narrow indexed results");
-        let outside_date = database.search_global_cached_messages(
-            "orcamento".into(), "messages".into(), 0, 10, None, None,
-            Some("2026-11-18T12:00:00Z".into()), None,
-        ).await.unwrap();
-        assert!(outside_date.is_empty(), "the exclusive upper bound excludes later instants");
+        let by_filter = database
+            .search_global_cached_messages(
+                "orcamento".into(),
+                "messages".into(),
+                0,
+                10,
+                Some("ana".into()),
+                Some("2026-11-18T12:00:00Z".into()),
+                Some("2026-11-19T00:00:00Z".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_filter.len(),
+            1,
+            "sender and inclusive local-date filters narrow indexed results"
+        );
+        let outside_date = database
+            .search_global_cached_messages(
+                "orcamento".into(),
+                "messages".into(),
+                0,
+                10,
+                None,
+                None,
+                Some("2026-11-18T12:00:00Z".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            outside_date.is_empty(),
+            "the exclusive upper bound excludes later instants"
+        );
 
-        assert_eq!(database.search_global_cached_conversations("Teste".into(), "groups".into(), 10).await.unwrap().len(), 1);
-        assert!(database.search_global_cached_conversations("Teste".into(), "channels".into(), 10).await.unwrap().is_empty());
-        let channels = database.search_global_cached_conversations("geral".into(), "channels".into(), 10).await.unwrap();
-        assert_eq!(channels.len(), 1, "cached channel names are available in the channel scope");
-        let channel_messages = database.search_global_cached_messages(
-            "pagamentos".into(), "messages".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert_eq!(channel_messages[0].chat_type, "channel", "indexed channel messages retain their navigation identity");
+        assert_eq!(
+            database
+                .search_global_cached_conversations("Teste".into(), "groups".into(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            database
+                .search_global_cached_conversations("Teste".into(), "channels".into(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let channels = database
+            .search_global_cached_conversations("geral".into(), "channels".into(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            channels.len(),
+            1,
+            "cached channel names are available in the channel scope"
+        );
+        let channel_messages = database
+            .search_global_cached_messages(
+                "pagamentos".into(),
+                "messages".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            channel_messages[0].chat_type, "channel",
+            "indexed channel messages retain their navigation identity"
+        );
 
         let mut custom_emoji = message("inline-custom-emoji");
         custom_emoji.body = "adesivo colorido".into();
@@ -2631,171 +2907,375 @@ mod tests {
             height: None,
             inline_emoji: true,
         }];
-        database.save_graph_messages(vec![custom_emoji]).await.unwrap();
-        let emoji_in_images = database.search_global_cached_messages(
-            "adesivo".into(), "images".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert!(emoji_in_images.is_empty(), "custom inline emoji must not be classified as a user image");
+        database
+            .save_graph_messages(vec![custom_emoji])
+            .await
+            .unwrap();
+        let emoji_in_images = database
+            .search_global_cached_messages(
+                "adesivo".into(),
+                "images".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            emoji_in_images.is_empty(),
+            "custom inline emoji must not be classified as a user image"
+        );
 
         item.body = "Consulta nova".into();
         database.save_graph_messages(vec![item]).await.unwrap();
-        let stale = database.search_global_cached_messages(
-            "orcamento".into(), "all".into(), 0, 10, None, None, None, None,
-        ).await.unwrap();
-        assert!(stale.is_empty(), "updated messages must not keep stale indexed terms");
+        let stale = database
+            .search_global_cached_messages(
+                "orcamento".into(),
+                "all".into(),
+                0,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            stale.is_empty(),
+            "updated messages must not keep stale indexed terms"
+        );
 
-        let connection = database.connection.lock().unwrap();
-        let plan = connection.query_row(
-            "EXPLAIN QUERY PLAN SELECT rowid FROM global_message_search WHERE global_message_search MATCH 'consulta*'",
-            [],
-            |row| row.get::<_, String>(3),
-        ).unwrap();
-        assert!(plan.contains("VIRTUAL TABLE INDEX"), "expected FTS index use, got: {plan}");
-        drop(connection);
+        let plan = database
+            .run(|connection| {
+                connection
+                    .query_row(
+                        "EXPLAIN QUERY PLAN SELECT rowid FROM messages WHERE fts_match(search_sender_name,search_body,search_content_json,'consulta*')",
+                        (),
+                        |row| row.get::<_, String>(3),
+                    )
+                    .map_err(AppError::from)
+            })
+            .await
+            .unwrap();
+        assert!(
+            plan.to_ascii_lowercase().contains("fts"),
+            "expected native FTS index use, got: {plan}"
+        );
 
-        database.record_global_search("orçamento".into()).await.unwrap();
+        database
+            .record_global_search("orçamento".into())
+            .await
+            .unwrap();
         drop(database);
         let reopened = Database::open(&path).unwrap();
-        reopened.save_current_user_id("user-1".into()).await.unwrap();
-        assert_eq!(reopened.global_search_bootstrap().await.unwrap().recent_searches, vec!["orçamento"]);
-        reopened.remove_global_search_history("ORÇAMENTO".into()).await.unwrap();
-        assert!(reopened.global_search_bootstrap().await.unwrap().recent_searches.is_empty());
-        reopened.record_global_search("mensagem 1".into()).await.unwrap();
-        reopened.record_global_search("mensagem 2".into()).await.unwrap();
+        reopened
+            .save_current_user_id("user-1".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .global_search_bootstrap()
+                .await
+                .unwrap()
+                .recent_searches,
+            vec!["orçamento"]
+        );
+        reopened
+            .remove_global_search_history("ORÇAMENTO".into())
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .global_search_bootstrap()
+                .await
+                .unwrap()
+                .recent_searches
+                .is_empty()
+        );
+        reopened
+            .record_global_search("mensagem 1".into())
+            .await
+            .unwrap();
+        reopened
+            .record_global_search("mensagem 2".into())
+            .await
+            .unwrap();
         reopened.clear_global_search_history().await.unwrap();
-        assert!(reopened.global_search_bootstrap().await.unwrap().recent_searches.is_empty());
+        assert!(
+            reopened
+                .global_search_bootstrap()
+                .await
+                .unwrap()
+                .recent_searches
+                .is_empty()
+        );
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn repairs_legacy_custom_emoji_and_reuses_one_asset_after_reopening() {
         let (database, path) = temp_db();
-        database.save_current_user_id("user-1".into()).await.unwrap();
-        let url = "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgt2_anim";
+        database
+            .save_current_user_id("user-1".into())
+            .await
+            .unwrap();
+        let url =
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgt2_anim";
         let mut legacy = message("emoji-message");
         legacy.body.clear();
-        legacy.content.blocks = vec![MessageBlock::Image {
-            source: ImageSource::Unavailable, alt: "sample-emoji".into(), width: None,
-            height: None, inline_emoji: false,
-        }; 9];
+        legacy.content.blocks = vec![
+            MessageBlock::Image {
+                source: ImageSource::Unavailable,
+                alt: "sample-emoji".into(),
+                width: None,
+                height: None,
+                inline_emoji: false,
+            };
+            9
+        ];
         let mut fresh = legacy.clone();
-        fresh.content.blocks = vec![MessageBlock::Image {
-            source: ImageSource::Teams { url: url.into() }, alt: "sample-emoji".into(), width: None,
-            height: None, inline_emoji: true,
-        }; 9];
+        fresh.content.blocks = vec![
+            MessageBlock::Image {
+                source: ImageSource::Teams { url: url.into() },
+                alt: "sample-emoji".into(),
+                width: None,
+                height: None,
+                inline_emoji: true,
+            };
+            9
+        ];
 
         database.save_graph_messages(vec![legacy]).await.unwrap();
         database.index_message_media(None).await.unwrap();
         let discover = database.next_media_job().await.unwrap().unwrap();
         assert_eq!(discover.reference.kind, "discover");
-        assert!(database.repair_message_media_sources(discover, fresh.clone()).await.unwrap());
+        assert!(
+            database
+                .repair_message_media_sources(discover, fresh.clone())
+                .await
+                .unwrap()
+        );
         database.index_message_media(None).await.unwrap();
         let download = database.next_media_job().await.unwrap().unwrap();
         assert_eq!(download.reference.value, url);
         let reference = download.reference.clone();
         let image = include_bytes!("../../../../src/assets/presence/teams-available.png").to_vec();
-        database.persist_media(download, image.clone(), "image/png").await.unwrap();
+        database
+            .persist_media(download, image.clone(), "image/png")
+            .await
+            .unwrap();
         assert!(database.next_media_job().await.unwrap().is_none());
         drop(database);
 
         let offline = Database::open(&path).unwrap();
-        let records = offline.messages_by_ids(fresh.chat_id, vec![fresh.id]).await.unwrap();
+        let records = offline
+            .messages_by_ids(fresh.chat_id, vec![fresh.id])
+            .await
+            .unwrap();
         assert_eq!(records[0].content, fresh.content);
         assert_eq!(records[0].reactions, fresh.reactions);
-        assert_eq!(offline.read_message_media(reference, false).await.unwrap(), Some(("image/png".into(), image)));
+        assert_eq!(
+            offline.read_message_media(reference, false).await.unwrap(),
+            Some(("image/png".into(), image))
+        );
     }
 
     #[tokio::test]
     async fn media_backfill_resumes_and_reuses_verified_bytes_after_reopening() {
         use crate::infrastructure::local::message_media::MediaReference;
         let (database, path) = temp_db();
-        database.save_current_user_id("user-1".into()).await.unwrap();
+        database
+            .save_current_user_id("user-1".into())
+            .await
+            .unwrap();
         let source = "https://eu-api.asm.skype.com/v1/objects/test/views/imgo?signature=old";
         let make = |id: &str, chat_id: &str| {
             let mut message = message(id);
             message.chat_id = chat_id.into();
             message.content.blocks = vec![MessageBlock::Image {
                 source: ImageSource::Teams { url: source.into() },
-                alt: String::new(), width: None, height: None,
+                alt: String::new(),
+                width: None,
+                height: None,
                 inline_emoji: false,
             }];
             message
         };
         let reference = |id: &str, chat_id: &str| MediaReference {
-            chat_id: chat_id.into(), message_id: id.into(), kind: "teams".into(), value: source.into(),
+            chat_id: chat_id.into(),
+            message_id: id.into(),
+            kind: "teams".into(),
+            value: source.into(),
         };
         let image = include_bytes!("../../../../src/assets/presence/teams-available.png").to_vec();
-        database.save_graph_messages(vec![
-            make("old-message", "chat-test"),
-            make("another-message", "unopened-chat"),
-        ]).await.unwrap();
+        database
+            .save_graph_messages(vec![
+                make("old-message", "chat-test"),
+                make("another-message", "unopened-chat"),
+            ])
+            .await
+            .unwrap();
         // Simulate messages written by the release before discovery triggers existed.
-        database.run(|connection| {
-            connection.execute("DELETE FROM media_dirty", [])?;
-            Ok(())
-        }).await.unwrap();
+        database
+            .run(|connection| {
+                connection.execute("DELETE FROM media_dirty", ())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         database.index_message_media(None).await.unwrap();
-        assert!(!database.media_storage_stats().await.unwrap().backfill_complete);
-        let first_job = database.next_media_job().await.unwrap().expect("persistent pending job");
+        assert!(
+            !database
+                .media_storage_stats()
+                .await
+                .unwrap()
+                .backfill_complete
+        );
+        let first_job = database
+            .next_media_job()
+            .await
+            .unwrap()
+            .expect("persistent pending job");
         drop(database);
 
         let reopened = Database::open(&path).unwrap();
-        let resumed = reopened.next_media_job().await.unwrap().expect("job survives exit");
+        let resumed = reopened
+            .next_media_job()
+            .await
+            .unwrap()
+            .expect("job survives exit");
         assert_eq!(first_job.key, resumed.key);
-        let (affected, duplicate) = reopened.persist_media(resumed, image.clone(), "image/png").await.unwrap();
+        let (affected, duplicate) = reopened
+            .persist_media(resumed, image.clone(), "image/png")
+            .await
+            .unwrap();
         assert_eq!(affected.len(), 2);
         assert!(!duplicate);
         assert!(reopened.next_media_job().await.unwrap().is_none());
         reopened.index_message_media(None).await.unwrap();
-        assert!(reopened.media_storage_stats().await.unwrap().backfill_complete);
+        assert!(
+            reopened
+                .media_storage_stats()
+                .await
+                .unwrap()
+                .backfill_complete
+        );
         drop(reopened);
 
         let offline = Database::open(&path).unwrap();
         let mut reads = Vec::new();
         for _ in 0..20 {
-            for (id, chat) in [("old-message", "chat-test"), ("another-message", "unopened-chat")] {
+            for (id, chat) in [
+                ("old-message", "chat-test"),
+                ("another-message", "unopened-chat"),
+            ] {
                 let start = std::time::Instant::now();
-                let local = offline.read_message_media(reference(id, chat), false).await.unwrap().unwrap();
+                let local = offline
+                    .read_message_media(reference(id, chat), false)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 reads.push(start.elapsed().as_micros());
                 assert_eq!(local, ("image/png".to_owned(), image.clone()));
             }
         }
         reads.sort_unstable();
-        eprintln!("media fixture offline alternating 40 reads p95={}us bytes={}", reads[37], image.len());
-        assert_eq!(offline.media_storage_stats().await.unwrap().bytes, image.len() as u64);
+        eprintln!(
+            "media fixture offline alternating 40 reads p95={}us bytes={}",
+            reads[37],
+            image.len()
+        );
+        assert_eq!(
+            offline.media_storage_stats().await.unwrap().bytes,
+            image.len() as u64
+        );
         let mut renewed = reference("another-message", "unopened-chat");
         renewed.value = source.replace("=old", "=renewed");
         let mut refreshed = make("another-message", "unopened-chat");
         refreshed.content.blocks[0] = MessageBlock::Image {
-            source: ImageSource::Teams { url: renewed.value.clone() },
-            alt: String::new(), width: None, height: None,
+            source: ImageSource::Teams {
+                url: renewed.value.clone(),
+            },
+            alt: String::new(),
+            width: None,
+            height: None,
             inline_emoji: false,
         };
         offline.save_graph_messages(vec![refreshed]).await.unwrap();
         offline.index_message_media(None).await.unwrap();
         assert!(offline.next_media_job().await.unwrap().is_none());
-        assert_eq!(offline.read_message_media(renewed.clone(), false).await.unwrap().unwrap().1, image);
-        // Keep length valid so the integrity check, rather than the SQL constraint, detects corruption.
-        offline.run(|connection| {
-            connection.execute("UPDATE media_blobs SET bytes=zeroblob(byte_len)", [])?;
-            Ok(())
-        }).await.unwrap();
         assert_eq!(
-            offline.read_message_media(reference("old-message", "chat-test"), false).await.unwrap_err().code,
+            offline
+                .read_message_media(renewed.clone(), false)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            image
+        );
+        // Keep length valid so the integrity check, rather than the SQL constraint, detects corruption.
+        offline
+            .run(|connection| {
+                connection.execute("UPDATE media_blobs SET bytes=zeroblob(byte_len)", ())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            offline
+                .read_message_media(reference("old-message", "chat-test"), false)
+                .await
+                .unwrap_err()
+                .code,
             "local_media_corrupt",
         );
-        let retry = offline.next_media_job().await.unwrap().expect("corrupt resource is requeued");
-        offline.persist_media(retry, image, "image/png").await.unwrap();
-        assert!(offline.read_message_media(renewed.clone(), true).await.unwrap().is_some());
-        offline.run(|connection| {
-            // Force an inconsistent cache in this disposable fixture only.
-            connection.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM media_blobs; PRAGMA foreign_keys=ON;")?;
-            Ok(())
-        }).await.unwrap();
-        assert_eq!(offline.read_message_media(renewed, false).await.unwrap_err().code, "local_media_corrupt");
+        let retry = offline
+            .next_media_job()
+            .await
+            .unwrap()
+            .expect("corrupt resource is requeued");
+        offline
+            .persist_media(retry, image, "image/png")
+            .await
+            .unwrap();
+        assert!(
+            offline
+                .read_message_media(renewed.clone(), true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        offline
+            .run(|connection| {
+                // Force an inconsistent cache in this disposable fixture only.
+                connection.execute_batch(
+                    "PRAGMA foreign_keys=OFF; DELETE FROM media_blobs; PRAGMA foreign_keys=ON;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            offline
+                .read_message_media(renewed, false)
+                .await
+                .unwrap_err()
+                .code,
+            "local_media_corrupt"
+        );
         assert!(offline.next_media_job().await.unwrap().is_some());
         offline.clear_account_data().await.unwrap();
-        assert!(offline.read_message_media(reference("old-message", "chat-test"), false).await.unwrap().is_none());
+        assert!(
+            offline
+                .read_message_media(reference("old-message", "chat-test"), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(offline.media_storage_stats().await.unwrap().bytes, 0);
         drop(offline);
         std::fs::remove_file(path).unwrap();
@@ -2805,39 +3285,90 @@ mod tests {
     async fn media_index_preserves_and_revokes_a_channel_reply_image() {
         use crate::infrastructure::local::message_media::MediaReference;
         let (database, path) = temp_db();
-        database.save_current_user_id("user-1".into()).await.unwrap();
+        database
+            .save_current_user_id("user-1".into())
+            .await
+            .unwrap();
         let root = "channel:team:19:test@thread.tacv2";
         let parent = "root";
         let reply_id = "reply";
         let mut parent_message = message(parent);
         parent_message.chat_id = root.into();
         parent_message.content = MessageContent::default();
-        database.save_graph_messages(vec![parent_message]).await.unwrap();
+        database
+            .save_graph_messages(vec![parent_message])
+            .await
+            .unwrap();
         let mut reply = ChannelReply {
-            id: reply_id.into(), team_id: "team".into(), channel_id: "19:test@thread.tacv2".into(),
-            parent_message_id: parent.into(), sender_id: None, sender_name: "Pessoa".into(),
-            body: String::new(), created_at: "2026-11-18T12:00:00Z".into(), is_mine: false,
-            delivery_state: "sent".into(), is_important: false, is_urgent: false, reactions: vec![],
-            content: MessageContent { blocks: vec![MessageBlock::Image {
-                source: ImageSource::Hosted { id: "hosted-1".into() },
-                alt: String::new(), width: None, height: None,
-                inline_emoji: false,
-            }], ..Default::default() },
+            id: reply_id.into(),
+            team_id: "team".into(),
+            channel_id: "19:test@thread.tacv2".into(),
+            parent_message_id: parent.into(),
+            sender_id: None,
+            sender_name: "Pessoa".into(),
+            body: String::new(),
+            created_at: "2026-11-18T12:00:00Z".into(),
+            is_mine: false,
+            delivery_state: "sent".into(),
+            is_important: false,
+            is_urgent: false,
+            reactions: vec![],
+            content: MessageContent {
+                blocks: vec![MessageBlock::Image {
+                    source: ImageSource::Hosted {
+                        id: "hosted-1".into(),
+                    },
+                    alt: String::new(),
+                    width: None,
+                    height: None,
+                    inline_emoji: false,
+                }],
+                ..Default::default()
+            },
         };
-        database.save_channel_replies(root.into(), parent.into(), vec![reply.clone()]).await.unwrap();
+        database
+            .save_channel_replies(root.into(), parent.into(), vec![reply.clone()])
+            .await
+            .unwrap();
         database.index_message_media(None).await.unwrap();
         let reference = MediaReference {
-            chat_id: format!("channel-reply:{}", serde_json::json!([root,parent])),
-            message_id: reply_id.into(), kind: "hosted".into(), value: "hosted-1".into(),
+            chat_id: format!("channel-reply:{}", serde_json::json!([root, parent])),
+            message_id: reply_id.into(),
+            kind: "hosted".into(),
+            value: "hosted-1".into(),
         };
-        let job = database.next_media_job().await.unwrap().expect("indexed channel reply image");
+        let job = database
+            .next_media_job()
+            .await
+            .unwrap()
+            .expect("indexed channel reply image");
         assert_eq!(job.reference.chat_id, reference.chat_id);
         let bytes = include_bytes!("../../../../src/assets/presence/teams-available.png").to_vec();
-        database.persist_media(job, bytes.clone(), "image/png").await.unwrap();
-        assert_eq!(database.read_message_media(reference.clone(), false).await.unwrap().unwrap().1, bytes);
+        database
+            .persist_media(job, bytes.clone(), "image/png")
+            .await
+            .unwrap();
+        assert_eq!(
+            database
+                .read_message_media(reference.clone(), false)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            bytes
+        );
         reply.delivery_state = "deleted".into();
-        database.save_channel_replies(root.into(), parent.into(), vec![reply]).await.unwrap();
-        assert!(database.read_message_media(reference, false).await.unwrap().is_none());
+        database
+            .save_channel_replies(root.into(), parent.into(), vec![reply])
+            .await
+            .unwrap();
+        assert!(
+            database
+                .read_message_media(reference, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         database.index_message_media(None).await.unwrap();
         assert_eq!(database.media_storage_stats().await.unwrap().bytes, 0);
         drop(database);
@@ -2936,7 +3467,7 @@ mod tests {
             Some("Bia")
         );
         // Old rows have `{}` as content_json and the default must remain readable.
-        db.run(|connection| { connection.execute("INSERT INTO messages(chat_id,id,sender_name,body,created_at) VALUES('chat-test','legacy','Ana','plain','2026-11-17T00:00:00Z')", [])?; Ok(()) }).await.unwrap();
+        db.run(|connection| { connection.execute("INSERT INTO messages(chat_id,id,sender_name,body,created_at) VALUES('chat-test','legacy','Ana','plain','2026-11-17T00:00:00Z')", ())?; Ok(()) }).await.unwrap();
         assert!(
             db.get_message("chat-test".into(), "legacy".into())
                 .await
@@ -3146,11 +3677,24 @@ mod tests {
         let cached = db.list_conversations_page(0, 1).await.unwrap();
         assert_eq!(cached.items[0].id, "chat-test");
         assert!(cached.has_more);
-        let cached_meeting = db.conversation_by_id(meeting_id.clone()).await.unwrap().unwrap();
-        assert_eq!(cached_meeting.effective_activity_at.as_deref(), Some("2026-11-18T12:00:00.000Z"));
+        let cached_meeting = db
+            .conversation_by_id(meeting_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cached_meeting.effective_activity_at.as_deref(),
+            Some("2026-11-18T12:00:00.000Z")
+        );
         assert_eq!(cached_meeting.catalog_order, Some(0));
-        let catalog = db.conversations_for_ids(vec![meeting_id.clone()]).await.unwrap();
-        assert_eq!(catalog[0].effective_activity_at, cached_meeting.effective_activity_at);
+        let catalog = db
+            .conversations_for_ids(vec![meeting_id.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog[0].effective_activity_at,
+            cached_meeting.effective_activity_at
+        );
 
         let mut new_message = message("new-message");
         new_message.created_at = "2026-11-21T12:00:00Z".into();
@@ -3159,34 +3703,10 @@ mod tests {
             .unwrap();
         drop(db);
         let reopened = Database::open(&path).unwrap();
-        assert_eq!(reopened.list_conversations_page(0, 1).await.unwrap().items[0].id, meeting_id);
-        drop(reopened);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[tokio::test]
-    async fn legacy_meeting_preview_timestamp_is_not_migrated_as_activity() {
-        let (db, path) = temp_db();
-        let mut meeting = conversation();
-        meeting.chat_type = "meeting".into();
-        meeting.last_message_at = Some("2026-11-22T12:00:00Z".into());
-        meeting.preview = "Evento da reunião".into();
-        db.save_conversations(vec![meeting]).await.unwrap();
-
-        let mut previous_message = message("participant-message");
-        previous_message.created_at = "2026-11-18T12:00:00Z".into();
-        db.save_older_chat_message_page("chat-test".into(), vec![previous_message], None)
-            .await
-            .unwrap();
-        drop(db);
-        let legacy = Connection::open(&path).unwrap();
-        legacy.execute_batch("ALTER TABLE conversations DROP COLUMN sidebar_activity_at;").unwrap();
-        drop(legacy);
-
-        let reopened = Database::open(&path).unwrap();
-        let cached = reopened.conversation_by_id("chat-test".into()).await.unwrap().unwrap();
-        assert_eq!(cached.last_message_at.as_deref(), Some("2026-11-22T12:00:00Z"));
-        assert_eq!(cached.effective_activity_at.as_deref(), Some("2026-11-18T12:00:00.000Z"));
+        assert_eq!(
+            reopened.list_conversations_page(0, 1).await.unwrap().items[0].id,
+            meeting_id
+        );
         drop(reopened);
         let _ = std::fs::remove_file(path);
     }
@@ -3487,7 +4007,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_search_uses_stable_sqlite_result_offsets() {
+    async fn conversation_search_uses_stable_turso_result_offsets() {
         let (db, path) = temp_db();
         let messages = (0..45)
             .map(|index| {
@@ -3529,31 +4049,489 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn failed_turso_transaction_rolls_back_all_writes() {
+        let (database, path) = temp_db();
+        let result: Result<(), AppError> = database
+            .run(|connection| {
+                let transaction = connection.transaction()?;
+                transaction.execute(
+                    "INSERT INTO conversations(id,title) VALUES(?1,?2)",
+                    params!["rolled-back", "Temporary"],
+                )?;
+                Err(AppError::new("injected_failure", "rollback validation"))
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert!(
+            database
+                .conversation_by_id("rolled-back".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "dropping a failed transaction must not leave partial data"
+        );
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn concurrent_turso_readers_and_writers_preserve_committed_messages() {
+        let (database, path) = temp_db();
+        let writer_count = 24;
+        let writers = (0..writer_count).map(|index| {
+            let database = database.clone();
+            tokio::spawn(async move {
+                let mut item = message(&format!("concurrent-{index:02}"));
+                item.created_at = format!("2026-11-18T12:{index:02}:00Z");
+                database.save_graph_messages(vec![item]).await
+            })
+        });
+        let reader_database = database.clone();
+        let reader = tokio::spawn(async move {
+            for _ in 0..16 {
+                reader_database
+                    .latest_messages("chat-test".into(), 8)
+                    .await?;
+            }
+            Ok::<(), AppError>(())
+        });
+
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        reader.await.unwrap().unwrap();
+        assert_eq!(
+            database.message_count("chat-test".into()).await.unwrap(),
+            writer_count as u64
+        );
+        let recent = database
+            .latest_messages("chat-test".into(), writer_count)
+            .await
+            .unwrap();
+        assert_eq!(recent.items.len(), writer_count);
+        assert_eq!(recent.items.first().unwrap().id, "concurrent-00");
+        assert_eq!(recent.items.last().unwrap().id, "concurrent-23");
+
+        drop(database);
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(
+            reopened.message_count("chat-test".into()).await.unwrap(),
+            writer_count as u64,
+            "all committed writes must survive closing and reopening the local Turso database"
+        );
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    type CompatibilityRow = (
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+    );
+
+    #[derive(Debug, PartialEq)]
+    struct CompatibilitySnapshot {
+        rows: Vec<CompatibilityRow>,
+        json_each_matches: i64,
+        view_rows: i64,
+        trigger_rows: i64,
+        rolled_back_rows: i64,
+        cascade_rows: i64,
+        foreign_keys_enabled: bool,
+        invalid_json_rejected: bool,
+        missing_parent_rejected: bool,
+    }
+
+    const COMPATIBILITY_SCHEMA: &str = r#"
+        CREATE TABLE parity_conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE parity_messages (
+            row_id INTEGER PRIMARY KEY,
+            chat_id TEXT NOT NULL REFERENCES parity_conversations(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            is_mine INTEGER NOT NULL CHECK(is_mine IN (0,1)),
+            content_json TEXT NOT NULL CHECK(json_valid(content_json)),
+            payload BLOB,
+            optional_text TEXT,
+            UNIQUE(chat_id,message_id)
+        );
+        CREATE INDEX parity_messages_recent
+            ON parity_messages(chat_id,created_at DESC) WHERE optional_text IS NULL;
+        CREATE TABLE parity_audit(message_id TEXT NOT NULL);
+        CREATE TRIGGER parity_message_inserted AFTER INSERT ON parity_messages
+        BEGIN
+            INSERT INTO parity_audit VALUES(new.message_id);
+        END;
+        CREATE VIEW parity_feed AS
+            SELECT chat_id,message_id,body,created_at FROM parity_messages;
+    "#;
+
+    const COMPATIBILITY_UPSERT: &str = r#"
+        INSERT INTO parity_messages(
+            chat_id,message_id,body,created_at,is_mine,content_json,payload,optional_text
+        ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        ON CONFLICT(chat_id,message_id) DO UPDATE SET
+            body=excluded.body,created_at=excluded.created_at,is_mine=excluded.is_mine,
+            content_json=excluded.content_json,payload=excluded.payload,
+            optional_text=excluded.optional_text
+        RETURNING body
+    "#;
+
+    fn capture_sqlite_compatibility_snapshot(
+        connection: &rusqlite::Connection,
+    ) -> rusqlite::Result<CompatibilitySnapshot> {
+        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+        connection.execute_batch(COMPATIBILITY_SCHEMA)?;
+        connection.execute(
+            "INSERT INTO parity_conversations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET title=excluded.title",
+            rusqlite::params!["c1", "Chat one"],
+        )?;
+        connection.execute(
+            "INSERT INTO parity_conversations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET title=excluded.title",
+            rusqlite::params!["c2", "Chat two"],
+        )?;
+        let initial = connection.query_row(
+            COMPATIBILITY_UPSERT,
+            rusqlite::params![
+                "c1",
+                "m1",
+                "old",
+                1_i64,
+                true,
+                r#"{"n":1,"tags":["alpha","beta"]}"#,
+                vec![0_u8, 1, 255],
+                Option::<String>::None
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        assert_eq!(initial, "old");
+        let updated = connection.query_row(
+            COMPATIBILITY_UPSERT,
+            rusqlite::params![
+                "c1",
+                "m1",
+                "latest",
+                3_i64,
+                false,
+                r#"{"n":2,"tags":["alpha"]}"#,
+                vec![4_u8, 5],
+                Some("present")
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        assert_eq!(updated, "latest");
+        connection.query_row(
+            COMPATIBILITY_UPSERT,
+            rusqlite::params![
+                "c1",
+                "m2",
+                "middle",
+                2_i64,
+                false,
+                r#"{"n":0,"tags":[]}"#,
+                Option::<Vec<u8>>::None,
+                Option::<String>::None
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        connection.query_row(
+            COMPATIBILITY_UPSERT,
+            rusqlite::params![
+                "c2",
+                "m3",
+                "other chat",
+                4_i64,
+                true,
+                r#"{"n":7,"tags":["alpha","gamma"]}"#,
+                vec![7_u8],
+                Option::<String>::None
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        {
+            let transaction = connection.unchecked_transaction()?;
+            transaction.query_row(
+                COMPATIBILITY_UPSERT,
+                rusqlite::params![
+                    "c1",
+                    "rollback",
+                    "temporary",
+                    5_i64,
+                    false,
+                    r#"{"n":9,"tags":[]}"#,
+                    Option::<Vec<u8>>::None,
+                    Option::<String>::None
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+        }
+        let invalid_json_rejected = connection
+            .execute(
+                COMPATIBILITY_UPSERT,
+                rusqlite::params![
+                    "c1",
+                    "invalid",
+                    "bad",
+                    6_i64,
+                    false,
+                    "not-json",
+                    Option::<Vec<u8>>::None,
+                    Option::<String>::None
+                ],
+            )
+            .is_err();
+        let missing_parent_rejected = connection
+            .execute(
+                COMPATIBILITY_UPSERT,
+                rusqlite::params![
+                    "missing",
+                    "orphan",
+                    "bad",
+                    6_i64,
+                    false,
+                    r#"{"n":1}"#,
+                    Option::<Vec<u8>>::None,
+                    Option::<String>::None
+                ],
+            )
+            .is_err();
+        let rows = {
+            let mut statement = connection.prepare(
+                "WITH ranked AS (
+                    SELECT chat_id,message_id,body,created_at,optional_text,payload,
+                           CAST(json_extract(content_json,'$.n') AS INTEGER) AS json_n,
+                           ROW_NUMBER() OVER(PARTITION BY chat_id ORDER BY created_at DESC,message_id DESC) AS rank
+                    FROM parity_messages
+                 )
+                 SELECT chat_id,message_id,body,created_at,optional_text,payload,json_n,rank
+                 FROM ranked ORDER BY chat_id,rank",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let json_each_matches = connection.query_row(
+            "SELECT COUNT(*) FROM parity_messages AS m,json_each(m.content_json,'$.tags') AS tag WHERE tag.value='alpha'",
+            [],
+            |row| row.get(0),
+        )?;
+        let view_rows =
+            connection.query_row("SELECT COUNT(*) FROM parity_feed", [], |row| row.get(0))?;
+        let trigger_rows =
+            connection.query_row("SELECT COUNT(*) FROM parity_audit", [], |row| row.get(0))?;
+        let rolled_back_rows = connection.query_row(
+            "SELECT COUNT(*) FROM parity_messages WHERE message_id='rollback'",
+            [],
+            |row| row.get(0),
+        )?;
+        connection.execute("DELETE FROM parity_conversations WHERE id='c2'", [])?;
+        let cascade_rows = connection.query_row(
+            "SELECT COUNT(*) FROM parity_messages WHERE chat_id='c2'",
+            [],
+            |row| row.get(0),
+        )?;
+        let foreign_keys_enabled =
+            connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        Ok(CompatibilitySnapshot {
+            rows,
+            json_each_matches,
+            view_rows,
+            trigger_rows,
+            rolled_back_rows,
+            cascade_rows,
+            foreign_keys_enabled,
+            invalid_json_rejected,
+            missing_parent_rejected,
+        })
+    }
+
+    async fn capture_turso_compatibility_snapshot(
+        database: &Database,
+    ) -> Result<CompatibilitySnapshot, AppError> {
+        database
+            .run(|connection| {
+                connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+                connection.execute_batch(COMPATIBILITY_SCHEMA)?;
+                connection.execute(
+                    "INSERT INTO parity_conversations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET title=excluded.title",
+                    params!["c1", "Chat one"],
+                )?;
+                connection.execute(
+                    "INSERT INTO parity_conversations VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET title=excluded.title",
+                    params!["c2", "Chat two"],
+                )?;
+                let initial: String = connection.query_row(
+                    COMPATIBILITY_UPSERT,
+                    params!["c1", "m1", "old", 1_i64, true, r#"{"n":1,"tags":["alpha","beta"]}"#, vec![0_u8, 1, 255], Option::<String>::None],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(initial, "old");
+                let updated: String = connection.query_row(
+                    COMPATIBILITY_UPSERT,
+                    params!["c1", "m1", "latest", 3_i64, false, r#"{"n":2,"tags":["alpha"]}"#, vec![4_u8, 5], Some("present")],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(updated, "latest");
+                connection.query_row(
+                    COMPATIBILITY_UPSERT,
+                    params!["c1", "m2", "middle", 2_i64, false, r#"{"n":0,"tags":[]}"#, Option::<Vec<u8>>::None, Option::<String>::None],
+                    |row| row.get::<_, String>(0),
+                )?;
+                connection.query_row(
+                    COMPATIBILITY_UPSERT,
+                    params!["c2", "m3", "other chat", 4_i64, true, r#"{"n":7,"tags":["alpha","gamma"]}"#, vec![7_u8], Option::<String>::None],
+                    |row| row.get::<_, String>(0),
+                )?;
+                {
+                    let transaction = connection.transaction()?;
+                    transaction.query_row(
+                        COMPATIBILITY_UPSERT,
+                        params!["c1", "rollback", "temporary", 5_i64, false, r#"{"n":9,"tags":[]}"#, Option::<Vec<u8>>::None, Option::<String>::None],
+                        |row| row.get::<_, String>(0),
+                    )?;
+                }
+                let invalid_json_rejected = connection
+                    .execute(
+                        COMPATIBILITY_UPSERT,
+                        params!["c1", "invalid", "bad", 6_i64, false, "not-json", Option::<Vec<u8>>::None, Option::<String>::None],
+                    )
+                    .is_err();
+                let missing_parent_rejected = connection
+                    .execute(
+                        COMPATIBILITY_UPSERT,
+                        params!["missing", "orphan", "bad", 6_i64, false, r#"{"n":1}"#, Option::<Vec<u8>>::None, Option::<String>::None],
+                    )
+                    .is_err();
+                let rows = {
+                    let mut statement = connection.prepare(
+                        "WITH ranked AS (
+                            SELECT chat_id,message_id,body,created_at,optional_text,payload,
+                                   CAST(json_extract(content_json,'$.n') AS INTEGER) AS json_n,
+                                   ROW_NUMBER() OVER(PARTITION BY chat_id ORDER BY created_at DESC,message_id DESC) AS rank
+                            FROM parity_messages
+                         )
+                         SELECT chat_id,message_id,body,created_at,optional_text,payload,json_n,rank
+                         FROM ranked ORDER BY chat_id,rank",
+                    )?;
+                    statement
+                        .query_map((), |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let json_each_matches = connection.query_row(
+                    "SELECT COUNT(*) FROM parity_messages AS m,json_each(m.content_json,'$.tags') AS tag WHERE tag.value='alpha'",
+                    (),
+                    |row| row.get(0),
+                )?;
+                let view_rows: i64 = connection.query_row("SELECT COUNT(*) FROM parity_feed", (), |row| row.get(0))?;
+                let trigger_rows: i64 = connection.query_row("SELECT COUNT(*) FROM parity_audit", (), |row| row.get(0))?;
+                let rolled_back_rows: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM parity_messages WHERE message_id='rollback'",
+                    (),
+                    |row| row.get(0),
+                )?;
+                connection.execute("DELETE FROM parity_conversations WHERE id='c2'", ())?;
+                let cascade_rows: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM parity_messages WHERE chat_id='c2'",
+                    (),
+                    |row| row.get(0),
+                )?;
+                let foreign_keys_enabled: bool = connection.query_row("PRAGMA foreign_keys", (), |row| row.get(0))?;
+                Ok(CompatibilitySnapshot {
+                    rows,
+                    json_each_matches,
+                    view_rows,
+                    trigger_rows,
+                    rolled_back_rows,
+                    cascade_rows,
+                    foreign_keys_enabled,
+                    invalid_json_rejected,
+                    missing_parent_rejected,
+                })
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn local_turso_matches_sqlite_reference_for_shared_persistence_contracts() {
+        let (database, path) = temp_db();
+        let turso = capture_turso_compatibility_snapshot(&database)
+            .await
+            .unwrap();
+        let sqlite_connection = rusqlite::Connection::open_in_memory().unwrap();
+        let sqlite = capture_sqlite_compatibility_snapshot(&sqlite_connection).unwrap();
+        assert_eq!(turso, sqlite);
+        assert!(turso.invalid_json_rejected);
+        assert!(turso.missing_parent_rejected);
+        assert_eq!(turso.rolled_back_rows, 0);
+        assert_eq!(turso.cascade_rows, 0);
+        assert!(turso.foreign_keys_enabled);
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn insert_graph_message(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Transaction<'_>,
     message: &Message,
 ) -> Result<bool, AppError> {
     let reactions_json = serde_json::to_string(&message.reactions).unwrap_or_else(|_| "[]".into());
     let content_json = serde_json::to_string(&message.content).unwrap_or_else(|_| "{}".into());
+    let search_sender_name = normalize_search_text(&message.sender_name);
+    let search_body = normalize_search_text(&message.body);
+    let search_content_json = normalize_search_text(&content_json);
     let affected = transaction.execute(
-        "INSERT INTO messages(chat_id,id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        "INSERT INTO messages(chat_id,id,sender_id,sender_name,search_sender_name,body,search_body,created_at,is_mine,delivery_state,reactions_json,content_json,search_content_json,modified_at,is_important,is_urgent)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
          ON CONFLICT(chat_id,id) DO UPDATE SET
          sender_id=COALESCE(excluded.sender_id,messages.sender_id), sender_name=excluded.sender_name,
-         body=excluded.body, created_at=excluded.created_at, is_mine=excluded.is_mine,
+         search_sender_name=excluded.search_sender_name,
+         body=excluded.body, search_body=excluded.search_body, created_at=excluded.created_at, is_mine=excluded.is_mine,
          delivery_state=excluded.delivery_state,
          reactions_json=CASE WHEN excluded.delivery_state='deleted' THEN messages.reactions_json ELSE excluded.reactions_json END,
          content_json=CASE WHEN excluded.delivery_state='deleted' THEN messages.content_json ELSE excluded.content_json END,
+         search_content_json=CASE WHEN excluded.delivery_state='deleted' THEN messages.search_content_json ELSE excluded.search_content_json END,
          modified_at=COALESCE(excluded.modified_at,messages.modified_at),
          is_important=excluded.is_important,is_urgent=excluded.is_urgent
          WHERE messages.modified_at IS NULL
             OR (excluded.modified_at IS NOT NULL AND excluded.modified_at >= messages.modified_at)
             OR excluded.delivery_state='deleted'",
-        params![message.chat_id, message.id, message.sender_id, message.sender_name,
-            message.body, message.created_at, message.is_mine, message.delivery_state, reactions_json,
-            content_json, message.modified_at, message.is_important, message.is_urgent],
+        params![message.chat_id, message.id, message.sender_id, message.sender_name, search_sender_name,
+            message.body, search_body, message.created_at, message.is_mine, message.delivery_state, reactions_json,
+            content_json, search_content_json, message.modified_at, message.is_important, message.is_urgent],
     )?;
     Ok(affected != 0)
 }
@@ -3569,10 +4547,12 @@ fn compare_message_times(left: &str, right: &str) -> Ordering {
 }
 
 fn sidebar_activity_timestamp(value: &str) -> Option<String> {
-    chrono::DateTime::parse_from_rfc3339(value).ok().map(|time| {
-        time.with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    })
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| {
+            time.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
 }
 
 fn advance_sidebar_activity(
@@ -3585,10 +4565,16 @@ fn advance_sidebar_activity(
     for message in messages {
         let target = match message.delivery_state.as_str() {
             "sent" | "deleted" if !message.id.starts_with("local:") => &mut latest_participant,
-            "system" if !message.content.meeting_event.as_ref().is_some_and(|event| {
-                matches!(event.get("kind").and_then(serde_json::Value::as_str),
-                    Some("membersRemoved" | "memberLeft" | "renamed"))
-            }) => &mut latest_event,
+            "system"
+                if !message.content.meeting_event.as_ref().is_some_and(|event| {
+                    matches!(
+                        event.get("kind").and_then(serde_json::Value::as_str),
+                        Some("membersRemoved" | "memberLeft" | "renamed")
+                    )
+                }) =>
+            {
+                &mut latest_event
+            }
             _ => continue,
         };
         if let Some(at) = sidebar_activity_timestamp(&message.created_at)
@@ -3615,13 +4601,13 @@ fn advance_sidebar_activity(
 /// Keep the sidebar projection monotonic when a remote chat snapshot omits its
 /// last-message body or arrives behind a message page already stored locally.
 fn merge_conversation_preview(
-    transaction: &rusqlite::Connection,
+    transaction: &Connection,
     conversation: &mut Conversation,
 ) -> Result<(), AppError> {
     let latest_cached_is_non_moving_roster_event = transaction
         .query_row(
             "SELECT content_json FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
-            [&conversation.id],
+            [conversation.id.as_str()],
             |row| row.get::<_, String>(0),
         )
         .optional()?
@@ -3641,7 +4627,7 @@ fn merge_conversation_preview(
     let stored = transaction
         .query_row(
             "SELECT preview,last_message_at FROM conversations WHERE id=?1",
-            [&conversation.id],
+            [conversation.id.as_str()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
@@ -3649,7 +4635,7 @@ fn merge_conversation_preview(
         .query_row(
             "SELECT id,chat_id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent
              FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
-            [&conversation.id],
+            [conversation.id.as_str()],
             map_message,
         )
         .optional()?;
@@ -3717,14 +4703,14 @@ fn merge_conversation_preview(
 }
 
 fn reconcile_non_moving_roster_event(
-    transaction: &rusqlite::Connection,
+    transaction: &Connection,
     conversation: &mut Conversation,
 ) -> Result<(), AppError> {
     let event_at = conversation.last_message_at.clone();
     let stored = transaction
         .query_row(
             "SELECT preview,last_message_at FROM conversations WHERE id=?1",
-            [&conversation.id],
+            [conversation.id.as_str()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
@@ -3739,7 +4725,7 @@ fn reconcile_non_moving_roster_event(
                AND COALESCE(json_extract(content_json,'$.meetingEvent.kind'),'')
                    NOT IN ('membersRemoved','memberLeft','renamed')
              ORDER BY created_at DESC,id DESC LIMIT 1",
-            [&conversation.id],
+            [conversation.id.as_str()],
             map_message,
         )
         .optional()?;
@@ -3829,7 +4815,7 @@ fn has_sidebar_preview_content(preview: &str) -> bool {
     )
 }
 
-fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+fn map_message(row: &Row) -> Result<Message, DatabaseError> {
     let reactions_json: String = row.get(8)?;
     let content_json: String = row.get(9)?;
     Ok(Message {
@@ -3850,10 +4836,10 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
 }
 
 fn map_channel_reply(
-    row: &rusqlite::Row<'_>,
+    row: &Row,
     channel_history_id: &str,
     parent_message_id: &str,
-) -> rusqlite::Result<ChannelReply> {
+) -> Result<ChannelReply, DatabaseError> {
     Ok(ChannelReply {
         id: row.get(0)?,
         team_id: channel_history_id

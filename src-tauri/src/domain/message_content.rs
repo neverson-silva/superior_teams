@@ -11,7 +11,7 @@ pub struct MessageContent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<Value>,
     /// Provider-normalized meeting activity details retained with the local message.
-    /// This is optional so existing SQLite `content_json` rows remain compatible.
+    /// This is optional so existing `content_json` rows remain compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_event: Option<Value>,
 }

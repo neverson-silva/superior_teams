@@ -13,7 +13,7 @@ use crate::{
         },
     },
     errors::AppError,
-    infrastructure::local::sqlite::Database,
+    infrastructure::local::database::Database,
 };
 use url::Url;
 

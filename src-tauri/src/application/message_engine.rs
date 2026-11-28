@@ -21,7 +21,7 @@ use crate::{
     domain::message_content::{ImageSource, MAX_MESSAGE_IMAGE_BYTES, MessageBlock},
     domain::user::CurrentUserProfile,
     errors::AppError,
-    infrastructure::local::sqlite::Database,
+    infrastructure::local::database::Database,
 };
 
 const CHAT_PIN_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
@@ -387,7 +387,7 @@ impl<R: MessageRemote> MessageEngine<R> {
 
         const RESULT_PAGE_SIZE: usize = 20;
         const MAX_OLDER_PAGES_PER_SEARCH: usize = 12;
-        // Ask SQLite for the requested result page plus one sentinel. OFFSET
+        // Ask the local database for the requested result page plus one sentinel. OFFSET
         // keeps result pagination independent from the bounded older-history
         // scan performed below; limiting the entire match set to 250 made
         // later pages repeat forever and hid older matches.
@@ -468,7 +468,7 @@ impl<R: MessageRemote> MessageEngine<R> {
         })
     }
 
-    /// Load a bounded window around one search hit from SQLite. Search has
+    /// Load a bounded window around one search hit from the local database. Search has
     /// already materialized any remote pages it inspected, so navigation does
     /// not perform a second, unbounded history scan.
     pub async fn load_message_context(
@@ -496,7 +496,7 @@ impl<R: MessageRemote> MessageEngine<R> {
             None => {
                 // Global Graph search can find messages older than the local
                 // conversation window. Fetch a bounded provider window around
-                // the selected ID, persist it through the same SQLite path,
+                // the selected ID, persist it through the same local-store path,
                 // then build the usual context from the index.
                 let current_user_id = self.display_user().await?;
                 let messages = self.remote.search_message_context(
@@ -1345,7 +1345,7 @@ impl<R: MessageRemote> MessageEngine<R> {
 
             // Follow older cursors until the newest visible window is full and
             // the locally known latest row is reconciled. Each page is
-            // committed to SQLite before the next request.
+            // committed to the local database before the next request.
             for _ in 0..MAX_RECENT_CATCHUP_PAGES {
                 if next_link.is_none() || (reached_previous && recent_message_count >= PAGE_SIZE) {
                     break;
@@ -2220,7 +2220,7 @@ impl<R: MessageRemote> MessageEngine<R> {
             .await?;
         message.apply_confirmed_reaction(&current_user_id, &reaction_type, remove);
         // Keep the bounded process cache aligned with the already-confirmed
-        // Graph write even if the subsequent SQLite transaction fails.
+        // Graph write even if the subsequent local transaction fails.
         self.message_cache.insert(message.clone());
         self.database
             .save_graph_messages(vec![message.clone()])

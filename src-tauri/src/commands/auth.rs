@@ -168,7 +168,7 @@ pub async fn watch_chat_presence(
 pub async fn get_cached_chat_presence(
     state: State<'_, AppState>,
     user_ids: Vec<String>,
-) -> Result<Vec<crate::infrastructure::local::sqlite::CachedPresence>, AppError> {
+) -> Result<Vec<crate::infrastructure::local::database::CachedPresence>, AppError> {
     state.realtime.cached_presence(user_ids).await
 }
 

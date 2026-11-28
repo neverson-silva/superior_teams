@@ -566,6 +566,26 @@ pub async fn sync_chat_messages(
         })?
 }
 
+/// Force a bounded recent-message reconciliation without returning the page
+/// through IPC. Startup can hydrate the persisted page after every chat has
+/// been synchronized, while keeping large message payloads out of JS memory.
+#[tauri::command]
+pub async fn sync_chat_messages_for_startup(
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    tokio::time::timeout(CHAT_SYNC_TIMEOUT, async {
+        state.engine.sync_chat(chat_id).await.map(|_| ())
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "timeout",
+            "A sincronização inicial desta conversa excedeu 75 segundos. Tente novamente quando a conexão estabilizar.",
+        )
+    })?
+}
+
 #[tauri::command]
 pub async fn sync_chat_messages_if_due(
     chat_id: String,

@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS media_refs (
     resource_key TEXT NOT NULL REFERENCES media_resources(resource_key) ON DELETE CASCADE,
     PRIMARY KEY(chat_id,message_id,selector),
     FOREIGN KEY(chat_id,message_id) REFERENCES messages(chat_id,id) ON DELETE CASCADE
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS media_ref_resource ON media_refs(resource_key);
 CREATE TABLE IF NOT EXISTS media_dirty (
     chat_id TEXT NOT NULL,
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS media_dirty (
     priority INTEGER NOT NULL,
     PRIMARY KEY(chat_id,message_id),
     FOREIGN KEY(chat_id,message_id) REFERENCES messages(chat_id,id) ON DELETE CASCADE
-) WITHOUT ROWID;
+);
 CREATE INDEX IF NOT EXISTS media_dirty_priority ON media_dirty(priority DESC);
 DROP TRIGGER IF EXISTS media_message_created_v1;
 DROP TRIGGER IF EXISTS media_message_changed_v1;

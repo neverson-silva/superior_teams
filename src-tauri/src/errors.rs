@@ -24,8 +24,8 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
-impl From<rusqlite::Error> for AppError {
-    fn from(error: rusqlite::Error) -> Self {
+impl From<crate::infrastructure::local::turso_adapter::Error> for AppError {
+    fn from(error: crate::infrastructure::local::turso_adapter::Error) -> Self {
         Self::new(
             "local_store",
             format!("Falha ao acessar o histórico local: {error}"),

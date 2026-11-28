@@ -39,7 +39,7 @@ use application::{
 };
 use commands::{activity, auth, calendar, call_history, chat, chat_sections, meeting, teams};
 use infrastructure::{
-    local::sqlite::Database,
+    local::database::Database,
     remote::{
         activity_feed::ChatServiceActivityClient, call_log::ChatServiceCallLogClient,
         chat_sections::ChatServiceSections, graph::GraphClient, teams_realtime::TeamsRealtime,
@@ -98,39 +98,6 @@ pub(crate) fn show_startup_splash(app: &AppHandle) {
         let _ = splash_window.show();
         let _ = splash_window.set_focus();
     }
-
-    // The renderer normally closes the splash after bounded local hydration,
-    // the initial presence wait, and the first visible chat frame. Keep a
-    // native fail-open in case its auth event or startup effect is lost.
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // Leave enough room for renderer auth restoration, bounded SQLite
-        // hydration, and the initial presence wait. This is only a last-resort
-        // native fail-open; the normal release comes from the renderer barrier.
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        let authenticated = app
-            .state::<AppState>()
-            .auth
-            .has_saved_session()
-            .await
-            .unwrap_or(false);
-        if !authenticated {
-            return;
-        }
-        let Some(splash_window) = app.get_webview_window("splash") else {
-            return;
-        };
-        if !splash_window.is_visible().unwrap_or(false) {
-            return;
-        }
-        if let Some(main_window) = app.get_webview_window("main")
-            && show_authenticated_main_window(&main_window).is_ok()
-        {
-            // Emergency release only: the normal path closes the splash after
-            // the renderer reports its first visible frame.
-            let _ = splash_window.close();
-        }
-    });
 }
 
 #[tauri::command]
@@ -210,13 +177,13 @@ pub fn run() {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
             }
-            let sqlite_opened_at = std::time::Instant::now();
-            let database = Database::open(data_dir.join("superior-teams.sqlite"))
+            let turso_opened_at = std::time::Instant::now();
+            let database = Database::open(data_dir.join("superior-teams.turso"))
                 .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
             #[cfg(debug_assertions)]
             eprintln!(
-                "[startup-trace] sqlite-ready elapsed_ms={} wall_clock_ms={}",
-                sqlite_opened_at.elapsed().as_millis(),
+                "[startup-trace] turso-ready elapsed_ms={} wall_clock_ms={}",
+                turso_opened_at.elapsed().as_millis(),
                 chrono::Utc::now().timestamp_millis()
             );
             let auth = Arc::new(AuthService::new());
@@ -242,10 +209,8 @@ pub fn run() {
                 realtime,
             });
             message_media::start_background_worker(app.handle().clone());
-            // The configured splash is visible while the main WebView starts
-            // hidden. Give native startup the same bounded fail-open used
-            // after sign-in, so a suspended hidden WebView cannot strand the
-            // user before React gets a chance to reveal the main window.
+            // The authenticated main window is revealed by the renderer only
+            // after its initial chat catalog and recent-message sync completes.
             show_startup_splash(app.handle());
             Ok(())
         })
@@ -331,6 +296,7 @@ pub fn run() {
             chat::get_chat_message_count,
             chat::get_message_sync_stats,
             chat::sync_chat_messages,
+            chat::sync_chat_messages_for_startup,
             chat::sync_chat_messages_if_due,
             chat::get_cached_chat_ids,
             chat::sync_background_chat_catalog_page,
