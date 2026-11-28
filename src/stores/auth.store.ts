@@ -19,17 +19,47 @@ export type CurrentUserProfile = {
 const REAUTHENTICATION_CODES = new Set([
   "auth_required",
 ]);
+const AUTH_STARTUP_IPC_DEADLINE_MS = 12_000;
+const LOCAL_ACCOUNT_READ_IPC_DEADLINE_MS = 12_000;
+const LOCAL_ACCOUNT_CLEAR_IPC_DEADLINE_MS = 22_000;
 
 let authInitialization: Promise<void> | null = null;
 let profileLoad: Promise<void> | null = null;
 
 async function prepareLocalAccountCache() {
-  const hasKnownIdentity = await invoke<boolean>("has_local_account_identity");
-  if (!hasKnownIdentity) await invoke("clear_local_account_data");
+  const hasKnownIdentity = await withDeadline(
+    invoke<boolean>("has_local_account_identity"),
+    LOCAL_ACCOUNT_READ_IPC_DEADLINE_MS,
+    "local_account_read_timeout",
+  );
+  if (!hasKnownIdentity) {
+    await withDeadline(
+      invoke("clear_local_account_data"),
+      LOCAL_ACCOUNT_CLEAR_IPC_DEADLINE_MS,
+      "local_account_clear_timeout",
+    );
+  }
 }
 
 async function loadCachedCurrentUserProfile() {
-  return invoke<CurrentUserProfile | null>("get_cached_current_user_profile").catch(() => null);
+  return withDeadline(
+    invoke<CurrentUserProfile | null>("get_cached_current_user_profile"),
+    LOCAL_ACCOUNT_READ_IPC_DEADLINE_MS,
+    "local_profile_read_timeout",
+  ).catch(() => null);
+}
+
+function withDeadline<T>(promise: Promise<T>, timeoutMs: number, code: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => reject({
+      code,
+      message: "A inicialização local demorou demais. Tente novamente.",
+    }), timeoutMs);
+    promise.then(
+      (value) => { window.clearTimeout(timer); resolve(value); },
+      (error) => { window.clearTimeout(timer); reject(error); },
+    );
+  });
 }
 
 export function isReauthenticationIssue(issue: AuthIssue | null | undefined) {
@@ -89,7 +119,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
 
     const request = (async () => {
       try {
-        const result = await invoke<AuthStatus>("auth_status");
+        const result = await withDeadline(
+          invoke<AuthStatus>("auth_status"),
+          AUTH_STARTUP_IPC_DEADLINE_MS,
+          "auth_status_timeout",
+        );
         if (result.authenticated) {
           try {
             await prepareLocalAccountCache();
@@ -290,6 +324,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         await new Promise((resolve) => window.setTimeout(resolve, 900));
         const current = await invoke<AuthStatus>("auth_status");
         if (current.signInError) throw current.signInError;
+        if (current.signInPending) continue;
         if (current.authenticated) { complete = true; break; }
         if (!current.signInPending) {
           throw { code: "auth_cancelled", message: "A janela de entrada Microsoft foi fechada." };
@@ -322,6 +357,10 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       return true;
     } catch (error) {
       const issue = readAppError(error, "Ocorreu um erro ao conectar à conta Microsoft.");
+      if (issue.code === "auth_cancelled") {
+        set({ signingIn: false });
+        return false;
+      }
       if (isReauthenticationIssue(issue)) {
         set({ status: "needs-attention", connectionState: "unknown", canSignIn: true, signingIn: false, issue });
         return false;

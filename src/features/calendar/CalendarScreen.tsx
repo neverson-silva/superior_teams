@@ -8,10 +8,12 @@ import { ScheduleMeetingDialog } from "./ScheduleMeetingDialog";
 import { CalendarEventPopover } from "./CalendarEventPopover";
 import { CalendarEventContextMenu } from "./CalendarEventContextMenu";
 import { calendarEventAppearance } from "./calendarEventAppearance";
+import { createInstantMeeting, openMeetingPrejoinWindow } from "../meeting/meeting";
 import { WeekGrid } from "./WeekGrid";
 import { MonthGrid } from "./MonthGrid";
 import { useAppStore } from "../../stores/app.store";
 import { useAuthStore } from "../../stores/auth.store";
+import { readAppError } from "../../lib/app-error";
 import {
   addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, openMeeting, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
   type CalendarResponse,
@@ -52,6 +54,9 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   const [cancelPending, setCancelPending] = useState(false);
   const [responsePending, setResponsePending] = useState(false);
   const [scheduling, setScheduling] = useState(false);
+  const [quickMeetingPending, setQuickMeetingPending] = useState(false);
+  const [quickMeetingIssue, setQuickMeetingIssue] = useState("");
+  const [quickMeetingNeedsConsent, setQuickMeetingNeedsConsent] = useState(false);
   const [editingEvent, setEditingEvent] = useState<CalendarEvent | null>(null);
   const [contextEvent, setContextEvent] = useState<{ event: CalendarEvent; x: number; y: number } | null>(null);
   const [categories, setCategories] = useState<CalendarCategory[]>([]);
@@ -193,6 +198,23 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   function navigatePeriod(direction: -1 | 1) {
     const next = view === "month" ? addMonths(selectedDay, direction) : addDays(selectedDay, direction * (view === "week" ? 7 : 1));
     navigateToDate(next);
+  }
+
+  async function startMeetingNow() {
+    if (quickMeetingPending) return;
+    setQuickMeetingPending(true);
+    setQuickMeetingIssue("");
+    setQuickMeetingNeedsConsent(false);
+    try {
+      const meeting = await createInstantMeeting("Reunião instantânea");
+      await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
+    } catch (error) {
+      const issue = readAppError(error, "Não foi possível preparar a reunião.");
+      setQuickMeetingIssue(calendarIssue(error, "Não foi possível preparar a reunião."));
+      setQuickMeetingNeedsConsent(issue.code === "graph_forbidden" || issue.code === "graph_scope_unavailable");
+    } finally {
+      setQuickMeetingPending(false);
+    }
   }
 
   const periodTitle = titleCaseFirst(view === "month" ? monthFormat.format(selectedDay) : view === "day" ? fullDayFormat.format(selectedDay) : formatDateRange(days[0], days[days.length - 1]));
@@ -345,13 +367,14 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
           {([["week", "Semana"], ["month", "Mês"], ["day", "Dia"]] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)} className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${view === value ? "bg-surface-3 text-app-text" : "text-muted hover:bg-surface-3 hover:text-app-text"}`}>{label}</button>)}
         </div>
         <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label="Atualizar agenda" title="Atualizar agenda" disabled={pending} onClick={reload}><RefreshCw size={15} className={pending ? "animate-spin" : ""} /></button>
-        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Reunir agora" title="Reunir agora" onClick={() => setScheduling(true)}>
-          <Video size={16} /><span className="max-[680px]:hidden">Reunir agora</span>
+        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Reunir agora" title="Reunir agora" disabled={quickMeetingPending} onClick={() => void startMeetingNow()}>
+          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">{quickMeetingPending ? "Preparando…" : "Reunir agora"}</span>
         </button>
         <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Nova reunião" onClick={() => setScheduling(true)}>
           <Plus size={16} /><span className="max-[680px]:hidden">Nova reunião</span>
         </button>
       </header>
+      {quickMeetingIssue && <div className="flex min-h-9 shrink-0 items-center gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning" role="alert"><span className="min-w-0 flex-1">{quickMeetingIssue}</span>{quickMeetingNeedsConsent && <button type="button" className="shrink-0 cursor-pointer rounded-md border border-warning/40 px-2.5 py-1 font-medium text-warning hover:bg-warning/10 focus-visible:outline-2 focus-visible:outline-warning" onClick={() => void useAuthStore.getState().startSignIn()}>Atualizar acesso Microsoft</button>}</div>}
       {((issue && !result) || pending || result?.truncated) && (
         <div className={`flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-4 text-xs ${issue ? "bg-danger-subtle text-danger" : "bg-surface-2 text-muted"}`} role={issue ? "alert" : "status"}>
           {pending && !issue && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}

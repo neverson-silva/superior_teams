@@ -85,6 +85,14 @@ fn finish_startup(app: AppHandle, authenticated: Option<bool>) -> Result<(), Str
 }
 
 #[tauri::command]
+fn reload_startup_window(app: AppHandle) -> Result<(), String> {
+    let main_window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "A janela principal não está disponível.".to_string())?;
+    main_window.reload().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn complete_startup_splash(app: AppHandle) -> Result<(), String> {
     if let Some(splash_window) = app.get_webview_window("splash") {
         splash_window.close().map_err(|error| error.to_string())?;
@@ -125,6 +133,31 @@ fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), S
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .on_permission_request(|webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+
+            // The meeting window is the only surface that captures local media.
+            // Keep the native browser/OS consent flow on macOS and Windows. On
+            // Linux, WebKitGTK maps `Default` to `Deny`, so allow only the two
+            // capture permissions requested by the local pre-join preview.
+            if !webview.label().starts_with("meeting-") {
+                return PermissionResponse::Default;
+            }
+
+            match kind {
+                PermissionKind::Camera | PermissionKind::Microphone => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        PermissionResponse::Allow
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        PermissionResponse::Default
+                    }
+                }
+                _ => PermissionResponse::Default,
+            }
+        })
         .register_asynchronous_uri_scheme_protocol("message-media", |ctx, request, responder| {
             if ctx.webview_label() != "main" {
                 responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).unwrap());
@@ -218,6 +251,7 @@ pub fn run() {
             message_media::prepare_chat_media,
             message_media::get_message_media_stats,
             finish_startup,
+            reload_startup_window,
             complete_startup_splash,
             set_authenticated_window,
             native_window_material_enabled,
@@ -298,6 +332,7 @@ pub fn run() {
             chat::sync_chat_messages,
             chat::sync_chat_messages_for_startup,
             chat::sync_chat_messages_if_due,
+            chat::sync_chat_messages_if_due_for_startup,
             chat::get_cached_chat_ids,
             chat::sync_background_chat_catalog_page,
             chat::restart_background_chat_catalog,

@@ -38,6 +38,7 @@ export default defineConfig(() => ({
         main: resolve(process.cwd(), "index.html"),
         splash: resolve(process.cwd(), "splash.html"),
         auth: resolve(process.cwd(), "auth.html"),
+        meeting: resolve(process.cwd(), "meeting.html"),
       },
     },
   },

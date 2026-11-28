@@ -11,6 +11,10 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+const AUTH_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCAL_ACCOUNT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCAL_ACCOUNT_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 const DISABLE_MICROSOFT_LOGIN_AUTOFILL: &str = r#"
 (() => {
   if (!/(^|\.)login\.(microsoftonline|microsoft|live)\.com$/i.test(window.location.hostname)) return;
@@ -53,7 +57,14 @@ pub async fn open_account_portal(app: AppHandle) -> Result<(), AppError> {
 
 #[tauri::command]
 pub async fn auth_status(state: State<'_, AppState>) -> Result<AuthStatus, AppError> {
-    let result = state.auth.status().await;
+    let result = tokio::time::timeout(AUTH_STATUS_TIMEOUT, state.auth.status())
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "auth_status_timeout",
+                "O cofre seguro demorou para responder. Tente entrar novamente.",
+            )
+        })?;
     if !matches!(&result, Ok(status) if status.authenticated) {
         state.realtime.stop().await;
     }
@@ -120,7 +131,7 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
     let window = match window {
         Ok(window) => window,
         Err(error) => {
-            state.auth.cancel_sign_in().await;
+            state.auth.cancel_sign_in(false).await;
             return Err(error);
         }
     };
@@ -129,7 +140,7 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
         if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
             let app = close_app.clone();
             tauri::async_runtime::spawn(async move {
-                app.state::<AppState>().auth.cancel_sign_in().await;
+                app.state::<AppState>().auth.cancel_sign_in(true).await;
             });
         }
     });
@@ -206,7 +217,14 @@ pub async fn current_user_profile(
 pub async fn get_cached_current_user_profile(
     state: State<'_, AppState>,
 ) -> Result<Option<CurrentUserProfile>, AppError> {
-    state.engine.cached_current_user_profile().await
+    tokio::time::timeout(LOCAL_ACCOUNT_READ_TIMEOUT, state.engine.cached_current_user_profile())
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "local_profile_read_timeout",
+                "A leitura do perfil salvo demorou demais. Tente novamente.",
+            )
+        })?
 }
 
 fn fill_missing_profile_fields(profile: &mut CurrentUserProfile, fallback: CurrentUserProfile) {
@@ -331,11 +349,27 @@ pub async fn current_user_photo(state: State<'_, AppState>) -> Result<Option<Str
 
 #[tauri::command]
 pub async fn clear_local_account_data(state: State<'_, AppState>) -> Result<(), AppError> {
-    state.realtime.stop().await;
-    state.engine.clear_local_account_data().await
+    tokio::time::timeout(LOCAL_ACCOUNT_CLEAR_TIMEOUT, async {
+        state.realtime.stop().await;
+        state.engine.clear_local_account_data().await
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "local_account_clear_timeout",
+            "A limpeza e proteção do cache local demorou demais. Tente novamente.",
+        )
+    })?
 }
 
 #[tauri::command]
 pub async fn has_local_account_identity(state: State<'_, AppState>) -> Result<bool, AppError> {
-    state.engine.has_local_account_identity().await
+    tokio::time::timeout(LOCAL_ACCOUNT_READ_TIMEOUT, state.engine.has_local_account_identity())
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "local_account_read_timeout",
+                "A leitura da identidade local demorou demais. Tente novamente.",
+            )
+        })?
 }

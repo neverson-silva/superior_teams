@@ -32,6 +32,7 @@ export type ChatStartupSnapshot = {
 };
 
 const LOCAL_STARTUP_DEADLINE_MS = 10_000;
+const INITIAL_SYNC_DEADLINE_MS = 45_000;
 
 /**
  * Refresh the first catalog page and reconcile only the chat that will open.
@@ -41,14 +42,19 @@ const LOCAL_STARTUP_DEADLINE_MS = 10_000;
 export async function syncInitialChatData(
   onProgress: (progress: InitialChatSyncProgress) => void,
 ) {
+  const deadlineAt = performance.now() + INITIAL_SYNC_DEADLINE_MS;
   onProgress({ phase: "catalog", catalogPages: 0 });
-  const firstPage = await invoke<ConversationPage>("refresh_chats");
+  const firstPage = await withDeadline(
+    invoke<ConversationPage>("refresh_chats"),
+    deadlineAt,
+    "A sincronização inicial ultrapassou 45 segundos. Tente novamente.",
+  );
   const catalogPages = 1;
   onProgress({ phase: "catalog", catalogPages });
 
   const [chatIds, selectedChatId] = await Promise.all([
-    invoke<string[]>("get_cached_chat_ids"),
-    invoke<string | null>("get_last_selected_chat_id"),
+    withDeadline(invoke<string[]>("get_cached_chat_ids"), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente."),
+    withDeadline(invoke<string | null>("get_last_selected_chat_id"), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente."),
   ]);
   const uniqueChatIds = [...new Set(chatIds)];
   let chatToOpen = selectedChatId && uniqueChatIds.includes(selectedChatId)
@@ -59,12 +65,12 @@ export async function syncInitialChatData(
     onProgress({ phase: "messages", completed: 0, total: 1 });
     let changed: boolean;
     try {
-      changed = await invoke<boolean>("sync_chat_messages_if_due", { chatId: chatToOpen });
+      changed = await withDeadline(invoke<boolean>("sync_chat_messages_if_due_for_startup", { chatId: chatToOpen }), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente.");
     } catch (error) {
       const fallbackChatId = firstPage.items[0]?.id;
       if (readAppError(error).code !== "chat_not_found" || !fallbackChatId || fallbackChatId === chatToOpen) throw error;
       chatToOpen = fallbackChatId;
-      changed = await invoke<boolean>("sync_chat_messages_if_due", { chatId: chatToOpen });
+      changed = await withDeadline(invoke<boolean>("sync_chat_messages_if_due_for_startup", { chatId: chatToOpen }), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente.");
     }
     if (changed) window.dispatchEvent(new CustomEvent("superior-teams:chat-synced", { detail: { chatId: chatToOpen } }));
     onProgress({ phase: "messages", completed: 1, total: 1 });
@@ -150,10 +156,10 @@ export async function prepareChatStartup(): Promise<ChatStartupSnapshot> {
   }
 }
 
-function withDeadline<T>(promise: Promise<T>, deadlineAt: number) {
+function withDeadline<T>(promise: Promise<T>, deadlineAt: number, timeoutMessage = "startup_sync_timeout") {
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(
-      () => reject(new Error("startup_sync_timeout")),
+      () => reject(new Error(timeoutMessage)),
       Math.max(0, deadlineAt - performance.now()),
     );
     promise.then(resolve, reject).finally(() => window.clearTimeout(timer));

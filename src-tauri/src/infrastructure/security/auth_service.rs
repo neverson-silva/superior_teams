@@ -20,10 +20,11 @@ use crate::{
 const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
 const TENANT: &str = "common";
 const REDIRECT_URI: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
-// This fixed Microsoft client accepts the same single-resource initial grant
-// used by Better Teams. Other resource audiences are acquired separately via
-// refresh-token requests in `refresh_scope`.
+// Keep the Skype resource first so the initial token audience is unchanged.
+// Better Teams also requests the delegated Graph meeting grant at consent
+// time; later Graph `/.default` refreshes only include scopes granted here.
 const INITIAL_SCOPE: &str = "https://api.spaces.skype.com/.default offline_access";
+const MEETING_GRAPH_CONSENT_SCOPE: &str = "https://graph.microsoft.com/OnlineMeetings.ReadWrite";
 const CREDENTIAL_SERVICE: &str = "com.superiorteams.app";
 const CREDENTIAL_USER: &str = "microsoft.refresh-token";
 const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
@@ -100,10 +101,7 @@ impl AuthService {
 
     pub async fn status(&self) -> Result<AuthStatus, AppError> {
         let authenticated = self.has_saved_session().await?;
-        let mut pending = self.pending.lock().await;
-        if authenticated {
-            *pending = None;
-        }
+        let pending = self.pending.lock().await;
         Ok(AuthStatus {
             authenticated,
             can_sign_in: true,
@@ -145,8 +143,14 @@ impl AuthService {
         Ok(LoginStart { authorize_url })
     }
 
-    pub async fn cancel_sign_in(&self) {
-        *self.pending.lock().await = None;
+    pub async fn cancel_sign_in(&self, user_cancelled: bool) {
+        let was_pending = self.pending.lock().await.take().is_some();
+        if was_pending && user_cancelled {
+            *self.sign_in_error.lock().await = Some(AppError::new(
+                "auth_cancelled",
+                "A entrada Microsoft foi cancelada.",
+            ));
+        }
     }
 
     /// Completes a Microsoft nativeclient callback. Authorization-code and
@@ -443,7 +447,10 @@ fn authorize_url(challenge: &str, state: &str) -> String {
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("response_mode", "query")
-        .append_pair("scope", INITIAL_SCOPE)
+        .append_pair(
+            "scope",
+            &format!("{INITIAL_SCOPE} {MEETING_GRAPH_CONSENT_SCOPE}"),
+        )
         .append_pair("prompt", "consent")
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
@@ -624,10 +631,7 @@ pub fn map_session_error(error: session::Error) -> AppError {
             "auth_required",
             "A sessão Microsoft expirou. Entre novamente para continuar.",
         ),
-        session::Error::Api { status: 403, .. } => AppError::new(
-            "graph_forbidden",
-            "O serviço Microsoft recusou esta operação (HTTP 403). A resposta não distingue falta de permissão, política do tenant ou acesso a este recurso.",
-        ),
+        error @ session::Error::Api { status: 403, .. } => graph_forbidden_error(error, None),
         session::Error::Api { status: 429, .. } => AppError::new(
             "microsoft_throttled",
             "A Microsoft limitou as solicitações. Tente novamente em instantes.",
@@ -644,8 +648,55 @@ pub fn map_graph_session_error(error: session::Error, scope: &str) -> AppError {
                 "Não foi possível obter a autorização Microsoft necessária para {scope}. Entre novamente para continuar."
             ),
         ),
+        error @ session::Error::Api { status: 403, .. } => {
+            graph_forbidden_error(error, Some(scope))
+        }
         other => map_session_error(other),
     }
+}
+
+fn graph_forbidden_error(error: session::Error, scope: Option<&str>) -> AppError {
+    let session::Error::Api { message, body, .. } = error else {
+        return AppError::new(
+            "graph_forbidden",
+            "O Microsoft Graph recusou esta operação (HTTP 403).",
+        );
+    };
+
+    let graph_error = body.get("error").unwrap_or(&body);
+    let code = graph_error.get("code").and_then(serde_json::Value::as_str);
+    let detail = graph_error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&message);
+    let inner = graph_error
+        .get("innerError")
+        .or_else(|| graph_error.get("innererror"));
+    let request_id = inner
+        .and_then(|value| value.get("request-id"))
+        .or_else(|| inner.and_then(|value| value.get("requestId")))
+        .and_then(serde_json::Value::as_str);
+    let detail = detail.chars().take(320).collect::<String>();
+
+    let mut explanation = String::from("O Microsoft Graph recusou esta operação (HTTP 403).");
+    if let Some(scope) = scope {
+        explanation.push_str(&format!(" Escopo solicitado: {scope}."));
+    }
+    if let Some(code) = code.filter(|value| !value.trim().is_empty()) {
+        explanation.push_str(&format!(" Código Graph: {code}."));
+    }
+    if !detail.eq_ignore_ascii_case("forbidden") {
+        explanation.push_str(&format!(" Detalhe Graph: {detail}"));
+    } else {
+        explanation
+            .push_str(" O Graph retornou apenas ‘Forbidden’, sem explicar a política aplicada.");
+    }
+    if let Some(request_id) = request_id.filter(|value| !value.trim().is_empty()) {
+        explanation.push_str(&format!(" Request ID: {request_id}."));
+    }
+
+    AppError::new("graph_forbidden", explanation)
 }
 
 pub fn map_teams_session_error(error: session::Error) -> AppError {

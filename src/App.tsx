@@ -581,6 +581,13 @@ export default function App() {
       && (authStatus !== "authenticated" || profileReady);
     if (!accountReady || startupWorkStarted.current) return;
     startupWorkStarted.current = true;
+    if (authStatus === "authenticated" && !profileCacheSafe) {
+      // Never start a remote sync against a cache whose account ownership or
+      // clearing state could not be confirmed. Show the existing recovery UI
+      // instead of leaving the splash waiting on work that cannot be trusted.
+      finishStartup();
+      return;
+    }
     let active = true;
     let revealTimer: number | undefined;
     const chatImport = authStatus === "authenticated"

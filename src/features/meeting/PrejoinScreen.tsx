@@ -1,59 +1,212 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AudioLines, Camera, Check, ChevronDown, CircleHelp, DoorOpen, Headphones,
-  Mic, MicOff, Monitor, Settings2, Sparkles, Volume2, VolumeX, Webcam,
+  AlertCircle, Camera, CameraOff, Check, ChevronDown, Mic, MicOff, Sparkles, Video,
 } from "lucide-react";
-import { Avatar } from "../../components/Avatar";
-import { people } from "../mock/data";
 
-type AudioChoice = "computer" | "phone" | "none";
+type DeviceList = { cameras: MediaDeviceInfo[]; microphones: MediaDeviceInfo[] };
 
-export function PrejoinScreen({ title, onJoin }: { title: string; onJoin: () => void }) {
+export function PrejoinScreen({
+  title,
+  onJoin,
+  joining,
+  joinIssue,
+  onCancel,
+}: {
+  title: string;
+  onJoin: () => void;
+  joining: boolean;
+  joinIssue: string;
+  onCancel: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [cameraOn, setCameraOn] = useState(true);
   const [micOn, setMicOn] = useState(true);
-  const [audioChoice, setAudioChoice] = useState<AudioChoice>("computer");
-  const [volume, setVolume] = useState(82);
-  const [softLight, setSoftLight] = useState(true);
+  const [captureAttempt, setCaptureAttempt] = useState(0);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [devices, setDevices] = useState<DeviceList>({ cameras: [], microphones: [] });
+  const [cameraId, setCameraId] = useState("");
+  const [microphoneId, setMicrophoneId] = useState("");
+  const [deviceState, setDeviceState] = useState<"requesting" | "ready" | "denied" | "unavailable">("requesting");
+  const [deviceIssue, setDeviceIssue] = useState("");
+
+  const refreshDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const available = await navigator.mediaDevices.enumerateDevices();
+      const cameras = available.filter((device) => device.kind === "videoinput");
+      const microphones = available.filter((device) => device.kind === "audioinput");
+      setDevices({ cameras, microphones });
+      setCameraId((current) => current && cameras.some((device) => device.deviceId === current) ? current : "");
+      setMicrophoneId((current) => current && microphones.some((device) => device.deviceId === current) ? current : "");
+      return { cameras, microphones };
+    } catch {
+      return undefined;
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let pendingTracks: MediaStreamTrack[] = [];
+    const acquire = async () => {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setDeviceIssue("");
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setDeviceState("unavailable");
+        setCameraReady(false);
+        setDeviceIssue("Este ambiente não disponibilizou a API de câmera e microfone.");
+        return;
+      }
+
+      setDeviceState("requesting");
+      setCameraReady(false);
+      const tracks = pendingTracks;
+      const issues: string[] = [];
+      if (cameraOn) {
+        try {
+          const cameraStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { ...(cameraId ? { deviceId: { exact: cameraId } } : {}), width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } },
+          });
+          tracks.push(...cameraStream.getVideoTracks());
+        } catch (error) {
+          issues.push(mediaErrorMessage(error, "Não foi possível acessar a câmera."));
+        }
+      }
+      if (micOn) {
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({
+            audio: microphoneId ? { deviceId: { exact: microphoneId } } : true,
+            video: false,
+          });
+          tracks.push(...audioStream.getAudioTracks());
+        } catch (error) {
+          issues.push(mediaErrorMessage(error, "Não foi possível acessar o microfone."));
+        }
+      }
+
+      if (!active) {
+        tracks.forEach((track) => track.stop());
+        return;
+      }
+      const stream = new MediaStream(tracks);
+      streamRef.current = stream;
+      setCameraReady(stream.getVideoTracks().length > 0);
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        if (stream.getVideoTracks().length) void videoRef.current.play().catch(() => {});
+      }
+      await refreshDevices();
+      if (!active) return;
+      const cameraReady = !cameraOn || stream.getVideoTracks().length > 0;
+      const micReady = !micOn || stream.getAudioTracks().length > 0;
+      setDeviceState(cameraReady && micReady ? "ready" : issues.some((issue) => /permiss|autoriz|negad/i.test(issue)) ? "denied" : "unavailable");
+      setDeviceIssue(issues.join(" "));
+    };
+
+    void acquire();
+    return () => {
+      active = false;
+      pendingTracks.forEach((track) => track.stop());
+      pendingTracks = [];
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+    };
+  }, [cameraId, cameraOn, captureAttempt, microphoneId, micOn, refreshDevices]);
+
+  useEffect(() => {
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    const onDeviceChange = () => { void refreshDevices(); };
+    mediaDevices.addEventListener("devicechange", onDeviceChange);
+    return () => mediaDevices.removeEventListener("devicechange", onDeviceChange);
+  }, [refreshDevices]);
+
   return (
-    <section className="prejoin-screen flex [width:100%] [height:100%] [min-height:0] [flex-direction:column]" aria-label="Pré-ingresso mockado">
-      <header className="meeting-page-header flex [min-height:82px] [flex:0_0_82px] [align-items:center] [gap:13px] [padding:10px_22px]">
-        <div className="meeting-page-icon"><Webcam size={25} /></div>
-        <div><h1>{title}</h1><p><span className="status-live-dot" /> 10:00 – 10:30 <i /> Organizado por Robert Frederico <i /> Canal Geral</p></div>
-        <div className="meeting-header-actions flex [gap:7px] [margin-left:auto]"><button className="relative inline-flex !size-[38px] !min-w-[38px] items-center justify-center gap-1.5 rounded-[7px] !border !border-line bg-surface-2 !p-0 text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label="Informações da reunião"><CircleHelp size={19} /></button><button className="relative inline-flex !size-[38px] !min-w-[38px] items-center justify-center gap-1.5 rounded-[7px] !border !border-line bg-surface-2 !p-0 text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label="Abrir chat da reunião"><DoorOpen size={19} /></button></div>
+    <main className="meeting-prejoin" aria-label="Pré-ingresso na reunião">
+      <header className="meeting-prejoin__header">
+        <div className="meeting-prejoin__brand"><span><Video size={19} /></span><div><b>Superior Teams</b><small>Pré-ingresso</small></div></div>
+        <div className="meeting-prejoin__title"><span className="meeting-prejoin__live-dot" /><div><h1>{title || "Reunião instantânea"}</h1><p>Confira seus dispositivos antes de abrir o Teams</p></div></div>
       </header>
-      <div className="prejoin-content grid [min-height:0] [flex:1] [grid-template-columns:minmax(0,_1.45fr)_minmax(360px,_.95fr)] [gap:22px] [padding:14px_22px_18px]">
-        <div className="preview-column">
-          <div className={`camera-preview ${cameraOn ? "camera-enabled" : "camera-disabled"}`}>
-            {cameraOn ? <div className="mock-camera-person"><span>NB</span><small>Neverson Bento</small></div> : <div className="camera-off-state"><Camera size={36} /><b>Câmera desligada</b></div>}
-            <div className="camera-device-badge"><i /> Logitech Brio 4K · 1080p</div>
-            <button className="preview-effects [right:15px] cursor-pointer" onClick={() => setSoftLight((value) => !value)}><Sparkles size={15} /> {softLight ? "Filtros de segundo plano" : "Efeitos desativados"}</button>
-            <button className={`device-toggle camera-toggle ${cameraOn ? "toggle-on" : ""}`} onClick={() => setCameraOn((value) => !value)}><Camera size={17} /> Câmera <i /></button>
-            <button className={`device-toggle mic-toggle ${micOn ? "toggle-on" : ""}`} onClick={() => setMicOn((value) => !value)}>{micOn ? <Mic size={17} /> : <MicOff size={17} />} Microfone <span className="sound-bars"><i /><i /><i /></span><i className="toggle-knob" /></button>
+
+      <div className="meeting-prejoin__content">
+        <section className="meeting-prejoin__preview-column" aria-label="Prévia local de câmera">
+          <div className={`meeting-prejoin__preview ${cameraOn ? "is-camera-on" : "is-camera-off"}`}>
+            {cameraOn && <video ref={videoRef} autoPlay muted playsInline aria-label="Prévia da câmera" />}
+            {!cameraOn && <div className="meeting-prejoin__camera-off"><CameraOff size={36} /><b>Câmera desligada</b><span>As outras pessoas não verão seu vídeo.</span></div>}
+            {cameraOn && deviceState !== "requesting" && !cameraReady && <div className="meeting-prejoin__camera-off"><CameraOff size={36} /><b>Prévia indisponível</b><span>Você ainda pode continuar para o Microsoft Teams.</span></div>}
+            {cameraOn && deviceState === "requesting" && <div className="meeting-prejoin__preview-status">Conectando à câmera…</div>}
+            <div className="meeting-prejoin__privacy"><span><Check size={13} /></span> Sua prévia é privada</div>
+            <div className="meeting-prejoin__preview-controls">
+              <button type="button" aria-pressed={cameraOn} className={cameraOn ? "is-active" : ""} onClick={() => setCameraOn((value) => !value)}>
+                {cameraOn ? <Camera size={17} /> : <CameraOff size={17} />}<span>Câmera</span><i />
+              </button>
+              <button type="button" aria-pressed={micOn} className={micOn ? "is-active" : ""} onClick={() => setMicOn((value) => !value)}>
+                {micOn ? <Mic size={17} /> : <MicOff size={17} />}<span>Microfone</span><i />
+              </button>
+            </div>
           </div>
-          <div className="preview-hints flex [align-items:center] [justify-content:space-between] [padding:12px_5px] text-muted [font-size:11px]"><span><Sparkles size={15} /> Ajuste de iluminação suave {softLight ? "ativado" : "desativado"}</span><button>Testar chamada de eco</button></div>
-        </div>
-        <aside className="device-settings">
-          <section className="settings-card audio-card">
-            <header><h2>Configurações de áudio</h2><button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Mais configurações"><Settings2 size={18} /></button></header>
-            <AudioOption selected={audioChoice === "computer"} onClick={() => setAudioChoice("computer")} icon={<Monitor size={17} />} title="Áudio do computador" detail="Alto-falantes Realtek (Audio) · Mic Shure MV7" />
-            <AudioOption selected={audioChoice === "phone"} onClick={() => setAudioChoice("phone")} icon={<Headphones size={17} />} title="Áudio do telefone" detail="Discar para o áudio da reunião ou receber chamada" />
-            <AudioOption selected={audioChoice === "none"} onClick={() => setAudioChoice("none")} icon={<VolumeX size={17} />} title="Não usar áudio" detail="Entrar apenas com visualização para evitar microfonia" />
-            <div className="volume-control"><label htmlFor="volume">Volume da saída <span>{volume}%</span></label><div><VolumeX size={15} /><input id="volume" type="range" min="0" max="100" value={volume} onChange={(event) => setVolume(Number(event.target.value))} /><Volume2 size={16} /></div></div>
+          <div className="meeting-prejoin__device-status" role="status" aria-live="polite">
+            <span className={`meeting-prejoin__status-dot status-${deviceState}`} />
+            {deviceState === "requesting" ? "Solicitando acesso aos dispositivos…" : deviceState === "ready" ? "Dispositivos prontos para a prévia" : deviceIssue || "Dispositivo indisponível"}
+            {(deviceState === "denied" || deviceState === "unavailable") && <button type="button" onClick={() => setCaptureAttempt((attempt) => attempt + 1)}>Tentar novamente</button>}
+          </div>
+          <div className="meeting-prejoin__info"><Sparkles size={16} /><span>Esta tela testa apenas a prévia local. O Microsoft Teams abrirá em outra janela; confirme nele a câmera e o microfone da chamada.</span></div>
+        </section>
+
+        <aside className="meeting-prejoin__settings">
+          <section className="meeting-prejoin__card">
+            <header><div><h2>Prévia de dispositivos</h2><p>Selecione a câmera e o microfone para verificar o acesso local</p></div><Mic size={19} /></header>
+
+            <div className="meeting-prejoin__device-selectors">
+              <DeviceSelect label="Câmera" icon={<Camera size={15} />} value={cameraId} devices={devices.cameras} emptyLabel="Nenhuma câmera detectada" onChange={setCameraId} />
+              <DeviceSelect label="Microfone" icon={<Mic size={15} />} value={microphoneId} devices={devices.microphones} emptyLabel="Nenhum microfone detectado" onChange={setMicrophoneId} />
+            </div>
           </section>
-          <section className="settings-card waiting-card">
-            <header><span>AGUARDANDO NO CHAT (3)</span><button>Ver todos</button></header>
-            <div className="waiting-people flex [align-items:center] [gap:7px] text-app-text [font-size:10px]">{people.slice(0, 3).map((person) => <Avatar key={person.id} initials={person.initials} color={person.color} size="md" presence="online" />)}<span>Robert F., Rafael O. e Vitor H. já entraram</span></div>
-          </section>
-          <div className="join-actions flex [gap:8px] [margin-top:auto]"><button className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed join-button" onClick={onJoin}><DoorOpen size={20} /> Ingressar agora</button><button className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-line bg-surface-1 px-3 font-semibold text-app-text transition-colors hover:bg-surface-2 devices-button"><Settings2 size={17} /> Dispositivos <ChevronDown size={14} /></button></div>
+
+          {deviceIssue && <div className="meeting-prejoin__error" role="alert"><AlertCircle size={17} /><span>{deviceIssue}</span></div>}
+          {joinIssue && <div className="meeting-prejoin__error" role="alert"><AlertCircle size={17} /><span>{joinIssue}</span></div>}
+
+          <div className="meeting-prejoin__actions">
+            <button type="button" className="meeting-prejoin__secondary" onClick={onCancel}>Cancelar</button>
+            <button type="button" className="meeting-prejoin__join" onClick={onJoin} disabled={joining}>
+              {joining ? <span className="meeting-prejoin__spinner" /> : <ChevronDown className="meeting-prejoin__join-icon" size={18} />}
+              {joining ? "Abrindo o Teams…" : "Continuar no Teams"}
+            </button>
+          </div>
+          <p className="meeting-prejoin__disclaimer">A chamada, os participantes, o chat e o compartilhamento de tela são gerenciados pelo cliente Microsoft Teams.</p>
         </aside>
       </div>
-      <footer className="prejoin-footer flex [min-height:40px] [align-items:center] [justify-content:space-between] [gap:10px] [padding:0_22px] [border-top:1px_solid_var(--line)] text-muted bg-surface-0 [font-size:10px]"><span><i><Check size={12} /></i> Criptografia de ponta a ponta ativa <b>·</b> <AudioLines size={15} /> Transcrição automática ativada pelo organizador</span><span>Opções de reunião <b>·</b> Ajuda</span></footer>
-    </section>
+    </main>
   );
 }
 
-function AudioOption({ selected, onClick, icon, title, detail }: { selected: boolean; onClick: () => void; icon: React.ReactNode; title: string; detail: string }) {
-  return <button className={`audio-option ${selected ? "audio-selected" : ""}`} onClick={onClick}>
-    <span className={`radio-control ${selected ? "radio-selected" : ""}`}>{selected && <i />}</span><span className="audio-option-copy"><b>{title}</b><small>{detail}</small></span>{icon}
-  </button>;
+function DeviceSelect({ label, icon, value, devices, emptyLabel, onChange, disabled = false }: {
+  label: string;
+  icon: React.ReactNode;
+  value: string;
+  devices: MediaDeviceInfo[];
+  emptyLabel: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+}) {
+  return <label className={`meeting-prejoin__device-select ${disabled ? "is-disabled" : ""}`}>
+    <span>{icon}{label}</span>
+    <span className="meeting-prejoin__select-wrap"><select aria-label={label} value={value} disabled={disabled || devices.length === 0} onChange={(event) => onChange(event.target.value)}>
+      {devices.length === 0 ? <option value="">{emptyLabel}</option> : <><option value="">Padrão do sistema</option>{devices.map((device, index) => <option key={device.deviceId || index} value={device.deviceId}>{device.label || `${label} ${index + 1}`}</option>)}</>}
+    </select><ChevronDown size={14} /></span>
+  </label>;
+}
+
+function mediaErrorMessage(error: unknown, fallback: string) {
+  if (error instanceof DOMException) {
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") return "A permissão foi negada. Verifique as permissões de privacidade do Superior Teams ou do ambiente gráfico e tente novamente.";
+    if (error.name === "NotFoundError" || error.name === "DevicesNotFoundError") return "Nenhum dispositivo correspondente foi encontrado.";
+    if (error.name === "NotReadableError" || error.name === "TrackStartError") return "O dispositivo está sendo usado por outro aplicativo.";
+  }
+  return fallback;
 }

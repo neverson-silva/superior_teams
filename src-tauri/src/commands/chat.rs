@@ -11,6 +11,8 @@ use base64::Engine as _;
 use tauri::State;
 
 const CHAT_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+const CHAT_CATALOG_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const CHAT_STARTUP_MESSAGE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_CHAT_AVATAR_THUMBNAIL_DATA_URL_BYTES: usize = 700_032;
 
 #[tauri::command]
@@ -230,7 +232,14 @@ pub async fn set_last_selected_chat_id(
 
 #[tauri::command]
 pub async fn refresh_chats(state: State<'_, AppState>) -> Result<ConversationPage, AppError> {
-    state.engine.refresh_chats().await
+    tokio::time::timeout(CHAT_CATALOG_SYNC_TIMEOUT, state.engine.refresh_chats())
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "chat_catalog_timeout",
+                "A lista de conversas demorou demais para sincronizar. Verifique a conexão e tente novamente.",
+            )
+        })?
 }
 
 #[tauri::command]
@@ -599,6 +608,27 @@ pub async fn sync_chat_messages_if_due(
                 "A sincronização desta conversa excedeu 75 segundos. Ela será retomada em segundo plano.",
             )
         })?
+}
+
+/// Keep the startup wait shorter than regular history synchronization. A
+/// stalled Teams request becomes a retryable splash error instead of a loader
+/// that never resolves.
+#[tauri::command]
+pub async fn sync_chat_messages_if_due_for_startup(
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    tokio::time::timeout(
+        CHAT_STARTUP_MESSAGE_SYNC_TIMEOUT,
+        state.engine.sync_chat_if_due(chat_id),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "startup_message_sync_timeout",
+            "A sincronização inicial das mensagens demorou demais. Verifique a conexão e tente novamente.",
+        )
+    })?
 }
 
 #[tauri::command]

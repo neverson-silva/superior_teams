@@ -43,6 +43,7 @@ import { finishChatOpenMeasurement, startChatOpenMeasurement } from "./chat-open
 import { listenForChatCatalogReady, listenForChatSync, requestChatSyncScan } from "./chat-sync-service";
 import type { ChatStartupSnapshot } from "./chat-startup-sync";
 import { CallsSidebar } from "./CallsSidebar";
+import { createInstantMeeting, openMeetingPrejoinWindow } from "../meeting/meeting";
 import { formatMessagePreview } from "./message-preview";
 import { mergeBoundedMessageRecords, mergeMessageCursors, shouldCompensateMessageResize, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
 import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy";
@@ -85,7 +86,6 @@ type CallLaunch =
   | { phase: "open-failed"; joinUrl: string; message: string }
   | { phase: "failed"; code?: string; message: string };
 type HeaderCallMode = "voice" | "video";
-type HeaderCallIntent = { conversationId: string; mode: HeaderCallMode; conversationKind: "direct" | "group" };
 
 const DEFAULT_CHAT_LIST_WIDTH = 353;
 const MIN_CHAT_LIST_WIDTH = 280;
@@ -1863,50 +1863,48 @@ export function ChatScreen({
     }
   }, []);
 
-  const prepareHeaderCall = useCallback((mode: HeaderCallMode): HeaderCallIntent | null => {
-    if (!selectedChat) return null;
-    setHeaderCallMenuOpen(false);
-    // TODO: pass this typed intent to the future call orchestration service.
-    // The header is intentionally presentation-only until real calling is in scope.
-    return {
-      conversationId: selectedChat.id,
-      mode,
-      conversationKind: isGroupConversation(selectedChat) ? "group" : "direct",
-    };
-  }, [selectedChat]);
-
-  const startDirectCall = useCallback(async () => {
-    if (!selectedChat || callLaunchRef.current) return;
+  const createAndOpenMeeting = useCallback(async (title: string, chatId?: string) => {
+    if (callLaunchRef.current) return;
     callLaunchRef.current = true;
     setCallLaunch({ phase: "creating" });
     try {
-      const joinUrl = await invoke<string>("get_chat_call_link", { chatId: selectedChat.id });
-      setCallLaunch({ phase: "opening", joinUrl });
-      try {
-        await invoke("open_external_url", { url: joinUrl });
-        setCallLaunch({ phase: "opened", joinUrl });
-      } catch (error) {
-        setCallLaunch({ phase: "open-failed", joinUrl, message: readIssue(error).message });
-      }
+      const meeting = await createInstantMeeting(title, chatId);
+      setCallLaunch({ phase: "opening", joinUrl: meeting.joinUrl });
+      await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
+      setCallLaunch({ phase: "opened", joinUrl: meeting.joinUrl });
     } catch (error) {
       const issue = readIssue(error);
       if (isReauthenticationIssue(issue)) {
         useAuthStore.getState().requireReauthentication(issue);
         setCallLaunch(null);
       } else {
-        setCallLaunch({ phase: "failed", code: issue.code, message: issue.message });
+        setCallLaunch((current) => current?.phase === "opening"
+          ? { phase: "open-failed", joinUrl: current.joinUrl, message: issue.message }
+          : { phase: "failed", code: issue.code, message: issue.message });
       }
     } finally {
       callLaunchRef.current = false;
     }
-  }, [selectedChat]);
+  }, []);
 
-  const reopenDirectCall = useCallback(async (joinUrl: string) => {
+  const prepareHeaderCall = useCallback((mode: HeaderCallMode) => {
+    if (!selectedChat) return;
+    setHeaderCallMenuOpen(false);
+    const label = mode === "voice" ? "Chamada de voz" : "Chamada de vídeo";
+    void createAndOpenMeeting(`${label} · ${selectedChat.title}`, selectedChat.id);
+  }, [createAndOpenMeeting, selectedChat]);
+
+  const startDirectCall = useCallback(() => {
+    if (!selectedChat) return;
+    void createAndOpenMeeting(`Reunião · ${selectedChat.title}`, selectedChat.id);
+  }, [createAndOpenMeeting, selectedChat]);
+
+  const reopenMeetingPrejoin = useCallback(async (joinUrl: string) => {
     if (callLaunchRef.current) return;
     callLaunchRef.current = true;
     setCallLaunch({ phase: "opening", joinUrl });
     try {
-      await invoke("open_external_url", { url: joinUrl });
+      await openMeetingPrejoinWindow("Reunião do Teams", joinUrl);
       setCallLaunch({ phase: "opened", joinUrl });
     } catch (error) {
       setCallLaunch({ phase: "open-failed", joinUrl, message: readIssue(error).message });
@@ -4120,11 +4118,9 @@ export function ChatScreen({
               className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] border-0 bg-transparent px-2.5 text-[13px] font-medium text-muted focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed"
               disabled={!selectedChat}
               aria-label="Reunir agora"
-              aria-haspopup="menu"
-              aria-expanded={headerCallMenuOpen}
               title="Reunir agora"
-              onClick={() => setHeaderCallMenuOpen((open) => !open)}
-            ><Video size={16} /><span className="max-[680px]:hidden">Reunir agora</span><ChevronDown size={14} /></button> : <div className="flex items-center gap-0.5">
+              onClick={() => prepareHeaderCall("video")}
+            ><Video size={16} /><span className="max-[680px]:hidden">Reunir agora</span></button> : <div className="flex items-center gap-0.5">
               <button
                 type="button"
                 className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
@@ -4189,23 +4185,28 @@ export function ChatScreen({
         </div>}
         {callLaunch && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${callLaunch.phase === "failed" ? "border-warning/30 bg-warning/10 text-warning" : "border-line bg-surface-2 text-app-text"}`} role="status" aria-live="polite">
           <span className="min-w-0">{callLaunch.phase === "creating"
-            ? "Preparando uma chamada direta do Teams…"
+            ? "Criando a reunião e preparando o pré-ingresso…"
             : callLaunch.phase === "opening"
-              ? "Abrindo a chamada direta no Teams…"
+              ? "Abrindo a janela de pré-ingresso…"
               : callLaunch.phase === "opened"
-                ? "Chamada direta aberta no Teams. Confirme a chamada no cliente Microsoft Teams."
+                ? "Pré-ingresso aberto. Ao continuar, o cliente Microsoft Teams fará a chamada real."
                 : callLaunch.phase === "open-failed"
-                  ? `O Teams não abriu a chamada automaticamente. ${callLaunch.message}`
+                  ? `Não foi possível abrir o pré-ingresso. ${callLaunch.message}`
                   : callLaunch.code === "graph_scope_unavailable" || callLaunch.code === "graph_forbidden"
-                    ? "O Graph não autorizou ler os participantes desta conversa (Chat.ReadBasic)."
+                    ? `${callLaunch.message} Se esta é a primeira tentativa após a atualização, entre novamente na Microsoft para conceder OnlineMeetings.ReadWrite.`
                     : callLaunch.message}</span>
           <div className="flex shrink-0 items-center gap-2">
+            {callLaunch.phase === "failed" && (callLaunch.code === "graph_scope_unavailable" || callLaunch.code === "graph_forbidden") && <button
+              className="inline-flex min-h-8 cursor-pointer items-center rounded-md border border-warning/40 bg-surface-2 px-2.5 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand"
+              type="button"
+              onClick={() => void useAuthStore.getState().startSignIn()}
+            >Atualizar acesso Microsoft</button>}
             {callLaunch.phase === "open-failed" && <button
               className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
               type="button"
-              onClick={() => void reopenDirectCall(callLaunch.joinUrl)}
+              onClick={() => void reopenMeetingPrejoin(callLaunch.joinUrl)}
               disabled={callLaunchRef.current}
-            >Abrir chamada</button>}
+            >Abrir pré-ingresso</button>}
             <button className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label="Fechar aviso da chamada" onClick={() => setCallLaunch(null)}><X size={15} /></button>
           </div>
         </div>}

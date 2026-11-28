@@ -1,34 +1,63 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { ChatStartupStatus } from "./chat-startup-sync";
 
 export function ChatStartupSplash() {
   const [status, setStatus] = useState("Conectando ao Teams e preparando suas conversas…");
   const [syncFailed, setSyncFailed] = useState(false);
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [recoveryIssue, setRecoveryIssue] = useState("");
+  const watchdogTimer = useRef<number | undefined>(undefined);
+
+  function armWatchdog() {
+    if (watchdogTimer.current !== undefined) window.clearTimeout(watchdogTimer.current);
+    watchdogTimer.current = window.setTimeout(() => {
+      setSyncFailed(true);
+      setReloadRequired(true);
+      setStatus("A janela principal parou de responder. Recarregue a inicialização para continuar.");
+    }, 55_000);
+  }
 
   useEffect(() => {
     let active = true;
     let receivedStatus = false;
     let unlisten: (() => void) | undefined;
     let handshakeTimer: number | undefined;
+    // Start locally before either webview event listener is ready. If Tauri's
+    // cross-window event bridge fails, the splash still transitions to recovery.
+    armWatchdog();
     void listen<ChatStartupStatus>("chat-startup-sync-status", ({ payload }) => {
       if (!active) return;
+      armWatchdog();
       receivedStatus = true;
       if (payload.status === "started") {
         setSyncFailed(false);
+        setReloadRequired(false);
+        setRecoveryIssue("");
         setStatus(payload.message ?? "Atualizando sua lista de conversas…");
       } else if (payload.status === "progress" && payload.phase === "catalog") {
+        setSyncFailed(false);
+        setReloadRequired(false);
+        setRecoveryIssue("");
         setStatus(payload.catalogPages && payload.catalogPages > 1
           ? `Atualizando sua lista de conversas… (${payload.catalogPages} páginas)`
           : "Atualizando sua lista de conversas…");
       } else if (payload.status === "progress" && payload.phase === "messages") {
+        setSyncFailed(false);
+        setReloadRequired(false);
+        setRecoveryIssue("");
         setStatus(payload.total
           ? `Sincronizando conversas recentes… ${payload.completed ?? 0} de ${payload.total}`
           : "Finalizando a sincronização das conversas…");
       } else if (payload.status === "ready") {
+        setSyncFailed(false);
+        setReloadRequired(false);
+        setRecoveryIssue("");
         setStatus("Preparando sua janela de conversas…");
       } else if (payload.status === "degraded") {
         setSyncFailed(true);
+        setReloadRequired(false);
         setStatus(payload.message ?? "Não foi possível sincronizar as conversas.");
       }
     }).then((dispose) => {
@@ -37,6 +66,7 @@ export function ChatStartupSplash() {
         dispose();
         return;
       }
+      armWatchdog();
       void emit("chat-startup-splash-ready").catch(() => {});
       handshakeTimer = window.setInterval(() => {
         if (receivedStatus) {
@@ -46,11 +76,18 @@ export function ChatStartupSplash() {
         }
         void emit("chat-startup-splash-ready").catch(() => {});
       }, 350);
-    }).catch(() => {});
+    }).catch((error) => {
+      if (!active) return;
+      setSyncFailed(true);
+      setReloadRequired(true);
+      setStatus("Não foi possível acompanhar a inicialização da janela principal.");
+      setRecoveryIssue(error instanceof Error ? error.message : String(error));
+    });
     return () => {
       active = false;
       unlisten?.();
       if (handshakeTimer !== undefined) window.clearInterval(handshakeTimer);
+      if (watchdogTimer.current !== undefined) window.clearTimeout(watchdogTimer.current);
     };
   }, []);
 
@@ -75,16 +112,33 @@ export function ChatStartupSplash() {
           <div className="motion-safe:animate-startup-progress h-full w-[36%] rounded-full bg-gradient-to-r from-startup-brand to-startup-brand-soft" />
         </div>}
         <span className="mt-3 text-[11px] text-startup-ink/70" aria-live="polite">{status}</span>
+        {recoveryIssue && <span className="mt-2 max-w-xs text-[10px] text-red-700" role="alert">{recoveryIssue}</span>}
         {syncFailed && <button
           type="button"
           className="mt-5 rounded-md border border-startup-ink/20 px-4 py-2 text-xs text-startup-ink transition-colors hover:bg-startup-ink/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-startup-brand"
           onClick={() => {
             setSyncFailed(false);
+            setRecoveryIssue("");
+            if (reloadRequired) {
+              setStatus("Recarregando a janela de conversas…");
+              armWatchdog();
+              void invoke("reload_startup_window").catch((error) => {
+                setSyncFailed(true);
+                setReloadRequired(true);
+                setRecoveryIssue(error instanceof Error ? error.message : "Não foi possível recarregar a janela.");
+              });
+              return;
+            }
             setStatus("Tentando sincronizar suas conversas novamente…");
-            void emit("chat-startup-retry").catch(() => {});
+            armWatchdog();
+            void emit("chat-startup-retry").catch((error) => {
+              setSyncFailed(true);
+              setReloadRequired(true);
+              setRecoveryIssue(error instanceof Error ? error.message : "Não foi possível solicitar uma nova tentativa.");
+            });
           }}
         >
-          Tentar novamente
+          {reloadRequired ? "Recarregar janela" : "Tentar novamente"}
         </button>}
       </section>
     </main>

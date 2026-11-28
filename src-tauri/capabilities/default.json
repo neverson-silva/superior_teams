@@ -5,6 +5,7 @@
   "windows": [
     "main",
     "chat-*",
+    "meeting-*",
     "auth-fallback"
   ],
   "permissions": [

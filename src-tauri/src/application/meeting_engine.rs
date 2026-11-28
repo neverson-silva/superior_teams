@@ -35,15 +35,18 @@ impl<P: MeetingParticipantSource, R: MeetingRemote> MeetingEngine<P, R> {
     pub async fn create_instant_meeting(
         &self,
         title: String,
-        chat_id: String,
+        chat_id: Option<String>,
     ) -> Result<InstantMeeting, AppError> {
-        let (attendee_ids, attendee_list_loaded) = match self
-            .participants
-            .chat_meeting_participant_ids(chat_id)
-            .await
-        {
-            Ok(ids) => (ids, true),
-            Err(_) => (Vec::new(), false),
+        let (attendee_ids, attendee_list_loaded) = match chat_id {
+            Some(chat_id) => match self
+                .participants
+                .chat_meeting_participant_ids(chat_id)
+                .await
+            {
+                Ok(ids) => (ids, true),
+                Err(_) => (Vec::new(), false),
+            },
+            None => (Vec::new(), true),
         };
         let mut meeting = self
             .remote
