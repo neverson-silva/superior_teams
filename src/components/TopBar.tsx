@@ -2,7 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Bell, Building2, Check, ChevronLeft, ChevronRight, ExternalLink, Home, MessageSquareText, Minus, Square, UserRound, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bell, Building2, Check, ChevronLeft, ChevronRight, ExternalLink, Home, LogOut, MessageSquareText, Minus, Square, UserRound, X } from "lucide-react";
 import { useAuthStore } from "../stores/auth.store";
 import { MessageSearch } from "../features/search/MessageSearch";
 import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "../features/search/search-types";
@@ -49,9 +49,7 @@ function getDesktopPlatform(): DesktopPlatform {
 }
 
 function getProfileMenuPosition(bounds: DOMRect | undefined, viewportWidth: number, viewportHeight: number, paired = false) {
-  // Keep both popovers visible on narrow windows. When there is room, each
-  // remains at the standard 316px width; otherwise they shrink equally and
-  // stay side by side instead of being clamped over one another.
+
   const width = paired
     ? Math.min(316, Math.max(0, Math.floor((viewportWidth - 36) / 2)))
     : Math.min(316, Math.max(0, viewportWidth - 24));
@@ -88,6 +86,8 @@ export function TopBar({
   const profile = useAuthStore((state) => state.currentUserProfile);
   const profileIssue = useAuthStore((state) => state.profileIssue);
   const profileCacheSafe = useAuthStore((state) => state.profileCacheSafe);
+  const signingOut = useAuthStore((state) => state.signingOut);
+  const signOut = useAuthStore((state) => state.signOut);
   const profileUserId = useCurrentTeamsUserId();
   const livePresence = usePresenceStore((state) => profileUserId ? state.byUserId[presenceKey(profileUserId)] : undefined);
   const applyPresenceUpdates = usePresenceStore((state) => state.applyUpdates);
@@ -456,7 +456,9 @@ export function TopBar({
             <section ref={profileMenuPanelRef} role="dialog" aria-label="Menu do perfil" aria-modal="false" style={{ top: profileMenuPosition.top, left: profileMenuPosition.left, width: profileMenuPosition.width }} className="animate-profile-menu-enter fixed z-[1000] max-h-[calc(100dvh-72px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
               <div className="flex h-9 items-center justify-between gap-3 px-3 pt-1">
                 <span className="truncate text-[13px] font-semibold text-app-text">Conta Microsoft 365</span>
-                <span className="shrink-0 text-[11px] text-muted">{authStatus === "authenticated" ? "Conectado" : "Desconectado"}</span>
+                {authStatus === "authenticated" || signingOut ? <button type="button" aria-label="Sair da conta Microsoft e apagar os dados locais" className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-wait disabled:opacity-60" onClick={() => void signOut()} disabled={signingOut || authStatus !== "authenticated"}>
+                  <LogOut size={13} aria-hidden="true" />{signingOut ? "Saindo…" : "Sair"}
+                </button> : <span className="shrink-0 text-[11px] text-muted">Desconectado</span>}
               </div>
               <div className="flex min-w-0 items-center gap-3 px-3 py-2">
                 <span className="relative grid size-11 shrink-0 place-items-center rounded-full bg-top-profile-background text-sm font-semibold text-text-on-accent">

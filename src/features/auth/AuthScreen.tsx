@@ -1,6 +1,45 @@
-import { useEffect } from "react";
-import { AlertCircle, LoaderCircle, LockKeyhole, ShieldCheck } from "lucide-react";
+import { useEffect, type PointerEvent } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  AlertCircle,
+  ArrowRight,
+  CalendarDays,
+  LoaderCircle,
+  MessageSquareText,
+  Video,
+  X,
+} from "lucide-react";
+import { TeamsBrandMark } from "../../components/TeamsBrandMark";
 import { useAuthStore } from "../../stores/auth.store";
+import "./AuthScreen.css";
+
+const welcomeCards = [
+  {
+    icon: MessageSquareText,
+    tone: "violet",
+    title: "Conversas à mão",
+    description: "Encontre suas conversas e veja quem está disponível para falar.",
+    footer: "Chat",
+    detail: "Mensagens e contatos",
+  },
+  {
+    icon: Video,
+    tone: "blue",
+    title: "Reuniões sem complicação",
+    description: "Confira a câmera e o microfone antes de entrar na reunião.",
+    footer: "Reuniões",
+    detail: "Áudio e vídeo",
+  },
+  {
+    icon: CalendarDays,
+    tone: "green",
+    title: "Sua agenda num só lugar",
+    description: "Veja seus compromissos do dia, da semana ou do mês.",
+    footer: "Calendário",
+    detail: "Dia, semana e mês",
+  },
+];
 
 export function AuthScreen() {
   const canSignIn = useAuthStore((state) => state.canSignIn);
@@ -11,58 +50,81 @@ export function AuthScreen() {
 
   useEffect(() => { void initialize(); }, [initialize]);
 
+  const moveWindow = (event: PointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || !isTauri()) return;
+    if (event.target instanceof Element && event.target.closest("button, a, input, [role='button']")) return;
+    void getCurrentWindow().startDragging().catch(() => {});
+  };
+  const closeWindow = () => {
+    if (isTauri()) void getCurrentWindow().close().catch(() => {});
+  };
+
   return (
-    <main className="relative grid h-full min-h-0 w-full place-items-center overflow-hidden bg-app-bg px-5 py-6">
-      <div className="pointer-events-none absolute -left-24 -top-28 size-72 rounded-full bg-brand-wash opacity-55" aria-hidden="true" />
-      <div className="pointer-events-none absolute -bottom-40 -right-28 size-80 rounded-full bg-brand-wash opacity-40" aria-hidden="true" />
-
-      <section className="relative flex w-full max-w-[390px] flex-col rounded-2xl border border-line bg-surface-1 p-7 shadow-panel">
-        <div className="mb-8 flex items-center gap-3">
-          <div className="grid size-11 place-items-center rounded-xl bg-brand text-lg font-bold tracking-tight text-text-on-accent">ST</div>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-app-text">SuperiorTeams</p>
-            <p className="mt-0.5 text-xs text-muted">Seu espaço de trabalho</p>
+    <main className="auth-welcome">
+      <section className="auth-welcome__frame" aria-labelledby="auth-welcome-title">
+        <header className="auth-welcome__titlebar" onPointerDown={moveWindow}>
+          <div className="auth-welcome__brand">
+            <TeamsBrandMark className="auth-welcome__brand-mark" />
+            <span>Superior Teams · Microsoft 365</span>
           </div>
-          <ShieldCheck className="ml-auto text-brand-bright" size={19} aria-hidden="true" />
-        </div>
+          <button className="auth-welcome__close" type="button" aria-label="Fechar janela" title="Fechar" onClick={closeWindow}>
+            <X size={16} aria-hidden="true" />
+          </button>
+        </header>
 
-        <div className="mb-5 grid size-12 place-items-center rounded-2xl bg-brand-wash text-brand-bright">
-          <MicrosoftMark />
-        </div>
-        <h1 className="text-[23px] font-semibold leading-tight tracking-tight text-app-text">Entre com sua conta Microsoft</h1>
-        <p className="mt-2 text-sm leading-relaxed text-muted">A entrada oficial será exibida em uma janela compacta. Sua senha e a verificação da conta ficam com a Microsoft.</p>
-
-        {issue && (
-          <div className="mt-5 flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/10 p-3.5 text-sm text-warning" role="alert">
-            <AlertCircle className="mt-0.5 shrink-0" size={16} />
-            <span>{issue.message}</span>
+        <div className="auth-welcome__content">
+          <div className="auth-welcome__intro">
+            <div className="auth-welcome__intro-copy">
+              <div className="auth-welcome__eyebrow">
+                <span className="auth-welcome__pulse" aria-hidden="true" />
+                ULTRARRÁPIDO · ULTRALEVE
+              </div>
+              <h1 id="auth-welcome-title">Bem-vindo ao <span>Superior Teams</span></h1>
+              <p>Um app que usa pouca memória para você conversar, participar de reuniões e acompanhar sua agenda.</p>
+            </div>
+            {canSignIn && (
+              <div className="auth-welcome__status">
+                <span className="auth-welcome__status-dot" aria-hidden="true" />
+                <span>Pronto para conectar</span>
+              </div>
+            )}
           </div>
-        )}
 
-        <button
-          className="mt-6 inline-flex min-h-11 w-full items-center justify-center gap-2.5 rounded-xl bg-brand px-4 text-sm font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-70"
-          type="button"
-          onClick={() => void startSignIn()}
-          disabled={!canSignIn || signingIn}
-        >
-          {signingIn ? <LoaderCircle className="animate-spin" size={16} /> : <LockKeyhole size={16} />}
-          <span>{signingIn ? "Aguardando a Microsoft…" : "Entrar com a Microsoft"}</span>
-        </button>
+          <div className="auth-welcome__cards" aria-label="Recursos do Superior Teams">
+            {welcomeCards.map(({ icon: Icon, tone, title, description, footer, detail }) => (
+              <article className={`auth-welcome__card auth-welcome__card--${tone}`} key={title}>
+                <div className="auth-welcome__card-icon"><Icon size={19} strokeWidth={1.8} aria-hidden="true" /></div>
+                <h2>{title}</h2>
+                <p>{description}</p>
+                <div className="auth-welcome__card-meta">
+                  <span>{footer}</span>
+                  <span>{detail}</span>
+                </div>
+              </article>
+            ))}
+          </div>
 
-        <div className="mt-5 flex items-start gap-2 border-t border-line pt-4 text-[11px] leading-relaxed text-muted">
-          <LockKeyhole className="mt-0.5 shrink-0" size={13} aria-hidden="true" />
-          <span>Autenticação oficial Microsoft com código PKCE e sessão guardada no cofre do sistema.</span>
+          {issue && (
+            <div className="auth-welcome__issue" role="alert">
+              <AlertCircle size={14} aria-hidden="true" />
+              <span>{issue.message}</span>
+            </div>
+          )}
+
+          <footer className="auth-welcome__footer">
+            <button
+              className="auth-welcome__primary"
+              type="button"
+              onClick={() => void startSignIn()}
+              disabled={!canSignIn || signingIn}
+            >
+              {signingIn && <LoaderCircle className="auth-welcome__spinner" size={16} aria-hidden="true" />}
+              <span>{signingIn ? "Aguardando a Microsoft…" : "Entrar"}</span>
+              {!signingIn && <ArrowRight size={15} aria-hidden="true" />}
+            </button>
+          </footer>
         </div>
       </section>
     </main>
   );
-}
-
-function MicrosoftMark() {
-  return <span className="grid grid-cols-2 gap-[3px]" aria-hidden="true">
-    <i className="size-[9px] rounded-[2px] bg-brand-bright" />
-    <i className="size-[9px] rounded-[2px] bg-brand" />
-    <i className="size-[9px] rounded-[2px] bg-brand" />
-    <i className="size-[9px] rounded-[2px] bg-brand-bright" />
-  </span>;
 }

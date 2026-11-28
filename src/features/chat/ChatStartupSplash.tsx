@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
+import { TeamsBrandMark } from "../../components/TeamsBrandMark";
 import type { ChatStartupStatus } from "./chat-startup-sync";
 
 export function ChatStartupSplash() {
@@ -54,7 +55,7 @@ export function ChatStartupSplash() {
         setSyncFailed(false);
         setReloadRequired(false);
         setRecoveryIssue("");
-        setStatus("Preparando sua janela de conversas…");
+        setStatus(payload.message ?? "Preparando sua janela de conversas…");
       } else if (payload.status === "degraded") {
         setSyncFailed(true);
         setReloadRequired(false);
@@ -106,7 +107,7 @@ export function ChatStartupSplash() {
       </div>
 
       <section className="motion-safe:animate-startup-fade-in relative z-10 flex w-full flex-col items-center px-10 text-center">
-        <TeamsLikeMark />
+        <TeamsBrandMark className="size-[104px]" />
         <h1 className="mb-0 mt-5 text-[26px] font-medium tracking-[-0.04em] text-startup-ink">Superior Teams</h1>
         {!syncFailed && <div className="mt-14 h-[6px] w-full max-w-[258px] overflow-hidden rounded-full bg-startup-lavender" aria-hidden="true">
           <div className="motion-safe:animate-startup-progress h-full w-[36%] rounded-full bg-gradient-to-r from-startup-brand to-startup-brand-soft" />
@@ -142,19 +143,5 @@ export function ChatStartupSplash() {
         </button>}
       </section>
     </main>
-  );
-}
-
-function TeamsLikeMark() {
-  return (
-    <svg className="size-[104px]" viewBox="0 0 104 104" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-      <circle cx="67" cy="21" r="16" className="fill-startup-brand-soft" />
-      <circle cx="89" cy="33" r="12" className="fill-startup-brand" />
-      <path d="M43 48c0-10 8-18 18-18h12c10 0 18 8 18 18v9H43v-9Z" className="fill-startup-brand" />
-      <circle cx="31" cy="38" r="15" className="fill-startup-brand-soft" />
-      <path d="M8 84c0-13 10-23 23-23s23 10 23 23v8H8v-8Z" className="fill-startup-brand-soft" />
-      <rect x="27" y="42" width="57" height="52" rx="10" className="fill-startup-brand" />
-      <path d="M40 55h31v7h-11v23h-9V62H40v-7Z" className="fill-text-on-accent" />
-    </svg>
   );
 }

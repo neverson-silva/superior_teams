@@ -81,6 +81,7 @@ type RealtimeSignal =
   | { kind: "messageLoss" };
 type CallLaunch =
   | { phase: "creating" }
+  | { phase: "authorizing" }
   | { phase: "opening"; joinUrl: string }
   | { phase: "opened"; joinUrl: string }
   | { phase: "open-failed"; joinUrl: string; message: string }
@@ -517,6 +518,7 @@ export function ChatScreen({
   const [messageIssue, setMessageIssue] = useState<AuthIssue | null>(null);
   const authIssue = useAuthStore((state) => state.issue);
   const authStatus = useAuthStore((state) => state.status);
+  const requestingMeetingPermissions = useAuthStore((state) => state.signingIn);
   const currentUserId = useCurrentTeamsUserId();
   const showChatPreviews = useAppStore((state) => state.showChatPreviews);
   const currentUserDisplayName = useAuthStore((state) => {
@@ -1868,10 +1870,32 @@ export function ChatScreen({
     callLaunchRef.current = true;
     setCallLaunch({ phase: "creating" });
     try {
-      const meeting = await createInstantMeeting(title, chatId);
-      setCallLaunch({ phase: "opening", joinUrl: meeting.joinUrl });
-      await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
-      setCallLaunch({ phase: "opened", joinUrl: meeting.joinUrl });
+      const createAndOpen = async () => {
+        const meeting = await createInstantMeeting(title, chatId);
+        setCallLaunch({ phase: "opening", joinUrl: meeting.joinUrl });
+        await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
+        setCallLaunch({ phase: "opened", joinUrl: meeting.joinUrl });
+      };
+      try {
+        await createAndOpen();
+      } catch (error) {
+        const issue = readIssue(error);
+        const needsConsent = issue.code === "graph_scope_unavailable"
+          || (issue.code === "graph_forbidden" && /insufficient permissions/i.test(issue.message));
+        if (!needsConsent) throw error;
+        setCallLaunch({ phase: "authorizing" });
+        const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
+        if (!granted) {
+          const permissionIssue = useAuthStore.getState().connectionIssue;
+          setCallLaunch({
+            phase: "failed",
+            code: permissionIssue?.code ?? "graph_scope_unavailable",
+            message: permissionIssue?.message ?? "A Microsoft precisa aprovar o acesso a reuniões e agenda.",
+          });
+          return;
+        }
+        await createAndOpen();
+      }
     } catch (error) {
       const issue = readIssue(error);
       if (isReauthenticationIssue(issue)) {
@@ -4186,21 +4210,32 @@ export function ChatScreen({
         {callLaunch && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${callLaunch.phase === "failed" ? "border-warning/30 bg-warning/10 text-warning" : "border-line bg-surface-2 text-app-text"}`} role="status" aria-live="polite">
           <span className="min-w-0">{callLaunch.phase === "creating"
             ? "Criando a reunião e preparando o pré-ingresso…"
+            : callLaunch.phase === "authorizing"
+              ? "Solicitando à Microsoft acesso às reuniões e à agenda…"
             : callLaunch.phase === "opening"
               ? "Abrindo a janela de pré-ingresso…"
               : callLaunch.phase === "opened"
                 ? "Pré-ingresso aberto. Ao continuar, o cliente Microsoft Teams fará a chamada real."
                 : callLaunch.phase === "open-failed"
                   ? `Não foi possível abrir o pré-ingresso. ${callLaunch.message}`
-                  : callLaunch.code === "graph_scope_unavailable" || callLaunch.code === "graph_forbidden"
-                    ? `${callLaunch.message} Se esta é a primeira tentativa após a atualização, entre novamente na Microsoft para conceder OnlineMeetings.ReadWrite.`
-                    : callLaunch.message}</span>
+                  : callLaunch.message}</span>
           <div className="flex shrink-0 items-center gap-2">
-            {callLaunch.phase === "failed" && (callLaunch.code === "graph_scope_unavailable" || callLaunch.code === "graph_forbidden") && <button
+            {callLaunch.phase === "failed" && ["graph_scope_unavailable", "graph_forbidden", "graph_admin_consent_denied"].includes(callLaunch.code ?? "") && <button
               className="inline-flex min-h-8 cursor-pointer items-center rounded-md border border-warning/40 bg-surface-2 px-2.5 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand"
               type="button"
-              onClick={() => void useAuthStore.getState().startSignIn()}
-            >Atualizar acesso Microsoft</button>}
+              disabled={requestingMeetingPermissions}
+              onClick={() => void (async () => {
+                const auth = useAuthStore.getState();
+                const granted = await auth.requestMeetingCalendarPermissions();
+                if (granted && selectedChat) {
+                  setCallLaunch(null);
+                  void createAndOpenMeeting(`Reunião · ${selectedChat.title}`, selectedChat.id);
+                  return;
+                }
+                const permissionIssue = useAuthStore.getState().connectionIssue;
+                if (permissionIssue) setCallLaunch({ phase: "failed", code: permissionIssue.code ?? "graph_scope_unavailable", message: permissionIssue.message });
+              })()}
+            >{requestingMeetingPermissions ? "Aguardando a Microsoft…" : "Solicitar aprovação para reuniões e agenda"}</button>}
             {callLaunch.phase === "open-failed" && <button
               className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
               type="button"

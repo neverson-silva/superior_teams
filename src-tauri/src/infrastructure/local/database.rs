@@ -813,6 +813,7 @@ impl Database {
             transaction.execute("DELETE FROM calendar_search_entries", ())?;
             transaction.execute("DELETE FROM calendar_range_cache", ())?;
             transaction.execute("DELETE FROM global_search_history", ())?;
+            transaction.execute("DELETE FROM notification_receipts", ())?;
             transaction.execute(
                 "DELETE FROM app_metadata WHERE key IN ('current_user_id','last_selected_chat_id','chat_sections_snapshot','current_user_profile','media_scan_v1','media_scan_v2','media_scan_v4','media_reply_scan_v3','media_epoch')",
                 (),

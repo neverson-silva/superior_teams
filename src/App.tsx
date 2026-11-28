@@ -81,7 +81,6 @@ export default function App() {
   const notificationPreferencesRef = useRef<{ expiresAt: number; value: { chatMessagesBanner: boolean; personalMentionsBanner: boolean; everyoneMentionsBanner: boolean; showPreview: boolean } } | null>(null);
   const notificationMuteCacheRef = useRef(new Map<string, { expiresAt: number; value: { alertsMuted: boolean; desktopOverride: "inherit" | "on" | "off" } }>());
   const notificationPermissionAsked = useRef(false);
-  const signInLaunchAttempted = useRef(false);
   const [searchConversationRequest, setSearchConversationRequest] = useState<SearchConversationRequest | null>(null);
   const [searchProfileRequest, setSearchProfileRequest] = useState<SearchProfileRequest | null>(null);
   const [teamChannelNavigationRequest, setTeamChannelNavigationRequest] = useState<TeamChannelNavigationRequest | null>(null);
@@ -134,7 +133,12 @@ export default function App() {
     let active = true;
     let unlisten: (() => void) | undefined;
     void listen("chat-startup-splash-ready", () => {
-      if (active) void emit("chat-startup-sync-status", startupStatusRef.current).catch(() => {});
+      if (!active) return;
+      const auth = useAuthStore.getState();
+      const status: ChatStartupStatus = auth.signingIn && auth.status !== "authenticated"
+        ? { status: "started", message: "Confirmando sua conta Microsoft…" }
+        : startupStatusRef.current;
+      void emit("chat-startup-sync-status", status).catch(() => {});
     }).then((dispose) => {
       unlisten = dispose;
       if (!active) dispose();
@@ -466,14 +470,13 @@ export default function App() {
   }, []);
 
   const previousAuthStatus = useRef(authStatus);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = previousAuthStatus.current;
     previousAuthStatus.current = authStatus;
     if (startupFinished.current && previous !== "authenticated" && authStatus === "authenticated") {
       startupFinished.current = false;
       startupWorkStarted.current = false;
       startupStatusRef.current = { status: "started", message: "Restaurando sua sessão…" };
-      signInLaunchAttempted.current = false;
       startupCycleStartedAt.current = performance.now();
       beginStartupCycle("post-login");
       setStartupChatSnapshot(null);
@@ -538,23 +541,6 @@ export default function App() {
   }, [authStatus, mainFirstFramePresented, mainWindowPresented]);
 
   useEffect(() => {
-    if (!mainWindowPresented) return;
-    const authenticated = authStatus === "authenticated";
-    if (authenticated) {
-      signInLaunchAttempted.current = false;
-      return;
-    }
-    void invoke("set_authenticated_window", { authenticated: false }).catch(() => {});
-    if ((authStatus === "anonymous" || (authStatus === "needs-attention" && isReauthenticationIssue(authIssue)))
-      && useAuthStore.getState().initialized
-      && !signInLaunchAttempted.current
-      && !useAuthStore.getState().signingIn) {
-      signInLaunchAttempted.current = true;
-      void useAuthStore.getState().startSignIn();
-    }
-  }, [authIssue, authStatus, mainWindowPresented]);
-
-  useEffect(() => {
     if (authStatus !== "checking") markStartupMilestone("session-ready");
   }, [authStatus]);
 
@@ -612,8 +598,19 @@ export default function App() {
 
     void (async () => {
       if (authStatus !== "authenticated") {
-        await preloadChatScreen;
-        if (active) finishStartup();
+        publishChatStartupStatus({
+          status: "ready",
+          message: authStatus === "needs-attention"
+            ? "Sua sessão Microsoft precisa ser conectada novamente…"
+            : "Nenhuma sessão Microsoft encontrada. Preparando o acesso à sua conta…",
+        });
+        const remainingSplashTime = Math.max(
+          0,
+          MINIMUM_SPLASH_DURATION_MS - (performance.now() - startupCycleStartedAt.current),
+        );
+        revealTimer = window.setTimeout(() => {
+          if (active) finishStartup();
+        }, remainingSplashTime);
         return;
       }
 
@@ -706,6 +703,25 @@ export default function App() {
     };
   }, [applyPresenceUpdates, authStatus, chatStartupRetryVersion, finishStartup, profileCacheSafe, profileReady, publishChatStartupStatus]);
 
+  useEffect(() => {
+    if (authStatus !== "anonymous") return;
+    notificationQueueRef.current.clear();
+    notificationPreferencesRef.current = null;
+    notificationMuteCacheRef.current.clear();
+    usePresenceStore.getState().clear();
+    activeChatIdRef.current = "";
+    setActiveChatId("");
+    setStartupChatSnapshot(null);
+    setSearchPageRequest(null);
+    setSearchConversationRequest(null);
+    setSearchProfileRequest(null);
+    setTeamChannelNavigationRequest(null);
+    setCalendarSearchNavigationRequest(null);
+    searchReturnScreenRef.current = "chat";
+    setCallPanelOpen(false);
+    setScreen("chat");
+  }, [authStatus]);
+
   const openSearchConversation = useCallback((chatId: string, messageId?: string) => {
     if (chatId.startsWith("channel:")) {
       const channelPath = chatId.slice("channel:".length);
@@ -792,7 +808,11 @@ export default function App() {
     window.dispatchEvent(new CustomEvent("superior-teams:open-conversation-search"));
   }, [screen]);
 
-  if (!mainStartupReady) return null;
+  if (!mainStartupReady) return (
+    <main className="grid h-full place-items-center bg-startup-canvas text-sm text-startup-ink" role="status">
+      Preparando sua janela de conversas…
+    </main>
+  );
   if (authStatus === "anonymous" || (authStatus === "needs-attention" && isReauthenticationIssue(authIssue))) {
     return <AuthScreen />;
   }

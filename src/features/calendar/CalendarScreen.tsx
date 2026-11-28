@@ -200,18 +200,64 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     navigateToDate(next);
   }
 
+  async function launchQuickMeeting() {
+    const meeting = await createInstantMeeting("Reunião instantânea");
+    await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
+  }
+
+  function showQuickMeetingError(error: unknown) {
+    const issue = readAppError(error, "Não foi possível preparar a reunião.");
+    setQuickMeetingIssue(calendarIssue(error, "Não foi possível preparar a reunião."));
+    setQuickMeetingNeedsConsent(["graph_forbidden", "graph_scope_unavailable", "graph_admin_consent_denied"].includes(issue.code ?? ""));
+  }
+
   async function startMeetingNow() {
     if (quickMeetingPending) return;
     setQuickMeetingPending(true);
     setQuickMeetingIssue("");
     setQuickMeetingNeedsConsent(false);
     try {
-      const meeting = await createInstantMeeting("Reunião instantânea");
-      await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
+      await launchQuickMeeting();
     } catch (error) {
       const issue = readAppError(error, "Não foi possível preparar a reunião.");
-      setQuickMeetingIssue(calendarIssue(error, "Não foi possível preparar a reunião."));
-      setQuickMeetingNeedsConsent(issue.code === "graph_forbidden" || issue.code === "graph_scope_unavailable");
+      const needsConsent = issue.code === "graph_scope_unavailable"
+        || (issue.code === "graph_forbidden" && /insufficient permissions/i.test(issue.message));
+      if (!needsConsent) {
+        showQuickMeetingError(error);
+        return;
+      }
+      setQuickMeetingIssue("Solicitando à Microsoft acesso às reuniões e à agenda…");
+      const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
+      if (!granted) {
+        const permissionIssue = useAuthStore.getState().connectionIssue;
+        showQuickMeetingError(permissionIssue ?? error);
+        return;
+      }
+      setQuickMeetingIssue("");
+      try {
+        await launchQuickMeeting();
+      } catch (retryError) {
+        showQuickMeetingError(retryError);
+      }
+    } finally {
+      setQuickMeetingPending(false);
+    }
+  }
+
+  async function grantMeetingCalendarPermissions() {
+    if (quickMeetingPending) return;
+    setQuickMeetingPending(true);
+    try {
+      const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
+      if (!granted) {
+        showQuickMeetingError(useAuthStore.getState().connectionIssue ?? { message: "A Microsoft não liberou as permissões de reuniões e agenda." });
+        return;
+      }
+      setQuickMeetingIssue("");
+      setQuickMeetingNeedsConsent(false);
+      await launchQuickMeeting();
+    } catch (error) {
+      showQuickMeetingError(error);
     } finally {
       setQuickMeetingPending(false);
     }
@@ -374,7 +420,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
           <Plus size={16} /><span className="max-[680px]:hidden">Nova reunião</span>
         </button>
       </header>
-      {quickMeetingIssue && <div className="flex min-h-9 shrink-0 items-center gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning" role="alert"><span className="min-w-0 flex-1">{quickMeetingIssue}</span>{quickMeetingNeedsConsent && <button type="button" className="shrink-0 cursor-pointer rounded-md border border-warning/40 px-2.5 py-1 font-medium text-warning hover:bg-warning/10 focus-visible:outline-2 focus-visible:outline-warning" onClick={() => void useAuthStore.getState().startSignIn()}>Atualizar acesso Microsoft</button>}</div>}
+      {quickMeetingIssue && <div className="flex min-h-9 shrink-0 items-center gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning" role="alert"><span className="min-w-0 flex-1">{quickMeetingIssue}</span>{quickMeetingNeedsConsent && <button type="button" disabled={quickMeetingPending} className="shrink-0 cursor-pointer rounded-md border border-warning/40 px-2.5 py-1 font-medium text-warning hover:bg-warning/10 focus-visible:outline-2 focus-visible:outline-warning disabled:cursor-wait disabled:opacity-60" onClick={() => void grantMeetingCalendarPermissions()}>{quickMeetingPending ? "Aguardando a Microsoft…" : "Solicitar aprovação para reuniões e agenda"}</button>}</div>}
       {((issue && !result) || pending || result?.truncated) && (
         <div className={`flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-4 text-xs ${issue ? "bg-danger-subtle text-danger" : "bg-surface-2 text-muted"}`} role={issue ? "alert" : "status"}>
           {pending && !issue && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}

@@ -81,6 +81,13 @@ MOVER A PARPPTE DIREITA DO calendario
 PARA A PARTE DIREITA DO CHAT, E TER UM BUTTON ALI PARA DEIXAR  PINADDO, DAI NUNCA fecha
 
 ------
+
+quando apenas uma pessoa estiver digitando algo, em uma conversa direta 
+ao inves de mostrar "alguem esta digitando"... mostre "Esta digitando uma mensagem"...
+todos os digitando... tem que ter animacao.
+
+
+----
 nas chamadas diretas sem reuniao, nas chamadas vindas de reuniao
 assim como no original ter tipo um health check para verificar 
 qualidade da conexao, se estamos conectados ainda. 

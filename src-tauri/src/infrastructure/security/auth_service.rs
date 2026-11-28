@@ -19,12 +19,13 @@ use crate::{
 
 const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
 const TENANT: &str = "common";
+const ADMIN_CONSENT_TENANT: &str = "organizations";
 const REDIRECT_URI: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
-// Keep the Skype resource first so the initial token audience is unchanged.
-// Better Teams also requests the delegated Graph meeting grant at consent
-// time; later Graph `/.default` refreshes only include scopes granted here.
 const INITIAL_SCOPE: &str = "https://api.spaces.skype.com/.default offline_access";
-const MEETING_GRAPH_CONSENT_SCOPE: &str = "https://graph.microsoft.com/OnlineMeetings.ReadWrite";
+// Request Graph permissions in a separate authorization round. Microsoft Entra
+// rejects a request that mixes these delegated scopes with the Teams `/.default`
+// scope used by the chat service.
+const GRAPH_FEATURE_SCOPE: &str = "https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/MailboxSettings.Read https://graph.microsoft.com/OnlineMeetings.ReadWrite https://graph.microsoft.com/OnlineMeetingArtifact.Read.All https://graph.microsoft.com/OnlineMeetingTranscript.Read.All";
 const CREDENTIAL_SERVICE: &str = "com.superiorteams.app";
 const CREDENTIAL_USER: &str = "microsoft.refresh-token";
 const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
@@ -34,6 +35,7 @@ pub struct AuthService {
     pending: Arc<Mutex<Option<PendingLogin>>>,
     sign_in_error: Arc<Mutex<Option<AppError>>>,
     session: Arc<Mutex<Option<Session>>>,
+    account_operation_lock: Arc<Mutex<()>>,
     saved_session: Arc<RwLock<Option<bool>>>,
     http: reqwest::Client,
     tokens: Arc<CachedTokens>,
@@ -57,6 +59,7 @@ struct PendingLogin {
     verifier: String,
     state: String,
     created_at: u64,
+    admin_consent: bool,
 }
 
 #[derive(Default)]
@@ -90,6 +93,7 @@ impl AuthService {
             pending: Arc::new(Mutex::new(None)),
             sign_in_error: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(None)),
+            account_operation_lock: Arc::new(Mutex::new(())),
             saved_session: Arc::new(RwLock::new(None)),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -124,6 +128,26 @@ impl AuthService {
     /// Starts the same native-client OAuth + PKCE route used by Better Teams.
     /// The caller renders the returned Microsoft URL in an in-app WebView.
     pub async fn begin_sign_in(&self) -> Result<LoginStart, AppError> {
+        let _account_operation = self.account_operation_lock.lock().await;
+        self.begin_authorization(INITIAL_SCOPE, true, false).await
+    }
+
+    /// Requests the delegated Graph scopes used by the calendar and meeting
+    /// features without replacing the existing Teams sign-in flow.
+    pub async fn begin_meeting_calendar_consent(&self) -> Result<LoginStart, AppError> {
+        let _account_operation = self.account_operation_lock.lock().await;
+        if !self.has_saved_session().await? {
+            return Err(auth_required());
+        }
+        self.begin_authorization(GRAPH_FEATURE_SCOPE, false, true).await
+    }
+
+    async fn begin_authorization(
+        &self,
+        scope: &str,
+        reset_session: bool,
+        admin_consent: bool,
+    ) -> Result<LoginStart, AppError> {
         let verifier = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -131,16 +155,47 @@ impl AuthService {
         );
         let state = uuid::Uuid::new_v4().simple().to_string();
         let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-        let authorize_url = authorize_url(&challenge, &state);
+        let authorize_url = if admin_consent {
+            admin_consent_url(&state, scope)
+        } else {
+            authorize_url(&challenge, &state, scope)
+        };
         *self.pending.lock().await = Some(PendingLogin {
-            verifier,
+            verifier: if admin_consent { String::new() } else { verifier },
             state,
             created_at: now_secs(),
+            admin_consent,
         });
         *self.sign_in_error.lock().await = None;
-        *self.session.lock().await = None;
-        self.tokens.by_scope.write().await.clear();
+        if reset_session {
+            *self.session.lock().await = None;
+            self.tokens.by_scope.write().await.clear();
+        }
         Ok(LoginStart { authorize_url })
+    }
+
+    /// Forces token acquisition for the Graph permissions requested by the
+    /// calendar and meeting consent screen. The tokens remain in Rust memory.
+    pub async fn validate_meeting_calendar_permissions(&self) -> Result<(), AppError> {
+        for scope in [
+            "Calendars.ReadWrite",
+            "MailboxSettings.Read",
+            "OnlineMeetings.ReadWrite",
+            "OnlineMeetingArtifact.Read.All",
+            "OnlineMeetingTranscript.Read.All",
+        ] {
+            self.delegated_access_token("https://graph.microsoft.com", scope)
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "graph_scope_unavailable",
+                        format!(
+                            "A Microsoft ainda não liberou {scope} para esta conta. Se a organização exigir aprovação, peça ao administrador do Microsoft 365 para aprovar o Superior Teams."
+                        ),
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     pub async fn cancel_sign_in(&self, user_cancelled: bool) {
@@ -157,16 +212,70 @@ impl AuthService {
     /// refresh tokens remain in Rust; only the refresh token is persisted in
     /// the operating-system credential store.
     pub async fn complete_sign_in(&self, callback: &str) -> Result<(), AppError> {
+        let _account_operation = self.account_operation_lock.lock().await;
         let result = self.exchange_authorization_code(callback).await;
         match result {
             Ok(()) => {
                 *self.pending.lock().await = None;
                 *self.session.lock().await = None;
+                self.tokens.by_scope.write().await.clear();
                 *self.sign_in_error.lock().await = None;
                 Ok(())
             }
             Err(error) => {
                 *self.pending.lock().await = None;
+                *self.sign_in_error.lock().await = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn complete_authorization_callback(&self, callback: &str) -> Result<(), AppError> {
+        if self.pending.lock().await.as_ref().is_some_and(|pending| pending.admin_consent) {
+            self.complete_admin_consent(callback).await
+        } else {
+            self.complete_sign_in(callback).await
+        }
+    }
+
+    async fn complete_admin_consent(&self, callback: &str) -> Result<(), AppError> {
+        let _account_operation = self.account_operation_lock.lock().await;
+        let pending = self.pending.lock().await.take().ok_or_else(|| {
+            AppError::new("auth_callback_unexpected", "A solicitação de aprovação Microsoft expirou.")
+        })?;
+        let result = (|| {
+            if !pending.admin_consent || now_secs().saturating_sub(pending.created_at) > LOGIN_TTL.as_secs() {
+                return Err(AppError::new("auth_callback_expired", "A solicitação de aprovação Microsoft expirou."));
+            }
+            let url = Url::parse(callback).map_err(|_| AppError::new("auth_callback_invalid", "O retorno da aprovação Microsoft é inválido."))?;
+            if !is_microsoft_callback(&url) {
+                return Err(AppError::new("auth_callback_invalid", "O retorno não veio da Microsoft."));
+            }
+            let pairs = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
+            if pairs.get("state").map(String::as_str) != Some(pending.state.as_str()) {
+                return Err(AppError::new("auth_callback_state", "Não foi possível validar a aprovação Microsoft."));
+            }
+            if let Some(error) = pairs.get("error") {
+                let detail = pairs.get("error_description").map(String::as_str).unwrap_or_default();
+                let detail = detail.chars().take(240).collect::<String>();
+                return Err(AppError::new(
+                    "graph_admin_consent_denied",
+                    format!("A Microsoft não aprovou as permissões de reuniões e agenda ({error}). Peça a um administrador do Microsoft 365 para aprovar o Superior Teams. {detail}"),
+                ));
+            }
+            if !pairs.get("admin_consent").is_some_and(|value| value.eq_ignore_ascii_case("true")) {
+                return Err(AppError::new("graph_admin_consent_denied", "A Microsoft não confirmou a aprovação das permissões. Peça a um administrador do Microsoft 365 para aprovar o Superior Teams."));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                *self.session.lock().await = None;
+                self.tokens.by_scope.write().await.clear();
+                *self.sign_in_error.lock().await = None;
+                Ok(())
+            }
+            Err(error) => {
                 *self.sign_in_error.lock().await = Some(error.clone());
                 Err(error)
             }
@@ -282,6 +391,26 @@ impl AuthService {
             .access_token(&Scope::new(resource, scope_name), false)
             .await
             .map_err(map_session_error)
+    }
+
+    /// Ends this app's Microsoft session and clears all in-memory token state.
+    /// Microsoft tenant consent and operating-system device permissions are
+    /// managed outside this app and are intentionally left untouched.
+    pub async fn sign_out(&self) -> Result<(), AppError> {
+        let _account_operation = self.account_operation_lock.lock().await;
+        let mut refresh_state = self.tokens.refresh_lock.lock().await;
+
+        // Delete the durable credential before changing the in-memory state so
+        // a keychain failure does not leave the UI claiming the user is signed out.
+        delete_refresh_token().await?;
+
+        self.tokens.by_scope.write().await.clear();
+        *refresh_state = None;
+        *self.session.lock().await = None;
+        *self.pending.lock().await = None;
+        *self.sign_in_error.lock().await = None;
+        *self.saved_session.write().await = Some(false);
+        Ok(())
     }
 }
 
@@ -437,7 +566,7 @@ pub fn is_microsoft_callback(url: &Url) -> bool {
             .eq_ignore_ascii_case("/common/oauth2/nativeclient")
 }
 
-fn authorize_url(challenge: &str, state: &str) -> String {
+fn authorize_url(challenge: &str, state: &str, scope: &str) -> String {
     let mut url = Url::parse(&format!(
         "https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
     ))
@@ -447,13 +576,23 @@ fn authorize_url(challenge: &str, state: &str) -> String {
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("response_mode", "query")
-        .append_pair(
-            "scope",
-            &format!("{INITIAL_SCOPE} {MEETING_GRAPH_CONSENT_SCOPE}"),
-        )
+        .append_pair("scope", scope)
         .append_pair("prompt", "consent")
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state);
+    url.into()
+}
+
+fn admin_consent_url(state: &str, scope: &str) -> String {
+    let mut url = Url::parse(&format!(
+        "https://login.microsoftonline.com/{ADMIN_CONSENT_TENANT}/v2.0/adminconsent"
+    ))
+    .expect("fixed Microsoft admin-consent URL is valid");
+    url.query_pairs_mut()
+        .append_pair("client_id", CLIENT_ID)
+        .append_pair("scope", scope)
+        .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("state", state);
     url.into()
 }
@@ -469,8 +608,19 @@ fn token_url() -> String {
 /// requested scope.
 fn refresh_scope(scope: &Scope) -> String {
     let resource = scope.resource.trim_end_matches('/');
-    let requested = if resource.eq_ignore_ascii_case("https://graph.microsoft.com")
-        || resource.eq_ignore_ascii_case(CHAT_SERVICE_RESOURCE)
+    let requested = if resource.eq_ignore_ascii_case("https://graph.microsoft.com") {
+        let permission = match scope.name.as_ref() {
+            "Calendars.ReadBasic" | "Calendars.Read" | "Calendars.ReadWrite" => {
+                "Calendars.ReadWrite"
+            }
+            "OnlineMeetings.Read" | "OnlineMeetings.ReadWrite" => "OnlineMeetings.ReadWrite",
+            "MailboxSettings.Read"
+            | "OnlineMeetingArtifact.Read.All"
+            | "OnlineMeetingTranscript.Read.All" => scope.name.as_ref(),
+            _ => return format!("{resource}/.default offline_access"),
+        };
+        format!("{resource}/{permission}")
+    } else if resource.eq_ignore_ascii_case(CHAT_SERVICE_RESOURCE)
         || resource.eq_ignore_ascii_case("https://presence.teams.microsoft.com")
         || resource.eq_ignore_ascii_case("https://api.spaces.skype.com")
     {
@@ -772,7 +922,7 @@ mod tests {
 
     #[test]
     fn authorize_url_uses_teams_fixed_client_and_pkce_parameters() {
-        let url = Url::parse(&authorize_url("challenge", "state")).unwrap();
+            let url = Url::parse(&authorize_url("challenge", "state", INITIAL_SCOPE)).unwrap();
         let pairs = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
         assert_eq!(pairs.get("client_id").map(String::as_str), Some(CLIENT_ID));
         assert_eq!(
@@ -780,6 +930,10 @@ mod tests {
             Some(REDIRECT_URI)
         );
         assert_eq!(pairs.get("response_type").map(String::as_str), Some("code"));
+        assert_eq!(
+            pairs.get("scope").map(String::as_str),
+            Some("https://api.spaces.skype.com/.default offline_access")
+        );
         assert_eq!(
             pairs.get("code_challenge_method").map(String::as_str),
             Some("S256")
@@ -796,6 +950,14 @@ mod tests {
         assert_eq!(
             refresh_scope(&Scope::graph("User.Read")),
             "https://graph.microsoft.com/.default offline_access"
+        );
+        assert_eq!(
+            refresh_scope(&Scope::graph("OnlineMeetings.ReadWrite")),
+            "https://graph.microsoft.com/OnlineMeetings.ReadWrite offline_access"
+        );
+        assert_eq!(
+            refresh_scope(&Scope::graph("Calendars.ReadBasic")),
+            "https://graph.microsoft.com/Calendars.ReadWrite offline_access"
         );
         assert_eq!(
             refresh_scope(&Scope::new(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE)),

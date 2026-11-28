@@ -14,6 +14,7 @@ use url::Url;
 const AUTH_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const LOCAL_ACCOUNT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const LOCAL_ACCOUNT_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const SIGN_OUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const DISABLE_MICROSOFT_LOGIN_AUTOFILL: &str = r#"
 (() => {
@@ -84,18 +85,39 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
     }
     state.realtime.stop().await;
     let login = state.auth.begin_sign_in().await?;
+    open_microsoft_login_window(app, login.authorize_url, "Entrar com a Microsoft").await
+}
+
+#[tauri::command]
+pub async fn start_meeting_calendar_consent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    if let Some(window) = app.get_webview_window("microsoft-login") {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let login = state.auth.begin_meeting_calendar_consent().await?;
+    open_microsoft_login_window(app, login.authorize_url, "Permissões de reuniões e agenda").await
+}
+
+async fn open_microsoft_login_window(
+    app: AppHandle,
+    authorize_url: String,
+    title: &'static str,
+) -> Result<(), AppError> {
     let callback_app = app.clone();
     let window = WebviewWindowBuilder::new(
         &app,
         "microsoft-login",
-        WebviewUrl::External(Url::parse(&login.authorize_url).map_err(|_| {
+        WebviewUrl::External(Url::parse(&authorize_url).map_err(|_| {
             AppError::new(
                 "auth_url_invalid",
                 "Não foi possível abrir a entrada Microsoft.",
             )
         })?),
     )
-    .title("Entrar com a Microsoft")
+    .title(title)
     .initialization_script_for_all_frames(DISABLE_MICROSOFT_LOGIN_AUTOFILL)
     .inner_size(460.0, 590.0)
     .min_inner_size(460.0, 590.0)
@@ -109,7 +131,7 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
             let callback_app = callback_app.clone();
             tauri::async_runtime::spawn(async move {
                 let auth = callback_app.state::<AppState>().auth.clone();
-                let result = auth.complete_sign_in(&callback).await;
+                let result = auth.complete_authorization_callback(&callback).await;
                 if let Some(window) = callback_app.get_webview_window("microsoft-login") {
                     let _ = window.close();
                 }
@@ -131,7 +153,7 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
     let window = match window {
         Ok(window) => window,
         Err(error) => {
-            state.auth.cancel_sign_in(false).await;
+            app.state::<AppState>().auth.cancel_sign_in(false).await;
             return Err(error);
         }
     };
@@ -148,8 +170,23 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-pub fn show_startup_splash_after_sign_in(app: AppHandle) {
-    crate::show_startup_splash(&app);
+pub async fn validate_meeting_calendar_permissions(
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.auth.validate_meeting_calendar_permissions().await
+}
+
+#[tauri::command]
+pub async fn show_startup_splash_after_sign_in(app: AppHandle) -> Result<(), String> {
+    let main_window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "A janela principal não está disponível.".to_string())?;
+    crate::show_startup_splash(&app)?;
+    if let Err(error) = main_window.hide() {
+        let _ = crate::complete_startup_splash(app);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -358,6 +395,28 @@ pub async fn clear_local_account_data(state: State<'_, AppState>) -> Result<(), 
         AppError::new(
             "local_account_clear_timeout",
             "A limpeza e proteção do cache local demorou demais. Tente novamente.",
+        )
+    })?
+}
+
+#[tauri::command]
+pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    tokio::time::timeout(SIGN_OUT_TIMEOUT, async {
+        state.realtime.stop().await;
+
+        if let Some(login_window) = app.get_webview_window("microsoft-login") {
+            let _ = login_window.close();
+        }
+
+        state.engine.clear_local_account_data().await?;
+        state.auth.sign_out().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "sign_out_timeout",
+            "A saída e a limpeza local demoraram demais. Tente novamente.",
         )
     })?
 }

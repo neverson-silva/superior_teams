@@ -7,6 +7,11 @@ mod infrastructure;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
+const AUTH_WINDOW_SIZE: (f64, f64) = (720.0, 520.0);
+const AUTH_WINDOW_MIN_SIZE: (f64, f64) = (720.0, 520.0);
+const MAIN_WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
+const MAIN_WINDOW_MIN_SIZE: (f64, f64) = (960.0, 640.0);
+
 pub struct NativeWindowMaterial(pub bool);
 
 #[tauri::command]
@@ -75,10 +80,8 @@ fn finish_startup(app: AppHandle, authenticated: Option<bool>) -> Result<(), Str
     if authenticated.unwrap_or(false) {
         show_authenticated_main_window(&main_window)?;
     } else {
-        main_window.hide().map_err(|error| error.to_string())?;
-        if let Some(splash_window) = app.get_webview_window("splash") {
-            splash_window.hide().map_err(|error| error.to_string())?;
-        }
+        show_auth_window(&main_window)?;
+        complete_startup_splash(app)?;
     }
 
     Ok(())
@@ -100,12 +103,28 @@ fn complete_startup_splash(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn show_startup_splash(app: &AppHandle) {
-    if let Some(splash_window) = app.get_webview_window("splash") {
-        let _ = splash_window.center();
-        let _ = splash_window.show();
-        let _ = splash_window.set_focus();
-    }
+pub(crate) fn show_startup_splash(app: &AppHandle) -> Result<(), String> {
+    let splash_window = match app.get_webview_window("splash") {
+        Some(window) => window,
+        None => {
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == "splash")
+                .ok_or_else(|| "A configuração da tela de inicialização não existe.".to_string())?;
+            tauri::WebviewWindowBuilder::from_config(app, config)
+                .map_err(|error| error.to_string())?
+                .visible(false)
+                .build()
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let _ = splash_window.center();
+    splash_window.show().map_err(|error| error.to_string())?;
+    let _ = splash_window.set_focus();
+    Ok(())
 }
 
 #[tauri::command]
@@ -116,13 +135,54 @@ fn set_authenticated_window(app: AppHandle, authenticated: bool) -> Result<(), S
     if authenticated {
         show_authenticated_main_window(&main_window)
     } else {
-        main_window.hide().map_err(|error| error.to_string())
+        show_auth_window(&main_window)?;
+        complete_startup_splash(app)
     }
+}
+
+fn show_auth_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .set_max_size(None::<tauri::LogicalSize<f64>>)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_min_size(Some(tauri::LogicalSize::new(
+            AUTH_WINDOW_MIN_SIZE.0,
+            AUTH_WINDOW_MIN_SIZE.1,
+        )))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_resizable(false)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_size(tauri::LogicalSize::new(
+            AUTH_WINDOW_SIZE.0,
+            AUTH_WINDOW_SIZE.1,
+        ))
+        .map_err(|error| error.to_string())?;
+    window.center().map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.set_focus();
+    Ok(())
 }
 
 fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     window
-        .set_size(tauri::LogicalSize::new(1440.0, 900.0))
+        .set_max_size(None::<tauri::LogicalSize<f64>>)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_min_size(Some(tauri::LogicalSize::new(
+            MAIN_WINDOW_MIN_SIZE.0,
+            MAIN_WINDOW_MIN_SIZE.1,
+        )))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_resizable(true)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_size(tauri::LogicalSize::new(
+            MAIN_WINDOW_SIZE.0,
+            MAIN_WINDOW_SIZE.1,
+        ))
         .map_err(|error| error.to_string())?;
     window.center().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
@@ -244,7 +304,9 @@ pub fn run() {
             message_media::start_background_worker(app.handle().clone());
             // The authenticated main window is revealed by the renderer only
             // after its initial chat catalog and recent-message sync completes.
-            show_startup_splash(app.handle());
+            if let Err(error) = show_startup_splash(app.handle()) {
+                eprintln!("[startup] Não foi possível exibir o splash: {error}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -262,6 +324,8 @@ pub fn run() {
             auth::watch_chat_presence,
             auth::get_cached_chat_presence,
             auth::start_sign_in,
+            auth::start_meeting_calendar_consent,
+            auth::validate_meeting_calendar_permissions,
             auth::show_startup_splash_after_sign_in,
             auth::current_user_profile,
             auth::get_cached_current_user_profile,
@@ -272,6 +336,7 @@ pub fn run() {
             auth::current_user_photo,
             auth::open_account_portal,
             auth::clear_local_account_data,
+            auth::sign_out,
             auth::has_local_account_identity,
             call_history::list_call_history,
             activity::list_mentions,
