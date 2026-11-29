@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { useAppStore, type ThemePreference } from "../stores/app.store";
+import { rememberStartupTheme } from "../features/auth/startup-bootstrap";
 
 type ThemeContextValue = {
   theme: ThemePreference;
@@ -14,7 +15,9 @@ const AVAILABLE_THEMES: readonly ThemePreference[] = ["dark", "light"];
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const theme = useAppStore((state) => state.themePreference);
   const setTheme = useAppStore((state) => state.setThemePreference);
+  const [firstPaintTheme] = useState<ThemePreference>(() => document.documentElement.dataset.theme === "light" ? "light" : "dark");
   const [hydrated, setHydrated] = useState(() => useAppStore.persist.hasHydrated());
+  const resolvedTheme = hydrated ? theme : firstPaintTheme;
 
   useEffect(() => {
     const unsubscribe = useAppStore.persist.onFinishHydration(() => setHydrated(true));
@@ -31,13 +34,11 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const root = document.documentElement;
     root.dataset.theme = theme;
     root.style.colorScheme = theme;
+    rememberStartupTheme(theme);
   }, [hydrated, theme]);
 
-  // Avoid briefly painting the fallback dark palette when a saved light preference is being restored.
-  if (!hydrated) return null;
-
   return (
-    <ThemeContext.Provider value={{ theme, setTheme, availableThemes: AVAILABLE_THEMES }}>
+    <ThemeContext.Provider value={{ theme: resolvedTheme, setTheme, availableThemes: AVAILABLE_THEMES }}>
       {children}
     </ThemeContext.Provider>
   );

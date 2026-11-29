@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use calling::{
     BackgroundCache, BackgroundChoice, BackgroundPicture, CallCommand, CallEngine, CallSpec,
-    CallState, CallUpdate, CameraCaptureStats, EngineConfig, MuteCommand, Reaction, TileDetail,
-    VideoKey, VideoPicture, VideoWant,
+    CallState, CallUpdate, Callee, CameraCaptureStats, EngineConfig, MuteCommand, Reaction,
+    TileDetail, VideoKey, VideoPicture, VideoWant,
     breakout::target_from_join_url,
     control::CallHandle,
     screen::{ShareKind, SharePicker, ShareSource, current_share_picker},
@@ -869,6 +869,43 @@ impl MeetingCallManager {
         self.send(CallCommand::SendReaction(reaction)).await
     }
 
+    pub async fn invite_participants(
+        &self,
+        people: Vec<crate::domain::user::DirectoryPerson>,
+    ) -> Result<(), AppError> {
+        if people.is_empty() || people.len() > 20 {
+            return Err(AppError::new(
+                "meeting_invite_people",
+                "Selecione de 1 a 20 pessoas para convidar.",
+            ));
+        }
+        let mut callees = Vec::with_capacity(people.len());
+        for person in people {
+            let id = uuid::Uuid::parse_str(person.id.trim()).map_err(|_| {
+                AppError::new(
+                    "meeting_invite_person",
+                    "A pessoa selecionada não tem um ID válido.",
+                )
+            })?;
+            let display_name = person.display_name.as_deref().unwrap_or_default().trim();
+            if display_name.is_empty() || display_name.chars().count() > 200 {
+                return Err(AppError::new(
+                    "meeting_invite_person",
+                    "A pessoa selecionada não tem um nome válido.",
+                ));
+            }
+            callees.push(Callee {
+                mri: format!("8:orgid:{id}"),
+                display_name: display_name.to_string(),
+            });
+        }
+        self.send(CallCommand::Invite {
+            callees,
+            group_thread: None,
+        })
+        .await
+    }
+
     pub fn frame(&self, key: &str, since: Option<u64>) -> FrameRead {
         let Ok(frames) = self.frames.lock() else {
             return FrameRead::Missing;
@@ -996,6 +1033,12 @@ fn update_payload(update: &CallUpdate, own_mri: Option<&str>) -> Value {
             json!({"type":"reaction","participant":mri,"value":format!("{reaction:?}")})
         }
         CallUpdate::VideoStopped(key) => json!({"type":"videoStopped","key":video_key_name(key)}),
+        CallUpdate::Organizer { action, outcome } if action == "invite" => {
+            json!({"type":"organizer","action":action,"success":outcome.is_ok()})
+        }
+        CallUpdate::Organizer { .. } => {
+            json!({"type":"activity","detail":format!("{update:?}")})
+        }
         CallUpdate::Notice(message) => json!({"type":"notice","message":message}),
         _ => json!({"type":"activity","detail":format!("{update:?}")}),
     }

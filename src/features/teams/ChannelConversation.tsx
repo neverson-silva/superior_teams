@@ -10,6 +10,7 @@ import { MessageReactionList, MessageReactionPicker } from "../../components/Mes
 import { ChannelThread } from "./ChannelThread";
 import { ChannelFiles } from "./ChannelFiles";
 import { ChannelTabs } from "./ChannelTabs";
+import { useUserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import { fetchChannelMembers, openChannelFile, teamsIssue, type ChannelMention, type ChannelMessage, type ChannelMessageImportance, type ChannelReply, type Team, type TeamChannel } from "./teams";
 
 function moveChannelMentions(text: string, nextText: string, mentions: ChannelMention[]) {
@@ -256,7 +257,7 @@ export function ChannelConversation({
         </button>
         {activeView === "messages" && (
           <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text shrink-0" aria-label="Atualizar mensagens" onClick={onRefresh} disabled={!channel || isLoading}>
-            <RefreshCw size={15} className={isLoading ? "spin" : ""} />
+            <RefreshCw size={15} className={isLoading ? "animate-spin" : ""} />
           </button>
         )}
       </header>
@@ -282,12 +283,12 @@ export function ChannelConversation({
               if (anchor) stream.scrollTop += anchor.getBoundingClientRect().top - oldAnchorTop;
             });
           }} disabled={isLoadingOlder}>
-            {isLoadingOlder ? <LoaderCircle size={14} className="spin" /> : null}
+            {isLoadingOlder ? <LoaderCircle size={14} className="animate-spin" /> : null}
             {isLoadingOlder ? "Carregando mensagens…" : "Carregar mais mensagens"}
           </button>
         )}
         {isLoading && messages.length === 0 ? (
-          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><LoaderCircle size={19} className="spin" /><span>Carregando mensagens do canal…</span></div>
+          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><LoaderCircle size={19} className="animate-spin" /><span>Carregando mensagens do canal…</span></div>
         ) : issue && messages.length === 0 ? (
           <div className="m-auto flex max-w-[460px] shrink-0 items-center gap-[9px] rounded-lg border border-danger/35 p-3.5 text-[11px] text-danger" role="alert"><AlertCircle size={17} /><span className="flex-1">{issue.message}</span><button type="button" className="shrink-0 text-[10px] text-brand-bright hover:underline" onClick={onRefresh}>Tentar novamente</button></div>
         ) : !channel ? (
@@ -374,8 +375,8 @@ export function ChannelConversation({
         <button type="button" className="grid size-8 shrink-0 place-items-center rounded-md border-0 bg-transparent text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-wait disabled:opacity-50" onClick={() => void chooseAttachment()} disabled={!channel || isSending || isSendingAttachment} aria-label="Enviar arquivo como mensagem no canal" title="Enviar arquivo e publicar na conversa">
           {isSendingAttachment ? <LoaderCircle size={15} className="animate-spin" /> : <Paperclip size={15} />}
         </button>
-        <button type="submit" className="send-button grid [width:32px] [height:32px] [place-items:center] [border:0] [border-radius:7px] text-text-on-accent bg-brand cursor-pointer disabled:cursor-default disabled:opacity-50" disabled={!channel || !draft.trim() || isSending} aria-label="Enviar mensagem">
-          {isSending ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}
+        <button type="submit" className="grid size-8 cursor-pointer place-items-center rounded-[7px] border-0 bg-brand text-text-on-accent transition-colors hover:bg-brand-hover disabled:cursor-default disabled:opacity-50" disabled={!channel || !draft.trim() || isSending} aria-label="Enviar mensagem">
+          {isSending ? <LoaderCircle size={16} className="animate-spin" /> : <Send size={16} />}
         </button>
       </form>}
       </>}
@@ -409,6 +410,7 @@ function ChannelMessageRow({
   const date = new Date(message.createdAt);
   const time = Number.isNaN(date.getTime()) ? "" : new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
   const initials = message.senderName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "T";
+  const senderHoverProps = useUserProfileHoverTarget({ id: !message.isMine && message.deliveryState !== "system" ? message.senderId : null, displayName: message.senderName });
   const [attachmentIssue, setAttachmentIssue] = useState<string | null>(null);
 
   const openAttachment = async (webUrl: string) => {
@@ -422,10 +424,10 @@ function ChannelMessageRow({
 
   return (
     <li className={`flex items-start gap-[9px] rounded-md ${message.isMine ? "justify-end" : ""} ${isSearchTarget ? "outline outline-2 outline-offset-2 outline-brand-bright" : ""}`} data-channel-message-id={message.id}>
-      {!message.isMine && <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-channel-message-avatar-background text-[10px] font-semibold text-text-on-accent max-[680px]:size-[27px] max-[680px]:text-[8px]" aria-hidden="true">{initials}</span>}
+      {!message.isMine && <span {...senderHoverProps} className={`grid size-[34px] shrink-0 place-items-center rounded-full bg-channel-message-avatar-background text-[10px] font-semibold text-text-on-accent max-[680px]:size-[27px] max-[680px]:text-[8px] ${message.senderId ? "cursor-pointer" : ""}`} aria-hidden="true">{initials}</span>}
       <article className={`flex min-w-0 max-w-[min(84%,620px)] flex-col items-start ${threadOpen ? "w-[min(100%,680px)] max-w-[min(92%,680px)]" : ""} ${message.isMine ? "items-end" : ""}`}>
         <div className="mb-1 flex w-full items-baseline gap-[9px] text-[10px] text-muted max-[680px]:gap-1">
-          <b className="max-w-[min(52vw,420px)] truncate text-[11px] font-semibold text-app-text max-[680px]:text-[9px]">{message.isMine ? "Você" : message.senderName}</b><time className="shrink-0 whitespace-nowrap text-[10px] text-muted max-[680px]:text-[8px]" dateTime={message.createdAt}>{time}</time>
+          <b {...senderHoverProps} className={`max-w-[min(52vw,420px)] truncate text-[11px] font-semibold text-app-text max-[680px]:text-[9px] ${message.senderId && !message.isMine ? "cursor-pointer" : ""}`}>{message.isMine ? "Você" : message.senderName}</b><time className="shrink-0 whitespace-nowrap text-[10px] text-muted max-[680px]:text-[8px]" dateTime={message.createdAt}>{time}</time>
           {!readOnly && message.isMine && message.deliveryState === "sent" && <span className="ml-auto inline-flex items-center gap-1">
             <button
               type="button"
@@ -460,7 +462,7 @@ function ChannelMessageRow({
         </div>
         {attachmentIssue && <div className="mt-1 text-[10px] text-danger" role="alert">{attachmentIssue}</div>}
         {message.deliveryState === "sent" && (
-          <div className="mt-[3px] flex min-h-[23px] items-center gap-[3px] [&_.message-reactions]:m-0 [&_.message-reaction-chip]:h-[21px] [&_.message-reaction-chip]:min-w-[29px] [&_.message-reaction-chip]:px-[5px] [&_.message-reaction-chip_span]:text-xs [&_.message-reaction-trigger]:size-6">
+          <div className="mt-[3px] flex min-h-[23px] items-center gap-[3px]">
             {!readOnly && <MessageReactionPicker disabled={isChangingReaction} onReact={(reactionType) => onChangeReaction(reactionType, false)} />}
             <MessageReactionList reactions={message.reactions} teamId={message.teamId} channelId={message.channelId} messageId={message.id} disabled={readOnly || isChangingReaction} onReact={onChangeReaction} />
           </div>

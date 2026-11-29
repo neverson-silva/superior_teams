@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Camera, CameraOff, LoaderCircle, Mic, MicOff, MonitorUp, PhoneOff, Smile, Users, Video } from "lucide-react";
 import { MeetingVideoTile } from "./MeetingVideoTile";
+import { MeetingInviteDialog } from "./MeetingInviteDialog";
 import { meetingCopy } from "./meeting-copy";
 
 export type MeetingCallState = {
@@ -15,10 +16,11 @@ export type MeetingCallState = {
   localScreenShare: boolean;
   shareSources: Array<{ id: number; kind: "screen" | "window"; title: string }>;
   latestReaction?: { participantId: string; value: string; nonce: number };
+  inviteOutcome?: { success: boolean; nonce: number };
   detail?: string;
 };
 
-export function LiveMeetingScreen({ title, state, onLeave }: { title: string; state: MeetingCallState; onLeave: () => void }) {
+export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state, onLeave }: { title: string; joinUrl: string; inviteOnJoin?: boolean; state: MeetingCallState; onLeave: () => void }) {
   const t = meetingCopy();
   const [elapsed, setElapsed] = useState(0);
   const [sharePickerOpen, setSharePickerOpen] = useState(false);
@@ -26,6 +28,7 @@ export function LiveMeetingScreen({ title, state, onLeave }: { title: string; st
   const [reactionPickerOpen, setReactionPickerOpen] = useState(false);
   const [localReaction, setLocalReaction] = useState<{ emoji: string; nonce: number } | null>(null);
   const [actionIssue, setActionIssue] = useState("");
+  const [inviteDialogOpen, setInviteDialogOpen] = useState(inviteOnJoin);
 
   useEffect(() => {
     if (state.state !== "connected") return;
@@ -135,6 +138,7 @@ export function LiveMeetingScreen({ title, state, onLeave }: { title: string; st
         {reactionPickerOpen && <div className="absolute bottom-full left-1/2 z-20 mb-3 flex -translate-x-1/2 gap-1 rounded-xl border border-line bg-surface-2 p-2 shadow-2xl">{([["like", "👍", t.reactionLike], ["heart", "❤️", t.reactionHeart], ["applause", "👏", t.reactionApplause], ["laugh", "😂", t.reactionLaugh], ["surprised", "😮", t.reactionSurprised]] as const).map(([name, emoji, label]) => <button key={name} type="button" title={label} aria-label={label} onClick={() => void sendReaction(name, emoji)} className="grid size-10 cursor-pointer place-items-center rounded-lg text-xl transition-colors hover:bg-surface-3">{emoji}</button>)}</div>}
         {actionIssue && <p role="alert" className="absolute bottom-full right-3 mb-2 max-w-sm rounded-lg border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-danger">{actionIssue}</p>}
       </footer>
+      {inviteDialogOpen && <MeetingInviteDialog title={title} joinUrl={joinUrl} inviteOutcome={state.inviteOutcome} onClose={() => setInviteDialogOpen(false)} />}
     </main>
   );
 }

@@ -770,6 +770,14 @@ pub async fn leave_chat(chat_id: String, state: State<'_, AppState>) -> Result<(
 }
 
 #[tauri::command]
+pub async fn remove_chat_history(
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.engine.remove_chat_history(chat_id).await
+}
+
+#[tauri::command]
 pub async fn set_chat_muted(
     chat_id: String,
     muted: bool,

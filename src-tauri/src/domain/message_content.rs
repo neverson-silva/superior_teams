@@ -108,6 +108,12 @@ pub enum OutgoingBlock {
         path: String,
         name: String,
     },
+    Quote {
+        message_id: String,
+        sender_name: String,
+        time: String,
+        preview: String,
+    },
 }
 
 #[derive(Deserialize)]

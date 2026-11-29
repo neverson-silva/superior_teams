@@ -372,7 +372,7 @@ export function TopBar({
 
   return (
     <header
-      className="window-chrome-surface grid h-11 shrink-0 select-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-line px-[10px] max-[900px]:h-11 max-[900px]:gap-1 max-[900px]:px-2"
+      className="grid h-11 shrink-0 select-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-line bg-[var(--chrome-panel)] px-[10px] group-data-[native-window-material=true]/app:bg-[color-mix(in_srgb,var(--window-titlebar-material)_90%,transparent)] group-data-[native-window-material=true]/app:[-webkit-backdrop-filter:blur(22px)_saturate(135%)] group-data-[native-window-material=true]/app:[backdrop-filter:blur(22px)_saturate(135%)] group-data-[native-window-material=true]/app:[border-top-left-radius:12px] group-data-[native-window-material=true]/app:[border-top-right-radius:12px] max-[900px]:h-11 max-[900px]:gap-1 max-[900px]:px-2"
       onPointerDown={handleTitlebarPointerDown}
       onPointerMove={handleTitlebarPointerMove}
       onPointerUp={() => { dragStart.current = null; }}

@@ -75,6 +75,7 @@ export function openPendingInstantMeetingPrejoinWindow(title: string): PendingMe
   const url = new URL("meeting.html", window.location.href);
   url.searchParams.set("title", title);
   url.searchParams.set("pendingMeetingId", requestId);
+  url.searchParams.set("inviteOnJoin", "true");
   const mediaPreferences = readMeetingMediaPreferencesSync(accountId);
   url.searchParams.set("cameraOn", String(mediaPreferences.cameraOn));
   url.searchParams.set("microphoneOn", String(mediaPreferences.microphoneOn));

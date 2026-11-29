@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, Building2, Check, LoaderCircle, Search, ShieldCheck, Unlink, UserMinus, UserPlus, Users, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
+import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import {
   addChannelMember, addTeamMember, fetchChannelMembers, fetchSharedChannelAllowedMembers, fetchSharedChannelTeams, fetchTeamMembers, inviteTeamGuest, promoteChannelMember, promoteTeamMember, removeChannelMember, removeTeamMember, searchTeamDirectory, teamsIssue, unshareChannelFromTeam,
   type AuthIssue, type SharedChannelAllowedMemberPage, type SharedChannelTeamPage, type TeamDirectoryPerson, type TeamMember, type TeamMemberPage,
@@ -470,7 +471,7 @@ function MembersDialog({
                 const identity = person.mail ?? person.userPrincipalName;
                 const alreadyMember = members.some((member) => member.userId?.toLocaleLowerCase() === person.id.toLocaleLowerCase());
                 return <li key={person.id} className="flex min-h-9 items-center gap-2 rounded px-2 hover:bg-surface-2">
-                  <span className="min-w-0 flex-1"><span className="block truncate text-xs text-app-text">{person.displayName ?? identity ?? "Pessoa do diretório"}</span>{identity && <span className="block truncate text-[10px] text-muted">{identity}</span>}</span>
+                  <UserProfileHoverTarget person={{ id: person.id, displayName: person.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer"><span className="block truncate text-xs text-app-text">{person.displayName ?? identity ?? "Pessoa do diretório"}</span>{identity && <span className="block truncate text-[10px] text-muted">{identity}</span>}</span>}</UserProfileHoverTarget>
                   <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={alreadyMember || isAddingDirectoryPerson !== null} onClick={() => void handleAddPerson(person)}>
                     {alreadyMember ? <><Check size={12} /> {alreadyMemberLabel}</> : isAddingDirectoryPerson === person.id ? <><LoaderCircle size={12} className="animate-spin" /> Adicionando…</> : <><UserPlus size={12} /> Adicionar</>}
                   </button>
@@ -523,13 +524,15 @@ function MembersDialog({
                 const role = member.roles.includes("owner") ? "Proprietário" : member.roles.includes("guest") ? "Convidado" : "Membro";
                 return (
                   <div key={member.membershipId} className="absolute left-0 top-0 flex min-h-12 w-full items-center gap-2.5 px-1" style={{ transform: `translateY(${virtualRow.start}px)` }}>
-                    <span className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-full bg-surface-3 text-[10px] font-semibold text-app-text" aria-hidden="true">
-                      <ProfilePhoto userId={member.userId} displayName={member.displayName} />
-                    </span>
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-xs font-medium text-app-text">{member.displayName}</span>
-                      {member.email && <span className="truncate text-[10px] text-muted">{member.email}</span>}
-                    </span>
+                    <UserProfileHoverTarget person={{ id: member.userId, displayName: member.displayName }}>{(hoverProps) => <span {...hoverProps} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-sm">
+                      <span className="relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-full bg-surface-3 text-[10px] font-semibold text-app-text" aria-hidden="true">
+                        <ProfilePhoto userId={member.userId} displayName={member.displayName} />
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-xs font-medium text-app-text">{member.displayName}</span>
+                        {member.email && <span className="truncate text-[10px] text-muted">{member.email}</span>}
+                      </span>
+                    </span>}</UserProfileHoverTarget>
                     <span className="shrink-0 rounded-full bg-surface-2 px-2 py-1 text-[9px] text-muted">{member.isIndirect ? `${role} · indireto` : role}</span>
                     {allowManagement && !member.isIndirect && <span className="flex shrink-0 items-center gap-1">
                       {promotePerson && !member.roles.some((value) => ["owner", "guest"].includes(value.toLocaleLowerCase())) && (ownerTarget === member.membershipId ? <>

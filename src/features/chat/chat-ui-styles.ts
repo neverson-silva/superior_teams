@@ -45,7 +45,20 @@ export const chatUiStyles = {
     recordingCard: "w-full max-w-[min(100%,640px)] rounded-xl border border-line bg-surface-2 px-3 py-2.5",
   },
   dateSeparators: {
-    day: "day-divider",
+    day: "flex w-full items-center gap-2 before:h-px before:flex-1 before:bg-line before:content-[''] after:h-px after:flex-1 after:bg-line after:content-[''] [&>span]:rounded-full [&>span]:border [&>span]:border-line [&>span]:bg-surface-2 [&>span]:px-2.5 [&>span]:py-[5px] [&>span]:text-chat-meta",
+  },
+  dialogs: {
+    header: "flex min-h-[68px] items-center gap-[11px] border-b border-line px-[15px] py-[13px]",
+    title: "m-0 min-w-0 flex-1 text-sm font-semibold text-app-text",
+    icon: "grid size-8 shrink-0 place-items-center rounded-md bg-brand-wash text-brand-bright [&>svg]:size-[17px]",
+    form: "grid min-h-0 flex-1 gap-3 overflow-y-auto p-3",
+    field: "grid min-w-0 gap-1.5 [&>span:first-child]:text-xs [&>span:first-child]:font-semibold [&>span:first-child]:text-app-text",
+    input: "min-h-9 w-full min-w-0 rounded-md border border-line bg-surface-1 px-3 text-sm text-app-text outline-none placeholder:text-muted focus-visible:border-brand-bright focus-visible:ring-1 focus-visible:ring-brand-bright disabled:cursor-not-allowed disabled:opacity-60",
+    textarea: "min-h-9 w-full min-w-0 resize-y rounded-md border border-line bg-surface-1 px-3 py-2 text-sm leading-5 text-app-text outline-none placeholder:text-muted focus-visible:border-brand-bright focus-visible:ring-1 focus-visible:ring-brand-bright disabled:cursor-not-allowed disabled:opacity-60",
+    hint: "text-xs leading-relaxed text-muted",
+    actions: "flex justify-end gap-2",
+    cancel: "inline-flex min-h-[34px] cursor-pointer items-center justify-center rounded-[7px] border border-line bg-surface-2 px-3 text-xs text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-60",
+    error: "rounded-md border border-new-chat-error-border bg-new-chat-error-background px-3 py-2 text-xs text-new-chat-error-color",
   },
   reactions: {
     toolbar: "pointer-events-none absolute bottom-full right-0 z-20 mb-1 flex h-9 items-center gap-0.5 rounded-lg border border-line bg-chat-menu-background px-1.5 text-app-text opacity-0 shadow-md transition-opacity duration-100 after:absolute after:-bottom-1 after:left-0 after:h-1 after:w-full after:content-[''] group-hover/message:pointer-events-auto group-hover/message:opacity-100 group-focus-within/message:pointer-events-auto group-focus-within/message:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",

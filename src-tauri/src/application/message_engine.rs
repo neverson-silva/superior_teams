@@ -899,7 +899,19 @@ impl<R: MessageRemote> MessageEngine<R> {
         for batch in chat_ids.chunks(2) {
             let mut requests = tokio::task::JoinSet::new();
             for id in batch {
+                // Section snapshots can outlive the chat-list catalog. Hidden
+                // chats and meeting history are not eligible for ordinary
+                // sidebar hydration; the dedicated Meetings filter owns that
+                // history, while active meetings arrive through the catalog.
+                if id.to_ascii_lowercase().starts_with("19:meeting_")
+                    || self.database.conversation_is_hidden(id.clone()).await?
+                {
+                    continue;
+                }
                 if let Some(cached) = self.database.conversation_by_id(id.clone()).await? {
+                    if cached.chat_type.trim().eq_ignore_ascii_case("meeting") {
+                        continue;
+                    }
                     chats.push(cached);
                     continue;
                 }
@@ -911,6 +923,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                         last_message_at: None,
                         effective_activity_at: None,
                         catalog_order: None,
+                        is_active_meeting: None,
                         chat_type: "oneOnOne".into(),
                         is_unread: None,
                         avatar_members: Vec::new(),
@@ -950,6 +963,12 @@ impl<R: MessageRemote> MessageEngine<R> {
                 };
                 match result {
                     Ok(Ok(chat)) => {
+                        if chat.chat_type.trim().eq_ignore_ascii_case("meeting")
+                            || chat.id.to_ascii_lowercase().starts_with("19:meeting_")
+                            || self.database.conversation_is_hidden(id.clone()).await?
+                        {
+                            continue;
+                        }
                         self.database.save_conversations(vec![chat.clone()]).await?;
                         chats.push(chat);
                     }
@@ -1719,6 +1738,31 @@ impl<R: MessageRemote> MessageEngine<R> {
                         text: format!("📎 {}", name.trim()),
                     });
                 }
+                OutgoingBlock::Quote { message_id, sender_name, time, preview } => {
+                    if message_id.trim().is_empty()
+                        || message_id.len() > 512
+                        || message_id.chars().any(char::is_control)
+                        || sender_name.len() > 255
+                        || sender_name.chars().any(char::is_control)
+                        || time.len() > 64
+                        || time.chars().any(char::is_control)
+                        || preview.len() > 16_384
+                    {
+                        return Err(AppError::new(
+                            "message_quote_invalid",
+                            "A citação da mensagem é inválida.",
+                        ));
+                    }
+                    total = total.saturating_add(message_id.len() + sender_name.len() + time.len() + preview.len());
+                    body_parts.push(format!("{}: {}", sender_name, preview));
+                    persisted.push(MessageBlock::Quote {
+                        message_id: message_id.clone(),
+                        sender_name: Some(sender_name.clone()),
+                        time: Some(time.clone()),
+                        preview: preview.clone(),
+                        media: Vec::new(),
+                    });
+                }
             }
         }
         if persisted.is_empty() || total > 8 * 1024 * 1024 {
@@ -1868,9 +1912,24 @@ impl<R: MessageRemote> MessageEngine<R> {
             ));
         }
         let current_user_id = self.validate_current_user().await?;
-        self.remote
-            .set_chat_hidden(chat_id, current_user_id, hidden)
+        // Keep the sidebar state across app restarts and catalog refreshes. The
+        // optimistic local write makes the item disappear immediately; restore
+        // the prior state if the Microsoft operation fails.
+        self.database
+            .set_conversation_hidden(chat_id.clone(), hidden)
+            .await?;
+        if let Err(error) = self
+            .remote
+            .set_chat_hidden(chat_id.clone(), current_user_id, hidden)
             .await
+        {
+            let _ = self
+                .database
+                .set_conversation_hidden(chat_id, !hidden)
+                .await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn leave_chat(&self, chat_id: String) -> Result<(), AppError> {
@@ -1891,6 +1950,30 @@ impl<R: MessageRemote> MessageEngine<R> {
             .remove_group_chat_member(chat_id.clone(), current_user_id)
             .await?;
         self.database.remove_conversation(chat_id.clone()).await?;
+        Ok(())
+    }
+
+    pub async fn remove_chat_history(&self, chat_id: String) -> Result<(), AppError> {
+        validate_chat_message_action_id(&chat_id, "chat")?;
+        let conversation = self
+            .database
+            .conversation_by_id(chat_id.clone())
+            .await?
+            .ok_or_else(|| AppError::new("chat_not_found", "A conversa não está disponível."))?;
+        self.validate_current_user().await?;
+        let cleared_until_ms = conversation
+            .last_message_at
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.timestamp_millis().saturating_add(1))
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        self.remote
+            .clear_chat_history(chat_id.clone(), cleared_until_ms)
+            .await?;
+        self.database
+            .clear_chat_history_locally(chat_id.clone(), cleared_until_ms)
+            .await?;
+        self.message_cache.remove_chat(&chat_id);
         Ok(())
     }
 

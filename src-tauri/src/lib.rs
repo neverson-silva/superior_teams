@@ -173,6 +173,13 @@ fn show_auth_window(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    // The same main window hosts the sign-in screen, which disables resizing.
+    // Restore the native resize style before the visible-window early return
+    // so signing in does not leave the authenticated app borderless and fixed.
+    window
+        .set_resizable(true)
+        .map_err(|error| error.to_string())?;
+
     // `finish_startup` can be reached more than once during auth recovery. Do
     // not resize or recenter a window the user is already using (especially if
     // it is zoomed/maximized or has been moved to another monitor).
@@ -190,9 +197,6 @@ fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), S
             MAIN_WINDOW_MIN_SIZE.0,
             MAIN_WINDOW_MIN_SIZE.1,
         )))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_resizable(true)
         .map_err(|error| error.to_string())?;
     window
         .set_size(tauri::LogicalSize::new(
@@ -519,6 +523,7 @@ pub fn run() {
             chat::mark_chat_unread,
             chat::mark_chat_unread_from_message,
             chat::leave_chat,
+            chat::remove_chat_history,
             chat::set_chat_muted,
             chat::get_chat_muted,
             chat::set_chat_hidden,
@@ -572,6 +577,8 @@ pub fn run() {
             meeting::start_meeting_share_source,
             meeting::stop_meeting_share,
             meeting::send_meeting_reaction,
+            meeting::invite_meeting_participants,
+            meeting::open_meeting_invite_email,
             teams::list_joined_teams,
             teams::load_channel_reaction_image,
             teams::create_team,

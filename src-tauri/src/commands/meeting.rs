@@ -1,6 +1,8 @@
 use crate::{AppState, domain::meeting::InstantMeeting, errors::AppError};
+use serde::Deserialize;
 use serde_json::Value;
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub async fn create_instant_meeting(
@@ -221,4 +223,77 @@ pub async fn send_meeting_reaction(
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
     state.meeting_call.send_reaction(&name).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingInvitePerson {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub mail: Option<String>,
+    pub user_principal_name: Option<String>,
+}
+
+#[tauri::command]
+pub async fn invite_meeting_participants(
+    people: Vec<MeetingInvitePerson>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let people = people
+        .into_iter()
+        .map(|person| crate::domain::user::DirectoryPerson {
+            id: person.id,
+            display_name: person.display_name,
+            mail: person.mail,
+            user_principal_name: person.user_principal_name,
+        })
+        .collect();
+    state.meeting_call.invite_participants(people).await
+}
+
+#[tauri::command]
+pub fn open_meeting_invite_email(
+    join_url: String,
+    meeting_title: String,
+    subject: String,
+    body: String,
+    app: AppHandle,
+) -> Result<(), AppError> {
+    let parsed = url::Url::parse(join_url.trim())
+        .map_err(|_| AppError::new("meeting_invite_url", "O link da reunião é inválido."))?;
+    let trusted_host = parsed.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("teams.microsoft.com")
+            || host.eq_ignore_ascii_case("teams.live.com")
+            || host.ends_with(".teams.microsoft.com")
+    });
+    if parsed.scheme() != "https" || !trusted_host {
+        return Err(AppError::new(
+            "meeting_invite_url",
+            "O link da reunião não é seguro.",
+        ));
+    }
+    let meeting_title = meeting_title.trim();
+    if meeting_title.is_empty() || meeting_title.chars().count() > 200 {
+        return Err(AppError::new(
+            "meeting_invite_title",
+            "O nome da reunião é inválido.",
+        ));
+    }
+    if subject.trim().is_empty()
+        || subject.chars().count() > 300
+        || body.chars().count() > 3000
+        || !body.contains(&join_url)
+    {
+        return Err(AppError::new(
+            "meeting_invite_email",
+            "Os detalhes do convite são inválidos.",
+        ));
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("subject", subject.trim())
+        .append_pair("body", &body)
+        .finish();
+    app.opener()
+        .open_url(format!("mailto:?{query}"), None::<&str>)
+        .map_err(|error| AppError::new("meeting_invite_email", error.to_string()))
 }

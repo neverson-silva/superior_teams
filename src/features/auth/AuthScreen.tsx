@@ -1,45 +1,10 @@
 import { useEffect, type PointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import {
-  AlertCircle,
-  ArrowRight,
-  CalendarDays,
-  LoaderCircle,
-  MessageSquareText,
-  Video,
-  X,
-} from "lucide-react";
-import { TeamsBrandMark } from "../../components/TeamsBrandMark";
+import teamsIcon from "../../assets/startup/microsoft-teams-app-icon.png";
+import { StartupExperience } from "./StartupExperience";
+import { startupCopy } from "./startup-copy";
 import { useAuthStore } from "../../stores/auth.store";
-import "./AuthScreen.css";
-
-const welcomeCards = [
-  {
-    icon: MessageSquareText,
-    tone: "violet",
-    title: "Conversas à mão",
-    description: "Encontre suas conversas e veja quem está disponível para falar.",
-    footer: "Chat",
-    detail: "Mensagens e contatos",
-  },
-  {
-    icon: Video,
-    tone: "blue",
-    title: "Reuniões sem complicação",
-    description: "Confira a câmera e o microfone antes de entrar na reunião.",
-    footer: "Reuniões",
-    detail: "Áudio e vídeo",
-  },
-  {
-    icon: CalendarDays,
-    tone: "green",
-    title: "Sua agenda num só lugar",
-    description: "Veja seus compromissos do dia, da semana ou do mês.",
-    footer: "Calendário",
-    detail: "Dia, semana e mês",
-  },
-];
 
 export function AuthScreen() {
   const canSignIn = useAuthStore((state) => state.canSignIn);
@@ -58,73 +23,39 @@ export function AuthScreen() {
   const closeWindow = () => {
     if (isTauri()) void getCurrentWindow().close().catch(() => {});
   };
+  const copy = startupCopy();
 
   return (
-    <main className="auth-welcome">
-      <section className="auth-welcome__frame" aria-labelledby="auth-welcome-title">
-        <header className="auth-welcome__titlebar" onPointerDown={moveWindow}>
-          <div className="auth-welcome__brand">
-            <TeamsBrandMark className="auth-welcome__brand-mark" />
-            <span>Superior Teams · Microsoft 365</span>
-          </div>
-          <button className="auth-welcome__close" type="button" aria-label="Fechar janela" title="Fechar" onClick={closeWindow}>
-            <X size={16} aria-hidden="true" />
-          </button>
-        </header>
-
-        <div className="auth-welcome__content">
-          <div className="auth-welcome__intro">
-            <div className="auth-welcome__intro-copy">
-              <div className="auth-welcome__eyebrow">
-                <span className="auth-welcome__pulse" aria-hidden="true" />
-                ULTRARRÁPIDO · ULTRALEVE
-              </div>
-              <h1 id="auth-welcome-title">Bem-vindo ao <span>Superior Teams</span></h1>
-              <p>Um app que usa pouca memória para você conversar, participar de reuniões e acompanhar sua agenda.</p>
-            </div>
-            {canSignIn && (
-              <div className="auth-welcome__status">
-                <span className="auth-welcome__status-dot" aria-hidden="true" />
-                <span>Pronto para conectar</span>
-              </div>
-            )}
-          </div>
-
-          <div className="auth-welcome__cards" aria-label="Recursos do Superior Teams">
-            {welcomeCards.map(({ icon: Icon, tone, title, description, footer, detail }) => (
-              <article className={`auth-welcome__card auth-welcome__card--${tone}`} key={title}>
-                <div className="auth-welcome__card-icon"><Icon size={19} strokeWidth={1.8} aria-hidden="true" /></div>
-                <h2>{title}</h2>
-                <p>{description}</p>
-                <div className="auth-welcome__card-meta">
-                  <span>{footer}</span>
-                  <span>{detail}</span>
-                </div>
-              </article>
-            ))}
-          </div>
-
-          {issue && (
-            <div className="auth-welcome__issue" role="alert">
-              <AlertCircle size={14} aria-hidden="true" />
-              <span>{issue.message}</span>
-            </div>
-          )}
-
-          <footer className="auth-welcome__footer">
-            <button
-              className="auth-welcome__primary"
-              type="button"
-              onClick={() => void startSignIn()}
-              disabled={!canSignIn || signingIn}
-            >
-              {signingIn && <LoaderCircle className="auth-welcome__spinner" size={16} aria-hidden="true" />}
-              <span>{signingIn ? "Aguardando a Microsoft…" : "Entrar"}</span>
-              {!signingIn && <ArrowRight size={15} aria-hidden="true" />}
-            </button>
-          </footer>
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-startup-canvas text-startup-ink shadow-[0_18px_48px_rgb(0_0_0_/_24%)]">
+      <header
+        className="relative z-10 flex h-11 min-h-11 select-none items-center justify-between gap-3 border-b border-line bg-[var(--startup-header)] py-0 pr-3.5 pl-[88px] cursor-grab active:cursor-grabbing max-[680px]:pl-[72px]"
+        onPointerDown={moveWindow}
+      >
+        <div className="flex min-w-0 items-center gap-2 whitespace-nowrap text-xs font-medium tracking-[.01em] text-muted">
+          <img className="size-[16px] shrink-0 object-contain" src={teamsIcon} alt="" aria-hidden="true" draggable={false} />
+          <span>SuperiorTeams · {copy.provider}</span>
         </div>
-      </section>
-    </main>
+        <button
+          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent p-0 text-muted transition-colors duration-150 hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright motion-reduce:transition-none"
+          type="button"
+          aria-label={copy.dismiss}
+          title={copy.dismiss}
+          onClick={closeWindow}
+        >
+          <svg viewBox="0 0 16 16" className="size-4" fill="none" aria-hidden="true">
+            <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+        </button>
+      </header>
+      <div className="min-h-0 flex-1">
+        <StartupExperience
+          mode="connect"
+          busy={signingIn}
+          issueCode={signingIn ? null : issue ? issue.code ?? "unknown" : null}
+          actionDisabled={!canSignIn}
+          onAction={() => void startSignIn()}
+        />
+      </div>
+    </div>
   );
 }

@@ -1,5 +1,6 @@
 import { channelMediaId } from "../../lib/message-media";
 import { MessageContentView } from "../chat/MessageContentView";
+import { useUserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import { AlertCircle, AtSign, Flag, LoaderCircle, MessageSquare, Pencil, Send, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import type { AuthIssue } from "../../stores/auth.store";
@@ -170,12 +171,12 @@ export function ChannelThread({
       <div className="min-h-0 flex-1 overflow-auto px-[9px] py-[7px] [scrollbar-color:var(--color-surface-3)_transparent] [scrollbar-width:thin]" data-thread-replies>
         {hasOlder && replies.length > 0 && (
           <button type="button" className="mb-[7px] ml-[29px] inline-flex min-h-6 items-center gap-[5px] rounded-xl border border-line bg-surface-1 px-[7px] text-[9px] text-muted disabled:cursor-progress" onClick={loadOlderKeepingAnchor} disabled={isLoadingOlder}>
-            {isLoadingOlder && <LoaderCircle size={12} className="spin" />}
+            {isLoadingOlder && <LoaderCircle size={12} className="animate-spin" />}
             {isLoadingOlder ? "Carregando…" : "Carregar respostas anteriores"}
           </button>
         )}
         {isLoading && replies.length === 0 ? (
-          <div className="flex min-h-[35px] items-center justify-center gap-[7px] text-center text-[10px] text-muted"><LoaderCircle size={14} className="spin" /> Carregando respostas…</div>
+          <div className="flex min-h-[35px] items-center justify-center gap-[7px] text-center text-[10px] text-muted"><LoaderCircle size={14} className="animate-spin" /> Carregando respostas…</div>
         ) : issue && replies.length === 0 ? (
           <div className="flex min-h-[35px] items-center justify-center gap-[7px] text-center text-[10px] text-danger" role="alert"><AlertCircle size={13} /><span className="min-w-0">{issue.message}</span><button type="button" className="shrink-0 whitespace-nowrap text-[9px] text-brand-bright hover:underline" onClick={onRetry}>Tentar novamente</button></div>
         ) : replies.length === 0 ? (
@@ -226,7 +227,7 @@ export function ChannelThread({
         </div>}
         <button type="button" className={`grid size-7 shrink-0 place-items-center rounded-md border-0 bg-transparent transition-colors hover:bg-surface-3 ${importance === "urgent" ? "text-danger" : importance === "high" ? "text-warning" : "text-muted hover:text-app-text"}`} onClick={() => setImportance((value) => value === "normal" ? "high" : value === "high" ? "urgent" : "normal")} aria-label={priorityPolicy === "denied" ? "Mensagens prioritárias desativadas pela política do Teams" : `Prioridade da resposta: ${importance === "normal" ? "normal" : importance === "high" ? "importante" : "urgente"}. Alterar prioridade`} aria-pressed={importance !== "normal"} title={priorityPolicy === "denied" ? "Sua política do Teams desativa mensagens prioritárias" : priorityPolicy === "loading" ? "Verificando a política de mensagens" : priorityPolicy === "unknown" ? "Não foi possível verificar a política; o Teams confirmará ao enviar" : `Prioridade: ${importance === "normal" ? "Normal" : importance === "high" ? "Importante" : "Urgente"} (clique para alterar)`} disabled={isSending || priorityPolicy === "loading" || priorityPolicy === "denied"}><Flag size={13} /></button>
         <button type="submit" className="grid size-[25px] shrink-0 place-items-center rounded-[5px] bg-brand text-text-on-accent disabled:cursor-default disabled:opacity-45" aria-label="Enviar resposta" disabled={!draft.trim() || isSending}>
-          {isSending ? <LoaderCircle size={14} className="spin" /> : <Send size={14} />}
+          {isSending ? <LoaderCircle size={14} className="animate-spin" /> : <Send size={14} />}
         </button>
       </form>}
     </section>
@@ -253,13 +254,14 @@ function ChannelReplyRow({
   const date = new Date(reply.createdAt);
   const time = Number.isNaN(date.getTime()) ? "" : new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(date);
   const initials = reply.senderName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "T";
+  const senderHoverProps = useUserProfileHoverTarget({ id: !reply.isMine && reply.deliveryState !== "system" ? reply.senderId : null, displayName: reply.senderName });
 
   return (
     <li className={`flex items-start gap-[7px] ${reply.isMine ? "justify-end" : ""}`} data-thread-reply-id={reply.id}>
-      {!reply.isMine && <span className="grid size-[22px] shrink-0 place-items-center rounded-full bg-channel-thread-avatar-background text-[7px] font-semibold text-text-on-accent" aria-hidden="true">{initials}</span>}
+      {!reply.isMine && <span {...senderHoverProps} className={`grid size-[22px] shrink-0 place-items-center rounded-full bg-channel-thread-avatar-background text-[7px] font-semibold text-text-on-accent ${reply.senderId ? "cursor-pointer" : ""}`} aria-hidden="true">{initials}</span>}
       <article className={`flex min-w-0 max-w-[88%] flex-col items-start ${reply.isMine ? "items-end" : ""}`}>
         <div className="mb-0.5 flex items-baseline gap-[7px] text-[9px] text-muted">
-          <b className="max-w-[min(46vw,300px)] truncate text-[9px] font-semibold text-app-text">{reply.isMine ? "Você" : reply.senderName}</b><time className="shrink-0 whitespace-nowrap text-[9px] text-muted" dateTime={reply.createdAt}>{time}</time>
+          <b {...senderHoverProps} className={`max-w-[min(46vw,300px)] truncate text-[9px] font-semibold text-app-text ${reply.senderId && !reply.isMine ? "cursor-pointer" : ""}`}>{reply.isMine ? "Você" : reply.senderName}</b><time className="shrink-0 whitespace-nowrap text-[9px] text-muted" dateTime={reply.createdAt}>{time}</time>
           {!readOnly && reply.isMine && reply.deliveryState === "sent" && <span className="ml-auto inline-flex items-center gap-1">
             <button
               type="button"
@@ -283,7 +285,7 @@ function ChannelReplyRow({
           ? <MessageContentView chatId={channelMediaId(reply.teamId, reply.channelId, reply.parentMessageId)} messageId={reply.id} content={reply.content} fallback={reply.body} isMine={reply.isMine} />
           : reply.body || "Mensagem sem texto"}</div>
         {reply.deliveryState === "sent" && (
-          <div className="mt-[3px] flex min-h-[23px] items-center gap-[3px] [&_.message-reactions]:m-0 [&_.message-reaction-chip]:h-[21px] [&_.message-reaction-chip]:min-w-[29px] [&_.message-reaction-chip]:px-[5px] [&_.message-reaction-chip_span]:text-xs [&_.message-reaction-trigger]:size-6">
+          <div className="mt-[3px] flex min-h-[23px] items-center gap-[3px]">
             {!readOnly && <MessageReactionPicker disabled={isChangingReaction} onReact={(reactionType) => onChangeReaction(reactionType, false)} />}
             <MessageReactionList reactions={reply.reactions} teamId={reply.teamId} channelId={reply.channelId} messageId={reply.id} parentMessageId={parentMessageId} disabled={readOnly || isChangingReaction} onReact={onChangeReaction} />
           </div>

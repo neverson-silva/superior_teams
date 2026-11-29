@@ -883,7 +883,7 @@ export function TeamsScreen({
   };
 
   return (
-    <div ref={layoutRef} className={`teams-layout grid [width:100%] [height:100%] [min-height:0] [grid-template-columns:var(--teams-list-width,_270px)_1px_minmax(0,_1fr)] bg-surface-1 relative ${isResizing ? "is-resizing" : ""}`} style={{ "--teams-list-width": `${teamsWidth}px` } as CSSProperties}>
+    <div ref={layoutRef} className={`relative grid h-full min-h-0 w-full grid-cols-[var(--teams-list-width,_270px)_1px_minmax(0,1fr)] bg-surface-1 max-[680px]:grid-cols-[minmax(120px,var(--teams-list-width))_1px_minmax(0,1fr)] ${isResizing ? "cursor-col-resize select-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`} style={{ "--teams-list-width": `${teamsWidth}px` } as CSSProperties}>
       {channelNavigationFeedback && <div
         className={`absolute left-3 right-3 top-3 z-20 mx-auto flex max-w-2xl items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-sm shadow-lg ${channelNavigationFeedback.kind === "error" ? "border-warning/30 bg-surface-2 text-warning" : channelNavigationFeedback.kind === "success" ? "border-good/30 bg-surface-2 text-good" : "border-line bg-surface-2 text-app-text"}`}
         role={channelNavigationFeedback.kind === "error" ? "alert" : "status"}
@@ -935,7 +935,7 @@ export function TeamsScreen({
       />
       <button
         type="button"
-        className="teams-list-resizer relative [z-index:2] [width:1px] [min-width:0] [min-height:0] [justify-self:stretch] [padding:0] [border:0] [border-left:1px_solid_var(--line)] [outline:0] bg-transparent cursor-col-resize [touch-action:none]"
+        className="relative z-[2] h-full w-px min-h-0 min-w-0 justify-self-stretch border-0 border-l border-line bg-transparent p-0 outline-none cursor-col-resize touch-none"
         role="separator"
         aria-orientation="vertical"
         aria-label="Redimensionar lista de equipes"
@@ -948,7 +948,7 @@ export function TeamsScreen({
         onPointerCancel={stopResizing}
         onKeyDown={resizeByKeyboard}
       >
-        <span className="teams-list-resizer-hitbox" />
+        <span className="absolute left-1/2 top-0 z-[3] h-full w-[7px] -translate-x-1/2 cursor-col-resize touch-none" />
       </button>
       <ChannelConversation
         team={selectedTeam}

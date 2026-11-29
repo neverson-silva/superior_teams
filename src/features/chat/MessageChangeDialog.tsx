@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle, X } from "lucide-react";
+import { chatUiStyles } from "./chat-ui-styles";
 
 export type MessageChangeKind = "edit" | "delete";
 
@@ -46,7 +47,7 @@ export function MessageChangeDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="message-change-dialog fixed [inset:0] [width:min(410px,_calc(100%_-_32px))] [max-height:calc(100%_-_32px)] [margin:auto] overflow-auto [border:1px_solid_var(--line)] [border-radius:14px] text-app-text bg-surface-1"
+      className="fixed inset-0 m-auto max-h-[calc(100%-32px)] w-[min(410px,calc(100%-32px))] overflow-auto rounded-[14px] border border-line bg-surface-1 p-4 text-app-text shadow-2xl [&::backdrop]:bg-message-change-dialog-backdrop-background"
       aria-labelledby="message-change-title"
       aria-busy={isSaving}
       onCancel={(event) => {
@@ -54,7 +55,7 @@ export function MessageChangeDialog({
         if (!isSaving) onClose();
       }}
     >
-      <form className="new-chat-form" onSubmit={submit}>
+      <form className="grid gap-3" onSubmit={submit}>
         <div className="flex items-center justify-between">
           <h2 id="message-change-title" className="text-sm font-semibold">
             {isEdit ? "Editar mensagem" : "Excluir mensagem?"}
@@ -66,17 +67,17 @@ export function MessageChangeDialog({
         {isEdit ? (
           <>
             {description && <p className="text-xs text-muted">{description}</p>}
-            <label className="new-chat-field block [min-width:0]">
+            <label className={`${chatUiStyles.dialogs.field} block`}>
               <span>Mensagem</span>
-              <textarea ref={bodyRef} value={body} onChange={(event) => setBody(event.target.value)} rows={4} readOnly={isSaving} />
+              <textarea className={chatUiStyles.dialogs.textarea} ref={bodyRef} value={body} onChange={(event) => setBody(event.target.value)} rows={4} readOnly={isSaving} />
             </label>
           </>
         ) : (
           <p>A mensagem será removida para os participantes desta conversa.</p>
         )}
-        {issue && <p className="new-chat-error" role="alert">{issue}</p>}
-        <footer className="new-chat-actions">
-          <button ref={cancelRef} type="button" className="new-chat-cancel [padding:0_12px] [border:1px_solid_var(--line)] [border-radius:7px] text-app-text bg-surface-2 cursor-pointer" onClick={onClose} disabled={isSaving}>Cancelar</button>
+        {issue && <p className={chatUiStyles.dialogs.error} role="alert">{issue}</p>}
+        <footer className={chatUiStyles.dialogs.actions}>
+          <button ref={cancelRef} type="button" className={chatUiStyles.dialogs.cancel} onClick={onClose} disabled={isSaving}>Cancelar</button>
           <button type="submit" className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed" disabled={isSaving || (isEdit && (!body.trim() || body.trim() === originalBody))}>
             {isSaving && <LoaderCircle className="animate-spin" size={15} />}
             {isEdit ? "Salvar" : "Excluir"}

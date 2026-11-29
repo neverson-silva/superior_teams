@@ -1,6 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { CalendarDialog } from "./CalendarDialog";
 import { calendarIssue, loadCalendarAvailability, localDateTime, scheduleMeeting, updateCalendarEvent, type CalendarAvailability, type CalendarEvent } from "./calendar";
+import { chatUiStyles } from "../chat/chat-ui-styles";
 
 const HALF_HOUR_MS = 30 * 60_000;
 
@@ -92,14 +93,14 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
 
   return (
     <CalendarDialog title={editingEvent ? "Editar evento" : "Nova reunião"} onClose={onClose} busy={pending}>
-      <form className="new-chat-form flex [flex-direction:column] [gap:16px] [padding:17px] calendar-meeting-form" onSubmit={(event) => void submit(event)}>
-        <label className="new-chat-field block [min-width:0]">
+      <form className="grid gap-4 p-[17px]" onSubmit={(event) => void submit(event)}>
+        <label className={`${chatUiStyles.dialogs.field} block`}>
           <span>Título</span>
-          <input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={250} required disabled={pending} />
+          <input className={chatUiStyles.dialogs.input} value={title} onChange={(event) => setTitle(event.target.value)} maxLength={250} required disabled={pending} />
         </label>
-        <label className="new-chat-field">
+        <label className={chatUiStyles.dialogs.field}>
           <span>Início</span>
-          <input type="datetime-local" value={start} onChange={(event) => {
+          <input className={chatUiStyles.dialogs.input} type="datetime-local" value={start} onChange={(event) => {
             const value = event.target.value;
             setStart(value);
             setAvailability(null);
@@ -109,13 +110,13 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
             }
           }} required disabled={pending} />
         </label>
-        <label className="new-chat-field">
+        <label className={chatUiStyles.dialogs.field}>
           <span>Fim</span>
-          <input type="datetime-local" value={end} onChange={(event) => { setEnd(event.target.value); setAvailability(null); }} required disabled={pending} />
+          <input className={chatUiStyles.dialogs.input} type="datetime-local" value={end} onChange={(event) => { setEnd(event.target.value); setAvailability(null); }} required disabled={pending} />
         </label>
-        <label className="new-chat-field">
+        <label className={chatUiStyles.dialogs.field}>
           <span>Lembrete</span>
-          <select className="min-h-9 rounded-md border border-line bg-surface-1 px-3 text-sm text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright" value={reminder ?? "off"} onChange={(event) => setReminder(event.target.value === "off" ? null : Number(event.target.value))} disabled={pending}>
+          <select className={chatUiStyles.dialogs.input} value={reminder ?? "off"} onChange={(event) => setReminder(event.target.value === "off" ? null : Number(event.target.value))} disabled={pending}>
             <option value="off">Desativado</option>
             {[...new Set([0, 5, 10, 15, 30, 60, ...(editingEvent?.reminderMinutesBeforeStart != null ? [editingEvent.reminderMinutesBeforeStart] : [])])].sort((a, b) => a - b).map((minutes) => <option key={minutes} value={minutes}>{minutes === 0 ? "No horário" : `${minutes} min antes${!([0, 5, 10, 15, 30, 60].includes(minutes)) ? " (atual)" : ""}`}</option>)}
           </select>
@@ -123,9 +124,9 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
         {editingEvent ? (
           <p className="text-xs leading-5 text-muted">Os participantes e os dados da reunião do Teams serão mantidos. As alterações podem enviar atualizações aos convidados.</p>
         ) : (
-          <label className="new-chat-field">
+          <label className={chatUiStyles.dialogs.field}>
             <span>Convidados (opcional)</span>
-            <textarea value={guests} onChange={(event) => { setGuests(event.target.value); setAvailability(null); }} placeholder="Separe os e-mails por vírgula ou linha" rows={2} disabled={pending} />
+            <textarea className={chatUiStyles.dialogs.textarea} value={guests} onChange={(event) => { setGuests(event.target.value); setAvailability(null); }} placeholder="Separe os e-mails por vírgula ou linha" rows={2} disabled={pending} />
             <span className="mt-1 block text-xs text-muted">Disponibilidade sob demanda para até 10 convidados; a consulta não envia nem salva a reunião.</span>
             {availabilityAddresses.length > 10 && <span className="mt-1 block text-xs text-warning">Reduza a lista a 10 convidados para consultar a disponibilidade.</span>}
             <button type="button" className="mt-2 inline-flex min-h-8 items-center justify-center self-start rounded-md border border-line bg-surface-1 px-2.5 text-xs font-medium text-app-text hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => void checkAvailability()} disabled={pending || availabilityPending || !availabilityAddresses.length || availabilityAddresses.length > 10}>
@@ -145,9 +146,9 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
             </ul>}
           </label>
         )}
-        {issue && <p className="new-chat-error" role="alert">{issue}</p>}
-        <footer className="new-chat-actions">
-          <button type="button" className="new-chat-cancel" onClick={onClose} disabled={pending}>Cancelar</button>
+        {issue && <p className={chatUiStyles.dialogs.error} role="alert">{issue}</p>}
+        <footer className={chatUiStyles.dialogs.actions}>
+          <button type="button" className={chatUiStyles.dialogs.cancel} onClick={onClose} disabled={pending}>Cancelar</button>
           <button type="submit" className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed" disabled={pending || !title.trim()}>
             {pending ? (editingEvent ? "Salvando…" : "Agendando…") : editingEvent ? "Salvar alterações" : guests.trim() ? "Agendar e enviar convites" : "Agendar reunião"}
           </button>

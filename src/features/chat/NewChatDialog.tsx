@@ -3,6 +3,8 @@ import { LoaderCircle, MessageSquarePlus, Users, X } from "lucide-react";
 import { readAppError } from "../../lib/app-error";
 import type { AuthIssue } from "../../stores/auth.store";
 import type { DirectoryPerson } from "./chat-types";
+import { UserProfileHoverTarget } from "./UserProfileHoverCard";
+import { chatUiStyles } from "./chat-ui-styles";
 
 type ChatKind = "oneOnOne" | "group";
 
@@ -155,35 +157,35 @@ export function NewChatDialog({
 
   return (
     <div
-      className="chat-members-backdrop fixed [z-index:80] [inset:0] grid [place-items:center] [padding:20px] bg-chat-members-backdrop-background"
+      className="fixed inset-0 z-[80] grid place-items-center bg-chat-members-backdrop-background p-5"
       onMouseDown={(event) => {
         if (!isCreating && event.target === event.currentTarget) onClose();
       }}
     >
       <section
         ref={dialogRef}
-        className="chat-members-dialog flex [width:min(420px,_100%)] [max-height:min(560px,_calc(100vh_-_40px))] [flex-direction:column] overflow-hidden [border:1px_solid_var(--line)] [border-radius:14px] bg-surface-1 [box-shadow:0_18px_60px_var(--chat-members-dialog-box-shadow)] new-chat-dialog [width:min(460px,_100%)]"
+        className="flex max-h-[min(560px,calc(100vh-40px))] w-[min(460px,calc(100vw-40px))] flex-col overflow-hidden rounded-[14px] border border-line bg-surface-1 shadow-[0_18px_60px_var(--chat-members-dialog-box-shadow)]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-chat-title"
       >
-        <header className="chat-members-heading">
-          <div className="chat-members-title-icon"><MessageSquarePlus size={17} /></div>
+        <header className={chatUiStyles.dialogs.header}>
+          <div className={chatUiStyles.dialogs.icon}><MessageSquarePlus /></div>
           <div>
-            <h2 id="new-chat-title">Nova conversa</h2>
+            <h2 id="new-chat-title" className={chatUiStyles.dialogs.title}>Nova conversa</h2>
           </div>
           <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Fechar nova conversa" onClick={onClose} disabled={isCreating}>
             <X size={17} />
           </button>
         </header>
-        <form className="new-chat-form grid min-h-0 flex-1 gap-3 overflow-y-auto p-3" onSubmit={submit}>
-          <fieldset className="new-chat-kind">
-            <legend>Tipo de conversa</legend>
-            <div>
-              <button type="button" className={`border-line bg-surface-1 text-app-text ${kind === "oneOnOne" ? "!border-brand bg-brand-wash" : ""}`} aria-pressed={kind === "oneOnOne"} onClick={() => { setKind("oneOnOne"); setValidationIssue(""); }}>
+        <form className={chatUiStyles.dialogs.form} onSubmit={submit}>
+          <fieldset className="grid gap-1.5 border-0 p-0">
+            <legend className="mb-1.5 text-xs font-semibold text-app-text">Tipo de conversa</legend>
+            <div className="flex gap-2">
+              <button type="button" className={`inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright ${kind === "oneOnOne" ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-app-text"}`} aria-pressed={kind === "oneOnOne"} onClick={() => { setKind("oneOnOne"); setValidationIssue(""); }}>
                 <MessageSquarePlus size={15} /> Individual
               </button>
-              <button type="button" className={`border-line bg-surface-1 text-app-text ${kind === "group" ? "!border-brand bg-brand-wash" : ""}`} aria-pressed={kind === "group"} onClick={() => { setKind("group"); setValidationIssue(""); }}>
+              <button type="button" className={`inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright ${kind === "group" ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-app-text"}`} aria-pressed={kind === "group"} onClick={() => { setKind("group"); setValidationIssue(""); }}>
                 <Users size={15} /> Grupo
               </button>
             </div>
@@ -199,11 +201,11 @@ export function NewChatDialog({
               placeholder="Digite pelo menos 2 caracteres do nome"
               disabled={isCreating}
               autoComplete="off"
-              className="min-h-9 rounded-md border border-line bg-surface-1 px-3 text-sm text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand-bright"
+              className={chatUiStyles.dialogs.input}
               aria-describedby="new-chat-directory-hint"
               aria-controls="new-chat-directory-results"
             />
-            <small id="new-chat-directory-hint" className="text-xs text-muted">A busca usa o diretório Microsoft; se a permissão não estiver disponível, informe o UPN abaixo.</small>
+            <small id="new-chat-directory-hint" className={chatUiStyles.dialogs.hint}>A busca usa o diretório Microsoft; se a permissão não estiver disponível, informe o UPN abaixo.</small>
             {directoryIssue && <p role="status" className="text-xs text-warning">{directoryIssue}</p>}
             {isSearchingPeople && <p role="status" className="inline-flex items-center gap-1.5 text-xs text-muted"><LoaderCircle className="animate-spin" size={13} /> Pesquisando pessoas…</p>}
             {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p role="status" className="text-xs text-muted">Nenhuma pessoa encontrada.</p>}
@@ -212,23 +214,24 @@ export function NewChatDialog({
                 {directoryPeople.map((person) => {
                   const address = person.userPrincipalName || person.mail;
                   return (
-                    <li key={person.id} className="border-b border-line last:border-b-0">
+                    <UserProfileHoverTarget key={person.id} person={person}>{(hoverProps) => <li className="border-b border-line last:border-b-0">
                       <button
+                        {...hoverProps}
                         type="button"
-                        className="flex min-h-12 w-full flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50"
+                        className="flex min-h-12 w-full cursor-pointer flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50"
                         onClick={() => addPerson(person)}
                         disabled={isCreating || !address}
                       >
                         <span className="max-w-full truncate text-sm font-semibold text-app-text">{person.displayName || address || "Pessoa"}</span>
                         {address && <span className="max-w-full truncate text-xs text-muted">{address}</span>}
                       </button>
-                    </li>
+                    </li>}</UserProfileHoverTarget>
                   );
                 })}
               </ul>
             )}
           </div>
-          <label className="new-chat-field">
+          <label className={chatUiStyles.dialogs.field}>
             <span>{kind === "oneOnOne" ? "UPN de membro ou convidado externo" : "UPNs de membros ou convidados externos"}</span>
             <textarea
               value={recipientsText}
@@ -239,10 +242,11 @@ export function NewChatDialog({
               autoComplete="off"
               spellCheck={false}
               aria-describedby="new-chat-recipient-hint"
+              className={chatUiStyles.dialogs.textarea}
             />
-            <small id="new-chat-recipient-hint">Informe membros do tenant ou usuários externos. Para grupos, separe cada participante por vírgula ou linha.</small>
+            <small id="new-chat-recipient-hint" className={chatUiStyles.dialogs.hint}>Informe membros do tenant ou usuários externos. Para grupos, separe cada participante por vírgula ou linha.</small>
           </label>
-          <label className="new-chat-field">
+          <label className={chatUiStyles.dialogs.field}>
             <span>{kind === "oneOnOne" ? "UPN de convidado interno (opcional)" : "UPNs de convidados internos (opcional)"}</span>
             <textarea
               value={guestRecipientsText}
@@ -253,20 +257,21 @@ export function NewChatDialog({
               autoComplete="off"
               spellCheck={false}
               aria-describedby="new-chat-guest-recipient-hint"
+              className={chatUiStyles.dialogs.textarea}
             />
-            <small id="new-chat-guest-recipient-hint">Use este campo somente para contas existentes no seu tenant cujo tipo no Entra seja Guest. O Graph exige o papel guest para elas.</small>
+            <small id="new-chat-guest-recipient-hint" className={chatUiStyles.dialogs.hint}>Use este campo somente para contas existentes no seu tenant cujo tipo no Entra seja Guest. O Graph exige o papel guest para elas.</small>
           </label>
           {kind === "group" && (
-            <label className="new-chat-field">
+            <label className={chatUiStyles.dialogs.field}>
               <span>Nome do grupo</span>
-              <input value={topic} onChange={(event) => { setTopic(event.target.value); setValidationIssue(""); }} maxLength={250} disabled={isCreating} placeholder="Ex.: Projeto Atlas" />
+              <input className={chatUiStyles.dialogs.input} value={topic} onChange={(event) => { setTopic(event.target.value); setValidationIssue(""); }} maxLength={250} disabled={isCreating} placeholder="Ex.: Projeto Atlas" />
             </label>
           )}
-          {(validationIssue || issue) && <div className="new-chat-error" role="alert">{validationIssue || issue?.message}</div>}
-          <footer className="new-chat-actions">
-            <button type="button" className="new-chat-cancel" onClick={onClose} disabled={isCreating}>Cancelar</button>
+          {(validationIssue || issue) && <div className={chatUiStyles.dialogs.error} role="alert">{validationIssue || issue?.message}</div>}
+          <footer className={chatUiStyles.dialogs.actions}>
+            <button type="button" className={chatUiStyles.dialogs.cancel} onClick={onClose} disabled={isCreating}>Cancelar</button>
             <button type="submit" className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed" disabled={isCreating}>
-              {isCreating ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
+              {isCreating ? <LoaderCircle className="animate-spin" size={15} /> : <MessageSquarePlus size={15} />}
               {isCreating ? "Criando…" : "Iniciar conversa"}
             </button>
           </footer>

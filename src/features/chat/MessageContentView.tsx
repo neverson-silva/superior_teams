@@ -5,6 +5,7 @@ import { messageMediaUrl, recordMessageImageLoad, subscribeToMessageMedia } from
 import { MessageImageViewer, type MessageImageOrigin, type MessageImageViewerItem } from "./MessageImageViewer";
 import { chatUiStyles } from "./chat-ui-styles";
 import { normalizeMessageTextSpacing, trimMessageBoundaryBlankLines } from "./message-text-spacing";
+import { useUserProfileHoverTarget } from "./UserProfileHoverCard";
 
 type ImageBlock = {
   kind: "image";
@@ -213,7 +214,7 @@ function renderMessageBlocks(blocks: MessageBlock[], context: { chatId: string; 
             const mentionClass = "inline p-0 align-baseline text-left text-chat-mention";
             const userId = isEveryoneMention(part.text) ? null : mentionUserId(part.userId);
             return userId && onOpenMentionProfile
-              ? <button key={partIndex} type="button" className={`${mentionClass} cursor-pointer underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright`} aria-haspopup="dialog" aria-label={`Ver perfil de ${part.text.replace(/^@/, "")}`} onClick={() => onOpenMentionProfile(userId, part.text.replace(/^@/, ""))}>{part.text}</button>
+              ? <MentionProfileLink key={partIndex} userId={userId} text={part.text} className={mentionClass} onOpen={onOpenMentionProfile} />
               : <span key={partIndex} className={mentionClass}>{part.text}</span>;
           }
           return <LinkifiedText key={partIndex} text={part.text} isMine={isMine} />;
@@ -260,6 +261,17 @@ function renderMessageBlocks(blocks: MessageBlock[], context: { chatId: string; 
     index += 1;
   }
   return rendered;
+}
+
+function MentionProfileLink({ userId, text, className, onOpen }: {
+  userId: string;
+  text: string;
+  className: string;
+  onOpen: (userId: string, displayName: string) => void;
+}) {
+  const displayName = text.replace(/^@/, "");
+  const hoverProps = useUserProfileHoverTarget({ id: userId, displayName });
+  return <button {...hoverProps} type="button" className={`${className} cursor-pointer underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright`} aria-haspopup="dialog" aria-label={`Ver perfil de ${displayName}`} onClick={() => onOpen(userId, displayName)}>{text}</button>;
 }
 
 function MessageLink({ text, url, isMine }: { text: string; url: string; isMine: boolean }) {

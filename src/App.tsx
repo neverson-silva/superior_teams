@@ -7,7 +7,10 @@ import { RefreshCw } from "lucide-react";
 import { AppRail } from "./components/AppRail";
 import { TopBar } from "./components/TopBar";
 import { AuthScreen } from "./features/auth/AuthScreen";
+import { StartupExperience } from "./features/auth/StartupExperience";
 import { startChatSyncService } from "./features/chat/chat-sync-service";
+import { availabilityFollowIds, availabilityFollowName, normalizeTeamsIdentity } from "./features/chat/presence-follow";
+import { chatContextCopy } from "./features/chat/chat-context-copy";
 import {
   prepareChatStartup,
   syncInitialChatData,
@@ -24,6 +27,7 @@ import { isReauthenticationIssue, useAuthStore } from "./stores/auth.store";
 import { readAppError } from "./lib/app-error";
 import { usePresenceStore } from "./stores/presence.store";
 import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "./features/search/search-types";
+import { UserProfileHoverProvider, type ProfileHoverAction } from "./features/chat/UserProfileHoverCard";
 
 const ChatScreen = lazy(() => import("./features/chat/ChatScreen").then((module) => ({ default: module.ChatScreen })));
 const TeamsScreen = lazy(() => import("./features/teams/TeamsScreen").then((module) => ({ default: module.TeamsScreen })));
@@ -36,9 +40,16 @@ type SearchConversationRequest = { chatId: string; messageId?: string; requestId
 type TeamChannelNavigationRequest = { channelId: string; messageId?: string; requestId: string };
 type SearchPageRequest = { query: string; category: GlobalSearchCategory };
 type SearchProfileRequest = { person: GlobalSearchPerson; requestId: string };
+type ProfileHoverActionRequest = { person: GlobalSearchPerson; action: ProfileHoverAction; requestId: string };
 type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
-const MINIMUM_SPLASH_DURATION_MS = 600;
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
+
+type PresenceNotificationState = { availability: string; observedAt: number };
+
+function isAvailablePresence(availability: string) {
+  const value = availability.trim().toLocaleLowerCase();
+  return value === "available" || value === "free";
+}
 
 export default function App() {
   const startupCycleInitialized = useRef(false);
@@ -63,9 +74,8 @@ export default function App() {
   const [startupChatSnapshot, setStartupChatSnapshot] = useState<ChatStartupSnapshot | null>(null);
   const startupFinished = useRef(false);
   const startupWorkStarted = useRef(false);
-  const startupStatusRef = useRef<ChatStartupStatus>({ status: "started", message: "Restaurando sua sessão…" });
+  const startupStatusRef = useRef<ChatStartupStatus>({ status: "started", stage: "restoring-session" });
   const syncServiceCleanup = useRef<(() => void) | null>(null);
-  const startupCycleStartedAt = useRef(performance.now());
   const activeChatIdRef = useRef("");
   const [chatStartupRetryVersion, setChatStartupRetryVersion] = useState(0);
   const searchReturnScreenRef = useRef<AppScreen>("chat");
@@ -82,8 +92,10 @@ export default function App() {
   const notificationPreferencesRef = useRef<{ expiresAt: number; value: { chatMessagesBanner: boolean; personalMentionsBanner: boolean; everyoneMentionsBanner: boolean; showPreview: boolean } } | null>(null);
   const notificationMuteCacheRef = useRef(new Map<string, { expiresAt: number; value: { alertsMuted: boolean; desktopOverride: "inherit" | "on" | "off" } }>());
   const notificationPermissionAsked = useRef(false);
+  const availabilityNotificationState = useRef({ accountId: "", byUserId: new Map<string, PresenceNotificationState>() });
   const [searchConversationRequest, setSearchConversationRequest] = useState<SearchConversationRequest | null>(null);
   const [searchProfileRequest, setSearchProfileRequest] = useState<SearchProfileRequest | null>(null);
+  const [profileHoverActionRequest, setProfileHoverActionRequest] = useState<ProfileHoverActionRequest | null>(null);
   const [teamChannelNavigationRequest, setTeamChannelNavigationRequest] = useState<TeamChannelNavigationRequest | null>(null);
   const [calendarSearchNavigationRequest, setCalendarSearchNavigationRequest] = useState<CalendarSearchNavigationRequest | null>(null);
   const [callPanelOpen, setCallPanelOpen] = useState(false);
@@ -152,7 +164,7 @@ export default function App() {
       if (!active) return;
       const auth = useAuthStore.getState();
       const status: ChatStartupStatus = auth.signingIn && auth.status !== "authenticated"
-        ? { status: "started", message: "Confirmando sua conta Microsoft…" }
+        ? { status: "started", stage: "confirming-account" }
         : startupStatusRef.current;
       void emit("chat-startup-sync-status", status).catch(() => {});
     }).then((dispose) => {
@@ -167,6 +179,44 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     void listen<{ kind: string; userId?: string; availability?: string; activity?: string | null; outOfOffice?: boolean; observedAt?: number }>("teams-realtime", ({ payload }) => {
       if (!active || payload.kind !== "presence" || !payload.userId || !payload.availability) return;
+      const auth = useAuthStore.getState();
+      const accountId = auth.currentUserProfile?.id?.trim() ?? "";
+      const accountKey = normalizeTeamsIdentity(accountId);
+      if (accountKey && availabilityNotificationState.current.accountId !== accountKey) {
+        const existing = usePresenceStore.getState().byUserId;
+        availabilityNotificationState.current = {
+          accountId: accountKey,
+          byUserId: new Map(Object.entries(existing).map(([userId, presence]) => [userId, {
+            availability: presence.availability,
+            observedAt: presence.observedAt,
+          }])),
+        };
+      }
+      const userKey = normalizeTeamsIdentity(payload.userId);
+      if (!userKey) return;
+      const observedAt = payload.observedAt ?? Date.now();
+      const previous = availabilityNotificationState.current.byUserId.get(userKey);
+      const cached = usePresenceStore.getState().byUserId[userKey];
+      if ((previous?.observedAt ?? cached?.observedAt ?? -1) > observedAt) return;
+      availabilityNotificationState.current.byUserId.set(userKey, {
+        availability: payload.availability,
+        observedAt,
+      });
+      const isFollowed = accountKey
+        && normalizeTeamsIdentity(accountId) !== userKey
+        && availabilityFollowIds(accountId).includes(userKey);
+      if (isFollowed && previous && !isAvailablePresence(previous.availability) && isAvailablePresence(payload.availability)) {
+        const copy = chatContextCopy();
+        const displayName = availabilityFollowName(accountId, payload.userId) || payload.userId;
+        void isPermissionGranted()
+          .then((granted) => {
+            if (granted) sendNotification({
+              title: copy.notificationTitle,
+              body: copy.notificationBody(displayName),
+            });
+          })
+          .catch(() => {});
+      }
       applyPresenceUpdates([{
         userId: payload.userId,
         availability: payload.availability,
@@ -491,8 +541,7 @@ export default function App() {
     if (startupFinished.current && previous !== "authenticated" && authStatus === "authenticated") {
       startupFinished.current = false;
       startupWorkStarted.current = false;
-      startupStatusRef.current = { status: "started", message: "Restaurando sua sessão…" };
-      startupCycleStartedAt.current = performance.now();
+      startupStatusRef.current = { status: "started", stage: "restoring-session" };
       beginStartupCycle("post-login");
       setStartupChatSnapshot(null);
       setMainWindowPresented(false);
@@ -590,7 +639,6 @@ export default function App() {
       return;
     }
     let active = true;
-    let revealTimer: number | undefined;
     const chatImport = authStatus === "authenticated"
       ? import("./features/chat/ChatScreen").then((module) => {
         if (active) markStartupMilestone("chat-module-ready");
@@ -615,24 +663,16 @@ export default function App() {
       if (authStatus !== "authenticated") {
         publishChatStartupStatus({
           status: "ready",
-          message: authStatus === "needs-attention"
-            ? "Sua sessão Microsoft precisa ser conectada novamente…"
-            : "Nenhuma sessão Microsoft encontrada. Preparando o acesso à sua conta…",
+          stage: authStatus === "needs-attention" ? "needs-auth" : "connecting-microsoft",
         });
-        const remainingSplashTime = Math.max(
-          0,
-          MINIMUM_SPLASH_DURATION_MS - (performance.now() - startupCycleStartedAt.current),
-        );
-        revealTimer = window.setTimeout(() => {
-          if (active) finishStartup();
-        }, remainingSplashTime);
+        if (active) finishStartup();
         return;
       }
 
       const reportChatProgress = (progress: InitialChatSyncProgress) => {
         publishChatStartupStatus({ status: "progress", ...progress });
       };
-      publishChatStartupStatus({ status: "started", message: "Atualizando suas conversas recentes…" });
+      publishChatStartupStatus({ status: "started", stage: "syncing-catalog" });
       markStartupMilestone("remote-sync-started");
       try {
         const [chatSyncSummary] = await Promise.all([
@@ -649,6 +689,21 @@ export default function App() {
         if (!active) return;
         if (snapshot.localReadFailed || !snapshot.conversations) {
           throw new Error("A sincronização terminou, mas não foi possível hidratar as conversas salvas.");
+        }
+        const accountId = normalizeTeamsIdentity(useAuthStore.getState().currentUserProfile?.id ?? "");
+        if (accountId && availabilityNotificationState.current.accountId !== accountId) {
+          availabilityNotificationState.current = { accountId, byUserId: new Map() };
+        }
+        for (const presence of snapshot.cachedPresence) {
+          const userId = normalizeTeamsIdentity(presence.userId);
+          if (!userId) continue;
+          const current = availabilityNotificationState.current.byUserId.get(userId);
+          if (!current || current.observedAt <= presence.observedAt) {
+            availabilityNotificationState.current.byUserId.set(userId, {
+              availability: presence.availability,
+              observedAt: presence.observedAt,
+            });
+          }
         }
         applyPresenceUpdates(snapshot.cachedPresence);
         setStartupChatSnapshot(snapshot);
@@ -673,6 +728,17 @@ export default function App() {
             fetched: number;
             elapsedMs: number;
           }>("watch_chat_presence", { userIds }).then((presenceSnapshot) => {
+            for (const presence of presenceSnapshot.presence) {
+              const userId = normalizeTeamsIdentity(presence.userId);
+              if (!userId) continue;
+              const current = availabilityNotificationState.current.byUserId.get(userId);
+              if (!current || current.observedAt <= (presence.observedAt ?? 0)) {
+                availabilityNotificationState.current.byUserId.set(userId, {
+                  availability: presence.availability,
+                  observedAt: presence.observedAt ?? 0,
+                });
+              }
+            }
             applyPresenceUpdates(presenceSnapshot.presence);
             markStartupMilestone("presence-initial-ready", {
               requested: presenceSnapshot.requested,
@@ -690,12 +756,8 @@ export default function App() {
           syncServiceCleanup.current = startChatSyncService(snapshot.selectedChatId ?? undefined);
         }
         if (active) {
-          publishChatStartupStatus({ status: "ready" });
-          const remainingSplashTime = Math.max(
-            0,
-            MINIMUM_SPLASH_DURATION_MS - (performance.now() - startupCycleStartedAt.current),
-          );
-          revealTimer = window.setTimeout(finishStartup, remainingSplashTime);
+          publishChatStartupStatus({ status: "ready", stage: "preparing-window" });
+          finishStartup();
         }
       } catch (error) {
         if (!active) return;
@@ -705,7 +767,7 @@ export default function App() {
           return;
         }
         useAuthStore.getState().setConnectionIssue(issue);
-        publishChatStartupStatus({ status: "degraded", message: issue.message });
+        publishChatStartupStatus({ status: "degraded", stage: "startup-error", issueCode: issue.code });
         markStartupMilestone("remote-sync-degraded", { message: issue.message });
         startupWorkStarted.current = false;
       }
@@ -714,7 +776,6 @@ export default function App() {
     return () => {
       active = false;
       if (!startupFinished.current) startupWorkStarted.current = false;
-      if (revealTimer !== undefined) window.clearTimeout(revealTimer);
     };
   }, [applyPresenceUpdates, authStatus, chatStartupRetryVersion, finishStartup, profileCacheSafe, profileReady, publishChatStartupStatus]);
 
@@ -754,6 +815,15 @@ export default function App() {
     navigateScreen("chat");
     setSearchProfileRequest({ person, requestId: crypto.randomUUID() });
   }, [navigateScreen]);
+
+  const dispatchProfileHoverAction = useCallback((person: { id: string; displayName: string }, action: ProfileHoverAction) => {
+    navigateScreen("chat");
+    setProfileHoverActionRequest({ person, action, requestId: crypto.randomUUID() });
+  }, [navigateScreen]);
+
+  const finishProfileHoverAction = useCallback((requestId: string) => {
+    setProfileHoverActionRequest((current) => current?.requestId === requestId ? null : current);
+  }, []);
 
   const openGlobalSearchResults = useCallback((query: string, category: GlobalSearchCategory) => {
     if (screen !== "search") searchReturnScreenRef.current = screen;
@@ -818,32 +888,41 @@ export default function App() {
 
   if (authStatus === "needs-attention" && isReauthenticationIssue(authIssue)) {
     return (
-      <main className="grid h-full place-items-center bg-app-bg text-sm text-muted" role="status" aria-live="polite">
-        <div className="flex items-center gap-2">
-          {signingIn && <RefreshCw size={15} className="animate-spin" aria-hidden="true" />}
-          <span>{signingIn ? "Abrindo a entrada segura da Microsoft…" : "A sessão precisa ser conectada novamente."}</span>
-          {!signingIn && (
-            <button
-              type="button"
-              className="ml-2 rounded-md border border-line px-3 py-1.5 text-app-text transition-colors hover:bg-surface-2"
-              onClick={() => void startSignIn()}
-            >
-              Entrar com a Microsoft
-            </button>
-          )}
-        </div>
-      </main>
+      <StartupExperience
+        mode="reauth"
+        busy={signingIn}
+        issueCode={signingIn ? null : authIssue ? authIssue.code ?? "unknown" : null}
+        onAction={() => void startSignIn()}
+      />
     );
   }
   if (!mainStartupReady) return (
-    <main className="grid h-full place-items-center bg-startup-canvas text-sm text-startup-ink" role="status">
-      Preparando sua janela de conversas…
-    </main>
+    <StartupExperience mode="preparing" progress={startupStatusRef.current} />
   );
   if (authStatus === "anonymous") return <AuthScreen />;
+  if (authStatus === "checking") return (
+    <StartupExperience
+      mode="preparing"
+      progress={{ status: "started", stage: "restoring-session" }}
+    />
+  );
+  if (!profileReady) return (
+    <StartupExperience
+      mode="preparing"
+      progress={{ status: "started", stage: "confirming-account" }}
+    />
+  );
+  if (!profileCacheSafe) return (
+    <StartupExperience
+      mode="preparing"
+      issueCode={profileIssue?.code ?? "profile_cache_unavailable"}
+      onAction={() => void loadCurrentUserProfile(true)}
+    />
+  );
 
   return (
-    <div data-native-window-material={nativeWindowMaterial ? "true" : "false"} className="app-window-root flex h-full min-h-0 flex-col overflow-hidden rounded-window bg-app-bg font-sans text-app-text">
+    <UserProfileHoverProvider onShowMore={openSearchPerson} onAction={dispatchProfileHoverAction}>
+    <div data-native-window-material={nativeWindowMaterial ? "true" : "false"} className={`group/app isolate flex h-full min-h-0 flex-col overflow-hidden rounded-window [clip-path:inset(0_round_12px)] font-sans text-app-text ${nativeWindowMaterial ? "bg-transparent" : "bg-app-bg"}`}>
       <TopBar
         authStatus={authStatus}
         onOpenConversation={openSearchConversation}
@@ -862,32 +941,11 @@ export default function App() {
           requestDataRetry();
         }} />
       )}
-      {authStatus === "checking" ? (
-        <main className="auth-loading flex [min-height:0] [flex:1] [align-items:center] [justify-content:center] [gap:11px] text-muted bg-app-bg [font-size:13px]" role="status" aria-live="polite"><span className="auth-loader [width:17px] [height:17px] [border:2px_solid_var(--line)] border-top-brand-bright [border-radius:50%] [animation:auth-spin_.8s_linear_infinite]" /> Restaurando sua sessão segura…</main>
-      ) : !profileReady ? (
-        <main className="auth-loading flex [min-height:0] [flex:1] [align-items:center] [justify-content:center] [gap:11px] text-muted bg-app-bg [font-size:13px]" role="status" aria-live="polite">
-          <span className="auth-loader" />
-          {authStatus === "needs-attention"
-            ? "Entre novamente para validar a conta antes de abrir as conversas…"
-            : "Confirmando a conta e protegendo os dados locais…"}
-        </main>
-      ) : !profileCacheSafe ? (
-        <main className="auth-loading flex [min-height:0] [flex:1] [align-items:center] [justify-content:center] [gap:11px] text-muted bg-app-bg [font-size:13px]" role="alert">
-          <div className="flex max-w-lg flex-col items-center gap-3 text-center">
-            <span>{profileIssue?.message ?? "Não foi possível confirmar a conta nem proteger o cache local."}</span>
-            <button
-              className="inline-flex min-h-9 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text transition-colors hover:bg-surface-3"
-              type="button"
-              onClick={() => void loadCurrentUserProfile(true)}
-            ><RefreshCw size={14} /> Tentar novamente</button>
-          </div>
-        </main>
-      ) : (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
           <AppRail active={screen === "teams" ? "teams" : screen === "calendar" ? "calendar" : screen === "settings" ? "settings" : "chat"} onNavigate={navigateScreen} />
           <main className="relative min-w-0 flex-1 overflow-hidden bg-app-bg max-[680px]:pb-14">
             <Suspense fallback={<div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-app-bg text-sm text-muted" role="status" aria-live="polite"><RefreshCw size={16} className="animate-spin" aria-hidden="true" />Carregando esta área…</div>}>
-              {screen === "chat" && <div className="absolute inset-0 app-screen-enter">
+              {screen === "chat" && <div className="absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none">
                 <ChatScreen
                 onNavigate={navigateScreen}
                 skipStartupCatalogRequest={Boolean(startupChatSnapshot)}
@@ -897,24 +955,26 @@ export default function App() {
                 searchConversationRequest={searchConversationRequest}
                 searchProfileRequest={searchProfileRequest}
                 onSearchConversationRequestHandled={finishSearchConversationRequest}
+                profileHoverActionRequest={profileHoverActionRequest}
+                onProfileHoverActionHandled={finishProfileHoverAction}
                 showCallPanel={callPanelOpen}
                 onToggleCallPanel={() => setCallPanelOpen((open) => !open)}
                 mainWindowPresented={mainFirstFramePresented}
                 />
               </div>}
-              {screen === "teams" && <div className="absolute inset-0 app-screen-enter">
+              {screen === "teams" && <div className="absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none">
                 <TeamsScreen
                 channelNavigationRequest={teamChannelNavigationRequest}
                 onChannelNavigationHandled={finishTeamChannelNavigation}
                 />
               </div>}
               {calendarVisited && (
-                <div className={screen === "calendar" ? "absolute inset-0 app-screen-enter" : "hidden"} aria-hidden={screen !== "calendar"}>
+                <div className={screen === "calendar" ? "absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none" : "hidden"} aria-hidden={screen !== "calendar"}>
                   <CalendarScreen active={screen === "calendar"} onOpenChat={openSearchConversation} navigationRequest={calendarSearchNavigationRequest} onNavigationHandled={finishCalendarSearchNavigation} />
                 </div>
               )}
-              {screen === "settings" && <div className="absolute inset-0 app-screen-enter"><SettingsScreen /></div>}
-              {screen === "search" && searchPageRequest && <div className="absolute inset-0 app-screen-enter"><GlobalSearchResultsScreen
+              {screen === "settings" && <div className="absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none"><SettingsScreen /></div>}
+              {screen === "search" && searchPageRequest && <div className="absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none"><GlobalSearchResultsScreen
                 query={searchPageRequest.query}
                 initialCategory={searchPageRequest.category}
                 bootstrap={null}
@@ -926,9 +986,9 @@ export default function App() {
               /></div>}
             </Suspense>
           </main>
-        </div>
-      )}
+      </div>
     </div>
+    </UserProfileHoverProvider>
   );
 }
 

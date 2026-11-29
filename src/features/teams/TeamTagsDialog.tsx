@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, LoaderCircle, Plus, RefreshCw, Tag, Trash2, UserMinus, X } from "lucide-react";
+import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import {
   createTeamTag, deleteTeamTag, fetchTeamMembers, fetchTeamTagMembers, fetchTeamTags, removeTeamTagMember, teamsIssue, updateTeamTag,
   type TeamMember, type TeamTag, type TeamTagMember,
@@ -183,7 +184,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
 
   return <dialog
     ref={dialogRef}
-    className="message-change-dialog fixed [inset:0] [width:min(720px,_calc(100%_-_32px))] [max-height:calc(100%_-_32px)] [margin:auto] overflow-hidden [border:1px_solid_var(--line)] [border-radius:14px] text-app-text bg-surface-1"
+    className="fixed inset-0 m-auto max-h-[calc(100%-32px)] w-[min(720px,calc(100%-32px))] overflow-hidden rounded-[14px] border border-line bg-surface-1 text-app-text shadow-2xl [&::backdrop]:bg-message-change-dialog-backdrop-background"
     aria-labelledby="team-tags-title"
     onCancel={(event) => { event.preventDefault(); if (!pending) onClose(); }}
   >
@@ -225,7 +226,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
           <h4 className="mb-0 mt-2 text-[10px] font-semibold">Membros da tag ({selectedTag.memberCount ?? members.length})</h4>
           {loadingMembers && members.length === 0 ? <p className="m-0 text-xs text-muted">Carregando pessoas…</p> : members.length === 0 ? <p className="m-0 text-xs text-muted">Nenhuma pessoa nesta tag.</p> : <ul className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto p-0">
             {members.map((member) => <li key={member.id} className="flex min-h-8 items-center gap-2 rounded-md bg-surface-1 px-2 text-xs">
-              <span className="min-w-0 flex-1 truncate">{member.displayName || member.userId}</span>
+              <UserProfileHoverTarget person={{ id: member.userId, displayName: member.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer truncate">{member.displayName || member.userId}</span>}</UserProfileHoverTarget>
               {!confirmRemoveMember && canManageSelectedTag ? <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:border-danger/30 hover:text-danger" aria-label={`Remover ${member.displayName || member.userId} da tag`} onClick={() => setConfirmRemoveMember(member.id)} disabled={Boolean(pending)}><UserMinus size={13} /></button> : confirmRemoveMember === member.id && canManageSelectedTag ? <>
                 <button type="button" className="min-h-7 rounded border border-danger/30 px-2 text-[10px] text-danger" onClick={() => void removeMember(member)} disabled={Boolean(pending)}>{pending === `member:${member.id}` ? "Removendo…" : "Confirmar"}</button>
                 <button type="button" className="min-h-7 rounded px-1 text-[10px] text-muted" onClick={() => setConfirmRemoveMember("")} disabled={Boolean(pending)}>Cancelar</button>

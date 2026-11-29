@@ -157,6 +157,12 @@ pub trait MessageRemote: Clone + Send + Sync + 'static {
         hidden: bool,
     ) -> RemoteFuture<'_, ()>;
 
+    fn clear_chat_history(
+        &self,
+        chat_id: String,
+        cleared_until_ms: i64,
+    ) -> RemoteFuture<'_, ()>;
+
     fn set_chat_muted(&self, chat_id: String, muted: bool) -> RemoteFuture<'_, ()>;
 
     fn chat_muted(&self, chat_id: String) -> RemoteFuture<'_, bool>;

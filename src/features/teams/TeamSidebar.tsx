@@ -313,7 +313,7 @@ export function TeamSidebar({
             <Plus size={16} />
           </button>
           <button type="button" className="relative inline-flex !size-[30px] !min-w-[30px] items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:opacity-65" aria-label="Atualizar equipes" onClick={onRefresh} disabled={isLoadingTeams}>
-            <RefreshCw size={15} className={isLoadingTeams ? "spin" : ""} />
+            <RefreshCw size={15} className={isLoadingTeams ? "animate-spin" : ""} />
           </button>
         </div>
       </header>
@@ -338,7 +338,7 @@ export function TeamSidebar({
       </div>}
       <div className="min-h-0 flex-1 overflow-auto px-[7px] pb-4 pt-2 [scrollbar-color:var(--color-surface-3)_transparent] [scrollbar-width:thin]" aria-busy={isLoadingTeams || isLoadingChannels}>
         {isLoadingTeams && teams.length === 0 ? (
-          <div className="flex min-h-[120px] items-center justify-center gap-[9px] p-4 text-center text-[11px] text-muted"><LoaderCircle size={18} className="spin" /><span>Carregando equipes…</span></div>
+          <div className="flex min-h-[120px] items-center justify-center gap-[9px] p-4 text-center text-[11px] text-muted"><LoaderCircle size={18} className="animate-spin" /><span>Carregando equipes…</span></div>
         ) : teamsIssue ? (
           <div className="flex flex-col items-center gap-[9px] px-3 py-[22px] text-center text-[11px] text-muted [&>svg]:text-danger [&_button]:text-[11px] [&_button]:text-brand-bright [&_button:hover]:underline" role="alert"><AlertCircle size={17} /><span>{teamsIssue.message}</span><button type="button" onClick={onRefresh}>Tentar novamente</button></div>
         ) : teams.length === 0 ? (
@@ -413,7 +413,7 @@ export function TeamSidebar({
                         </div>
                       </form>}
                       {isLoadingChannels ? (
-                        <div className="flex min-h-[34px] items-center gap-[9px] px-[9px] py-1.5 text-[10px] text-muted"><LoaderCircle size={15} className="spin" />Carregando canais…</div>
+                        <div className="flex min-h-[34px] items-center gap-[9px] px-[9px] py-1.5 text-[10px] text-muted"><LoaderCircle size={15} className="animate-spin" />Carregando canais…</div>
                       ) : channelsIssue ? (
                         <div className="flex min-h-[34px] flex-col items-start gap-[9px] px-[9px] py-1.5 text-[10px] text-danger [&_button]:text-[11px] [&_button]:text-brand-bright [&_button:hover]:underline" role="alert"><span>{channelsIssue.message}</span><button type="button" onClick={onRetryChannels}>Tentar novamente</button></div>
                       ) : (

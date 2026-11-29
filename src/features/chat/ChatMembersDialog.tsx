@@ -3,6 +3,7 @@ import { AlertCircle, LoaderCircle, UserRoundMinus, Users, UserRoundPlus, X } fr
 import { readAppError } from "../../lib/app-error";
 import type { AuthIssue } from "../../stores/auth.store";
 import type { DirectoryPerson } from "./chat-types";
+import { UserProfileHoverTarget } from "./UserProfileHoverCard";
 
 export type ChatMember = {
   id: string | null;
@@ -197,10 +198,10 @@ export function ChatMembersDialog({
                     const isCurrentUser = sameIdentity(person.id, currentUserId);
                     const alreadyMember = isCurrentUser || members.some((member) => member.userId && sameIdentity(member.userId, person.id));
                     return <li key={person.id} className="flex min-h-10 items-center gap-2 rounded px-2 py-1 hover:bg-surface-2">
-                      <span className="min-w-0 flex-1">
+                      <UserProfileHoverTarget person={{ id: person.id, displayName: person.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer">
                         <span className="block truncate text-[11px] font-medium text-app-text">{person.displayName || address || "Pessoa"}</span>
                         {address && <span className="block truncate text-[10px] text-muted">{address}</span>}
-                      </span>
+                      </span>}</UserProfileHoverTarget>
                       <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface-2 px-2 text-[10px] font-medium text-app-text hover:border-brand hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!address || alreadyMember || Boolean(addingUserId) || Boolean(removingUserId)} onClick={() => void addPerson(person)}>
                         {addingUserId === person.id ? <LoaderCircle size={12} className="animate-spin" /> : alreadyMember ? null : <UserRoundPlus size={12} />}
                         {isCurrentUser ? "Você já participa" : alreadyMember ? "Já participa" : addingUserId === person.id ? "Adicionando…" : addAsGuest ? "Adicionar guest" : "Adicionar"}
@@ -218,9 +219,9 @@ export function ChatMembersDialog({
                   const isCurrentUser = member.userId ? sameIdentity(member.userId, currentUserId) : false;
                   const canRemove = canManageMembers && member.userId && !isCurrentUser;
                   return (
-                    <li key={member.id ?? member.userId ?? `${name}-${index}`} className="flex min-h-11 items-center gap-2 rounded-md px-2 hover:bg-surface-2">
+                    <UserProfileHoverTarget key={member.id ?? member.userId ?? `${name}-${index}`} person={{ id: member.userId, displayName: name }}>{(hoverProps) => <li {...hoverProps} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-md px-2 hover:bg-surface-2">
                       <span className="grid size-8 shrink-0 place-items-center rounded-full bg-avatar-blue text-[10px] font-semibold text-text-on-accent" aria-hidden="true">{initialsFor(name)}</span>
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-app-text">{name}</span>
+                      <span className={`min-w-0 flex-1 truncate text-xs font-medium text-app-text ${member.userId ? "cursor-pointer" : ""}`}>{name}</span>
                       {role && <span className="shrink-0 rounded-full bg-surface-3 px-2 py-0.5 text-[9px] text-muted">{role}</span>}
                       {canRemove && (confirmRemoveId === member.userId ? <span className="ml-auto inline-flex shrink-0 items-center gap-1">
                         <span className="sr-only">Confirmar remoção de {name}</span>
@@ -229,7 +230,7 @@ export function ChatMembersDialog({
                         </button>
                         <button type="button" className="inline-flex min-h-7 items-center rounded-md px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(null)}>Cancelar</button>
                       </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={`Remover ${name} do grupo`} title="Remover do grupo" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><UserRoundMinus size={14} /></button>)}
-                    </li>
+                    </li>}</UserProfileHoverTarget>
                   );
                 })}
               </ul>

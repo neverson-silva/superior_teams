@@ -5,18 +5,21 @@ import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/re
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type SetStateAction, type UIEvent } from "react";
 import {
   AtSign, Bookmark, CalendarDays, Check, ChevronDown, CirclePlus,
-  Filter, Flag, GripVertical, LoaderCircle, Mail, MoreHorizontal, Pencil, Pin, Phone,
-  PanelRightClose, PanelRightOpen, Search, RefreshCw, Trash2, UserRoundMinus, UserRoundPlus, Users, Video, X,
+  Filter, Flag, GripVertical, LoaderCircle, MoreHorizontal, Pencil, Pin, Phone,
+  PanelRightClose, PanelRightOpen, Search, RefreshCw, UserRoundMinus, UserRoundPlus, Users, Video, X,
 } from "lucide-react";
 import { ConversationAvatar } from "./ConversationAvatar";
 import { ChatTabs } from "./ChatTabs";
 import { ChatSectionsList } from "./ChatSectionsList";
 import { chatSectionsAvailability, includeFavoritesSelfChat, sectionChatLoadPolicy } from "./chat-sections-model";
 import { ChatContextMenu } from "./ChatContextMenu";
+import { TeamsFluentIcon } from "./TeamsFluentIcon";
+import { availabilityFollowIds, normalizeTeamsIdentity, setAvailabilityFollow } from "./presence-follow";
+import { chatContextCopy } from "./chat-context-copy";
 import { ChatSectionDialog, type SectionDialog } from "./ChatSectionDialog";
 import { useChatSections } from "./useChatSections";
 import { useCurrentTeamsUserId } from "./useCurrentTeamsUserId";
-import { compareConversationsByActivity, compareConversationTimestamps, isGroupConversation, mergeConversationMetadata, type Conversation, type DirectoryPerson } from "./chat-types";
+import { compareConversationsByActivity, compareConversationTimestamps, isGroupConversation, isMeetingConversation, mergeConversationMetadata, type Conversation, type DirectoryPerson } from "./chat-types";
 import type { ChatSection, SectionChange } from "./useChatSections";
 import type { AppScreen } from "../../App";
 import { isReauthenticationIssue, useAuthStore, type AuthIssue } from "../../stores/auth.store";
@@ -31,7 +34,11 @@ import { SavedMessagesDialog, type SavedMessage } from "./SavedMessagesDialog";
 import { PinnedMessagesDialog } from "./PinnedMessagesDialog";
 import { MentionsDialog, type Mention } from "./MentionsDialog";
 import { UserProfileDialog } from "./UserProfileDialog";
+import { useUserProfileHoverTarget, type ProfileHoverAction } from "./UserProfileHoverCard";
 import { MessageComposer, type OutgoingBlock } from "./MessageComposer";
+import { MessageActionsMenu, type MessageActionsMenuProps, type MessageMenuAnchor } from "./MessageActionsMenu";
+import { MessageForwardDialog } from "./MessageForwardDialog";
+import { messageActionsCopy } from "./message-actions-copy";
 import { MessageContentView, type MessageBlock, type MessageContent } from "./MessageContentView";
 import { chatUiStyles } from "./chat-ui-styles";
 import { ChatSharedFiles, type SharedChatFile } from "./ChatSharedFiles";
@@ -52,7 +59,7 @@ import { applyOwnReactionIntent, mergeReactionsInOrder, reconcilePendingMessageR
 type ConversationPage = { items: Conversation[]; hasMore: boolean };
 type ChatUnreadState = { chatId: string; isUnread: boolean | null };
 type ChatListFilter = "unread" | "chats" | "meetings";
-type ChatMenuTarget = { chat: Conversation; x: number; y: number };
+type ChatMenuTarget = { chat: Conversation; x: number; y: number; anchor: "pointer" | "end" };
 
 export type Message = {
   id: string;
@@ -109,6 +116,16 @@ function getChatListWidthLimits(layout: HTMLElement | null) {
 function clampChatListWidth(width: number, layout: HTMLElement | null) {
   const limits = getChatListWidthLimits(layout);
   return Math.min(limits.max, Math.max(limits.min, width));
+}
+
+function availabilityTargetForChat(chat: Conversation, currentUserId: string) {
+  const chatType = chat.chatType.trim().toLowerCase().replace(/[\s_-]/g, "");
+  if (chatType !== "oneonone") return null;
+  const current = normalizeTeamsIdentity(currentUserId);
+  return chat.avatarMembers.find((member) => {
+    const userId = member.userId?.trim() ?? "";
+    return userId.length > 0 && normalizeTeamsIdentity(userId) !== current;
+  }) ?? null;
 }
 
 function readIssue(error: unknown, trackConnection = false): AuthIssue {
@@ -188,7 +205,9 @@ function estimateOutgoingPayloadBytes(blocks: OutgoingBlock[]) {
       ? (block.path.length + block.name.length) * 2
       : block.kind === "code"
         ? (block.language.length + block.code.length) * 2
-        : (block.text.length + (block.mentions ?? []).reduce((sum, mention) => sum + mention.userId.length * 2 + 16, 0)) * 2), 0);
+        : block.kind === "quote"
+          ? (block.messageId.length + block.senderName.length + block.time.length + block.preview.length) * 2
+          : (block.text.length + (block.mentions ?? []).reduce((sum, mention) => sum + mention.userId.length * 2 + 16, 0)) * 2), 0);
 }
 
 function recoverRetryPayload(message: Message): OutgoingBlock[] | null {
@@ -200,6 +219,8 @@ function recoverRetryPayload(message: Message): OutgoingBlock[] | null {
       blocks.push({ kind: "text", text: block.text });
     } else if (block.kind === "code") {
       blocks.push({ kind: "code", language: block.language, code: block.code });
+    } else if (block.kind === "quote") {
+      blocks.push({ kind: "quote", messageId: block.messageId, senderName: block.senderName ?? "", time: block.time ?? "", preview: block.preview });
     } else {
       // Image bytes and file paths are intentionally kept only in the bounded
       // in-memory retry cache; the durable message record does not contain them.
@@ -367,6 +388,8 @@ export function ChatScreen({
   searchConversationRequest,
   searchProfileRequest,
   onSearchConversationRequestHandled,
+  profileHoverActionRequest,
+  onProfileHoverActionHandled,
   showCallPanel,
   onToggleCallPanel,
   mainWindowPresented,
@@ -379,6 +402,8 @@ export function ChatScreen({
   searchConversationRequest: { chatId: string; messageId?: string; requestId: string } | null;
   searchProfileRequest: { person: { id: string; displayName: string }; requestId: string } | null;
   onSearchConversationRequestHandled: (requestId: string) => void;
+  profileHoverActionRequest: { person: { id: string; displayName: string }; action: ProfileHoverAction; requestId: string } | null;
+  onProfileHoverActionHandled: (requestId: string) => void;
   showCallPanel: boolean;
   onToggleCallPanel: () => void;
   mainWindowPresented: boolean;
@@ -387,9 +412,9 @@ export function ChatScreen({
   const mainWindowPresentedRef = useRef(mainWindowPresented);
   mainWindowPresentedRef.current = mainWindowPresented;
   const initialChatPage = startupSnapshot?.conversations ?? null;
-  const initialSelectedChatId = startupSnapshot?.selectedChatId
-    ?? new URLSearchParams(window.location.search).get("chat")
-    ?? "";
+  const initialSelectedChatId = new URLSearchParams(window.location.search).get("chat")?.trim()
+    || startupSnapshot?.selectedChatId
+    || "";
   const initialMessagePage = startupSnapshot?.latestMessages?.chatId === initialSelectedChatId
     ? startupSnapshot.latestMessages.page
     : null;
@@ -397,6 +422,7 @@ export function ChatScreen({
   const [chats, setChats] = useState<Conversation[]>(() => initialChatPage?.items ?? []);
   const [chatActionIssue, setChatActionIssue] = useState<AuthIssue | null>(null);
   const [chatMenu, setChatMenu] = useState<ChatMenuTarget | null>(null);
+  const [messageActionsMenu, setMessageActionsMenu] = useState<Omit<MessageActionsMenuProps, "onClose"> | null>(null);
   const [contextSectionDialog, setContextSectionDialog] = useState<SectionDialog | null>(null);
   const [mutedChatIds, setMutedChatIds] = useState<Set<string>>(() => new Set());
   const [muteStateLoaded, setMuteStateLoaded] = useState<Set<string>>(() => new Set());
@@ -409,6 +435,7 @@ export function ChatScreen({
   const [isLoadingMoreChats, setIsLoadingMoreChats] = useState(false);
   const [selectedChatId, setSelectedChatIdState] = useState(initialSelectedChatId);
   const selectedChatIdRef = useRef(initialSelectedChatId);
+  useEffect(() => setMessageActionsMenu(null), [selectedChatId]);
   const [conversationSearchOpen, setConversationSearchOpen] = useState(false);
   const [searchTargetMessageId, setSearchTargetMessageId] = useState<string | null>(null);
   const [pendingGlobalSearchTarget, setPendingGlobalSearchTarget] = useState<{ chatId: string; messageId: string; requestId: string } | null>(null);
@@ -518,6 +545,8 @@ export function ChatScreen({
       || profile?.userPrincipalName?.trim()
       || "Conta";
   });
+  const currentAccountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
+  const [availabilityFollows, setAvailabilityFollows] = useState<Set<string>>(() => new Set());
   const profileReady = useAuthStore((state) => state.profileReady);
   const clearPresence = usePresenceStore((state) => state.clear);
   const [presenceListenerReady, setPresenceListenerReady] = useState(false);
@@ -528,6 +557,9 @@ export function ChatScreen({
   ].filter(Boolean))].sort((left, right) => left === currentUserId ? -1 : right === currentUserId ? 1 : left.localeCompare(right)).slice(0, 650), [chats, currentUserId]);
   const presenceUserKey = presenceUserIds.join("|");
   const profileCacheSafe = useAuthStore((state) => state.profileCacheSafe);
+  useEffect(() => {
+    setAvailabilityFollows(new Set(availabilityFollowIds(currentAccountId)));
+  }, [currentAccountId]);
   const dataRetryVersion = useAuthStore((state) => state.dataRetryVersion);
   const dataRetrying = useAuthStore((state) => state.dataRetrying);
   const lastDataRetryVersion = useRef(dataRetrying ? dataRetryVersion - 1 : dataRetryVersion);
@@ -540,6 +572,7 @@ export function ChatScreen({
   const [chatMemberActionIssue, setChatMemberActionIssue] = useState<AuthIssue | null>(null);
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [mentionProfile, setMentionProfile] = useState<{ userId: string; displayName: string } | null>(null);
+  const handledProfileHoverActionRef = useRef("");
   const closeMentionProfile = useCallback(() => setMentionProfile(null), []);
   const [isCreatingChat, setIsCreatingChat] = useState(false);
   const [newChatIssue, setNewChatIssue] = useState<AuthIssue | null>(null);
@@ -547,6 +580,8 @@ export function ChatScreen({
   const [isRenamingChat, setIsRenamingChat] = useState(false);
   const [renameChatIssue, setRenameChatIssue] = useState<AuthIssue | null>(null);
   const [messageChange, setMessageChange] = useState<{ message: Message; kind: MessageChangeKind } | null>(null);
+  const [replyQuote, setReplyQuote] = useState<import("./MessageComposer").MessageReplyQuote | null>(null);
+  const [forwardTargetMessage, setForwardTargetMessage] = useState<Message | null>(null);
   const [messageChangeIssue, setMessageChangeIssue] = useState<AuthIssue | null>(null);
   const [isChangingMessage, setIsChangingMessage] = useState(false);
   const [restoringMessageId, setRestoringMessageId] = useState<string | null>(null);
@@ -666,6 +701,13 @@ export function ChatScreen({
   const hasKnownUnreadState = chats.some((chat) => chat.isUnread !== null);
   const unknownUnreadCount = chats.filter((chat) => chat.isUnread === null).length;
   const selectedChat = chats.find((chat) => chat.id === selectedChatId);
+  const selectedChatContact = selectedChat && !isGroupConversation(selectedChat)
+    ? selectedChat.avatarMembers.find((member) => Boolean(member.userId))
+    : undefined;
+  const selectedChatContactHoverProps = useUserProfileHoverTarget({
+    id: selectedChatContact?.userId,
+    displayName: selectedChatContact?.displayName ?? selectedChat?.title,
+  });
   const { cacheEnabled: sectionCacheEnabled, remoteEnabled: sectionRemoteEnabled } = chatSectionsAvailability(
     authStatus,
     profileReady,
@@ -720,11 +762,11 @@ export function ChatScreen({
   const filteredChats = useMemo(() => chatsWithFavoritesSelfChat.filter((chat) => {
     const matchesQuery = chat.title.toLocaleLowerCase().includes(query.toLocaleLowerCase());
     if (!matchesQuery) return false;
+    if (chatListFilter === "meetings") return isMeetingConversation(chat);
+    // Keep only an in-progress meeting thread in the regular chat list, as the
+    // Teams sidebar does. Historical meeting threads belong to Chats de reunião.
+    if (isMeetingConversation(chat) && chat.isActiveMeeting !== true) return false;
     if (chatListFilter === "unread") return chat.isUnread === true;
-    if (chatListFilter === "meetings") return chat.chatType === "meeting";
-    // Teams shows meeting conversations in the regular Chats list by default.
-    // Keep the Meetings filter as an optional focused view, without hiding those
-    // conversations from Favorites or custom sections in the default view.
     return true;
   }), [chatListFilter, chatsWithFavoritesSelfChat, query]);
 
@@ -875,15 +917,16 @@ export function ChatScreen({
       pendingChatMutationIdsRef.current.delete(chat.id);
     }
   };
-  const leaveContextChat = async (chat: Conversation) => {
-    if (!window.confirm(`Sair de “${chat.title}”? Os outros participantes verão que você saiu.`)) return;
+  const removeContextChatHistory = async (chat: Conversation) => {
+    const copy = chatContextCopy();
+    if (!window.confirm(copy.removeHistoryConfirm(chat.title))) return;
     if (pendingChatMutationIdsRef.current.has(chat.id)) return;
     pendingChatMutationIdsRef.current.add(chat.id);
     const previousSelectedChatId = selectedChatIdRef.current;
     removeChatFromVisibleList(chat.id);
     setChatActionIssue(null);
     try {
-      await invoke<void>("leave_chat", { chatId: chat.id });
+      await invoke<void>("remove_chat_history", { chatId: chat.id });
       removeChatFromVisibleList(chat.id);
     } catch (error) {
       if (!chatsRef.current.some((entry) => entry.id === chat.id)) {
@@ -898,6 +941,22 @@ export function ChatScreen({
     } finally {
       pendingChatMutationIdsRef.current.delete(chat.id);
     }
+  };
+  const toggleAvailabilityFollow = (chat: Conversation) => {
+    const target = availabilityTargetForChat(chat, currentUserId);
+    if (!target || !currentAccountId) return;
+    const key = normalizeTeamsIdentity(target.userId);
+    const followed = !availabilityFollows.has(key);
+    if (!setAvailabilityFollow(currentAccountId, { userId: target.userId, displayName: target.displayName ?? chat.title }, followed)) {
+      setChatActionIssue({ code: "availability_follow_storage", message: chatContextCopy().availabilityFollowStorageError });
+      return;
+    }
+    setAvailabilityFollows((current) => {
+      const next = new Set(current);
+      if (followed) next.add(key); else next.delete(key);
+      return next;
+    });
+    setChatActionIssue(null);
   };
   const historyIssue = messageIssue ?? (isReauthenticationIssue(authIssue) ? authIssue : null);
   const issueMessage = issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable"
@@ -1745,6 +1804,23 @@ export function ChatScreen({
     onNavigate("calendar");
   }, [closeMentionProfile, onNavigate]);
 
+  useEffect(() => {
+    const request = profileHoverActionRequest;
+    if (!request || handledProfileHoverActionRef.current === request.requestId) return;
+    handledProfileHoverActionRef.current = request.requestId;
+    setChatActionIssue(null);
+    void (async () => {
+      try {
+        if (request.action === "chat") await openProfileChat(request.person.id);
+        else await startProfileCall(request.person.id, request.action === "video");
+      } catch (error) {
+        setChatActionIssue(readIssue(error));
+      } finally {
+        onProfileHoverActionHandled(request.requestId);
+      }
+    })();
+  }, [profileHoverActionRequest?.requestId, openProfileChat, startProfileCall, onProfileHoverActionHandled]);
+
   const renameGroupChat = useCallback(async (topic: string) => {
     const target = renameChatTarget;
     if (!target || renamingChatRef.current || pendingChatMutationIdsRef.current.has(target.chatId)) return;
@@ -1811,7 +1887,10 @@ export function ChatScreen({
 
   const applyChatList = useCallback((page: ConversationPage, replace = false, preferredChatId?: string | null, preserveRemoteHasMore = false) => {
     const previousById = new Map(chatsRef.current.map((chat) => [chat.id, chat]));
-    const items = page.items.map((chat) => {
+    const items = page.items.map((entry) => {
+      const chat = isMeetingConversation(entry) && entry.chatType !== "meeting"
+        ? { ...entry, chatType: "meeting" }
+        : entry;
       if (chat.isUnread === false) locallyReadChatIdsRef.current.delete(chat.id);
       const previous = previousById.get(chat.id);
       if (!previous) {
@@ -1831,8 +1910,17 @@ export function ChatScreen({
         ...(preservesPeer ? { title: previous.title, avatarMembers: previous.avatarMembers } : {}),
       };
     });
+    const retainedIds = new Set<string>(sectionsHydratedRef.current ? sectionChatIdsRef.current : []);
+    const pageIds = new Set(items.map((chat) => chat.id));
+    const selectedChat = chatsRef.current.find((chat) => chat.id === selectedChatIdRef.current);
+    if (selectedChat && !isMeetingConversation(selectedChat)) retainedIds.add(selectedChat.id);
     const retained = replace
-      ? chatsRef.current.filter((chat) => !sectionsHydratedRef.current || sectionChatIdsRef.current.has(chat.id))
+      ? chatsRef.current
+        .filter((chat) => retainedIds.has(chat.id) && !pageIds.has(chat.id))
+        // A refresh establishes a new provider catalog snapshot. Cached rows
+        // retained for sections/current selection must not keep ranks from the
+        // previous snapshot and jump ahead of the new first page.
+        .map((chat) => ({ ...chat, catalogOrder: null }))
       : chatsRef.current;
     const nextChats = mergeConversations(retained, items);
     chatsRef.current = nextChats;
@@ -1852,7 +1940,7 @@ export function ChatScreen({
     let active = true;
     const unlisten = listenForChatCatalogReady(() => {
       void invoke<ConversationPage>("list_cached_chats").then((page) => {
-        if (active) applyChatList(page);
+        if (active) applyChatList(page, true);
       }).catch(() => {});
     });
     return () => { active = false; unlisten(); };
@@ -2058,17 +2146,19 @@ export function ChatScreen({
     }
     let active = true;
     void (async () => {
+      let lastSelectedChatId = startupSnapshot?.selectedChatId ?? null;
       try {
         // Render the account-scoped SQLite snapshot immediately, then refresh it
         // from Teams below. The profile request is auxiliary and must not gate the cache.
         try {
           const cached = startupSnapshot?.conversations;
-          const [initialPage, lastSelectedChatId] = cached
+          const [initialPage, restoredChatId] = cached
             ? [cached, startupSnapshot.selectedChatId]
             : await Promise.all([
               invoke<ConversationPage>("list_cached_chats"),
               invoke<string | null>("get_last_selected_chat_id"),
             ]);
+          lastSelectedChatId = restoredChatId;
           const cachedSelection = !cached && lastSelectedChatId && !initialPage.items.some((chat) => chat.id === lastSelectedChatId)
             ? await invoke<Conversation | null>("get_cached_chat", { chatId: lastSelectedChatId }).catch(() => null)
             : null;
@@ -2092,7 +2182,7 @@ export function ChatScreen({
           try {
             const updated = await refreshChatPageFromStart();
             if (active) {
-              applyChatList(updated);
+              applyChatList(updated, true, lastSelectedChatId);
               requestChatSyncScan();
               // The remote chat catalog establishes the current user's Teams ID.
               // Retry the auxiliary identity lookup only after that ID is known,
@@ -2490,12 +2580,18 @@ export function ChatScreen({
         const cached = await invoke<string[]>("list_cached_pinned_chat_message_ids", { chatId });
         if (request === pinnedMessagesRequest.current && selectedChatIdRef.current === chatId) {
           setPinnedMessageIds(cached);
+          setMessageActionsMenu((current) => current?.message.chatId === chatId
+            ? { ...current, isPinned: cached.includes(current.message.id), isLoadingPinned: true }
+            : current);
         }
       } catch { /* SQLite cache is a fast path; Graph remains authoritative. */ }
       const ids = await invoke<string[]>("list_pinned_chat_message_ids", { chatId });
       if (request === pinnedMessagesRequest.current && selectedChatIdRef.current === chatId) {
         pinnedMessagesLoadedChat.current = chatId;
         setPinnedMessageIds(ids);
+        setMessageActionsMenu((current) => current?.message.chatId === chatId
+          ? { ...current, isPinned: ids.includes(current.message.id), isLoadingPinned: false }
+          : current);
       }
     } catch (error) {
       if (selectedChatIdRef.current === chatId) {
@@ -2503,7 +2599,12 @@ export function ChatScreen({
       }
     } finally {
       if (pinnedMessagesLoadingChat.current === chatId) pinnedMessagesLoadingChat.current = "";
-      if (request === pinnedMessagesRequest.current) setIsLoadingPinnedMessages(false);
+      if (request === pinnedMessagesRequest.current) {
+        setIsLoadingPinnedMessages(false);
+        setMessageActionsMenu((current) => current?.message.chatId === chatId
+          ? { ...current, isLoadingPinned: false }
+          : current);
+      }
     }
   }, []);
 
@@ -3292,7 +3393,11 @@ export function ChatScreen({
   const sendMessage = async (blocks: OutgoingBlock[], isImportant: boolean): Promise<boolean> => {
     const chatId = selectedChatId;
     if (!blocks.length || !chatId) return false;
-    const body = blocks.map((block) => block.kind === "text" ? block.text : block.kind === "code" ? "Bloco de código" : block.kind === "file" ? `📎 ${block.name}` : "Imagem").join("\n");
+    const body = blocks.map((block) => block.kind === "text" ? block.text
+      : block.kind === "code" ? "Bloco de código"
+        : block.kind === "file" ? `📎 ${block.name}`
+          : block.kind === "quote" ? `${block.senderName}: ${block.preview}`
+            : "Imagem").join("\n");
     const clientMessageId = `local:${crypto.randomUUID()}`;
     messageRenderKeysRef.current.set(clientMessageId, clientMessageId);
     const optimistic: Message = {
@@ -3327,6 +3432,69 @@ export function ChatScreen({
     // queued. Network latency stays on the message's delivery status, not the UI.
     void transmitMessage(chatId, clientMessageId, blocks, isImportant);
     return true;
+  };
+
+  const forwardMessageToChat = async (targetChatId: string, message: Message): Promise<boolean> => {
+    const copy = messageActionsCopy();
+    const messageLink = `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}`;
+    const text = copy.forwardBody(message.senderName, message.body, messageLink);
+    const clientMessageId = `local:${crypto.randomUUID()}`;
+    try {
+      const sent = await invoke<Message>("send_rich_message", {
+        chatId: targetChatId,
+        blocks: [{ kind: "text", text }],
+        clientMessageId,
+        isImportant: false,
+      });
+      if (selectedChatIdRef.current === targetChatId) {
+        messageRecordsRef.current.set(sent.id, sent);
+        setMessageWindow((current) => mergeMessageCursors(current, [{ id: sent.id, createdAt: sent.createdAt }]).slice(-MAX_MESSAGE_WINDOW));
+        setMessageRecordsVersion((version) => version + 1);
+      }
+      setChats((current) => updateConversationPreview(current, targetChatId, sent, true));
+      setChatActionIssue(null);
+      return true;
+    } catch (error) {
+      const issue = readIssue(error, true);
+      if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
+      setChatActionIssue(issue);
+      return false;
+    }
+  };
+
+  const openReplyComposer = (message: Message) => {
+    setReplyQuote({
+      messageId: message.id,
+      senderName: message.senderName,
+      time: formatMessageTimestamp(message.createdAt),
+      preview: message.body.trim().slice(0, 1000),
+    });
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-message-composer-textarea='true']")?.focus());
+  };
+
+  const copyMessageLink = async (message: Message) => {
+    const url = `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setChatActionIssue(null);
+    } catch (error) {
+      setChatActionIssue({ code: "message_link_copy", message: messageActionsCopy().copyFailed });
+    }
+  };
+
+  const openMessageOutlook = (message: Message) => {
+    const copy = messageActionsCopy();
+    const url = `https://outlook.office.com/mail/deeplink/compose?${new URLSearchParams({
+      subject: copy.forwardSubject(message.senderName),
+      body: copy.forwardBody(message.senderName, message.body, `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}`),
+    }).toString()}`;
+    void invoke<void>("open_external_url", { url }).catch((error) => setChatActionIssue(readIssue(error)));
+  };
+
+  const openMessageTranslation = (message: Message) => {
+    const language = (navigator.language || "en").split("-")[0];
+    const url = `https://www.bing.com/translator?${new URLSearchParams({ text: message.body, from: "auto", to: language }).toString()}`;
+    void invoke<void>("open_external_url", { url }).catch((error) => setChatActionIssue(readIssue(error)));
   };
 
   const retryMessage = (message: Message) => {
@@ -3801,7 +3969,7 @@ export function ChatScreen({
       style={{ "--chat-list-width": `${chatListWidth}px`, "--call-pane-width": showCallPanel ? "330px" : "0px" } as CSSProperties}
       aria-label="Chat"
     >
-      <aside className="chat-list-material-surface flex min-h-0 min-w-0 flex-col max-[740px]:hidden" id="chat-list-pane">
+      <aside className="flex min-h-0 min-w-0 flex-col bg-[var(--chat-list)] group-data-[native-window-material=true]/app:bg-[color-mix(in_srgb,var(--chat-list)_84%,transparent)] group-data-[native-window-material=true]/app:[-webkit-backdrop-filter:blur(22px)_saturate(125%)] group-data-[native-window-material=true]/app:[backdrop-filter:blur(22px)_saturate(125%)] max-[740px]:hidden" id="chat-list-pane">
         <div className="flex h-12 shrink-0 items-center justify-between pl-3 pr-2.5">
           <div className="min-w-0">
             <h1 className="m-0 text-[17px] font-semibold tracking-[-0.04em]">Chat</h1>
@@ -3847,10 +4015,11 @@ export function ChatScreen({
                 showPreview={showChatPreviews}
                 muted={mutedChatIds.has(chat.id)}
                 authStatus={authStatus}
+                currentUserId={currentUserId}
                 onEnsureMuteState={loadChatMuteState}
                 onClick={() => setSelectedChatId(chat.id)}
-                onOpenContextMenu={(x, y) => {
-                  setChatMenu({ chat, x, y });
+                onOpenContextMenu={(x, y, anchor) => {
+                  setChatMenu({ chat, x, y, anchor });
                   if (!muteStateLoaded.has(chat.id)) void loadChatMuteState(chat.id, true);
                 }}
               />
@@ -3860,10 +4029,13 @@ export function ChatScreen({
             chat={chatMenu.chat}
             x={chatMenu.x}
             y={chatMenu.y}
+            anchor={chatMenu.anchor}
             sections={sections ?? []}
             currentSection={sectionForChat(chatMenu.chat.id)}
             muted={mutedChatIds.has(chatMenu.chat.id)}
             muteReady={muteStateLoaded.has(chatMenu.chat.id)}
+            availabilityFollowSupported={Boolean(availabilityTargetForChat(chatMenu.chat, currentUserId) && currentAccountId)}
+            availabilityFollowed={availabilityFollows.has(normalizeTeamsIdentity(availabilityTargetForChat(chatMenu.chat, currentUserId)?.userId ?? ""))}
             onClose={() => setChatMenu(null)}
             onOpenWindow={() => {
               const url = new URL(window.location.href);
@@ -3882,6 +4054,7 @@ export function ChatScreen({
             onMove={(sectionId) => void chatSections.change({ kind: "moveChat", chatId: chatMenu.chat.id, sectionId })}
             onCreateSection={() => setContextSectionDialog({ kind: "create" })}
             onMute={() => void setContextChatMuted(chatMenu.chat)}
+            onToggleAvailabilityFollow={() => toggleAvailabilityFollow(chatMenu.chat)}
             onManageApps={() => { setSelectedChatId(chatMenu.chat.id); setConversationTab("apps"); }}
             onWorkflows={() => {
               void invoke<void>("open_workflows_portal").catch((error) => setChatActionIssue(readIssue(error)));
@@ -3892,7 +4065,7 @@ export function ChatScreen({
                 .then(() => setChatActionIssue(null))
                 .catch((error) => setChatActionIssue(readIssue(error)));
             }}
-            onLeave={() => void leaveContextChat(chatMenu.chat)}
+            onRemoveHistory={() => void removeContextChatHistory(chatMenu.chat)}
             onHide={() => void hideContextChat(chatMenu.chat)}
           />}
           {contextSectionDialog && <ChatSectionDialog
@@ -3907,7 +4080,7 @@ export function ChatScreen({
             }}
             onAction={setContextSectionDialog}
           />}
-          {hasMoreChats && chatListFilter !== "meetings" && <button className="load-more-chats block [width:100%] [min-height:34px] [margin:8px_0] [border:1px_solid_var(--line)] [border-radius:7px] text-muted bg-transparent [font-size:11px] cursor-pointer" type="button" onClick={() => void loadMoreChats()} disabled={isLoadingMoreChats}>{isLoadingMoreChats ? "Carregando conversas…" : "Carregar mais conversas"}</button>}
+          {hasMoreChats && chatListFilter !== "meetings" && <button className="my-2 inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center rounded-[7px] border border-line bg-transparent px-2 text-[11px] text-muted transition-colors hover:border-brand hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-progress disabled:opacity-65 motion-reduce:transition-none" type="button" onClick={() => void loadMoreChats()} disabled={isLoadingMoreChats}>{isLoadingMoreChats ? "Carregando conversas…" : "Carregar mais conversas"}</button>}
           {!filteredChats.length && <p className="empty-search [padding:16px_10px] text-muted [font-size:12px]">{isLoadingChats
             ? profileReady ? "Carregando conversas do Teams…" : "Confirmando a conta e protegendo o cache local…"
             : query ? "Nenhum chat encontrado"
@@ -3940,7 +4113,7 @@ export function ChatScreen({
 
       <button
         type="button"
-        className="chat-list-resize-handle group relative flex min-h-0 w-px min-w-0 touch-none cursor-col-resize items-stretch justify-center border-0 outline-none max-[740px]:hidden"
+        className="group relative z-[2] flex min-h-0 w-px min-w-0 touch-none cursor-col-resize items-stretch justify-center border-0 bg-transparent p-0 outline-none max-[740px]:hidden"
         role="separator"
         aria-label="Redimensionar lista de chats"
         aria-controls="chat-list-pane conversation-pane"
@@ -3959,7 +4132,8 @@ export function ChatScreen({
         onKeyDown={handleChatListResizeKey}
         onDoubleClick={resetChatListWidth}
       >
-        <span className="chat-list-divider h-full transition-colors group-hover:bg-brand-bright group-focus-visible:bg-brand-bright" aria-hidden="true" />
+        <span className="absolute inset-y-0 left-1/2 z-[1] w-[9px] -translate-x-1/2 cursor-col-resize" aria-hidden="true" />
+        <span className="relative z-[1] block h-full w-[var(--chat-list-divider-width)] min-w-[var(--chat-list-divider-width)] bg-[var(--chat-list-divider-color)] transition-colors group-hover:bg-brand-bright group-focus-visible:bg-brand-bright" aria-hidden="true" />
         <span className="pointer-events-none absolute left-1/2 top-1/2 z-[2] inline-flex h-8 w-3 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface-2 text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100">
           <GripVertical size={12} strokeWidth={2.25} aria-hidden="true" />
         </span>
@@ -3967,17 +4141,17 @@ export function ChatScreen({
 
       <section className={chatUiStyles.conversationLayout.pane} id="conversation-pane">
         <header className="relative flex h-14 shrink-0 items-center gap-2 border-b border-line pl-3 pr-3 max-[1250px]:gap-[7px] max-[1250px]:pl-2.5 max-[1250px]:pr-3 max-[680px]:h-[54px]">
-          {selectedChat ? <ConversationAvatar
+          {selectedChat ? <div {...selectedChatContactHoverProps} className={selectedChatContact ? "shrink-0 cursor-pointer" : "shrink-0"}><ConversationAvatar
             chatId={selectedChat.id}
             initials={initialsFor(selectedChat.title)}
             color={colorFor(selectedChat.id)}
             size="md"
             group={isGroupConversation(selectedChat)}
-            meeting={selectedChat.chatType === "meeting"}
+            meeting={isMeetingConversation(selectedChat)}
             members={selectedChat.avatarMembers}
             hasCustomAvatar={selectedChat.hasCustomAvatar}
             avatarPhotoRef={selectedChat.avatarPhotoRef}
-          /> : <span className="size-avatar-chat-header shrink-0 rounded-full bg-surface-3" aria-hidden="true" />}
+          /></div> : <span className="size-avatar-chat-header shrink-0 rounded-full bg-surface-3" aria-hidden="true" />}
           <div className="flex min-w-[130px] flex-col gap-0.5 max-[680px]:min-w-0 max-[680px]:flex-1">
             <div className="flex min-w-0 items-center gap-1.5">
               <h2 className="m-0 min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-semibold">{selectedChat?.title ?? "Selecione uma conversa"}</h2>
@@ -4002,9 +4176,9 @@ export function ChatScreen({
             {pinnedMessagesIssue && <span className="max-w-full truncate text-[10px] text-warning" role="status" aria-live="polite" title={pinnedMessagesIssue}>{pinnedMessagesIssue}</span>}
           </div>
           <div className="conversation-tabs ml-2 flex shrink-0 [align-self:stretch] [gap:4px] max-[1250px]:ml-1 max-[680px]:ml-0 max-[680px]:gap-0" role="group" aria-label="Conteúdo da conversa">
-            <button type="button" aria-pressed={conversationTab === "chat"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] ${conversationTab === "chat" ? "is-active" : ""}`} onClick={() => setConversationTab("chat")}>Chat</button>
-            <button type="button" aria-pressed={conversationTab === "shared"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] max-[680px]:px-1 ${conversationTab === "shared" ? "is-active" : ""}`} onClick={() => setConversationTab("shared")} disabled={!selectedChat}><span className="max-[680px]:hidden">Compartilhado</span><span className="hidden max-[680px]:inline">Arquivos</span></button>
-            <button type="button" aria-pressed={conversationTab === "apps"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] max-[680px]:px-1 ${conversationTab === "apps" ? "is-active" : ""}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">Apps</span><span className="hidden max-[680px]:inline">Apps</span></button>
+            <button type="button" aria-pressed={conversationTab === "chat"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] ${conversationTab === "chat" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("chat")}>Chat</button>
+            <button type="button" aria-pressed={conversationTab === "shared"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "shared" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("shared")} disabled={!selectedChat}><span className="max-[680px]:hidden">Compartilhado</span><span className="hidden max-[680px]:inline">Arquivos</span></button>
+            <button type="button" aria-pressed={conversationTab === "apps"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "apps" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">Apps</span><span className="hidden max-[680px]:inline">Apps</span></button>
           </div>
           <div className="min-w-2 flex-1" aria-hidden="true" />
           <button
@@ -4015,9 +4189,9 @@ export function ChatScreen({
             onClick={() => onNavigate("calendar")}
           ><CalendarDays size={16} /><span className="max-[680px]:hidden">{meetingCopy().calendar}</span></button>
           <div className="flex shrink-0 items-center gap-0.5" aria-label="Ações da conversa">
-            <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Participantes e adicionar pessoas" disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
-            <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Buscar na conversa" aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title="Buscar nesta conversa" disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
-            <button className="header-only inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} aria-pressed={showCallPanel} title={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} onClick={onToggleCallPanel}>{showCallPanel ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</button>
+            <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label="Participantes e adicionar pessoas" disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
+            <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label="Buscar na conversa" aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title="Buscar nesta conversa" disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
+            <button className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand max-[1250px]:hidden" type="button" aria-label={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} aria-pressed={showCallPanel} title={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} onClick={onToggleCallPanel}>{showCallPanel ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</button>
           </div>
         </header>
         {conversationSearchOpen && selectedChat && <ConversationSearchPanel
@@ -4158,13 +4332,23 @@ export function ChatScreen({
                       isSettingImportant={settingImportanceMessageId === message.id}
                       isRestoring={restoringMessageId === message.id}
                     canRetry={message.deliveryState === "failed" && (retryMessagePayloadsRef.current.has(message.id) || recoverRetryPayload(message) !== null)}
-                      onOpenActions={() => void ensurePinnedChatMessagesLoaded(message.chatId)}
+                      isActionsMenuOpen={messageActionsMenu?.message.chatId === message.chatId && messageActionsMenu.message.id === message.id}
+                      onOpenActions={(menu) => {
+                        setMessageActionsMenu(menu);
+                        void ensurePinnedChatMessagesLoaded(message.chatId);
+                      }}
+                      onCloseActions={() => setMessageActionsMenu(null)}
                     onRetry={() => retryMessage(message)}
                       onChangeReaction={(reactionType, remove) => void changeMessageReaction(message, reactionType, remove)}
                       onSetSaved={(saved) => void setMessageSaved(message.chatId, message.id, message.id, saved)}
                       onSetImportant={(important) => void setMessageImportant(message, important)}
                       onTogglePin={(pinned) => void setChatMessagePinned(message, pinned)}
                       onMarkUnreadFromMessage={() => void markChatUnread(message.chatId, message.createdAt)}
+                      onReplyQuote={() => openReplyComposer(message)}
+                      onForward={() => setForwardTargetMessage(message)}
+                      onCopyLink={() => void copyMessageLink(message)}
+                      onOutlook={() => openMessageOutlook(message)}
+                      onTranslate={() => openMessageTranslation(message)}
                       onChange={(kind) => {
                         setMessageChangeIssue(null);
                         if (kind === "delete") setMessageChange({ message, kind });
@@ -4180,7 +4364,7 @@ export function ChatScreen({
               </div>
             )}
           {!selectedChat && !isLoadingChats && (
-            <div className="conversation-empty">
+            <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]">
               {authStatus === "authenticated" || graphPermissionMissing ? <Check size={27} className="text-good" /> : <Search size={27} />}
               <b>{graphPermissionMissing
                 ? "Permissão Graph indisponível"
@@ -4216,8 +4400,8 @@ export function ChatScreen({
             </div>
           )}
           {!selectedChat && isLoadingChats && (
-            <div className="conversation-empty" role="status" aria-live="polite">
-              <LoaderCircle className="spin" size={22} />
+            <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]" role="status" aria-live="polite">
+              <LoaderCircle className="animate-spin" size={22} />
               <b>{profileReady ? "Carregando conversas do Teams" : "Confirmando a conta"}</b>
               <span>{profileReady
                 ? "A sessão foi validada. Sincronizando sua lista de conversas."
@@ -4225,19 +4409,19 @@ export function ChatScreen({
             </div>
           )}
           {selectedChat && isLoadingMessages && messageWindow.length === 0 && (
-            <div className="conversation-empty" role="status" aria-live="polite">
-              <LoaderCircle className="spin" size={22} />
+            <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]" role="status" aria-live="polite">
+              <LoaderCircle className="animate-spin" size={22} />
               <b>Carregando o histórico desta conversa</b>
               <span>Lendo mensagens locais e sincronizando a página mais recente do Teams.</span>
             </div>
           )}
           {selectedChat && !isLoadingMessages && messageWindow.length === 0 && (
-            <div className="conversation-empty">
-              <b>{historyIssue ? "As mensagens ainda não foram carregadas" : selectedChat.chatType === "meeting" ? "Nenhuma atividade carregada nesta reunião" : "Nenhuma mensagem nesta conversa"}</b>
-              <span>{historyIssue?.message ?? (selectedChat.chatType === "meeting"
+            <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]">
+              <b>{historyIssue ? "As mensagens ainda não foram carregadas" : isMeetingConversation(selectedChat) ? "Nenhuma atividade carregada nesta reunião" : "Nenhuma mensagem nesta conversa"}</b>
+              <span>{historyIssue?.message ?? (isMeetingConversation(selectedChat)
                 ? "O Teams não retornou mensagens ou eventos para esta conversa. Você pode tentar sincronizar novamente."
                 : "O histórico foi consultado, mas não retornou mensagens. Você pode tentar carregar novamente.")}</span>
-              <button className="load-more-chats" type="button" onClick={() => void syncChatNow(selectedChat.id)} disabled={isLoadingMessages}>
+              <button className="my-2 inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center rounded-[7px] border border-line bg-transparent px-2 text-[11px] text-muted transition-colors hover:border-brand hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-progress disabled:opacity-65 motion-reduce:transition-none" type="button" onClick={() => void syncChatNow(selectedChat.id)} disabled={isLoadingMessages}>
                 {historyIssue ? "Carregar mensagens novamente" : "Atualizar mensagens"}
               </button>
             </div>
@@ -4256,7 +4440,7 @@ export function ChatScreen({
           </div>
         )}
         <div className={chatUiStyles.conversationLayout.composerRow}>
-          <MessageComposer chatId={selectedChatId} enabled={Boolean(selectedChat)} placeholder={composerPlaceholder} onSend={sendMessage} onFormattingChange={handleComposerFormattingChange} />
+          <MessageComposer chatId={selectedChatId} enabled={Boolean(selectedChat)} placeholder={composerPlaceholder} onSend={sendMessage} onFormattingChange={handleComposerFormattingChange} replyQuote={replyQuote} onClearReplyQuote={() => setReplyQuote(null)} />
         </div>
         </div>
       </section>
@@ -4319,6 +4503,14 @@ export function ChatScreen({
           onSave={(body) => void saveMessageChange(messageChange, body, setMessageChangeIssue, () => setMessageChange(null))}
         />
       )}
+      {forwardTargetMessage && (
+        <MessageForwardDialog
+          chats={chats}
+          message={forwardTargetMessage}
+          onClose={() => setForwardTargetMessage(null)}
+          onForward={forwardMessageToChat}
+        />
+      )}
       {savedMessagesOpen && (
         <SavedMessagesDialog
           items={savedMessages}
@@ -4363,6 +4555,10 @@ export function ChatScreen({
         onOpenChat={openProfileChat}
         onStartCall={startProfileCall}
       />}
+      {messageActionsMenu && <MessageActionsMenu
+        {...messageActionsMenu}
+        onClose={() => setMessageActionsMenu(null)}
+      />}
       <PerformanceDiagnostics />
     </section>
   );
@@ -4375,6 +4571,7 @@ function ChatRow({
   showPreview,
   muted,
   authStatus,
+  currentUserId,
   onEnsureMuteState,
   onClick,
   onOpenContextMenu,
@@ -4385,12 +4582,15 @@ function ChatRow({
   showPreview: boolean;
   muted: boolean;
   authStatus: string;
+  currentUserId: string;
   onEnsureMuteState: (chatId: string) => void;
   onClick: () => void;
-  onOpenContextMenu: (x: number, y: number) => void;
+  onOpenContextMenu: (x: number, y: number, anchor: "pointer" | "end") => void;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverMember = availabilityTargetForChat(chat, currentUserId);
+  const profileHoverProps = useUserProfileHoverTarget({ id: hoverMember?.userId, displayName: hoverMember?.displayName ?? chat.title });
   const clearLongPress = () => {
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
     longPressTimer.current = null;
@@ -4412,62 +4612,95 @@ function ChatRow({
     return () => observer.disconnect();
   }, [authStatus, chat.id, onEnsureMuteState]);
   return (
-    <div ref={rowRef} className={`group flex min-h-12 cursor-pointer items-center gap-1 rounded-lg border px-1 py-1.5 transition-colors ${active ? "border-transparent bg-chat-row-selected hover:border-chat-row-hover-border" : "border-transparent bg-transparent hover:border-chat-row-hover-border"}`}>
+    <div
+      ref={rowRef}
+      className={`group flex min-h-12 cursor-pointer items-center gap-1 rounded-lg border px-1 py-1.5 transition-colors ${active ? "border-transparent bg-chat-row-selected hover:border-chat-row-hover-border" : "border-transparent bg-transparent hover:border-chat-row-hover-border"}`}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onOpenContextMenu(event.clientX, event.clientY, "pointer");
+      }}
+    >
       <button
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-brand"
         onClick={onClick}
-        onContextMenu={(event) => {
-          event.preventDefault();
-          onOpenContextMenu(event.clientX, event.clientY);
-        }}
         onKeyDown={(event) => {
           if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
           event.preventDefault();
           const bounds = event.currentTarget.getBoundingClientRect();
-          onOpenContextMenu(bounds.left + 24, bounds.top + bounds.height / 2);
+          onOpenContextMenu(bounds.left + 24, bounds.top + bounds.height / 2, "pointer");
         }}
         onPointerDown={(event) => {
           if (event.pointerType !== "touch") return;
           clearLongPress();
           const x = event.clientX;
           const y = event.clientY;
-          longPressTimer.current = setTimeout(() => onOpenContextMenu(x, y), 550);
+          longPressTimer.current = setTimeout(() => onOpenContextMenu(x, y, "pointer"), 550);
         }}
         onPointerUp={clearLongPress}
         onPointerCancel={clearLongPress}
-        onPointerLeave={clearLongPress}
+        onPointerLeave={() => {
+          clearLongPress();
+        }}
         type="button"
         aria-label={`${chat.title}${chat.isUnread === true ? ", não lido" : ""}`}
       >
-        <ConversationAvatar
-          chatId={chat.id}
-          initials={initialsFor(chat.title)}
-          color={colorFor(chat.id)}
-          size="list"
-          group={isGroupConversation(chat)}
-          meeting={chat.chatType === "meeting"}
-          members={chat.avatarMembers}
-          hasCustomAvatar={chat.hasCustomAvatar}
-          avatarPhotoRef={chat.avatarPhotoRef}
-          muted={muted}
-          presenceRingClassName={active ? "border-chat-row-selected" : "border-surface-1"}
-        />
+        <span
+          className="inline-flex shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-brand"
+          aria-haspopup={profileHoverProps["aria-haspopup"]}
+          onPointerEnter={profileHoverProps.onPointerEnter}
+          onPointerLeave={profileHoverProps.onPointerLeave}
+        >
+          <ConversationAvatar
+            chatId={chat.id}
+            initials={initialsFor(chat.title)}
+            color={colorFor(chat.id)}
+            size="list"
+            group={isGroupConversation(chat)}
+            meeting={isMeetingConversation(chat)}
+            members={chat.avatarMembers}
+            hasCustomAvatar={chat.hasCustomAvatar}
+            avatarPhotoRef={chat.avatarPhotoRef}
+            muted={muted}
+            presenceRingClassName={active ? "border-chat-row-selected" : "border-surface-1"}
+          />
+        </span>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <b className={`truncate text-sm leading-[18px] ${unread ? "font-semibold text-chat-row-unread" : "font-normal text-chat-row-read"}`} title={chat.title}>{chat.title}</b>
           {(typingNames.length > 0 || (showPreview && chat.preview.trim())) && <small className={`truncate text-[13px] leading-[17px] ${typingNames.length > 0 ? "font-medium text-chat-row-unread" : unread ? "font-semibold text-chat-row-unread" : "font-normal text-chat-row-read"}`}>
             {typingNames.length > 0 ? formatChatTypingPreview(typingNames) : chat.preview}
           </small>}
         </span>
-        <span className="flex h-9 shrink-0 flex-col items-end justify-between text-xs font-medium text-muted">
-          <small className="text-xs text-muted">{formatChatListTime(chat.lastMessageAt)}</small>
-          {chat.isUnread === true && <span className="inline-flex h-2 w-2 rounded-full bg-brand-bright" role="img" aria-label="Não lido" title="Não lido" />}
-        </span>
       </button>
+      <div className="relative flex h-9 w-9 shrink-0 flex-col items-end justify-between text-xs font-medium text-muted">
+        <small className="truncate text-xs text-muted group-hover:hidden group-focus-within:hidden">{formatChatListTime(chat.lastMessageAt)}</small>
+        {(chat.isActiveMeeting === true || chat.isUnread === true) && <span className="flex h-4 items-center justify-end gap-1.5">
+        {chat.isActiveMeeting === true && <span
+          className="inline-flex h-4 w-4 items-center justify-center text-brand-bright"
+          role="img"
+          aria-label={chatContextCopy().activeMeeting}
+          title={chatContextCopy().activeMeeting}
+        ><TeamsFluentIcon name="videoFilled" size={14} /></span>}
+        {chat.isUnread === true && <span className="inline-flex h-2 w-2 rounded-full bg-brand-bright" role="img" aria-label="Não lido" title="Não lido" />}
+        </span>}
+        <button
+          type="button"
+          className="absolute -right-1 -top-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-muted opacity-0 transition-opacity hover:bg-surface-3 hover:text-app-text focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand group-hover:opacity-100 group-focus-within:opacity-100"
+          aria-label={chatContextCopy().actionsFor(chat.title)}
+          title={chatContextCopy().actionsFor(chat.title)}
+          onClick={(event) => {
+            event.stopPropagation();
+            const bounds = event.currentTarget.getBoundingClientRect();
+            onOpenContextMenu(bounds.right, bounds.top, "end");
+          }}
+        >
+          <TeamsFluentIcon name="moreHorizontal" size={20} className="shrink-0" />
+        </button>
+      </div>
     </div>
   );
 }
 
-function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, previousMine, continuesNextGroup, isSelfChat, pendingReactionTypes, isSaved, isSaving, isChangingMessage, isSettingImportant, isRestoring, canRetry, onOpenActions, onRetry, onChangeReaction, onSetSaved, onSetImportant, onTogglePin, onMarkUnreadFromMessage, onChange, onSaveEdit, onRestore, onOpenMentionProfile }: {
+function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, previousMine, continuesNextGroup, isSelfChat, pendingReactionTypes, isSaved, isSaving, isChangingMessage, isSettingImportant, isRestoring, canRetry, isActionsMenuOpen, onOpenActions, onCloseActions, onRetry, onChangeReaction, onSetSaved, onSetImportant, onTogglePin, onMarkUnreadFromMessage, onReplyQuote, onForward, onCopyLink, onOutlook, onTranslate, onChange, onSaveEdit, onRestore, onOpenMentionProfile }: {
   message: Message;
   renderKey: string;
   isPinned: boolean;
@@ -4483,13 +4716,20 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
   isSettingImportant: boolean;
   isRestoring: boolean;
   canRetry: boolean;
-  onOpenActions: () => void;
+  isActionsMenuOpen: boolean;
+  onOpenActions: (menu: Omit<MessageActionsMenuProps, "onClose">) => void;
+  onCloseActions: () => void;
   onRetry: () => void;
   onChangeReaction: (reactionType: string, remove: boolean) => void;
   onSetSaved: (saved: boolean) => void;
   onSetImportant: (important: boolean) => void;
   onTogglePin: (pinned: boolean) => void;
   onMarkUnreadFromMessage: () => void;
+  onReplyQuote: () => void;
+  onForward: () => void;
+  onCopyLink: () => void;
+  onOutlook: () => void;
+  onTranslate: () => void;
   onChange: (kind: MessageChangeKind) => void;
   onSaveEdit: (body: string, setIssue: (issue: AuthIssue | null) => void, onSuccess: () => void) => void;
   onRestore: () => void;
@@ -4500,17 +4740,20 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
     console.debug("[chat-message-row]", { phase: "mount", messageId: message.id, renderKey });
     return () => console.debug("[chat-message-row]", { phase: "unmount", messageId: message.id, renderKey });
   }, []);
-  const [actionsMenu, setActionsMenu] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editBody, setEditBody] = useState(message.body);
   const [editIssue, setEditIssue] = useState<AuthIssue | null>(null);
   const editBodyRef = useRef<HTMLTextAreaElement>(null);
-  const actionsMenuRef = useRef<HTMLDivElement>(null);
+  const isSystem = message.deliveryState === "system";
+  const senderHoverProps = useUserProfileHoverTarget({
+    id: !isSystem && !message.isMine ? message.senderId : null,
+    displayName: message.senderName,
+  });
   useEffect(() => {
     if (isEditing) editBodyRef.current?.focus();
   }, [isEditing]);
   function beginEditing() {
-    setActionsMenu(false);
+    onCloseActions();
     setEditBody(message.body);
     setEditIssue(null);
     setIsEditing(true);
@@ -4526,15 +4769,47 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
     setEditIssue(null);
     onSaveEdit(editBody, setEditIssue, () => setIsEditing(false));
   }
-  useEffect(() => {
-    if (!actionsMenu) return;
-    const closeMenu = (event: Event) => {
-      if (!actionsMenuRef.current?.contains(event.target as Node)) setActionsMenu(false);
-    };
-    window.addEventListener("pointerdown", closeMenu);
-    return () => window.removeEventListener("pointerdown", closeMenu);
-  }, [actionsMenu]);
-  const isSystem = message.deliveryState === "system";
+  const openActionsAt = (anchor: MessageMenuAnchor) => {
+    onOpenActions({
+      menuId: `message-actions-${renderKey}`,
+      anchor,
+      message,
+      canChange,
+      canSave,
+      canPin,
+      canSetImportant: canChange,
+      isPinned,
+      isSaved,
+      isSaving,
+      isPinning,
+      isLoadingPinned,
+      isSettingImportant,
+      onReply: onReplyQuote,
+      onForward,
+      onCopyLink,
+      onDelete: () => onChange("delete"),
+      onPin: onTogglePin,
+      onMarkUnread: onMarkUnreadFromMessage,
+      onOutlook,
+      onTranslate,
+      onSave: () => onSetSaved(!isSaved),
+      onImportant: () => onSetImportant(!message.isImportant),
+      onEdit: beginEditing,
+      onRestore,
+    });
+  };
+  const setActionsMenuFromButton = (button: HTMLButtonElement, toggle = false) => {
+    if (isActionsMenuOpen) {
+      if (toggle) onCloseActions();
+      return;
+    }
+    const rect = button.getBoundingClientRect();
+    openActionsAt({
+      kind: "rect",
+      rect: { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left },
+      trigger: button,
+    });
+  };
   if (isSystem) {
     const meetingEvent = message.content?.meetingEvent;
     const eventDetail = meetingEvent?.detail ?? {};
@@ -4607,8 +4882,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
     );
   }
   const avatar = initialsFor(message.senderName || "ST");
+  const actionCopy = messageActionsCopy();
   const canChange = message.isMine && message.deliveryState === "sent" && message.senderId !== null;
-  const canSetImportant = canChange && !message.isUrgent;
   const canReact = message.deliveryState === "sent";
   const canPin = canReact;
   const canSave = canReact && /^\d+$/.test(message.id);
@@ -4618,7 +4893,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
   const mediaOnly = visibleBlocks.length > 0 && visibleBlocks.every((block) => block.kind === "image" && !block.inlineEmoji);
   return (
     <article className={message.isMine ? chatUiStyles.messageLayout.outgoingArticle : chatUiStyles.messageLayout.incomingArticle}>
-      {!message.isMine && !previousMine && <div className={chatUiStyles.messageLayout.avatarCell}>
+      {!message.isMine && !previousMine && <div {...senderHoverProps} className={`${chatUiStyles.messageLayout.avatarCell} ${message.senderId ? "cursor-pointer" : ""}`}>
         <ConversationAvatar
           chatId={message.chatId}
           initials={avatar}
@@ -4629,11 +4904,11 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
         />
       </div>}
       {!message.isMine && previousMine && <span className={chatUiStyles.messageLayout.skippedAvatar} aria-hidden="true" />}
-      {!message.isMine && !previousMine && <div className={`${chatUiStyles.messageMetadata.incomingHeader} ${chatUiStyles.messageTypography.senderHeader}`}><span className={chatUiStyles.messageTypography.senderName}>{message.senderName}</span><time className={chatUiStyles.messageTypography.timestamp}>{formatMessageTimestamp(message.createdAt)}</time></div>}
+      {!message.isMine && !previousMine && <div className={`${chatUiStyles.messageMetadata.incomingHeader} ${chatUiStyles.messageTypography.senderHeader}`}><span {...senderHoverProps} className={`${chatUiStyles.messageTypography.senderName} ${message.senderId ? "cursor-pointer" : ""}`}>{message.senderName}</span><time className={chatUiStyles.messageTypography.timestamp}>{formatMessageTimestamp(message.createdAt)}</time></div>}
       <div className={message.isMine ? chatUiStyles.messageLayout.outgoingColumn : chatUiStyles.messageLayout.incomingColumn}>
         {message.isMine && (!previousMine || isSelfChat) && <time className={`${isSelfChat ? "mb-1.5" : "mb-0.5"} ${chatUiStyles.messageMetadata.outgoingTime}`}>{formatMessageTimestamp(message.createdAt)}</time>}
         <div className={`${chatUiStyles.messageLayout.messageGroup} ${message.isMine ? "self-end" : "self-start"}`}>
-          {(canReact || canSave || canPin || canChange) && <div className={chatUiStyles.reactions.toolbar}>
+          <div className={chatUiStyles.reactions.toolbar}>
             {canReact && REACTION_OPTIONS.slice(0, 4).map((reaction) => {
               const currentReaction = message.reactions.find((item) => reactionEmoji(item.reactionType) === reaction.type);
               const pending = pendingReactionTypes.includes(reaction.type);
@@ -4656,32 +4931,32 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             />}
             {canChange && <span className="mx-0.5 h-5 w-px bg-line" aria-hidden="true" />}
             {canChange && <button
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
               type="button"
               aria-label="Editar mensagem"
-              title="Editar mensagem"
+              title={actionCopy.edit}
               onClick={beginEditing}
             ><Pencil size={15} /></button>}
-            {(canSave || canPin || canChange) && <button
+            <button
               type="button"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
-              aria-label="Mais ações da mensagem"
-              aria-expanded={actionsMenu}
-              title="Mais ações"
-              onClick={() => {
-                const next = !actionsMenu;
-                setActionsMenu(next);
-                if (next) onOpenActions();
+              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
+              aria-label={actionCopy.menu}
+              aria-haspopup="menu"
+              aria-expanded={isActionsMenuOpen}
+              aria-controls={`message-actions-${renderKey}`}
+              title={actionCopy.more}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setActionsMenuFromButton(event.currentTarget, true);
               }}
-            ><MoreHorizontal size={12} /></button>}
-          </div>}
+            ><MoreHorizontal size={12} /></button>
+          </div>
           <div
           className={`${mediaOnly ? `${chatUiStyles.messageBubble.mediaOnly} ${message.isMine ? "self-end" : ""}` : `${chatUiStyles.messageBubble.incoming} ${bubbleRadius} ${message.isMine ? "bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "failed" ? "border border-danger" : ""}`} ${isDeleted ? "italic" : ""}`}
           onContextMenu={(event) => {
-            if (!canChange && !canSave && !canPin) return;
             event.preventDefault();
-            setActionsMenu(true);
-            onOpenActions();
+            openActionsAt({ kind: "point", x: event.clientX, y: event.clientY });
           }}
         >
           <div className={chatUiStyles.messageBubble.bodyStack}>
@@ -4728,25 +5003,6 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             </div>
           </div>}
         </div>
-        {actionsMenu && <>
-          <div ref={actionsMenuRef} className="absolute right-0 top-0 z-50 min-w-44 rounded-lg border border-line bg-surface-1 p-1.5 shadow-lg" role="menu" aria-label="Ações da mensagem" tabIndex={-1} autoFocus onKeyDown={(event) => { if (event.key === "Escape") setActionsMenu(false); }}>
-            {canReact && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" type="button" role="menuitem" onClick={() => { setActionsMenu(false); onMarkUnreadFromMessage(); }}><Mail size={14} /> Marcar não lidas após esta mensagem</button>}
-            {canSave && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:opacity-50" type="button" role="menuitem" disabled={isSaving} onClick={() => { setActionsMenu(false); onSetSaved(!isSaved); }}>
-              {isSaving ? <LoaderCircle className="animate-spin" size={14} /> : <Bookmark size={14} fill={isSaved ? "currentColor" : "none"} />}
-              {isSaved ? "Remover dos salvos" : "Salvar mensagem"}
-            </button>}
-            {canPin && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-50" type="button" role="menuitem" disabled={isPinning || isLoadingPinned} onClick={() => { setActionsMenu(false); onTogglePin(!isPinned); }}>
-              {isPinning || isLoadingPinned ? <LoaderCircle className="animate-spin" size={14} /> : <Pin size={14} />}
-              {isPinning ? "Atualizando…" : isLoadingPinned ? "Carregando fixadas…" : isPinned ? "Desafixar mensagem" : "Fixar mensagem"}
-            </button>}
-            {canSetImportant && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-50" type="button" role="menuitem" disabled={isSettingImportant} onClick={() => onSetImportant(!message.isImportant)}>
-              {isSettingImportant ? <LoaderCircle className="animate-spin" size={14} /> : <Flag size={14} />}
-              {isSettingImportant ? "Atualizando…" : message.isImportant ? "Remover importância" : "Marcar como importante"}
-            </button>}
-            {canChange && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" type="button" role="menuitem" onClick={beginEditing}><Pencil size={14} /> Editar mensagem</button>}
-            {canChange && <button className="flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-danger hover:bg-surface-3" type="button" role="menuitem" onClick={() => { setActionsMenu(false); onChange("delete"); }}><Trash2 size={14} /> Excluir mensagem</button>}
-          </div>
-        </>}
         {message.isMine && message.deliveryState === "failed" && (canRetry
           ? <button className="mx-0.5 mt-[3px] inline-flex items-center gap-1 text-[10px] text-danger hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" type="button" onClick={onRetry} aria-label="Mensagem não enviada. Tentar novamente"><RefreshCw size={11} aria-hidden="true" /> Tentar novamente</button>
           : <small className="mx-0.5 mt-[3px] text-[9px] text-danger" role="status">Não enviado</small>)}

@@ -14,11 +14,12 @@ export type InitialChatSyncProgress =
 
 export type ChatStartupStatus = {
   status: "started" | "progress" | "ready" | "degraded";
+  stage?: import("../auth/startup-copy").StartupStage;
   phase?: "catalog" | "messages";
   catalogPages?: number;
   completed?: number;
   total?: number;
-  message?: string;
+  issueCode?: string;
 };
 
 export type ChatStartupSnapshot = {
@@ -86,6 +87,7 @@ export async function prepareChatStartup(): Promise<ChatStartupSnapshot> {
     cachedPresence: [],
   };
   const deadlineAt = performance.now() + LOCAL_STARTUP_DEADLINE_MS;
+  const requestedChatId = new URLSearchParams(window.location.search).get("chat")?.trim() || null;
 
   try {
     const [cachedPage, lastSelectedChatId, cachedSections] = await withDeadline(
@@ -97,14 +99,17 @@ export async function prepareChatStartup(): Promise<ChatStartupSnapshot> {
       deadlineAt,
     );
 
-    let selectedChat = lastSelectedChatId
-      ? cachedPage.items.find((chat) => chat.id === lastSelectedChatId) ?? null
-      : null;
-    if (lastSelectedChatId && !selectedChat) {
-      selectedChat = await withDeadline(
-        invoke<Conversation | null>("get_cached_chat", { chatId: lastSelectedChatId }),
-        deadlineAt,
-      ).catch(() => null);
+    const candidateChatIds = [...new Set([requestedChatId, lastSelectedChatId].filter((chatId): chatId is string => Boolean(chatId)))];
+    let selectedChat: Conversation | null = null;
+    for (const chatId of candidateChatIds) {
+      selectedChat = cachedPage.items.find((chat) => chat.id === chatId) ?? null;
+      if (!selectedChat) {
+        selectedChat = await withDeadline(
+          invoke<Conversation | null>("get_cached_chat", { chatId }),
+          deadlineAt,
+        ).catch(() => null);
+      }
+      if (selectedChat) break;
     }
 
     const conversations = selectedChat && !cachedPage.items.some((chat) => chat.id === selectedChat.id)

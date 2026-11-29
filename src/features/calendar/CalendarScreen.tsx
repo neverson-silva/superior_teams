@@ -620,7 +620,7 @@ function QuickMeetingStartDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="message-change-dialog fixed [inset:0] [width:min(600px,_calc(100vw_-_32px))] [max-height:calc(100dvh_-_32px)] [margin:auto] overflow-auto [border:1px_solid_var(--line)] [border-radius:9px] bg-[#292929] p-0 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[quick-meeting-enter_180ms_cubic-bezier(0.2,0.8,0.2,1)_both] motion-reduce:animate-none"
+      className="fixed [inset:0] [width:min(600px,_calc(100vw_-_32px))] [max-height:calc(100dvh_-_32px)] [margin:auto] overflow-auto [border:1px_solid_var(--line)] [border-radius:9px] bg-[#292929] p-0 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[quick-meeting-enter_180ms_cubic-bezier(0.2,0.8,0.2,1)_both] motion-reduce:animate-none"
       aria-labelledby="quick-meeting-title"
       aria-busy={pending}
       onCancel={(event) => {

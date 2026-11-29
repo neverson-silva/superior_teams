@@ -143,7 +143,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
   return createPortal(
     <div
       ref={rootRef}
-      className="message-image-viewer"
+      className={`fixed inset-0 z-[10000] grid place-items-center overflow-hidden bg-overlay-image p-16 backdrop-blur-[10px] backdrop-saturate-[.88] transition-opacity duration-[190ms] [transition-timing-function:cubic-bezier(.2,.7,.2,1)] motion-reduce:transition-none max-[640px]:px-[52px] max-[640px]:py-[58px] ${motion === "open" ? "opacity-100" : "opacity-0"}`}
       data-state={motion}
       role="dialog"
       aria-modal="true"
@@ -154,7 +154,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
     >
       <button
         ref={closeButtonRef}
-        className="message-image-viewer__close"
+        className="absolute right-[22px] top-[22px] z-10 grid size-[42px] cursor-pointer place-items-center rounded-full border border-white/[0.16] bg-[#242428]/95 text-app-text shadow-[0_4px_18px_rgb(0_0_0_/_0.26)] transition-[background-color,border-color,transform] duration-[140ms] hover:border-white/[0.28] hover:bg-[#3a3a40] active:scale-[.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[640px]:right-3 max-[640px]:top-3"
         type="button"
         aria-label="Fechar visualização da imagem"
         title="Fechar"
@@ -164,7 +164,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
       </button>
 
       {canNavigate && <button
-        className="message-image-viewer__navigation message-image-viewer__navigation--previous"
+        className="absolute left-[22px] top-1/2 z-10 grid size-[46px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-white/[0.16] bg-[#242428]/95 text-app-text shadow-[0_4px_18px_rgb(0_0_0_/_0.26)] transition-[background-color,border-color,transform] duration-[140ms] hover:scale-[1.04] hover:border-white/[0.28] hover:bg-[#3a3a40] active:scale-[.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[640px]:left-2 max-[640px]:size-[38px]"
         type="button"
         aria-label="Imagem anterior"
         title="Imagem anterior"
@@ -173,12 +173,12 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
         <ChevronLeft size={24} strokeWidth={1.8} />
       </button>}
 
-      <figure className="message-image-viewer__figure" onMouseDown={(event) => event.stopPropagation()}>
+      <figure className="m-0 grid max-h-full max-w-full place-items-center pointer-events-none" onMouseDown={(event) => event.stopPropagation()}>
         {imageFailed
-          ? <div className="message-image-viewer__unavailable" role="status">Não foi possível carregar esta imagem.</div>
+          ? <div className="grid min-h-40 min-w-[260px] place-items-center rounded-lg border border-line bg-[#202024] text-muted" role="status">Não foi possível carregar esta imagem.</div>
           : <img
               key={current.id}
-              className={`message-image-viewer__image${motion === "open" && index !== initialIndex ? " message-image-viewer__image--change" : ""}`}
+              className={`block max-h-[calc(100dvh-128px)] max-w-[calc(100vw-128px)] select-none rounded-lg border border-white/[0.12] object-contain shadow-[0_20px_72px_rgb(0_0_0_/_0.44)] pointer-events-auto [transform:var(--image-viewer-origin-transform)] [transform-origin:center] transition-[transform_230ms_cubic-bezier(.2,.72,.22,1),opacity_160ms_ease] ${motion === "open" ? "[transform:translate3d(0,0,0)_scale(1)]" : motion === "closing" ? "[transform:var(--image-viewer-exit-transform)]" : ""} ${motion === "open" && index !== initialIndex ? "animate-[message-image-change_150ms_ease-out_both]" : ""} max-[640px]:max-h-[calc(100dvh-116px)] max-[640px]:max-w-[calc(100vw-104px)]`}
               style={imageStyle}
               src={current.src}
               alt={current.alt || "Imagem ampliada"}
@@ -190,7 +190,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
 
       {canNavigate && <>
         <button
-          className="message-image-viewer__navigation message-image-viewer__navigation--next"
+          className="absolute right-[22px] top-1/2 z-10 grid size-[46px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-white/[0.16] bg-[#242428]/95 text-app-text shadow-[0_4px_18px_rgb(0_0_0_/_0.26)] transition-[background-color,border-color,transform] duration-[140ms] hover:scale-[1.04] hover:border-white/[0.28] hover:bg-[#3a3a40] active:scale-[.96] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[640px]:right-2 max-[640px]:size-[38px]"
           type="button"
           aria-label="Próxima imagem"
           title="Próxima imagem"
@@ -198,7 +198,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
         >
           <ChevronRight size={24} strokeWidth={1.8} />
         </button>
-        <div className="message-image-viewer__counter" aria-live="polite">{index + 1} de {total}</div>
+        <div className="absolute bottom-[22px] left-1/2 -translate-x-1/2 rounded-full border border-white/[0.13] bg-[#242428]/95 px-3 py-1.5 text-xs leading-[18px] text-app-text max-[640px]:bottom-3" aria-live="polite">{index + 1} de {total}</div>
       </>}
     </div>,
     document.body,

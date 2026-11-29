@@ -1355,6 +1355,7 @@ impl GraphClient {
             last_message_at: None,
             effective_activity_at: None,
             catalog_order: None,
+            is_active_meeting: None,
             chat_type: created.chat_type,
             is_unread: Some(false),
             avatar_members,
@@ -1443,6 +1444,36 @@ impl GraphClient {
                     html.push_str(&escape_html(&code).replace('\n', "<br>"));
                     html.push_str("</code></pre>");
                     domain_blocks.push(MessageBlock::Code { language, code });
+                }
+                OutgoingBlock::Quote { message_id, sender_name, time, preview } => {
+                    if message_id.trim().is_empty()
+                        || message_id.len() > 512
+                        || message_id.chars().any(char::is_control)
+                        || sender_name.len() > 255
+                        || sender_name.chars().any(char::is_control)
+                        || time.len() > 64
+                        || time.chars().any(char::is_control)
+                        || preview.len() > 16_384
+                    {
+                        return Err(AppError::new("message_quote_invalid", "A citação da mensagem é inválida."));
+                    }
+                    total = total.saturating_add(message_id.len() + sender_name.len() + time.len() + preview.len());
+                    html.push_str("<blockquote itemscope itemtype=\"http://schema.skype.com/Reply\" itemid=\"");
+                    html.push_str(&escape_html(&message_id));
+                    html.push_str("\"><strong itemprop=\"mri\">");
+                    html.push_str(&escape_html(&sender_name));
+                    html.push_str("</strong><span itemprop=\"time\">");
+                    html.push_str(&escape_html(&time));
+                    html.push_str("</span><p itemprop=\"preview\">");
+                    html.push_str(&escape_html(&preview).replace('\n', "<br>"));
+                    html.push_str("</p></blockquote>");
+                    domain_blocks.push(MessageBlock::Quote {
+                        message_id,
+                        sender_name: Some(sender_name),
+                        time: Some(time),
+                        preview,
+                        media: Vec::new(),
+                    });
                 }
                 OutgoingBlock::Image {
                     name: _, base64, ..
@@ -1604,6 +1635,37 @@ impl GraphClient {
                     }
                     body_parts.push(format!("📎 {name}"));
                     file_inputs.push((path, name.to_owned()));
+                }
+                OutgoingBlock::Quote { message_id, sender_name, time, preview } => {
+                    if message_id.trim().is_empty()
+                        || message_id.len() > 512
+                        || message_id.chars().any(char::is_control)
+                        || sender_name.len() > 255
+                        || sender_name.chars().any(char::is_control)
+                        || time.len() > 64
+                        || time.chars().any(char::is_control)
+                        || preview.len() > 16_384
+                    {
+                        return Err(AppError::new("message_quote_invalid", "A citação da mensagem é inválida."));
+                    }
+                    total = total.saturating_add(message_id.len() + sender_name.len() + time.len() + preview.len());
+                    html.push_str("<blockquote itemscope itemtype=\"http://schema.skype.com/Reply\" itemid=\"");
+                    html.push_str(&escape_html(&message_id));
+                    html.push_str("\"><strong itemprop=\"mri\">");
+                    html.push_str(&escape_html(&sender_name));
+                    html.push_str("</strong><span itemprop=\"time\">");
+                    html.push_str(&escape_html(&time));
+                    html.push_str("</span><p itemprop=\"preview\">");
+                    html.push_str(&escape_html(&preview).replace('\n', "<br>"));
+                    html.push_str("</p></blockquote>");
+                    body_parts.push(format!("{}: {}", sender_name, preview));
+                    domain_blocks.push(MessageBlock::Quote {
+                        message_id,
+                        sender_name: Some(sender_name),
+                        time: Some(time),
+                        preview,
+                        media: Vec::new(),
+                    });
                 }
                 OutgoingBlock::Image { .. } => {
                     return Err(AppError::new(
@@ -2157,10 +2219,18 @@ impl GraphChat {
 
     fn into_conversation(self, current_user_id: &str) -> Conversation {
         let is_unread = self.unread_state();
-        let chat_type = match self.chat_type.as_str() {
-            "oneOnOne" => "oneOnOne",
-            "meeting" => "meeting",
-            _ => "group",
+        // Graph occasionally reports a meeting thread as a group chat. The
+        // Teams thread id is the stable discriminator used by the chat service.
+        let chat_type = if self.id.to_ascii_lowercase().starts_with("19:meeting_") {
+            "meeting"
+        } else {
+            if self.chat_type.eq_ignore_ascii_case("oneOnOne") {
+                "oneOnOne"
+            } else if self.chat_type.eq_ignore_ascii_case("meeting") {
+                "meeting"
+            } else {
+                "group"
+            }
         };
         let topic = self
             .topic
@@ -2332,6 +2402,7 @@ impl GraphChat {
             last_message_at,
             effective_activity_at,
             catalog_order: None,
+            is_active_meeting: None,
             chat_type: chat_type.to_owned(),
             is_unread,
             avatar_members,
@@ -2847,6 +2918,18 @@ impl MessageRemote for GraphClient {
 
     fn set_chat_muted(&self, chat_id: String, muted: bool) -> RemoteFuture<'_, ()> {
         Box::pin(async move { self.chat_service.set_chat_muted(&chat_id, muted).await })
+    }
+
+    fn clear_chat_history(
+        &self,
+        chat_id: String,
+        cleared_until_ms: i64,
+    ) -> RemoteFuture<'_, ()> {
+        Box::pin(async move {
+            self.chat_service
+                .clear_chat_history(&chat_id, cleared_until_ms)
+                .await
+        })
     }
 
     fn chat_muted(&self, chat_id: String) -> RemoteFuture<'_, bool> {

@@ -143,6 +143,22 @@ impl MessageLru {
         }
     }
 
+    pub fn remove_chat(&self, chat_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let keys: Vec<Key> = state
+            .entries
+            .keys()
+            .filter(|key| key.0 == chat_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(entry) = state.entries.remove(&key) {
+                state.recency.remove(&(entry.last_used, key));
+                state.used_bytes = state.used_bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.entries.clear();

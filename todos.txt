@@ -126,4 +126,7 @@ REFATORE COMPLETAMENTE, TUDO..
 
 PARA ANIMACAO ESPECILIZADA OK. MAS FICAR CRIANDO PARA QUALQUER COISA NAO.
 
+popover do chatlist tamanho 227px x  373px
+tanto o popover quanto o texto dentro precisam
+ficar menores, mais compactos.
 

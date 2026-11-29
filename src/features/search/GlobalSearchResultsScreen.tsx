@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, CalendarDays, Hash, LoaderCircle, MessageSquareText, Search, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
+import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import type {
   GlobalSearchBootstrap,
   GlobalSearchCalendarEvent,
@@ -333,10 +334,10 @@ export function GlobalSearchResultsScreen({
         {visiblePeople.length > 0 && <section className="mb-6" aria-label="Pessoas">
           <h2 className="mb-2 text-sm font-semibold">Pessoas</h2>
           <div className="flex flex-wrap gap-2">
-            {visiblePeople.map((person) => <button key={person.id} type="button" onClick={() => onOpenPerson(person)} className="flex w-[min(260px,100%)] cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-2.5 text-left transition-colors hover:bg-surface-2">
+            {visiblePeople.map((person) => <UserProfileHoverTarget key={person.id} person={person}>{(hoverProps) => <button {...hoverProps} type="button" onClick={() => onOpenPerson(person)} className="flex w-[min(260px,100%)] cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-2.5 text-left transition-colors hover:bg-surface-2">
               <span className="relative grid size-10 shrink-0 place-items-center overflow-hidden rounded-full bg-surface-3 text-xs font-semibold"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span>
               <span className="min-w-0"><span className="block truncate text-sm font-medium">{person.displayName}</span><span className="block truncate text-xs text-muted">Pessoa do diretório</span></span>
-            </button>)}
+            </button>}</UserProfileHoverTarget>)}
           </div>
         </section>}
 

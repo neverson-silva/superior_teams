@@ -7,12 +7,18 @@ export type Conversation = {
   lastMessageAt: string | null;
   effectiveActivityAt?: string | null;
   catalogOrder?: number | null;
+  isActiveMeeting?: boolean | null;
   chatType: string;
   isUnread: boolean | null;
   avatarMembers: AvatarMember[];
   hasCustomAvatar?: boolean;
   avatarPhotoRef?: string | null;
 };
+
+export function isMeetingConversation(chat: Pick<Conversation, "id" | "chatType">) {
+  const chatType = chat.chatType.trim().toLowerCase().replace(/[\s_-]/g, "");
+  return chatType === "meeting" || chat.id.toLowerCase().startsWith("19:meeting_");
+}
 
 export function mergeConversationMetadata(previous: Conversation, incoming: Conversation): Conversation {
   const previousActivity = previous.effectiveActivityAt ?? null;
@@ -33,6 +39,7 @@ export function mergeConversationMetadata(previous: Conversation, incoming: Conv
     avatarMembers: incoming.avatarMembers.length ? incoming.avatarMembers : previous.avatarMembers,
     hasCustomAvatar: incoming.hasCustomAvatar || previous.hasCustomAvatar,
     avatarPhotoRef: incoming.avatarPhotoRef ?? previous.avatarPhotoRef,
+    isActiveMeeting: incoming.isActiveMeeting ?? previous.isActiveMeeting,
   };
 }
 
@@ -46,12 +53,16 @@ export function compareConversationTimestamps(left: string, right: string) {
 export function compareConversationsByActivity(left: Conversation, right: Conversation) {
   const leftActivity = left.effectiveActivityAt ?? null;
   const rightActivity = right.effectiveActivityAt ?? null;
-  if (leftActivity === null) return rightActivity === null ? compareCatalogOrder(left, right) || compareConversationIds(left, right) : 1;
-  if (rightActivity === null) return -1;
+  if (leftActivity !== null || rightActivity !== null) {
+    if (leftActivity === null) return 1;
+    if (rightActivity === null) return -1;
+    const activityOrder = compareConversationTimestamps(rightActivity, leftActivity);
+    if (activityOrder !== 0) return activityOrder;
+  }
 
-  return compareConversationTimestamps(rightActivity, leftActivity)
-    || compareCatalogOrder(left, right)
-    || compareConversationIds(left, right);
+  // Teams orders conversations by recent eligible activity. The provider
+  // catalog position is a stable tie-breaker and fallback for empty chats.
+  return compareCatalogOrder(left, right) || compareConversationIds(left, right);
 }
 
 function compareConversationIds(left: Conversation, right: Conversation) {

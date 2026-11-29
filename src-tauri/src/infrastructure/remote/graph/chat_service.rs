@@ -496,6 +496,40 @@ impl ChatServiceClient {
         Ok(())
     }
 
+    pub(super) async fn clear_chat_history(
+        &self,
+        chat_id: &str,
+        cleared_until_ms: i64,
+    ) -> Result<(), AppError> {
+        let mut url = Url::parse(CHAT_SERVICE_ROOT)
+            .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
+        url.path_segments_mut()
+            .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?
+            .push(chat_id)
+            .push("properties");
+        url.query_pairs_mut().append_pair("name", "clearHistoryTime");
+        let request = Request::with_body(
+            Method::Put,
+            url.to_string(),
+            json!({ "clearHistoryTime": cleared_until_ms }),
+        );
+        let response = self
+            .auth
+            .session()
+            .await?
+            .send(
+                request,
+                &Scope::new(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE),
+            )
+            .await
+            .map_err(map_teams_session_error)?;
+        ensure_teams_http_success(response.status, "remover o histórico do chat")?;
+        if let Some(error) = network_block_payload_error(&response.body) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) async fn chat_muted(&self, chat_id: &str) -> Result<bool, AppError> {
         let session = self.auth.session().await?;
         let conversation = chatsvc::ChatListing::new(&session)
@@ -744,7 +778,10 @@ impl ChatServiceClient {
         }
         let thread_type = if chat["isOneOnOne"].as_bool() == Some(true) {
             "OneToOneChat"
-        } else if chat["chatType"].as_str() == Some("meeting") {
+        } else if chat["chatType"]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case("meeting"))
+        {
             "Meeting"
         } else {
             "Chat"
@@ -1658,6 +1695,7 @@ fn map_chat_service_conversation(
         last_message_at,
         effective_activity_at,
         catalog_order: None,
+        is_active_meeting: None,
         chat_type: chat_type.to_owned(),
         is_unread: None,
         avatar_members,
@@ -1767,25 +1805,35 @@ fn chat_service_chat_type(conversation: &Value, id: &str) -> Option<&'static str
     // Rusty Teams' checked-in graph_events adapter identifies meeting threads by
     // this stable ID prefix as well as by event payload. Preserve that signal
     // when the conversation-list projection omits threadProperties.
-    if id.starts_with("19:meeting_") {
+    if id.to_ascii_lowercase().starts_with("19:meeting_") {
         return Some("meeting");
     }
     // The checked-in Rusty aggregator exposes this field for meeting chats.
     // Some conversation-list projections include it even when threadProperties
     // is omitted, so preserve it at the provider mapping boundary.
-    if conversation["chatType"].as_str() == Some("meeting") {
+    if conversation["chatType"]
+        .as_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case("meeting"))
+    {
         return Some("meeting");
     }
-    match conversation["threadProperties"]["productThreadType"].as_str() {
-        Some("OneToOneChat") => Some("oneOnOne"),
-        Some("Meeting") => Some("meeting"),
-        Some("Chat") => Some("group"),
-        Some(_) => None,
-        None => match conversation["threadProperties"]["threadType"].as_str() {
-            Some("chat") if id.starts_with("19:") => Some("group"),
-            Some("meeting") => Some("meeting"),
-            _ => None,
-        },
+    if let Some(product_type) = conversation["threadProperties"]["productThreadType"].as_str() {
+        return if product_type.eq_ignore_ascii_case("OneToOneChat") {
+            Some("oneOnOne")
+        } else if product_type.eq_ignore_ascii_case("Meeting") {
+            Some("meeting")
+        } else if product_type.eq_ignore_ascii_case("Chat") {
+            Some("group")
+        } else {
+            None
+        };
+    }
+    match conversation["threadProperties"]["threadType"].as_str() {
+        Some(value) if value.eq_ignore_ascii_case("chat") && id.starts_with("19:") => {
+            Some("group")
+        }
+        Some(value) if value.eq_ignore_ascii_case("meeting") => Some("meeting"),
+        _ => None,
     }
 }
 
@@ -2274,7 +2322,7 @@ fn chat_service_meeting_activity(
     chat_id: &str,
     message: &Value,
 ) -> Option<chatsvc::ThreadActivity> {
-    if !chat_id.starts_with("19:meeting_") {
+    if !chat_id.to_ascii_lowercase().starts_with("19:meeting_") {
         return None;
     }
     let message_type = message.get("messagetype").and_then(Value::as_str)?;

@@ -19,6 +19,9 @@ pub struct Conversation {
     /// from timestamps that can differ for system and meeting events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_order: Option<i64>,
+    /// True when cached call activity has a start event without a matching end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_active_meeting: Option<bool>,
     pub chat_type: String,
     pub is_unread: Option<bool>,
     #[serde(default)]

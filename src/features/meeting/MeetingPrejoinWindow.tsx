@@ -12,6 +12,7 @@ const t = meetingCopy();
 const initialMeetingTitle = params.get("title")?.trim() || t.instantTitle;
 const initialJoinUrl = params.get("joinUrl") || "";
 const pendingMeetingId = params.get("pendingMeetingId") || "";
+const inviteOnJoin = params.get("inviteOnJoin") === "true";
 const accountId = params.get("accountId") || undefined;
 const initialMediaPreferences = {
   cameraOn: params.get("cameraOn") === "true",
@@ -140,6 +141,7 @@ export function MeetingPrejoinWindow() {
         if (payload.type === "reaction" && typeof payload.participant === "string" && typeof payload.value === "string") return { ...current, latestReaction: { participantId: payload.participant, value: payload.value, nonce: Date.now() } };
         if (payload.type === "shareSources" && Array.isArray(payload.sources)) return { ...current, shareSources: payload.sources.filter((source): source is MeetingCallState["shareSources"][number] => Boolean(source && typeof source === "object" && "id" in source && "kind" in source && "title" in source)) };
         if (payload.type === "notice" && typeof payload.message === "string") return { ...current, detail: payload.message };
+        if (payload.type === "organizer" && payload.action === "invite" && typeof payload.success === "boolean") return { ...current, inviteOutcome: { success: payload.success, nonce: Date.now() } };
         return current;
       });
     });
@@ -213,7 +215,7 @@ export function MeetingPrejoinWindow() {
     }
   }
 
-  if (joined) return <LiveMeetingScreen title={meetingTitle} state={callState} onLeave={() => void closeMeetingWindow()} />;
+  if (joined) return <LiveMeetingScreen title={meetingTitle} joinUrl={joinUrl} inviteOnJoin={inviteOnJoin} state={callState} onLeave={() => void closeMeetingWindow()} />;
   return <PrejoinScreen
     title={meetingTitle}
     onJoin={(media) => void join(media)}

@@ -1,18 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ALargeSmall, AtSign, Bold, Code2, File, Flag, Highlighter, ImagePlus, Italic, Link2, List, ListOrdered, LoaderCircle, Paperclip, Pencil, Plus, Quote, Send, Smile, Strikethrough, Trash2, Type, Underline } from "lucide-react";
+import { ALargeSmall, AtSign, Bold, Code2, File, Flag, Highlighter, ImagePlus, Italic, Link2, List, ListOrdered, LoaderCircle, Paperclip, Pencil, Plus, Quote, Send, Smile, Strikethrough, Trash2, Type, Underline, X } from "lucide-react";
 import { useMessagePriorityPolicy } from "../../lib/use-message-priority-policy";
 import type { ChatMember } from "./ChatMembersDialog";
 import { chatUiStyles } from "./chat-ui-styles";
+import { messageActionsCopy } from "./message-actions-copy";
 
 export type OutgoingMention = { start: number; length: number; userId: string };
+export type MessageReplyQuote = { messageId: string; senderName: string; time: string; preview: string };
 
 export type OutgoingBlock =
   | { kind: "text"; text: string; mentions?: OutgoingMention[] }
   | { kind: "code"; language: string; code: string }
   | { kind: "image"; name: string; base64: string; mimeType: string }
-  | { kind: "file"; path: string; name: string };
+  | { kind: "file"; path: string; name: string }
+  | ({ kind: "quote" } & MessageReplyQuote);
 
 const LANGUAGES = ["typescript", "javascript", "json", "sql", "python", "go", "rust", "java", "csharp", "html", "css", "bash", "plaintext"];
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -61,14 +64,19 @@ export function MessageComposer({
   placeholder,
   onSend,
   onFormattingChange,
+  replyQuote,
+  onClearReplyQuote,
 }: {
   enabled: boolean;
   chatId: string | null;
   placeholder: string;
   onSend: (blocks: OutgoingBlock[], isImportant: boolean) => Promise<boolean>;
   onFormattingChange?: (open: boolean) => void;
+  replyQuote?: MessageReplyQuote | null;
+  onClearReplyQuote?: () => void;
 }) {
   const [blocks, setBlocks] = useState<OutgoingBlock[]>([{ kind: "text", text: "" }]);
+  const copy = messageActionsCopy();
   const [isImportant, setIsImportant] = useState(false);
   const priorityPolicy = useMessagePriorityPolicy(enabled);
   const [issue, setIssue] = useState("");
@@ -85,6 +93,8 @@ export function MessageComposer({
   const submitLockRef = useRef(false);
   const rosterRequest = useRef(0);
   const previousChatId = useRef(chatId);
+  const clearReplyQuoteRef = useRef(onClearReplyQuote);
+  clearReplyQuoteRef.current = onClearReplyQuote;
   const hasFiles = blocks.some((block) => block.kind === "file");
   const primaryTextIndex = Math.max(0, blocks.findIndex((block) => block.kind === "text"));
   const primaryText = blocks[primaryTextIndex];
@@ -100,6 +110,7 @@ export function MessageComposer({
     setMentionQuery(null);
     setMentionRoster(null);
     setMentionRosterIssue("");
+    clearReplyQuoteRef.current?.();
     setBlocks((current) => current.map((block) => block.kind === "text" && block.mentions?.length
       ? { ...block, mentions: [] }
       : block));
@@ -281,7 +292,8 @@ export function MessageComposer({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const payload = blocks.filter((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? block.text.trim().length > 0 : block.code.length > 0));
+    const payload = blocks.filter((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? block.text.trim().length > 0 : block.kind === "code" && block.code.length > 0));
+    if (replyQuote) payload.unshift({ kind: "quote", ...replyQuote });
     if (!enabled || submitLockRef.current || !payload.length) return;
     submitLockRef.current = true;
     setIssue("");
@@ -292,6 +304,7 @@ export function MessageComposer({
         setFormattingOpen(false);
         setMoreOpen(false);
         setEmojiOpen(false);
+        clearReplyQuoteRef.current?.();
       }
     } finally {
       submitLockRef.current = false;
@@ -303,6 +316,14 @@ export function MessageComposer({
 
   return (
     <form className={`${chatUiStyles.composer.form} ${formattingOpen ? "min-h-44 border-b-2 border-b-brand-bright" : "focus-within:border-b-2 focus-within:border-b-brand-bright"}`} onSubmit={submit}>
+      {replyQuote && <div className="mx-2 mt-2 flex min-w-0 items-start gap-2 rounded-md border-l-2 border-brand-bright bg-surface-2 px-2.5 py-1.5" aria-label={copy.replyTo(replyQuote.senderName)}>
+        <Quote size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{replyQuote.senderName}</span><span className="shrink-0">{replyQuote.time}</span></div>
+          <p className="m-0 truncate text-xs text-muted">{replyQuote.preview}</p>
+        </div>
+        <button className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted hover:bg-surface-3 hover:text-app-text" type="button" aria-label={copy.cancelReply} onClick={onClearReplyQuote}><X size={13} /></button>
+      </div>}
       {formattingOpen && <div className="flex min-h-10 items-center gap-0.5 border-b border-line px-2">
         <button className={formatToolButton} type="button" aria-label="Negrito" title="Negrito"><Bold size={15} strokeWidth={2.5} /></button>
         <button className={formatToolButton} type="button" aria-label="Itálico" title="Itálico"><Italic size={15} /></button>
@@ -329,7 +350,10 @@ export function MessageComposer({
             value={block.text} onChange={(event) => updateBlock(index, { ...block, text: event.target.value })}
             disabled={!enabled} placeholder="Texto adicional"
             rows={Math.min(3, Math.max(1, block.text.split("\n").length))}
-          /> : block.kind === "code" ? <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line bg-surface-1">
+          /> : block.kind === "quote" ? <div className="min-w-0 flex-1 rounded-md border-l-2 border-brand-bright bg-surface-1 px-3 py-2 text-xs text-muted">
+            <div className="truncate font-medium text-app-text">{block.senderName} · {block.time}</div>
+            <div className="line-clamp-2 whitespace-pre-wrap">{block.preview}</div>
+          </div> : block.kind === "code" ? <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line bg-surface-1">
             <div className="flex items-center justify-between border-b border-line px-2 py-1">
               <label className="flex items-center gap-2 text-xs text-muted"><Code2 size={14} />
                 <select className="rounded bg-surface-1 text-app-text outline-none" aria-label="Linguagem do código" value={block.language} onChange={(event) => updateBlock(index, { ...block, language: event.target.value })}>
@@ -347,6 +371,7 @@ export function MessageComposer({
       <div className={`relative flex min-w-0 ${formattingOpen ? "min-h-24 flex-1 px-1" : "min-h-12 items-center gap-1.5 px-2"}`}>
         {primaryText?.kind === "text" && <textarea
           ref={primaryTextRef}
+          data-message-composer-textarea="true"
           className={formattingOpen ? chatUiStyles.composer.expandedTextArea : chatUiStyles.composer.compactTextArea}
           value={primaryText.text} onChange={(event) => updatePrimaryText(event.target.value, event.currentTarget.selectionStart)}
           onKeyDown={handlePrimaryTextKeyDown}
@@ -370,7 +395,7 @@ export function MessageComposer({
           <button className={actionButton} type="button" aria-label="Anexar arquivo" title="Anexar arquivo" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={18} /></button>
           <button className={actionButton} type="button" aria-label="Mais opções" title="Mais opções" aria-expanded={moreOpen} onClick={() => { setMoreOpen((open) => !open); setEmojiOpen(false); }}><Plus size={19} /></button>
           <span className="mx-1 h-6 w-px bg-line" aria-hidden="true" />
-              <button className={chatUiStyles.composer.sendButton} type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code)))}><Send size={17} /></button>
+              <button className={chatUiStyles.composer.sendButton} type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || (!replyQuote && !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code))))}><Send size={17} /></button>
 
           {emojiOpen && <div className="absolute bottom-full right-16 z-20 mb-2 flex gap-1 rounded-lg border border-line bg-surface-1 p-2 shadow-lg" aria-label="Escolher emoji">{COMMON_EMOJI.map((emoji) => <button className="inline-flex size-8 items-center justify-center rounded hover:bg-surface-3" type="button" key={emoji} aria-label={`Inserir ${emoji}`} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}</div>}
           {moreOpen && <div className="absolute bottom-full right-12 z-20 mb-2 flex min-w-44 flex-col rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="menu" aria-label="Mais opções de mensagem">
