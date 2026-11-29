@@ -479,6 +479,8 @@ pub fn run() {
             chat::list_cached_chats,
             chat::list_cached_meeting_chats,
             chat::get_cached_chat,
+            chat::open_chat_window,
+            chat::get_detached_chat_snapshot,
             chat::refresh_chat_details,
             chat::get_last_selected_chat_id,
             chat::set_last_selected_chat_id,

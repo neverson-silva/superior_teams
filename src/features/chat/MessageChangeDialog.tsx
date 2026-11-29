@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { LoaderCircle, X } from "lucide-react";
+import { DismissRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import { chatUiStyles } from "./chat-ui-styles";
 
 export type MessageChangeKind = "edit" | "delete";
@@ -64,7 +64,7 @@ export function MessageChangeDialog({
             {isEdit ? t("message-dialog.editMessage") : t("message-dialog.deleteMessage")}
           </h2>
           <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("message-dialog.close")} disabled={isSaving} onClick={onClose}>
-            <X size={16} />
+            <DismissRegular fontSize={16} />
           </button>
         </div>
         {isEdit ? (
@@ -82,7 +82,7 @@ export function MessageChangeDialog({
         <footer className={chatUiStyles.dialogs.actions}>
           <button ref={cancelRef} type="button" className={chatUiStyles.dialogs.cancel} onClick={onClose} disabled={isSaving}>{t("message-dialog.cancel")}</button>
           <button type="submit" className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed" disabled={isSaving || (isEdit && (!body.trim() || body.trim() === originalBody))}>
-            {isSaving && <LoaderCircle className="animate-spin" size={15} />}
+            {isSaving && <SpinnerIosRegular className="animate-spin" fontSize={15} />}
             {isEdit ? t("message-dialog.save") : t("message-dialog.delete")}
           </button>
         </footer>

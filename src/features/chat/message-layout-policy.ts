@@ -1,3 +1,5 @@
+import { normalizeTeamsIdentity } from "./presence-follow.ts";
+
 export type MessageLayoutMetadata = {
   senderId: string | null;
   senderName: string;
@@ -8,6 +10,7 @@ export type MessageLayoutMetadata = {
 
 export function continuesMessageGroup(previous: MessageLayoutMetadata | undefined, current: MessageLayoutMetadata | undefined) {
   if (!previous || !current || previous.deliveryState === "system" || current.deliveryState === "system") return false;
+  if (previous.deliveryState === "deleted" || current.deliveryState === "deleted") return false;
   if (previous.isMine !== current.isMine) return false;
 
   const previousDate = new Date(previous.createdAt);
@@ -16,12 +19,15 @@ export function continuesMessageGroup(previous: MessageLayoutMetadata | undefine
   if (previousDate.getFullYear() !== currentDate.getFullYear()
     || previousDate.getMonth() !== currentDate.getMonth()
     || previousDate.getDate() !== currentDate.getDate()) return false;
-  if (currentDate.getTime() - previousDate.getTime() > 5 * 60 * 1000) return false;
+  const elapsed = currentDate.getTime() - previousDate.getTime();
+  if (elapsed < 0 || elapsed > 5 * 60 * 1000) return false;
 
-  const previousSenderId = previous.senderId?.trim().toLocaleLowerCase();
-  const currentSenderId = current.senderId?.trim().toLocaleLowerCase();
+  if (previous.isMine) return true;
+  const previousSenderId = normalizeTeamsIdentity(previous.senderId ?? "");
+  const currentSenderId = normalizeTeamsIdentity(current.senderId ?? "");
   if (previousSenderId && currentSenderId) return previousSenderId === currentSenderId;
-  return previous.senderName.trim().toLocaleLowerCase() === current.senderName.trim().toLocaleLowerCase();
+  const previousSenderName = previous.senderName.trim().toLowerCase();
+  return Boolean(previousSenderName && previousSenderName === current.senderName.trim().toLowerCase());
 }
 
 export function messageRowSpacingClass(message: MessageLayoutMetadata, next: MessageLayoutMetadata | undefined) {
@@ -31,11 +37,23 @@ export function messageRowSpacingClass(message: MessageLayoutMetadata, next: Mes
   return continuesMessageGroup(message, next) ? "pb-chat-message-group" : "pb-chat-message-section";
 }
 
-export function messageBubbleRadiusClass(isMine: boolean, continuesFromPrevious: boolean, continuesToNext: boolean) {
-  if (!isMine) return "rounded-tl-sm";
+export function messageBubbleRadiusClass(isMine: boolean, continuesToNext: boolean) {
+  if (!isMine) return "rounded-tl-none!";
+  return continuesToNext ? "rounded-tr-none! rounded-br-none" : "rounded-tr-none!";
+}
 
-  if (continuesFromPrevious && continuesToNext) return "rounded-tr-none rounded-br-none";
-  if (continuesFromPrevious) return "rounded-tr-none";
-  if (continuesToNext) return "rounded-br-none";
-  return "";
+export function latestSentMessageId(
+  cursors: readonly { id: string }[],
+  records: ReadonlyMap<string, { chatId: string; isMine: boolean; deliveryState: string }>,
+  chatId: string,
+  hasNewerMessages: boolean,
+) {
+  if (!chatId || hasNewerMessages) return null;
+  for (let index = cursors.length - 1; index >= 0; index--) {
+    const { id } = cursors[index];
+    const record = records.get(id);
+    if (!record || record.chatId !== chatId) return null;
+    if (record.isMine && record.deliveryState === "sent" && !id.startsWith("local:")) return id;
+  }
+  return null;
 }

@@ -17,8 +17,12 @@ function reportBackgroundIssue(issue: AuthIssue) {
   else auth.setConnectionIssue(issue);
 }
 
-type ChatSyncEvent = CustomEvent<{ chatId: string }>;
+type ChatSyncEvent = CustomEvent<{ chatId: string; includeInCatalog?: boolean }>;
 type ChatSyncScanEvent = CustomEvent<{ priorityChatId?: string }>;
+
+export function publishChatSync(chatId: string, includeInCatalog = false) {
+  window.dispatchEvent(new CustomEvent(CHAT_SYNCED_EVENT, { detail: { chatId, includeInCatalog } }));
+}
 
 /** Ask the app-wide background worker to include newly cached chats. */
 export function requestChatSyncScan(priorityChatId?: string) {
@@ -97,7 +101,7 @@ export function startChatSyncService(initialPriorityChatId?: string) {
             try {
               const changed = await invoke<boolean>("sync_chat_messages_if_due", { chatId });
               if (active && changed) {
-                window.dispatchEvent(new CustomEvent(CHAT_SYNCED_EVENT, { detail: { chatId } }));
+                publishChatSync(chatId);
               }
               break;
             } catch (error) {
@@ -198,8 +202,11 @@ export function startChatSyncService(initialPriorityChatId?: string) {
   };
 }
 
-export function listenForChatSync(onSynced: (chatId: string) => void) {
-  const listener = (event: Event) => onSynced((event as ChatSyncEvent).detail.chatId);
+export function listenForChatSync(onSynced: (chatId: string, includeInCatalog: boolean) => void) {
+  const listener = (event: Event) => {
+    const { chatId, includeInCatalog = false } = (event as ChatSyncEvent).detail;
+    onSynced(chatId, includeInCatalog);
+  };
   window.addEventListener(CHAT_SYNCED_EVENT, listener);
   return () => window.removeEventListener(CHAT_SYNCED_EVENT, listener);
 }

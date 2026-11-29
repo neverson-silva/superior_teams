@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { useAppStore, type ThemePreference } from "../stores/app.store";
 import { rememberStartupTheme } from "../features/auth/startup-bootstrap";
+import { watchTauriStorageKey } from "../lib/tauri-storage";
 
 type ThemeContextValue = {
   theme: ThemePreference;
@@ -20,13 +21,25 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const resolvedTheme = hydrated ? theme : firstPaintTheme;
 
   useEffect(() => {
+    let active = true;
+    let stopWatching: (() => void) | undefined;
     const unsubscribe = useAppStore.persist.onFinishHydration(() => setHydrated(true));
     if (useAppStore.persist.hasHydrated()) {
       setHydrated(true);
     } else {
       void useAppStore.persist.rehydrate().catch(() => setHydrated(true));
     }
-    return unsubscribe;
+    void watchTauriStorageKey(useAppStore.persist.getOptions().name ?? "superior-teams.app-settings", () => {
+      if (active) void useAppStore.persist.rehydrate().catch(() => {});
+    }).then((dispose) => {
+      if (active) stopWatching = dispose;
+      else dispose();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unsubscribe();
+      stopWatching?.();
+    };
   }, []);
 
   useLayoutEffect(() => {

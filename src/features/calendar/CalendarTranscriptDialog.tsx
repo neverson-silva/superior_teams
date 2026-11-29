@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useState } from "react";
-import { FileText, RefreshCw } from "lucide-react";
+import { ArrowClockwiseRegular, DocumentTextRegular } from "@fluentui/react-icons";
 import { CalendarDialog } from "./CalendarDialog";
 import { calendarIssue, getCalendarTranscriptContent, listCalendarTranscripts, type CalendarTranscript } from "./calendar";
 import { formatDate } from "../../i18n/format";
@@ -46,7 +46,7 @@ export function CalendarTranscriptDialog({ joinUrl, onClose }: { joinUrl: string
   return (
     <CalendarDialog title={title} busy={loading} onClose={onClose}>
       <div className="grid gap-3 p-4">
-        {loading && <p className="flex items-center gap-2 text-sm text-muted" role="status"><RefreshCw size={15} className="animate-spin" /> {t("calendar-dialog.loading")}</p>}
+        {loading && <p className="flex items-center gap-2 text-sm text-muted" role="status"><ArrowClockwiseRegular fontSize={15} className="animate-spin" /> {t("calendar-dialog.loading")}</p>}
         {issue && <p className="text-sm text-danger" role="alert">{issue}</p>}
         {!loading && !issue && selected && (
           <>
@@ -61,7 +61,7 @@ export function CalendarTranscriptDialog({ joinUrl, onClose }: { joinUrl: string
             {items.map((item) => (
               <li key={item.id}>
                 <button type="button" className="flex min-h-11 w-full items-center gap-3 rounded-md border border-line bg-surface-2 px-3 text-left text-sm text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={loading} onClick={() => void openTranscript(item)}>
-                  <FileText size={16} />
+                  <DocumentTextRegular fontSize={16} />
                   <span>{item.createdAt ? formatDate(item.createdAt, { dateStyle: "medium", timeStyle: "short" }, locale) : t("calendar-dialog.transcriptShort")}{item.endedAt ? ` · ${t("calendar-dialog.until")} ${formatDate(item.endedAt, { dateStyle: "medium", timeStyle: "short" }, locale)}` : ""}</span>
                 </button>
               </li>

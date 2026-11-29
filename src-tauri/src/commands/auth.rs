@@ -123,6 +123,7 @@ async fn open_microsoft_login_window(
                     let _ = window.close();
                 }
                 if result.is_ok() {
+                    super::chat::close_chat_windows(&callback_app);
                     let _ = callback_app.emit("microsoft-auth-complete", ());
                 }
             });
@@ -186,10 +187,15 @@ pub async fn stop_teams_realtime(state: State<'_, AppState>) -> Result<(), AppEr
 #[tauri::command]
 pub async fn watch_chat_presence(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     user_ids: Vec<String>,
 ) -> Result<crate::infrastructure::remote::teams_realtime::PresenceSnapshotSummary, AppError> {
-    state.realtime.watch_presence(app, user_ids).await
+    let update_subscription = !window.label().starts_with(super::chat::CHAT_WINDOW_PREFIX);
+    state
+        .realtime
+        .watch_presence(app, user_ids, update_subscription)
+        .await
 }
 
 #[tauri::command]
@@ -376,7 +382,11 @@ pub async fn current_user_photo(state: State<'_, AppState>) -> Result<Option<Str
 }
 
 #[tauri::command]
-pub async fn clear_local_account_data(state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn clear_local_account_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    super::chat::close_chat_windows(&app);
     tokio::time::timeout(LOCAL_ACCOUNT_CLEAR_TIMEOUT, async {
         state.realtime.stop().await;
         state.engine.clear_local_account_data().await
@@ -392,6 +402,7 @@ pub async fn clear_local_account_data(state: State<'_, AppState>) -> Result<(), 
 
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<(), AppError> {
+    super::chat::close_chat_windows(&app);
     tokio::time::timeout(SIGN_OUT_TIMEOUT, async {
         state.realtime.stop().await;
 

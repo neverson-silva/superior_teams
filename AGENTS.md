@@ -5,6 +5,7 @@ Estas regras se aplicam ao SuperiorTeams em todo o repositório. Preserve o comp
 ## Interface e arquitetura
 
 - Use Tailwind CSS primeiro e reutilize componentes e tokens existentes. Evite CSS global, estilos inline para valores estáticos e componentes duplicados.
+- Para qualquer ícone de interface, priorize os Fluent System Icons da Microsoft do pacote oficial [`@fluentui/react-icons`](https://www.npmjs.com/package/@fluentui/react-icons). Reutilize as variantes e os tamanhos oficiais sempre que houver um equivalente adequado, inclusive no lugar de caminhos SVG copiados. Nunca instale, importe ou use `lucide-react`.
 - Mantenha a hierarquia semântica, acessibilidade por teclado e cursor `pointer` em controles acionáveis.
 - Respeite a arquitetura existente de cada área. Antes de alterar fluxos de chat, calendário, autenticação ou reuniões, localize os componentes, stores, serviços e comandos nativos que participam do fluxo.
 - Evite mudanças de layout que desestabilizem virtualização, paginação, medidas de mensagens, âncora de scroll ou redimensionamento do composer.

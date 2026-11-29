@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { DismissRegular } from "@fluentui/react-icons";
 import { chatUiStyles } from "../chat/chat-ui-styles";
 import { useLocale } from "../../i18n/LocaleProvider";
 
@@ -34,7 +34,7 @@ export function CalendarDialog({ title, busy = false, onClose, children }: {
     >
       <header className={chatUiStyles.dialogs.header}>
         <h2 className={`${chatUiStyles.dialogs.title} wrap-break-word`} id="calendar-dialog-title">{title}</h2>
-        <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("calendar-dialog.close")} disabled={busy} onClick={onClose}><X size={17} /></button>
+        <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("calendar-dialog.close")} disabled={busy} onClick={onClose}><DismissRegular fontSize={17} /></button>
       </header>
       {children}
     </dialog>

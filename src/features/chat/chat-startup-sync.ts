@@ -87,7 +87,6 @@ export async function prepareChatStartup(): Promise<ChatStartupSnapshot> {
     cachedPresence: [],
   };
   const deadlineAt = performance.now() + LOCAL_STARTUP_DEADLINE_MS;
-  const requestedChatId = new URLSearchParams(window.location.search).get("chat")?.trim() || null;
 
   try {
     const [cachedPage, lastSelectedChatId, cachedSections] = await withDeadline(
@@ -99,17 +98,12 @@ export async function prepareChatStartup(): Promise<ChatStartupSnapshot> {
       deadlineAt,
     );
 
-    const candidateChatIds = [...new Set([requestedChatId, lastSelectedChatId].filter((chatId): chatId is string => Boolean(chatId)))];
-    let selectedChat: Conversation | null = null;
-    for (const chatId of candidateChatIds) {
-      selectedChat = cachedPage.items.find((chat) => chat.id === chatId) ?? null;
-      if (!selectedChat) {
-        selectedChat = await withDeadline(
-          invoke<Conversation | null>("get_cached_chat", { chatId }),
-          deadlineAt,
-        ).catch(() => null);
-      }
-      if (selectedChat) break;
+    let selectedChat = cachedPage.items.find((chat) => chat.id === lastSelectedChatId) ?? null;
+    if (!selectedChat && lastSelectedChatId) {
+      selectedChat = await withDeadline(
+        invoke<Conversation | null>("get_cached_chat", { chatId: lastSelectedChatId }),
+        deadlineAt,
+      ).catch(() => null);
     }
 
     const conversations = selectedChat && !cachedPage.items.some((chat) => chat.id === selectedChat.id)

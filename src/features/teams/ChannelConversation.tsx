@@ -1,7 +1,22 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { channelMediaId } from "../../lib/message-media";
 import { MessageContentView } from "../chat/MessageContentView";
-import { AlertCircle, ExternalLink, File, Files, Flag, Hash, LoaderCircle, Paperclip, PanelTop, Pencil, RefreshCw, Send, Trash2, Users } from "lucide-react";
+import {
+  ArrowClockwiseRegular,
+  AttachRegular,
+  DeleteRegular,
+  DocumentMultipleRegular,
+  DocumentRegular,
+  EditRegular,
+  ErrorCircleRegular,
+  FlagRegular,
+  NumberSymbolRegular,
+  OpenRegular,
+  PeopleRegular,
+  SendRegular,
+  SpinnerIosRegular,
+  WindowHeaderHorizontalRegular,
+} from "@fluentui/react-icons";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type KeyboardEvent } from "react";
 import { formatDate as formatLocalizedDate } from "../../i18n/format";
@@ -246,22 +261,22 @@ export function ChannelConversation({
   return (
     <section className="flex min-w-0 min-h-0 flex-col bg-surface-1" aria-label={t("channel-conversation.section")}>
       <header className="flex min-h-[66px] basis-[66px] shrink-0 items-center gap-[11px] border-b border-line px-4 max-[680px]:min-h-[58px] max-[680px]:basis-[58px] max-[680px]:gap-[7px] max-[680px]:px-2">
-        <span className="grid size-[37px] shrink-0 place-items-center rounded-full bg-brand text-text-on-accent max-[680px]:size-[29px]"><Hash size={17} /></span>
+        <span className="grid size-[37px] shrink-0 place-items-center rounded-full bg-brand text-text-on-accent max-[680px]:size-[29px]"><NumberSymbolRegular fontSize={17} /></span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <h2 className="m-0 truncate text-[13px] font-semibold">{channel?.displayName ?? t("channel-conversation.selectChannel")}</h2>
           <span className="truncate text-[10px] text-muted">{team?.displayName ?? ""}{channel && channel.membershipType !== "standard" ? ` · ${channel.membershipType === "private" ? t("channel-conversation.private") : t("channel-conversation.shared")}` : ""}{channel?.isArchived ? ` · ${t("channel-conversation.archived")}` : team?.isArchived ? ` · ${t("channel-conversation.teamArchived")}` : ""}</span>
         </div>
         <nav className="flex shrink-0 items-center gap-1 self-stretch" aria-label={t("channel-conversation.content")}>
           <button type="button" className={`relative inline-flex items-center px-2 text-[11px] font-medium transition-colors hover:text-app-text ${activeView === "messages" ? "text-brand-bright after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-brand" : "text-muted"}`} aria-pressed={activeView === "messages"} onClick={() => setActiveView("messages")}>{t("channel-conversation.messages")}</button>
-          <button type="button" className={`relative inline-flex items-center gap-1 px-2 text-[11px] font-medium transition-colors hover:text-app-text ${activeView === "files" ? "text-brand-bright after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-brand" : "text-muted"}`} aria-pressed={activeView === "files"} onClick={() => setActiveView("files")}><Files size={13} />{t("channel-conversation.files")}</button>
-          <button type="button" className={`relative inline-flex items-center gap-1 px-2 text-[11px] font-medium transition-colors hover:text-app-text ${activeView === "apps" ? "text-brand-bright after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-brand" : "text-muted"}`} aria-pressed={activeView === "apps"} onClick={() => setActiveView("apps")}><PanelTop size={13} />{t("channel-conversation.apps")}</button>
+          <button type="button" className={`relative inline-flex items-center gap-1 px-2 text-[11px] font-medium transition-colors hover:text-app-text ${activeView === "files" ? "text-brand-bright after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-brand" : "text-muted"}`} aria-pressed={activeView === "files"} onClick={() => setActiveView("files")}><DocumentMultipleRegular fontSize={13} />{t("channel-conversation.files")}</button>
+          <button type="button" className={`relative inline-flex items-center gap-1 px-2 text-[11px] font-medium transition-colors hover:text-app-text ${activeView === "apps" ? "text-brand-bright after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-brand" : "text-muted"}`} aria-pressed={activeView === "apps"} onClick={() => setActiveView("apps")}><WindowHeaderHorizontalRegular fontSize={13} />{t("channel-conversation.apps")}</button>
         </nav>
         <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text shrink-0" aria-label={t("channel-conversation.members")} title={t("channel-conversation.members")} onClick={onShowMembers} disabled={!channel}>
-          <Users size={15} />
+          <PeopleRegular fontSize={15} />
         </button>
         {activeView === "messages" && (
           <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text shrink-0" aria-label={t("channel-conversation.refresh")} title={t("channel-conversation.refresh")} onClick={onRefresh} disabled={!channel || isLoading}>
-            <RefreshCw size={15} className={isLoading ? "animate-spin" : ""} />
+            <ArrowClockwiseRegular fontSize={15} className={isLoading ? "animate-spin" : ""} />
           </button>
         )}
       </header>
@@ -287,18 +302,18 @@ export function ChannelConversation({
               if (anchor) stream.scrollTop += anchor.getBoundingClientRect().top - oldAnchorTop;
             });
           }} disabled={isLoadingOlder}>
-            {isLoadingOlder ? <LoaderCircle size={14} className="animate-spin" /> : null}
+            {isLoadingOlder ? <SpinnerIosRegular fontSize={14} className="animate-spin" /> : null}
             {isLoadingOlder ? t("channel-conversation.loadingOlder") : t("channel-conversation.loadOlder")}
           </button>
         )}
         {isLoading && messages.length === 0 ? (
-          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><LoaderCircle size={19} className="animate-spin" /><span>{t("channel-conversation.loading")}</span></div>
+          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><SpinnerIosRegular fontSize={19} className="animate-spin" /><span>{t("channel-conversation.loading")}</span></div>
         ) : issue && messages.length === 0 ? (
-          <div className="m-auto flex max-w-[460px] shrink-0 items-center gap-[9px] rounded-lg border border-danger/35 p-3.5 text-[11px] text-danger" role="alert"><AlertCircle size={17} /><span className="flex-1">{issue.message}</span><button type="button" className="shrink-0 text-[10px] text-brand-bright hover:underline" onClick={onRefresh}>{t("channel-conversation.retry")}</button></div>
+          <div className="m-auto flex max-w-[460px] shrink-0 items-center gap-[9px] rounded-lg border border-danger/35 p-3.5 text-[11px] text-danger" role="alert"><ErrorCircleRegular fontSize={17} /><span className="flex-1">{issue.message}</span><button type="button" className="shrink-0 text-[10px] text-brand-bright hover:underline" onClick={onRefresh}>{t("channel-conversation.retry")}</button></div>
         ) : !channel ? (
-          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><Hash size={20} /><span>{t("channel-conversation.choose")}</span></div>
+          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><NumberSymbolRegular fontSize={20} /><span>{t("channel-conversation.choose")}</span></div>
         ) : messages.length === 0 ? (
-          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><Hash size={20} /><span>{t("channel-conversation.empty")}</span></div>
+          <div className="flex min-h-[180px] flex-1 flex-col items-center justify-center gap-[9px] text-center text-[11px] text-muted [&_svg]:text-brand-bright"><NumberSymbolRegular fontSize={20} /><span>{t("channel-conversation.empty")}</span></div>
         ) : (
           <ol className="mx-auto my-0 flex w-full max-w-[980px] list-none flex-col gap-[13px] p-0">
             {messages.map((message) => (
@@ -374,13 +389,13 @@ export function ChannelConversation({
               : <p className="px-3 py-2 text-xs text-muted" role="status">{mentionIssue || t("channel-conversation.noMatch")}</p>}
         </div>}
         <button type="button" className={`grid size-8 shrink-0 place-items-center rounded-md border-0 bg-transparent transition-colors hover:bg-surface-3 ${importance === "urgent" ? "text-danger" : importance === "high" ? "text-warning" : "text-muted hover:text-app-text"}`} onClick={() => setImportance((value) => value === "normal" ? "high" : value === "high" ? "urgent" : "normal")} aria-label={priorityPolicy === "denied" ? t("channel-conversation.priorityDisabled") : t("channel-conversation.priorityNext", { priority: importance === "normal" ? t("channel-conversation.normal") : importance === "high" ? t("channel-conversation.important") : t("channel-conversation.urgent") })} aria-pressed={importance !== "normal"} title={priorityPolicy === "denied" ? t("channel-conversation.policyDisabled") : priorityPolicy === "loading" ? t("channel-conversation.checkingPolicy") : priorityPolicy === "unknown" ? t("channel-conversation.policyUnknown") : t("channel-conversation.priorityTitle", { priority: importance === "normal" ? t("channel-conversation.normalTitle") : importance === "high" ? t("channel-conversation.importantTitle") : t("channel-conversation.urgentTitle") })} disabled={!channel || isSending || priorityPolicy === "loading" || priorityPolicy === "denied"}>
-          <Flag size={15} />
+          <FlagRegular fontSize={15} />
         </button>
         <button type="button" className="grid size-8 shrink-0 place-items-center rounded-md border-0 bg-transparent text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-wait disabled:opacity-50" onClick={() => void chooseAttachment()} disabled={!channel || isSending || isSendingAttachment} aria-label={t("channel-conversation.attach")} title={t("channel-conversation.attachTitle")}>
-          {isSendingAttachment ? <LoaderCircle size={15} className="animate-spin" /> : <Paperclip size={15} />}
+          {isSendingAttachment ? <SpinnerIosRegular fontSize={15} className="animate-spin" /> : <AttachRegular fontSize={15} />}
         </button>
         <button type="submit" className="grid size-8 cursor-pointer place-items-center rounded-[7px] border-0 bg-brand text-text-on-accent transition-colors hover:bg-brand-hover disabled:cursor-default disabled:opacity-50" disabled={!channel || !draft.trim() || isSending} aria-label={t("channel-conversation.send")}>
-          {isSending ? <LoaderCircle size={16} className="animate-spin" /> : <Send size={16} />}
+          {isSending ? <SpinnerIosRegular fontSize={16} className="animate-spin" /> : <SendRegular fontSize={16} />}
         </button>
       </form>}
       </>}
@@ -442,7 +457,7 @@ function ChannelMessageRow({
               title={t("channel-conversation.editTitle")}
               disabled={isChangingMessage}
               onClick={() => onChange("edit")}
-            ><Pencil size={13} /></button>
+            ><EditRegular fontSize={13} /></button>
             <button
               type="button"
               className="inline-flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-danger/10 hover:text-danger disabled:opacity-50"
@@ -450,18 +465,18 @@ function ChannelMessageRow({
               title={t("channel-conversation.deleteTitle")}
               disabled={isChangingMessage}
               onClick={() => onChange("delete")}
-            ><Trash2 size={14} /></button>
+            ><DeleteRegular fontSize={14} /></button>
           </span>}
         </div>
-        <div className={`max-w-full whitespace-pre-wrap break-words rounded-[7px_12px_12px] border border-line bg-message-incoming px-3 py-[9px] text-[13px] leading-[1.5] text-app-text max-[680px]:px-2 max-[680px]:py-[7px] max-[680px]:text-[11px] ${message.isMine ? "rounded-[12px_7px_12px_12px] border-accent-light bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "system" ? "bg-transparent text-muted" : ""}`}>{message.isUrgent ? <span className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-danger" aria-label={t("channel-conversation.urgentMessage")}><AlertCircle size={12} />{t("channel-conversation.urgentTitle")}</span> : message.isImportant && <span className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-warning" aria-label={t("channel-conversation.importantMessage")}><Flag size={12} />{t("channel-conversation.importantTitle")}</span>}{message.content?.blocks.length
+        <div className={`max-w-full whitespace-pre-wrap break-words rounded-[7px_12px_12px] border border-line bg-message-incoming px-3 py-[9px] text-[13px] leading-[1.5] text-app-text max-[680px]:px-2 max-[680px]:py-[7px] max-[680px]:text-[11px] ${message.isMine ? "rounded-[12px_7px_12px_12px] border-accent-light bg-message-outgoing text-message-outgoing-text" : ""} ${message.deliveryState === "system" ? "bg-transparent text-muted" : ""}`}>{message.isUrgent ? <span className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-danger" aria-label={t("channel-conversation.urgentMessage")}><ErrorCircleRegular fontSize={12} />{t("channel-conversation.urgentTitle")}</span> : message.isImportant && <span className="mb-1 inline-flex items-center gap-1 text-[10px] font-semibold text-warning" aria-label={t("channel-conversation.importantMessage")}><FlagRegular fontSize={12} />{t("channel-conversation.importantTitle")}</span>}{message.content?.blocks.length
           ? <MessageContentView chatId={channelMediaId(message.teamId, message.channelId)} messageId={message.id} content={message.content} fallback={message.body} isMine={message.isMine} />
           : message.body || (message.attachments.length === 0 ? t("channel-conversation.noText") : "")}
           {message.attachments.length > 0 && <ul className="m-0 mt-1 flex list-none flex-col gap-1 p-0">
             {message.attachments.map((attachment) => <li key={attachment.id}>
               <button type="button" className="flex min-h-10 max-w-full items-center gap-2 rounded-md border border-line bg-surface-2 px-2.5 text-left text-xs text-app-text transition-colors hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => attachment.webUrl && void openAttachment(attachment.webUrl)} disabled={!attachment.webUrl} title={attachment.webUrl ? t("channel-conversation.openAttachment", { name: attachment.name }) : t("channel-conversation.sharepointUnavailable")}>
-                <File size={15} className="shrink-0 text-brand-bright" />
+                <DocumentRegular fontSize={15} className="shrink-0 text-brand-bright" />
                 <span className="max-w-[min(60vw,340px)] truncate">{attachment.name}</span>
-                {attachment.webUrl && <ExternalLink size={12} className="shrink-0 text-muted" />}
+                {attachment.webUrl && <OpenRegular fontSize={12} className="shrink-0 text-muted" />}
               </button>
             </li>)}
           </ul>}

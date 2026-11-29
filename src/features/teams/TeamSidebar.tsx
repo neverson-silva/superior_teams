@@ -1,6 +1,21 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useState, type FormEvent } from "react";
-import { AlertCircle, Archive, ChevronDown, ChevronRight, Hash, LoaderCircle, Pencil, Pin, Plus, RefreshCw, Tag, Trash2, Users } from "lucide-react";
+import {
+  AddRegular,
+  ArchiveRegular,
+  ArrowClockwiseRegular,
+  ChevronDownRegular,
+  ChevronRightRegular,
+  DeleteRegular,
+  EditRegular,
+  ErrorCircleRegular,
+  NumberSymbolRegular,
+  PeopleRegular,
+  PinFilled,
+  PinRegular,
+  SpinnerIosRegular,
+  TagRegular,
+} from "@fluentui/react-icons";
 import type { AuthIssue } from "../../stores/auth.store";
 import { TeamAvatar } from "./TeamAvatar";
 import { teamsIssue as teamsIssueFromError, type Team, type TeamChannel } from "./teams";
@@ -234,7 +249,7 @@ export function TeamSidebar({
       <input id={`rename-channel-${channel.id}`} autoFocus value={renamedChannelName} onChange={(event) => setRenamedChannelName(event.target.value)} maxLength={50} disabled={isSavingChannelName || isTeamArchived || channel.isArchived} className="min-h-8 min-w-0 flex-1 rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright" />
       <label className="sr-only" htmlFor={`describe-channel-${channel.id}`}>Descrição do canal {channel.displayName}</label>
       <textarea id={`describe-channel-${channel.id}`} value={renamedChannelDescription} onChange={(event) => setRenamedChannelDescription(event.target.value)} maxLength={1024} rows={2} disabled={isSavingChannelName || isTeamArchived || channel.isArchived} className="min-h-8 min-w-0 basis-full resize-y rounded-md border border-line bg-surface-1 px-2 py-1 text-xs text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright" placeholder={t("team-sidebar.channelDescription")} />
-      <button type="submit" className="min-h-8 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSavingChannelName || isTeamArchived || channel.isArchived || !renamedChannelName.trim()}>{isSavingChannelName ? <LoaderCircle size={12} className="animate-spin" /> : t("team-sidebar.save")}</button>
+      <button type="submit" className="min-h-8 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSavingChannelName || isTeamArchived || channel.isArchived || !renamedChannelName.trim()}>{isSavingChannelName ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : t("team-sidebar.save")}</button>
       <button type="button" className="min-h-8 rounded-md border border-line px-2 text-[10px] text-muted" onClick={() => { setRenamingChannel(null); setRenameChannelIssue(null); }} disabled={isSavingChannelName}>{t("team-sidebar.cancel")}</button>
       {renameChannelIssue && <span className="basis-full text-[10px] text-danger" role="alert">{renameChannelIssue}</span>}
     </form>;
@@ -246,7 +261,7 @@ export function TeamSidebar({
         onClick={() => onSelectChannel(channel.id)}
         title={`${channel.displayName}${channel.description ? ` · ${channel.description}` : ""}${channel.membershipType !== "standard" ? ` · ${channel.membershipType}` : ""}`}
       >
-        <Hash size={14} />
+        <NumberSymbolRegular fontSize={14} />
         <span className="flex-1 truncate text-[11px] max-[680px]:text-[9px]">{channel.displayName}</span>
         {channel.membershipType !== "standard" && <small className="text-[9px] text-muted-2 max-[680px]:hidden">{channel.membershipType === "private" ? t("team-sidebar.private") : t("team-sidebar.shared")}</small>}
         {channel.isArchived && <small className="text-[9px] text-muted-2 max-[680px]:hidden">{t("team-sidebar.archived")}</small>}
@@ -258,7 +273,7 @@ export function TeamSidebar({
         title={t("team-sidebar.rename")}
         onClick={() => { setRenamingChannel(channel); setRenamedChannelName(channel.displayName); setRenamedChannelDescription(channel.description ?? ""); setRenameChannelIssue(null); setDeletingChannelId(null); }}
         disabled={isTeamArchived || channel.isArchived}
-      ><Pencil size={13} /></button>
+      ><EditRegular fontSize={13} /></button>
       <button
         type="button"
         className={`inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50 ${channel.isArchived ? "text-brand-bright" : ""}`}
@@ -267,7 +282,7 @@ export function TeamSidebar({
         title={channel.isArchived ? t("team-sidebar.restore") : t("team-sidebar.archive")}
         onClick={() => { setChannelArchiveConfirmId(channel.id); setDeleteChannelIssue(null); setDeleteChannelNotice(null); setDeletingChannelId(null); setRenamingChannel(null); }}
         disabled={isTeamArchived || Boolean(archivingChannelId)}
-      ><Archive size={13} /></button>
+      ><ArchiveRegular fontSize={13} /></button>
       <button
         type="button"
         className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50"
@@ -275,7 +290,7 @@ export function TeamSidebar({
         title={t("team-sidebar.delete")}
         onClick={() => { setDeletingChannelId(channel.id); setDeleteChannelIssue(null); setDeleteChannelNotice(null); setRenamingChannel(null); }}
         disabled={isTeamArchived || isDeletingChannel}
-      ><Trash2 size={13} /></button>
+      ><DeleteRegular fontSize={13} /></button>
       <button
         type="button"
         className={`inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50 ${isPinned ? "text-brand-bright" : ""}`}
@@ -285,14 +300,14 @@ export function TeamSidebar({
         disabled={isLoadingPinnedChannels || pinningChannelId === channel.id}
         onClick={() => onToggleChannelPin(channel.id, !isPinned)}
       >
-        {pinningChannelId === channel.id ? <LoaderCircle size={13} className="animate-spin" /> : <Pin size={13} fill={isPinned ? "currentColor" : "none"} />}
+        {pinningChannelId === channel.id ? <SpinnerIosRegular fontSize={13} className="animate-spin" /> : isPinned ? <PinFilled fontSize={13} /> : <PinRegular fontSize={13} />}
       </button>
       </div>
       {deletingChannelId === channel.id && selectedTeamId === channel.teamId && <div className="ml-1 mt-1 flex flex-wrap items-center gap-1.5 rounded-md border border-danger/35 bg-danger-subtle p-2" role="group" aria-label={t("team-sidebar.deleteChannelConfirmAria", { arg1: channel.displayName })}>
         <p className="m-0 min-w-0 flex-1 text-[10px] leading-4 text-danger">{t("team-sidebar.deleteChannelQuestion", { arg1: channel.displayName })}</p>
         {deleteChannelIssue && <span className="basis-full text-[10px] text-danger" role="alert">{deleteChannelIssue}</span>}
         <button type="button" className="inline-flex min-h-7 items-center justify-center gap-1 rounded-md border border-danger bg-danger px-2 text-[10px] font-semibold text-text-on-accent disabled:cursor-wait disabled:opacity-60" onClick={() => void confirmDeleteChannel(channel)} disabled={isDeletingChannel}>
-          {isDeletingChannel && <LoaderCircle size={11} className="animate-spin" />}{isDeletingChannel ? t("team-sidebar.deleting") : t("team-sidebar.delete")}
+          {isDeletingChannel && <SpinnerIosRegular fontSize={11} className="animate-spin" />}{isDeletingChannel ? t("team-sidebar.deleting") : t("team-sidebar.delete")}
         </button>
         <button type="button" className="min-h-7 rounded-md border border-line px-2 text-[10px] text-muted hover:bg-surface-3 disabled:opacity-60" onClick={() => { setDeletingChannelId(null); setDeleteChannelIssue(null); }} disabled={isDeletingChannel}>{t("team-sidebar.cancel")}</button>
       </div>}
@@ -300,7 +315,7 @@ export function TeamSidebar({
         <p className="m-0 min-w-0 flex-1 text-[10px] leading-4 text-warning">{channel.isArchived ? t("team-sidebar.restoreChannelQuestion") : t("team-sidebar.archiveChannelQuestion")} {t("team-sidebar.activeTeamRequirement")}</p>
         {deleteChannelIssue && <span className="basis-full text-[10px] text-danger" role="alert">{deleteChannelIssue}</span>}
         <button type="button" className="inline-flex min-h-7 items-center justify-center gap-1 rounded-md border border-warning bg-warning px-2 text-[10px] font-semibold text-text-on-accent disabled:cursor-wait disabled:opacity-60" onClick={() => void confirmArchiveChannel(channel)} disabled={Boolean(archivingChannelId)}>
-          {archivingChannelId === channel.id && <LoaderCircle size={11} className="animate-spin" />}{archivingChannelId === channel.id ? t("team-sidebar.waitingGraph") : channel.isArchived ? t("team-sidebar.restore") : t("team-sidebar.archive")}
+          {archivingChannelId === channel.id && <SpinnerIosRegular fontSize={11} className="animate-spin" />}{archivingChannelId === channel.id ? t("team-sidebar.waitingGraph") : channel.isArchived ? t("team-sidebar.restore") : t("team-sidebar.archive")}
         </button>
         <button type="button" className="min-h-7 rounded-md border border-line px-2 text-[10px] text-muted disabled:opacity-60" onClick={() => { setChannelArchiveConfirmId(null); setDeleteChannelIssue(null); }} disabled={archivingChannelId === channel.id}>{t("team-sidebar.cancel")}</button>
       </div>}
@@ -310,13 +325,13 @@ export function TeamSidebar({
   return (
     <aside className="flex min-w-0 min-h-0 flex-col bg-chat-list" aria-label={`${t("team-sidebar.teams")} e ${t("team-sidebar.channels").toLocaleLowerCase(locale)}`}>
       <header className="flex h-14 basis-14 shrink-0 items-center justify-between border-b border-line px-3 pl-[17px] max-[680px]:h-[50px] max-[680px]:basis-[50px] max-[680px]:px-2">
-        <div className="flex items-center gap-[9px]"><Users size={17} className="text-brand-bright" /><h1 className="m-0 text-lg font-semibold tracking-[-0.04em] max-[680px]:text-sm">{t("team-sidebar.teams")}</h1></div>
+        <div className="flex items-center gap-[9px]"><PeopleRegular fontSize={17} className="text-brand-bright" /><h1 className="m-0 text-lg font-semibold tracking-[-0.04em] max-[680px]:text-sm">{t("team-sidebar.teams")}</h1></div>
         <div className="flex items-center gap-1">
           <button type="button" className={`relative inline-flex !size-[30px] !min-w-[30px] items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:opacity-65 ${creatingTeam ? "text-brand-bright" : ""}`} aria-label={t("team-sidebar.createTeam")} aria-pressed={creatingTeam} onClick={() => { setCreatingTeam((current) => !current); setNewTeamIssue(null); }} disabled={isSubmittingNewTeam}>
-            <Plus size={16} />
+            <AddRegular fontSize={16} />
           </button>
           <button type="button" className="relative inline-flex !size-[30px] !min-w-[30px] items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:opacity-65" aria-label={t("team-sidebar.refreshTeams")} onClick={onRefresh} disabled={isLoadingTeams}>
-            <RefreshCw size={15} className={isLoadingTeams ? "animate-spin" : ""} />
+            <ArrowClockwiseRegular fontSize={15} className={isLoadingTeams ? "animate-spin" : ""} />
           </button>
         </div>
       </header>
@@ -332,7 +347,7 @@ export function TeamSidebar({
         {newTeamIssue && <p className="m-0 text-[10px] text-danger" role="alert">{newTeamIssue}</p>}
         <div className="flex justify-end gap-1.5">
           <button type="button" className="min-h-8 rounded-md border border-line px-2 text-[10px] text-muted disabled:opacity-60" onClick={() => { setCreatingTeam(false); setNewTeamIssue(null); }} disabled={isSubmittingNewTeam}>{t("team-sidebar.cancel")}</button>
-          <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSubmittingNewTeam || !newTeamName.trim()}>{isSubmittingNewTeam && <LoaderCircle size={12} className="animate-spin" />}{isSubmittingNewTeam ? t("team-sidebar.waitingGraph") : t("team-sidebar.createTeam")}</button>
+          <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSubmittingNewTeam || !newTeamName.trim()}>{isSubmittingNewTeam && <SpinnerIosRegular fontSize={12} className="animate-spin" />}{isSubmittingNewTeam ? t("team-sidebar.waitingGraph") : t("team-sidebar.createTeam")}</button>
         </div>
       </form>}
       {pinnedChannelsIssue && <div className="mx-2 mt-2 flex items-start justify-between gap-2 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-2 text-[10px] text-warning" role="status" aria-live="polite">
@@ -341,9 +356,9 @@ export function TeamSidebar({
       </div>}
       <div className="min-h-0 flex-1 overflow-auto px-[7px] pb-4 pt-2 [scrollbar-color:var(--color-surface-3)_transparent] [scrollbar-width:thin]" aria-busy={isLoadingTeams || isLoadingChannels}>
         {isLoadingTeams && teams.length === 0 ? (
-          <div className="flex min-h-[120px] items-center justify-center gap-[9px] p-4 text-center text-[11px] text-muted"><LoaderCircle size={18} className="animate-spin" /><span>{t("team-sidebar.loadingTeams")}</span></div>
+          <div className="flex min-h-[120px] items-center justify-center gap-[9px] p-4 text-center text-[11px] text-muted"><SpinnerIosRegular fontSize={18} className="animate-spin" /><span>{t("team-sidebar.loadingTeams")}</span></div>
         ) : teamsIssue ? (
-          <div className="flex flex-col items-center gap-[9px] px-3 py-[22px] text-center text-[11px] text-muted [&>svg]:text-danger [&_button]:text-[11px] [&_button]:text-brand-bright [&_button:hover]:underline" role="alert"><AlertCircle size={17} /><span>{teamsIssue.message}</span><button type="button" onClick={onRefresh}>{t("team-sidebar.retry")}</button></div>
+          <div className="flex flex-col items-center gap-[9px] px-3 py-[22px] text-center text-[11px] text-muted [&>svg]:text-danger [&_button]:text-[11px] [&_button]:text-brand-bright [&_button:hover]:underline" role="alert"><ErrorCircleRegular fontSize={17} /><span>{teamsIssue.message}</span><button type="button" onClick={onRefresh}>{t("team-sidebar.retry")}</button></div>
         ) : teams.length === 0 ? (
           <div className="flex min-h-[120px] items-center justify-center gap-[9px] p-4 text-center text-[11px] text-muted">{t("team-sidebar.noTeams")}</div>
         ) : (
@@ -360,21 +375,21 @@ export function TeamSidebar({
                       aria-expanded={isSelected}
                       title={team.description || team.displayName}
                     >
-                      {isSelected ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                      {isSelected ? <ChevronDownRegular fontSize={15} /> : <ChevronRightRegular fontSize={15} />}
                       <TeamAvatar teamId={team.id} teamName={team.displayName} />
                       <span className="truncate text-xs font-semibold max-[680px]:text-[10px]">{team.displayName}</span>
                     </button>
                     <button type="button" className="relative inline-flex !size-7 !min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("team-sidebar.membersAria", { arg1: team.displayName })} title={t("team-sidebar.manageMembers")} onClick={() => onShowMembers(team.id)}>
-                      <Users size={14} />
+                      <PeopleRegular fontSize={14} />
                     </button>
                     <button type="button" className="relative inline-flex !size-7 !min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={`${t("team-sidebar.manageTags")}: ${team.displayName}`} title={t("team-sidebar.manageTags")} onClick={() => onShowTags(team.id)}>
-                      <Tag size={13} />
+                      <TagRegular fontSize={13} />
                     </button>
                     <button type="button" className="relative inline-flex !size-7 !min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:opacity-60" aria-label={`${t("team-sidebar.teamSettings")}: ${team.displayName}`} title={t("team-sidebar.teamSettings")} onClick={() => { onSelectTeam(team.id); setCreatingForTeamId(null); setEditingTeam(team); setEditedTeamName(team.displayName); setEditedTeamDescription(team.description ?? ""); setEditTeamIssue(null); setTeamArchiveConfirm(false); }} disabled={isSavingTeam}>
-                      <Pencil size={13} />
+                      <EditRegular fontSize={13} />
                     </button>
                     <button type="button" className="relative inline-flex !size-7 !min-w-7 shrink-0 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent !p-0 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:opacity-60" aria-label={t("team-sidebar.createChannelAria", { arg1: team.displayName })} title={t("team-sidebar.newChannel")} onClick={() => { onSelectTeam(team.id); setEditingTeam(null); setCreatingForTeamId(team.id); setNewChannelName(""); setNewChannelType("standard"); setCreateChannelIssue(null); }} disabled={team.isArchived || isSavingChannel || isSavingTeam}>
-                      <Plus size={14} />
+                      <AddRegular fontSize={14} />
                     </button>
                   </div>
                   {isSelected && (
@@ -388,13 +403,13 @@ export function TeamSidebar({
                         {!team.isArchived && <button type="button" className="min-h-8 self-start rounded-md border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3" onClick={() => onOpenTeamSettings(team)} disabled={isSavingTeam}>{t("team-sidebar.teamSettings")}</button>}
                         {teamArchiveConfirm ? <div className="flex flex-wrap items-center gap-2 rounded-md border border-warning/35 bg-warning/10 p-2" role="group" aria-label={t("team-sidebar.teamArchiveConfirmAria", { arg1: team.displayName, arg2: team.isArchived })}>
                           <p className="m-0 basis-full text-[10px] leading-4 text-warning">{team.isArchived ? t("team-sidebar.restoreTeamQuestion") : t("team-sidebar.archiveTeamQuestion")} {t("team-sidebar.graphProvisionWait")}</p>
-                          <button type="button" className="min-h-8 rounded-md border border-warning bg-warning px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void confirmTeamArchive(team)} disabled={isSavingTeam}>{isSavingTeam && <LoaderCircle size={11} className="mr-1 inline animate-spin" />}{isSavingTeam ? t("team-sidebar.waitingGraph") : team.isArchived ? t("team-sidebar.restoreTeam") : t("team-sidebar.archiveTeam")}</button>
+                          <button type="button" className="min-h-8 rounded-md border border-warning bg-warning px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void confirmTeamArchive(team)} disabled={isSavingTeam}>{isSavingTeam && <SpinnerIosRegular fontSize={11} className="mr-1 inline animate-spin" />}{isSavingTeam ? t("team-sidebar.waitingGraph") : team.isArchived ? t("team-sidebar.restoreTeam") : t("team-sidebar.archiveTeam")}</button>
                           <button type="button" className="min-h-8 rounded-md border border-line px-2 text-[10px] text-muted disabled:opacity-60" onClick={() => setTeamArchiveConfirm(false)} disabled={isSavingTeam}>{t("team-sidebar.cancel")}</button>
                         </div> : <button type="button" className="min-h-8 self-start rounded-md border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" onClick={() => setTeamArchiveConfirm(true)} disabled={isSavingTeam}>{team.isArchived ? t("team-sidebar.restoreTeam") : t("team-sidebar.archiveTeam")}</button>}
                         {editTeamIssue && <p className="m-0 text-[10px] text-danger" role="alert">{editTeamIssue}</p>}
                         <div className="flex justify-end gap-1.5">
                           <button type="button" className="min-h-8 rounded-md border border-line px-2 text-[10px] text-muted transition-colors hover:bg-surface-3 disabled:opacity-60" onClick={() => { setEditingTeam(null); setEditTeamIssue(null); setTeamArchiveConfirm(false); }} disabled={isSavingTeam}>{t("team-sidebar.cancel")}</button>
-                          <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSavingTeam || team.isArchived || !editedTeamName.trim()}>{isSavingTeam && <LoaderCircle size={12} className="animate-spin" />}{isSavingTeam ? t("team-sidebar.saving") : t("team-sidebar.save")}</button>
+                          <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" disabled={isSavingTeam || team.isArchived || !editedTeamName.trim()}>{isSavingTeam && <SpinnerIosRegular fontSize={12} className="animate-spin" />}{isSavingTeam ? t("team-sidebar.saving") : t("team-sidebar.save")}</button>
                         </div>
                       </form>}
                       {creatingForTeamId === team.id && <form className="mb-1 flex flex-col gap-1.5 rounded-md border border-line bg-surface-2 p-2" onSubmit={(event) => void submitNewChannel(event, team.id)}>
@@ -411,12 +426,12 @@ export function TeamSidebar({
                         <div className="flex justify-end gap-1.5">
                           <button type="button" className="min-h-8 rounded-md border border-line px-2 text-[10px] text-muted transition-colors hover:bg-surface-3 disabled:opacity-60" onClick={() => { setCreatingForTeamId(null); setNewChannelName(""); setCreateChannelIssue(null); }} disabled={isSavingChannel}>{t("team-sidebar.cancel")}</button>
                           <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent transition-colors hover:bg-brand-hover disabled:cursor-wait disabled:opacity-60" disabled={isSavingChannel || !newChannelName.trim()}>
-                            {isSavingChannel && <LoaderCircle size={12} className="animate-spin" />}{isSavingChannel ? t("team-sidebar.creating") : t("team-sidebar.create")}
+                            {isSavingChannel && <SpinnerIosRegular fontSize={12} className="animate-spin" />}{isSavingChannel ? t("team-sidebar.creating") : t("team-sidebar.create")}
                           </button>
                         </div>
                       </form>}
                       {isLoadingChannels ? (
-                        <div className="flex min-h-[34px] items-center gap-[9px] px-[9px] py-1.5 text-[10px] text-muted"><LoaderCircle size={15} className="animate-spin" />{t("team-sidebar.loadingChannels")}</div>
+                        <div className="flex min-h-[34px] items-center gap-[9px] px-[9px] py-1.5 text-[10px] text-muted"><SpinnerIosRegular fontSize={15} className="animate-spin" />{t("team-sidebar.loadingChannels")}</div>
                       ) : channelsIssue ? (
                         <div className="flex min-h-[34px] flex-col items-start gap-[9px] px-[9px] py-1.5 text-[10px] text-danger [&_button]:text-[11px] [&_button]:text-brand-bright [&_button:hover]:underline" role="alert"><span>{channelsIssue.message}</span><button type="button" onClick={onRetryChannels}>{t("team-sidebar.retry")}</button></div>
                       ) : (

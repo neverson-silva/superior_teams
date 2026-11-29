@@ -1,14 +1,26 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import { BriefcaseBusiness, Clock3, LoaderCircle, Mail, MessageCircle, Network, Phone, RefreshCw, Video, X } from "lucide-react";
+import {
+  ArrowClockwiseRegular,
+  BriefcaseRegular,
+  CallRegular,
+  ChatRegular,
+  ClockRegular,
+  DismissRegular,
+  MailRegular,
+  OrganizationRegular,
+  SpinnerIosRegular,
+  VideoRegular,
+} from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
 import { PresenceIndicator } from "../../components/Avatar";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
-import { readCachedProfilePhoto } from "../../lib/profile-photos";
 import { readAppError } from "../../lib/app-error";
 import { presenceKey, usePresenceStore } from "../../stores/presence.store";
-import { describePresence, toAvatarPresence } from "./presence-display";
+import { toAvatarPresence } from "./presence-display";
 import { loadChatUserProfile, readCachedChatUserProfile, type ChatUserProfile } from "./user-profile-cache";
+import type { ProfileChatTarget } from "./profile-chat";
+import type { ProfileHoverView } from "./UserProfileHoverCard";
 
 type ProfileTab = "overview" | "profile";
 type ProfileLoadState = "loading" | "success" | "error";
@@ -17,16 +29,14 @@ type PresenceSnapshot = {
 };
 type OrgChartPerson = { id: string; displayName: string | null; jobTitle: string | null };
 type OrgChart = { manager: OrgChartPerson | null; directReports: OrgChartPerson[] };
-type ProfileAction = "chat" | "audio" | "video" | null;
-
-export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, onStartCall }: {
+export function UserProfileDialog({ userId, mentionName, initialView = "overview", onClose, onOpenChat }: {
   userId: string;
   mentionName: string;
+  initialView?: ProfileHoverView;
   onClose: () => void;
-  onOpenChat: (userId: string) => Promise<void>;
-  onStartCall: (userId: string, withVideo: boolean) => Promise<void>;
+  onOpenChat: (person: ProfileChatTarget) => Promise<void>;
 }) {
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
 
   const dialogRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -38,17 +48,16 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
     state: cachedAtMount ? "success" : "loading",
     issue: "",
   }));
-  const cachedPhotoAtMount = readCachedProfilePhoto(userId);
-  const [photoState, setPhotoState] = useState<"loading" | "ready" | "empty">(() => cachedPhotoAtMount === undefined ? "loading" : cachedPhotoAtMount ? "ready" : "empty");
   const [presenceLoading, setPresenceLoading] = useState(() => {
     const cached = usePresenceStore.getState().byUserId[presenceKey(userId)];
     return !cached || Date.now() - cached.observedAt >= 5 * 60_000;
   });
   const [presenceIssue, setPresenceIssue] = useState("");
-  const [tab, setTab] = useState<ProfileTab>("overview");
-  const [orgOpen, setOrgOpen] = useState(false);
+  const [tab, setTab] = useState<ProfileTab>(initialView === "profile" ? "profile" : "overview");
+  const [orgOpen, setOrgOpen] = useState(initialView === "organization");
+  const [orgLoadAttempt, setOrgLoadAttempt] = useState(initialView === "organization" ? 1 : 0);
   const [orgState, setOrgState] = useState<{ status: "idle" | "loading" | "success" | "error"; value: OrgChart | null; issue: string }>({ status: "idle", value: null, issue: "" });
-  const [actionState, setActionState] = useState<ProfileAction>(null);
+  const [openingChat, setOpeningChat] = useState(false);
   const [actionIssue, setActionIssue] = useState("");
   const presence = usePresenceStore((state) => state.byUserId[presenceKey(userId)]);
   const profile = profileState.userId === userId ? profileState.profile : null;
@@ -62,9 +71,8 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
   const availability = presence
     ? toAvatarPresence(presence.availability, presence.activity, presence.outOfOffice)
     : null;
-  const presenceLabel = presence
-    ? describePresence(presence.availability, presence.activity, presence.outOfOffice, locale)
-    : "";
+  const presenceLabel = availability ? t(`presence.status.${availability}`) : "";
+  const profileUnavailable = t("profile-hover.profileUnavailable");
 
   const loadProfile = useCallback(async () => {
     const currentRequest = ++requestId.current;
@@ -75,7 +83,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       if (currentRequest === requestId.current) setProfileState({ userId, profile: result, state: "success", issue: "" });
     } catch (error) {
       if (currentRequest !== requestId.current) return;
-      const result = readAppError(error, t("profile-hover.profileUnavailable"));
+      const result = readAppError(error, profileUnavailable);
       setProfileState({
         userId,
         profile: cached,
@@ -83,12 +91,11 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
         issue: result.message,
       });
     }
-  }, [t("profile-hover.profileUnavailable"), userId]);
+  }, [profileUnavailable, userId]);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeRef.current?.focus();
-    setTab("overview");
     void loadProfile();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -122,6 +129,18 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
     return () => { active = false; };
   }, [t("profile-hover.presenceUnavailable"), userId]);
 
+  useEffect(() => {
+    if (!orgLoadAttempt) return;
+    let active = true;
+    setOrgState({ status: "loading", value: null, issue: "" });
+    void invoke<OrgChart>("get_chat_user_org_chart", { userId }).then((value) => {
+      if (active) setOrgState({ status: "success", value, issue: "" });
+    }).catch((error: unknown) => {
+      if (active) setOrgState({ status: "error", value: null, issue: readAppError(error, profileUnavailable).message });
+    });
+    return () => { active = false; };
+  }, [orgLoadAttempt, profileUnavailable, userId]);
+
   function handleDialogKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     if (event.key !== "Tab" || !dialogRef.current) return;
     const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
@@ -142,28 +161,20 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
   const loadingProfile = profileStateForUser === "loading";
   const noContactData = !email && !principal && !department && !title;
 
-  const openOrganization = async () => {
+  const openOrganization = () => {
     setOrgOpen(true);
-    if (orgState.status === "loading" || orgState.status === "success") return;
-    setOrgState({ status: "loading", value: null, issue: "" });
-    try {
-      const value = await invoke<OrgChart>("get_chat_user_org_chart", { userId });
-      setOrgState({ status: "success", value, issue: "" });
-    } catch (error) {
-      setOrgState({ status: "error", value: null, issue: readAppError(error, t("profile-hover.profileUnavailable")).message });
-    }
+    setOrgLoadAttempt((attempt) => Math.max(attempt, 1));
   };
 
-  const runProfileAction = async (action: Exclude<ProfileAction, null>) => {
-    setActionState(action);
+  const runChatAction = async () => {
+    setOpeningChat(true);
     setActionIssue("");
     try {
-      if (action === "chat") await onOpenChat(userId);
-      else await onStartCall(userId, action === "video");
+      await onOpenChat({ id: userId, address: principal || email || undefined });
     } catch (error) {
-      setActionIssue(readAppError(error, t("profile-hover.profileUnavailable")).message);
+      setActionIssue(readAppError(error, profileUnavailable).message);
     } finally {
-      setActionState(null);
+      setOpeningChat(false);
     }
   };
 
@@ -182,14 +193,11 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       onKeyDown={handleDialogKeyDown}
     >
       <header className="relative flex min-h-[150px] shrink-0 items-start gap-6 border-b border-line px-6 pb-4 pt-5 max-lg:min-h-[142px] max-lg:gap-5 max-lg:px-6 max-lg:pt-5 max-sm:min-h-0 max-sm:gap-4 max-sm:px-5 max-sm:pb-4 max-sm:pt-6">
-        <div className="relative size-[88px] shrink-0 rounded-full bg-surface-1 text-xl font-semibold text-muted max-lg:size-20 max-sm:size-16 max-sm:text-lg">
-          {photoState === "loading" && <Skeleton className="absolute inset-0 rounded-full" />}
+        <div className="relative grid size-[88px] shrink-0 place-items-center rounded-full bg-surface-1 text-xl font-semibold text-muted max-lg:size-20 max-sm:size-16 max-sm:text-lg">
           <ProfilePhoto
             userId={userId}
             displayName={displayName}
-            onPhotoStateChange={setPhotoState}
-            className={`absolute inset-0 size-full rounded-full object-cover transition-opacity duration-150 ${photoState === "loading" ? "opacity-0" : "opacity-100"}`}
-            fallback={<span className={`absolute inset-0 grid place-items-center rounded-full bg-surface-3 transition-opacity duration-150 ${photoState === "loading" ? "opacity-0" : "opacity-100"}`}>{profileInitials(displayName)}</span>}
+            loadingFallback={<Skeleton className="absolute inset-0 rounded-full" />}
           />
           {availability
             ? <PresenceIndicator presence={availability} label={presenceLabel} variant="avatar" placement="avatar" ringClassName="border-profile-dialog-background" />
@@ -204,10 +212,10 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
             {department || title || (loadingProfile ? <Skeleton className="mt-1 h-4 w-56 max-sm:w-36" /> : <span>&nbsp;</span>)}
           </div>
           <div className="mt-2 flex items-center gap-3" aria-label={t("profile-hover.profileActions")}>
-            <ProfileActionButton label={t("profile-hover.chat")} busy={actionState === "chat"} disabled={actionState !== null} onClick={() => void runProfileAction("chat")}><MessageCircle /></ProfileActionButton>
-            <ProfileActionButton label={t("profile-hover.org")} busy={orgState.status === "loading"} disabled={orgState.status === "loading"} onClick={() => void openOrganization()}><Network /></ProfileActionButton>
-            <ProfileActionButton label={t("profile-hover.video")} busy={actionState === "video"} disabled={actionState !== null} onClick={() => void runProfileAction("video")}><Video /></ProfileActionButton>
-            <ProfileActionButton label={t("profile-hover.audio")} busy={actionState === "audio"} disabled={actionState !== null} onClick={() => void runProfileAction("audio")}><Phone /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.chat")} busy={openingChat} disabled={openingChat} onClick={() => void runChatAction()}><ChatRegular fontSize={24} /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.org")} busy={orgState.status === "loading"} disabled={orgState.status === "loading"} onClick={openOrganization}><OrganizationRegular fontSize={24} /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.videoUnavailable")} disabled><VideoRegular fontSize={24} /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.audioUnavailable")} disabled><CallRegular fontSize={24} /></ProfileActionButton>
             <span className="grid size-7 place-items-center text-microsoft-blue" aria-label={t("profile-hover.linkedin")} title={t("profile-hover.linkedin")}><span className="grid size-3.5 place-items-center rounded-[1px] bg-microsoft-blue text-[10px] font-bold leading-none text-surface-1">in</span></span>
           </div>
           {profileIssue && !profile && <p className="mb-0 mt-2 max-w-2xl text-xs text-danger" role="alert">{profileIssue}</p>}
@@ -220,7 +228,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
           className="absolute right-4 top-4 grid size-7 shrink-0 cursor-pointer place-items-center rounded-md text-muted transition-colors duration-100 hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright max-sm:right-3 max-sm:top-3"
           aria-label={t("profile-hover.close")}
           onClick={onClose}
-        ><X size={16} /></button>
+        ><DismissRegular fontSize={16} /></button>
       </header>
 
       <nav className="flex min-h-11 shrink-0 gap-6 border-b border-line px-6 max-lg:min-h-10 max-lg:px-6 max-sm:gap-5 max-sm:px-5" role="tablist" aria-label={t("profile-hover.profileSections")}>
@@ -231,17 +239,17 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
           id={`user-profile-tab-${value}`}
           aria-controls="user-profile-panel"
           className={`relative min-h-11 cursor-pointer px-1 text-[15px] font-medium transition-colors duration-100 focus-visible:outline-2 focus-visible:outline-brand-bright max-lg:min-h-10 max-sm:text-sm ${tab === value ? "text-brand-bright after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:rounded-t-full after:bg-brand-bright" : "text-app-text hover:text-brand-bright"}`}
-          aria-selected={tab === value}
+          aria-selected={!orgOpen && tab === value}
           tabIndex={tab === value ? 0 : -1}
-          onClick={() => setTab(value)}
+          onClick={() => { setTab(value); setOrgOpen(false); }}
         >{value === "overview" ? t("profile-hover.overview") : t("profile-hover.profile")}</button>)}
       </nav>
 
-      <div id="user-profile-panel" className="min-h-0 flex-1 overflow-y-auto px-6 py-4 max-sm:px-5" role="tabpanel" aria-labelledby={`user-profile-tab-${tab}`} aria-live="polite">
+      <div id="user-profile-panel" className="min-h-0 flex-1 overflow-y-auto px-6 py-4 max-sm:px-5" role={orgOpen ? "region" : "tabpanel"} aria-labelledby={orgOpen ? "user-profile-org-title" : `user-profile-tab-${tab}`} aria-live="polite">
         {orgOpen ? <section aria-labelledby="user-profile-org-title" className="flex flex-col gap-4">
           <div className="flex items-center justify-between gap-3"><h3 id="user-profile-org-title" className="m-0 text-base font-semibold">{t("profile-hover.orgChart")}</h3><button type="button" className="cursor-pointer text-sm text-brand-bright hover:underline" onClick={() => setOrgOpen(false)}>{t("profile-hover.backToProfile")}</button></div>
-          {orgState.status === "loading" ? <div className="flex flex-col gap-3" role="status" aria-label={t("profile-hover.loadingOrg")}><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
-            : orgState.status === "error" ? <div role="alert" className="flex items-center gap-3 text-sm text-danger">{orgState.issue}<button type="button" className="cursor-pointer text-brand-bright" onClick={() => { setOrgState({ status: "idle", value: null, issue: "" }); void openOrganization(); }}>{t("profile-hover.retry")}</button></div>
+          {orgState.status === "loading" || orgState.status === "idle" ? <div className="flex flex-col gap-3" role="status" aria-label={t("profile-hover.loadingOrg")}><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
+            : orgState.status === "error" ? <div role="alert" className="flex items-center gap-3 text-sm text-danger">{orgState.issue}<button type="button" className="cursor-pointer text-brand-bright" onClick={() => setOrgLoadAttempt((attempt) => attempt + 1)}>{t("profile-hover.retry")}</button></div>
               : <div className="flex flex-col gap-3">
                 {orgState.value?.manager && <OrgPersonRow person={orgState.value.manager} label={t("profile-hover.manager")} unknownUser={t("profile-hover.unknownUser")} />}
                 <OrgPersonRow person={{ id: userId, displayName, jobTitle: title || null }} label={t("profile-hover.thisPerson")} unknownUser={t("profile-hover.unknownUser")} />
@@ -255,7 +263,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
                 ? <PresenceIndicator presence={availability} label={presenceLabel} variant="status" />
                 : presenceLoading
                   ? <Skeleton className="size-5 shrink-0 rounded-full" />
-                  : <Clock3 className="size-5 shrink-0 text-muted" aria-hidden="true" />}
+                  : <ClockRegular fontSize={24} className="size-5 shrink-0 text-muted" aria-hidden="true" />}
               <div className="min-w-0 flex-1">
                 {availability
                   ? <p className="m-0 text-[14px] font-semibold leading-5 max-sm:text-sm">{presenceLabel}</p>
@@ -280,25 +288,25 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
             </div> : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert">
               <p className="m-0 text-sm text-danger">{profileIssue}</p>
               <button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => void loadProfile()}>
-                <RefreshCw size={14} /> {t("profile-hover.retry")}
+                <ArrowClockwiseRegular fontSize={14} /> {t("profile-hover.retry")}
               </button>
             </div> : <>
               {profileIssue && <p className="mb-5 mt-0 rounded-md border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning" role="status">{t("profile-hover.savedDataVisible")} {t("profile-hover.refreshFailed")} {profileIssue}</p>}
               {noContactData ? <p className="m-0 text-base text-muted">{t("profile-hover.teamsNotReported")}</p> : <div className="grid grid-cols-3 gap-x-8 gap-y-7 max-lg:grid-cols-2 max-md:grid-cols-1">
-                <ProfileInfoItem icon={<Mail size={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} href={email ? `mailto:${email}` : undefined} />
-                <ProfileInfoItem icon={<MessageCircle size={21} />} label={t("profile-hover.chat")} value={principal || t("profile-hover.noContactData")} />
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<MailRegular fontSize={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} href={email ? `mailto:${email}` : undefined} />
+                <ProfileInfoItem icon={<ChatRegular fontSize={21} />} label={t("profile-hover.chat")} value={principal || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<BriefcaseRegular fontSize={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
               </div>}
             </>}
           </section>
         </div> : <section aria-labelledby="user-profile-details-title">
           <h3 id="user-profile-details-title" className="mb-4 mt-0 text-base font-semibold max-sm:text-sm">{t("profile-hover.profile")}</h3>
           {loadingProfile ? <div className="grid grid-cols-2 gap-x-10 gap-y-7 max-md:grid-cols-1" role="status" aria-label={t("profile-hover.profileLoading")}><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
-            : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert"><p className="m-0 text-sm text-danger">{profileIssue}</p><button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text hover:bg-surface-3" onClick={() => void loadProfile()}><RefreshCw size={14} /> {t("profile-hover.retry")}</button></div>
+            : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert"><p className="m-0 text-sm text-danger">{profileIssue}</p><button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text hover:bg-surface-3" onClick={() => void loadProfile()}><ArrowClockwiseRegular fontSize={14} /> {t("profile-hover.retry")}</button></div>
               : <div className="grid grid-cols-2 gap-x-10 gap-y-7 max-md:grid-cols-1">
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.jobTitle")} value={title || t("profile-hover.noContactData")} />
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
-                <ProfileInfoItem icon={<Mail size={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<BriefcaseRegular fontSize={21} />} label={t("profile-hover.jobTitle")} value={title || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<BriefcaseRegular fontSize={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<MailRegular fontSize={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} />
               </div>}
         </section>}
       </div>
@@ -315,11 +323,11 @@ function ProfileActionButton({ label, children, busy = false, disabled = false, 
   children: ReactNode;
   busy?: boolean;
   disabled?: boolean;
-  onClick: () => void;
+  onClick?: () => void;
 }) {
   return <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick}
-    className="grid size-7 cursor-pointer place-items-center rounded-sm text-muted transition-colors duration-150 hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 [&_svg]:size-4 [&_svg]:stroke-[1.5]">
-    {busy ? <LoaderCircle className="animate-spin motion-reduce:animate-none" /> : children}
+    className="grid size-7 cursor-pointer place-items-center rounded-sm text-muted transition-colors duration-150 enabled:hover:bg-surface-2 enabled:hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-default disabled:opacity-60 [&_svg]:size-4 [&_svg]:stroke-[1.5]">
+    {busy ? <SpinnerIosRegular fontSize={24} className="animate-spin motion-reduce:animate-none" /> : children}
   </button>;
 }
 

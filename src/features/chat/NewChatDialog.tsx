@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { LoaderCircle, MessageSquarePlus, Users, X } from "lucide-react";
+import { ChatAddRegular, DismissRegular, PeopleRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import { readAppError } from "../../lib/app-error";
 import type { AuthIssue } from "../../stores/auth.store";
 import type { DirectoryPerson } from "./chat-types";
@@ -173,12 +173,12 @@ export function NewChatDialog({
         aria-labelledby="new-chat-title"
       >
         <header className={chatUiStyles.dialogs.header}>
-          <div className={chatUiStyles.dialogs.icon}><MessageSquarePlus /></div>
+          <div className={chatUiStyles.dialogs.icon}><ChatAddRegular fontSize={24} /></div>
           <div>
             <h2 id="new-chat-title" className={chatUiStyles.dialogs.title}>{t("new-chat.title")}</h2>
           </div>
           <button type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("new-chat.close")} onClick={onClose} disabled={isCreating}>
-            <X size={17} />
+            <DismissRegular fontSize={17} />
           </button>
         </header>
         <form className={chatUiStyles.dialogs.form} onSubmit={submit}>
@@ -186,10 +186,10 @@ export function NewChatDialog({
             <legend className="mb-1.5 text-xs font-semibold text-app-text">{t("new-chat.conversationType")}</legend>
             <div className="flex gap-2">
               <button type="button" className={`inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright ${kind === "oneOnOne" ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-app-text"}`} aria-pressed={kind === "oneOnOne"} onClick={() => { setKind("oneOnOne"); setValidationIssue(""); }}>
-                <MessageSquarePlus size={15} /> {t("new-chat.individual")}
+                <ChatAddRegular fontSize={15} /> {t("new-chat.individual")}
               </button>
               <button type="button" className={`inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright ${kind === "group" ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-app-text"}`} aria-pressed={kind === "group"} onClick={() => { setKind("group"); setValidationIssue(""); }}>
-                <Users size={15} /> {t("new-chat.group")}
+                <PeopleRegular fontSize={15} /> {t("new-chat.group")}
               </button>
             </div>
           </fieldset>
@@ -210,7 +210,7 @@ export function NewChatDialog({
             />
             <small id="new-chat-directory-hint" className={chatUiStyles.dialogs.hint}>{t("new-chat.searchHint")}</small>
             {directoryIssue && <p role="status" className="text-xs text-warning">{directoryIssue}</p>}
-            {isSearchingPeople && <p role="status" className="inline-flex items-center gap-1.5 text-xs text-muted"><LoaderCircle className="animate-spin" size={13} /> {t("new-chat.searching")}</p>}
+            {isSearchingPeople && <p role="status" className="inline-flex items-center gap-1.5 text-xs text-muted"><SpinnerIosRegular className="animate-spin" fontSize={13} /> {t("new-chat.searching")}</p>}
             {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p role="status" className="text-xs text-muted">{t("new-chat.noPeople")}</p>}
             {directoryPeople.length > 0 && (
               <ul id="new-chat-directory-results" className="max-h-44 overflow-y-auto rounded-md border border-line bg-surface-1" aria-label={t("new-chat.foundPeople")}>
@@ -274,7 +274,7 @@ export function NewChatDialog({
           <footer className={chatUiStyles.dialogs.actions}>
             <button type="button" className={chatUiStyles.dialogs.cancel} onClick={onClose} disabled={isCreating}>{t("new-chat.cancel")}</button>
             <button type="submit" className="inline-flex min-h-[34px] items-center justify-center gap-2 whitespace-nowrap rounded-[7px] border border-brand bg-brand px-3 font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed" disabled={isCreating}>
-              {isCreating ? <LoaderCircle className="animate-spin" size={15} /> : <MessageSquarePlus size={15} />}
+              {isCreating ? <SpinnerIosRegular className="animate-spin" fontSize={15} /> : <ChatAddRegular fontSize={15} />}
               {isCreating ? t("new-chat.creating") : t("new-chat.start")}
             </button>
           </footer>

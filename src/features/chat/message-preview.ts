@@ -11,11 +11,25 @@ type PreviewMessage = {
 };
 
 type AttachmentCounts = { images: number; gifs: number; videos: number; files: number; cards: number };
+type PreviewCopy = (id: MessageId, values?: Record<string, string | number>) => string;
 
 /** Formats only the newest message's own content for a chat-list row. */
 export function formatMessagePreview(message: PreviewMessage, includeSenderName = false) {
-  const copy = (id: MessageId, values?: Record<string, string | number>) => formatMessage(id, values);
-  if (message.deliveryState === "deleted") return copy("chat-preview.deleted");
+  const { body, attachmentOnly } = buildMessagePreview(message, formatMessage);
+  if (!body || message.deliveryState === "system" || message.deliveryState === "deleted") return body;
+  if (message.isMine) return `${formatMessage("chat-preview.you")}: ${body}`;
+  const sender = message.senderName.trim();
+  return (includeSenderName || attachmentOnly) && sender && sender.toLocaleLowerCase() !== "microsoft teams"
+    ? `${sender.split(/\s+/)[0]}: ${body}`
+    : body;
+}
+
+export function formatMessagePreviewContent(message: PreviewMessage, copy: PreviewCopy) {
+  return buildMessagePreview(message, copy).body;
+}
+
+function buildMessagePreview(message: PreviewMessage, copy: PreviewCopy) {
+  if (message.deliveryState === "deleted") return { body: copy("chat-preview.deleted"), attachmentOnly: false };
   const blocks = previewBlocks(message.content.blocks ?? []);
   const hasText = blocks.some((block) => block.kind === "mention" || block.kind === "image" && block.inlineEmoji
     || block.kind === "text" && block.text.trim() && !isUrlOnlyText(block.text)
@@ -62,14 +76,8 @@ export function formatMessagePreview(message: PreviewMessage, includeSenderName 
   const rawBody = message.body.trim();
   const body = (content || (hasQuote ? copy("chat-preview.reply") : "") || (isUrlOnlyText(rawBody) ? copy("chat-preview.sharedLink") : rawBody))
     .split(/\s+/).filter(Boolean).join(" ");
-  if (!body) return "";
-  if (message.deliveryState === "system") return body;
-  if (message.isMine) return `${copy("chat-preview.you")}: ${body}`;
   const attachmentOnly = !hasText && (blockImageCount > 0 || attachments.images + attachments.gifs + attachments.videos + attachments.files + attachments.cards > 0 || hasSharedLink || isUrlOnlyText(rawBody));
-  const sender = message.senderName.trim();
-  return (includeSenderName || attachmentOnly) && sender && sender.toLocaleLowerCase() !== "microsoft teams"
-    ? `${sender.split(/\s+/)[0]}: ${body}`
-    : body;
+  return { body, attachmentOnly };
 }
 
 function previewBlocks(blocks: MessageBlock[]): Exclude<MessageBlock, { kind: "list" }>[] {
@@ -99,7 +107,7 @@ export function countPreviewAttachments(attachments: unknown[]): AttachmentCount
   return counts;
 }
 
-function previewMediaLabel(count: number, gifs: number, kind: "image" | "video" | "file" | "card", copy: (id: MessageId, values?: Record<string, string | number>) => string) {
+function previewMediaLabel(count: number, gifs: number, kind: "image" | "video" | "file" | "card", copy: PreviewCopy) {
   if (count === 0) return "";
   if (kind === "image" && gifs === count) return copy(count === 1 ? "chat-preview.gifOne" : "chat-preview.gifs", { count });
   if (kind === "image") {

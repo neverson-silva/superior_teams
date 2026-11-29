@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState } from "react";
-import { BellOff, CalendarDays, UserRound } from "lucide-react";
+import { AlertOffRegular, CalendarMonthRegular, PersonRegular } from "@fluentui/react-icons";
 import { Avatar } from "../../components/Avatar";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
 import { useAuthStore } from "../../stores/auth.store";
@@ -116,11 +116,11 @@ export function ConversationAvatar({
       <Avatar initials={initials} color={color} size={size === "lg" ? "chat-header" : size === "list" ? "chat-list" : "chat"} presence={muted ? undefined : presence} presenceLabel={presenceLabel} presenceRingClassName={presenceRingClassName} showPresence={!muted && !group && !meeting}>
         {muted ? (
           <span className="absolute inset-0 grid place-items-center rounded-[inherit] bg-surface-3 text-muted" aria-label={t("chat.avatar.muted")} title={t("chat.avatar.muted")}>
-            <BellOff size={size === "lg" ? 20 : 17} strokeWidth={1.65} aria-hidden="true" />
+            <AlertOffRegular fontSize={size === "lg" ? 20 : 17} aria-hidden="true" />
           </span>
         ) : presentation === "meeting" ? (
           <span className="absolute inset-0 grid place-items-center rounded-[inherit] bg-brand text-text-on-accent" aria-hidden="true">
-            <CalendarDays size={size === "lg" ? 18 : 15} strokeWidth={1.8} />
+            <CalendarMonthRegular fontSize={size === "lg" ? 18 : 15} />
           </span>
         ) : visible && chatId === "48:notes" && currentUserId ? (
           <ProfilePhoto userId={currentUserId} displayName={profileDisplayName ?? initials} currentUser />
@@ -155,7 +155,7 @@ function AvatarPhoto({ member, fallback }: { member: AvatarMember; fallback?: st
   const initials = displayName?.trim().split(/\s+/)
     .filter(Boolean).filter((_, index, words) => index === 0 || index === words.length - 1)
     .map((word) => Array.from(word)[0]?.toUpperCase()).join("");
-  return <ProfilePhoto userId={userId} displayName={displayName} fallback={fallback || initials || <UserRound className="size-3" />} />;
+  return <ProfilePhoto userId={userId} displayName={displayName} fallback={fallback || initials || <PersonRegular fontSize={24} className="size-3" />} />;
 }
 
 function GroupMemberAvatar({ member }: { member: AvatarMember }) {

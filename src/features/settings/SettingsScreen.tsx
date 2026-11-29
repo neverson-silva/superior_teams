@@ -1,6 +1,12 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useState } from "react";
-import { LoaderCircle, MonitorCog, Moon, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  ArrowClockwiseRegular,
+  DesktopToolboxRegular,
+  ShieldCheckmarkRegular,
+  SpinnerIosRegular,
+  WeatherMoonRegular,
+} from "@fluentui/react-icons";
 import { useTheme } from "../../components/ThemeProvider";
 import { useAuthStore } from "../../stores/auth.store";
 import { useAppStore } from "../../stores/app.store";
@@ -92,7 +98,7 @@ export function SettingsScreen() {
 
         <section className="rounded-xl border border-line bg-surface-1 p-5" aria-labelledby="settings-account-title">
           <div className="flex items-start gap-3">
-            <span className="mt-0.5 rounded-lg bg-surface-2 p-2 text-brand-bright"><ShieldCheck size={19} /></span>
+            <span className="mt-0.5 rounded-lg bg-surface-2 p-2 text-brand-bright"><ShieldCheckmarkRegular fontSize={19} /></span>
             <div className="min-w-0 flex-1">
               <h2 id="settings-account-title" className="text-base font-semibold">{t("settings.account")}</h2>
               <p className="mt-1 text-sm text-muted">{t("settings.accountDescription")}</p>
@@ -128,7 +134,7 @@ export function SettingsScreen() {
               onClick={() => void handleVerifySession()}
               disabled={isWorking}
             >
-              {isWorking ? <LoaderCircle size={15} className="animate-spin" /> : <RefreshCw size={15} />}
+              {isWorking ? <SpinnerIosRegular fontSize={15} className="animate-spin" /> : <ArrowClockwiseRegular fontSize={15} />}
               {isWorking ? t("settings.verifying") : t("settings.verify")}
             </button>
             {authStatus === "needs-attention" && <button
@@ -136,13 +142,13 @@ export function SettingsScreen() {
               type="button"
               onClick={() => void handleSignIn()}
               disabled={!canSignIn || isWorking}
-            ><ShieldCheck size={15} /> {t("settings.signInAgain")}</button>}
+            ><ShieldCheckmarkRegular fontSize={15} /> {t("settings.signInAgain")}</button>}
           </div>
         </section>
 
         <section className="rounded-xl border border-line bg-surface-1 p-5" aria-labelledby="settings-appearance-title">
           <div className="flex items-start gap-3">
-            <span className="mt-0.5 rounded-lg bg-surface-2 p-2 text-brand-bright"><MonitorCog size={19} /></span>
+            <span className="mt-0.5 rounded-lg bg-surface-2 p-2 text-brand-bright"><DesktopToolboxRegular fontSize={19} /></span>
             <div>
               <h2 id="settings-appearance-title" className="text-base font-semibold">{t("settings.appearance")}</h2>
           <p className="mt-1 text-sm text-muted">{t("settings.appearanceHelp")}</p>
@@ -150,7 +156,7 @@ export function SettingsScreen() {
           </div>
 
           <div className="mt-5 flex items-center gap-3 border-t border-line pt-4">
-            <Moon size={18} className="shrink-0 text-brand-bright" />
+            <WeatherMoonRegular fontSize={18} className="shrink-0 text-brand-bright" />
             <span className="min-w-0 flex-1"><b className="block text-sm">{t("settings.darkTheme")}</b><small className="text-xs text-muted">{themePreference === "dark" ? t("settings.active") : t("settings.future")}</small></span>
           </div>
 

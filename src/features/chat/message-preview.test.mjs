@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatMessagePreview } from "./message-preview.ts";
+import { formatMessagePreview, formatMessagePreviewContent } from "./message-preview.ts";
+import { formatMessage } from "../../i18n/format.ts";
+import { useLocaleStore } from "../../i18n/locale.ts";
+
+useLocaleStore.setState({ locale: "pt-BR" });
 
 function message(overrides = {}) {
   return {
@@ -70,7 +74,7 @@ test("media preview counts the larger source instead of duplicating block metada
         { contentType: "application/vnd.microsoft.card.adaptive" },
       ],
     },
-  })), "Ana: Enviou 2 imagens · Enviou um vídeo · Enviou um arquivo · Compartilhou um cartão");
+  })), "Ana: Enviou 2 imagens Enviou um vídeo · Enviou um arquivo · Compartilhou um cartão");
 });
 
 test("system and deleted messages keep their own preview rules", () => {
@@ -84,6 +88,13 @@ test("system and deleted messages keep their own preview rules", () => {
 
 test("does not invent a preview when content is unavailable and summarizes a standalone link", () => {
   assert.equal(formatMessagePreview(message()), "");
-  assert.equal(formatMessagePreview(message({ body: "https://www.youtube.com/watch?v=abc123" })), "Compartilhou um link");
+  assert.equal(formatMessagePreview(message({ body: "https://www.youtube.com/watch?v=abc123" })), "Ana: Compartilhou um link");
   assert.equal(formatMessagePreview(message({ isMine: true, body: "https://www.youtube.com/watch?v=abc123" })), "Você: Compartilhou um link");
+});
+
+test("pinned previews use the message content without repeating the separately displayed author", () => {
+  const block = { kind: "image", source: { kind: "unavailable" }, alt: "", width: null, height: null };
+  const pin = message({ isMine: true, content: { blocks: [block], attachments: [] } });
+  assert.equal(formatMessagePreviewContent(pin, formatMessage), "Enviou uma imagem");
+  assert.equal(formatMessagePreviewContent(message(), formatMessage), "");
 });

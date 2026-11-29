@@ -1,7 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, X } from "lucide-react";
+import { ChevronLeftRegular, ChevronRightRegular, DismissRegular } from "@fluentui/react-icons";
 
 export type MessageImageViewerItem = {
   id: string;
@@ -162,7 +162,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
         title={t("message-image-viewer.close")}
         onClick={close}
       >
-        <X size={20} strokeWidth={1.8} />
+        <DismissRegular fontSize={20} />
       </button>
 
       {canNavigate && <button
@@ -172,7 +172,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
         title={t("message-image-viewer.previous")}
         onClick={() => navigate(-1)}
       >
-        <ChevronLeft size={24} strokeWidth={1.8} />
+        <ChevronLeftRegular fontSize={24} />
       </button>}
 
       <figure className="m-0 grid max-h-full max-w-full place-items-center pointer-events-none" onMouseDown={(event) => event.stopPropagation()}>
@@ -198,7 +198,7 @@ export function MessageImageViewer({ items, initialIndex, origin, onDismiss }: P
           title={t("message-image-viewer.next")}
           onClick={() => navigate(1)}
         >
-          <ChevronRight size={24} strokeWidth={1.8} />
+          <ChevronRightRegular fontSize={24} />
         </button>
         <div className="absolute bottom-[22px] left-1/2 -translate-x-1/2 rounded-full border border-white/[0.13] bg-[#242428]/95 px-3 py-1.5 text-xs leading-[18px] text-app-text max-[640px]:bottom-3" aria-live="polite">{t("message-image-viewer.counter", { arg1: index + 1, arg2: total })}</div>
       </>}

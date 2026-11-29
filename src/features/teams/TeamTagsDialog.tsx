@@ -1,6 +1,15 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Check, LoaderCircle, Plus, RefreshCw, Tag, Trash2, UserMinus, X } from "lucide-react";
+import {
+  AddRegular,
+  ArrowClockwiseRegular,
+  CheckmarkRegular,
+  DeleteRegular,
+  DismissRegular,
+  PersonSubtractRegular,
+  SpinnerIosRegular,
+  TagRegular,
+} from "@fluentui/react-icons";
 import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
 import {
   createTeamTag, deleteTeamTag, fetchTeamMembers, fetchTeamTagMembers, fetchTeamTags, removeTeamTagMember, teamsIssue, updateTeamTag,
@@ -192,24 +201,24 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
     onCancel={(event) => { event.preventDefault(); if (!pending) onClose(); }}
   >
     <header className="flex min-h-14 items-center gap-3 border-b border-line px-4 py-3">
-      <Tag size={17} className="shrink-0 text-brand-bright" />
+      <TagRegular fontSize={17} className="shrink-0 text-brand-bright" />
       <div className="min-w-0 flex-1">
         <h2 id="team-tags-title" className="m-0 truncate text-sm font-semibold">{t("team-tags.title")}</h2>
         <p className="m-0 truncate text-xs text-muted">{teamName}</p>
       </div>
-      <button type="button" className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.close")} disabled={Boolean(pending)} onClick={onClose}><X size={16} /></button>
+      <button type="button" className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.close")} disabled={Boolean(pending)} onClick={onClose}><DismissRegular fontSize={16} /></button>
     </header>
     <div className="grid max-h-[min(690px,calc(100vh_-_96px))] gap-4 overflow-y-auto p-4 lg:grid-cols-[0.9fr_1.1fr]">
       <section className="flex min-w-0 flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <h3 className="m-0 text-xs font-semibold">{t("team-tags.existing", { count: String(tags.length) })}</h3>
-          <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-line px-2 text-xs text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.refreshAria")} onClick={() => void loadTags()} disabled={loading || Boolean(pending)}><RefreshCw size={12} /> {t("team-tags.refresh")}</button>
+          <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-line px-2 text-xs text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.refreshAria")} onClick={() => void loadTags()} disabled={loading || Boolean(pending)}><ArrowClockwiseRegular fontSize={12} /> {t("team-tags.refresh")}</button>
         </div>
-        {loading ? <p className="m-0 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{t("team-tags.loadingTags")}</p> : tags.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.noTags")}</p> : (
+        {loading ? <p className="m-0 flex items-center gap-2 text-xs text-muted"><SpinnerIosRegular fontSize={14} className="animate-spin" />{t("team-tags.loadingTags")}</p> : tags.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.noTags")}</p> : (
           <ul className="m-0 flex max-h-56 flex-col gap-1 overflow-y-auto p-0">
             {tags.map((tag) => <li key={tag.id}>
               <button type="button" className={`flex min-h-10 w-full items-center gap-2 rounded-md px-2 text-left text-xs ${tag.id === selectedTagId ? "bg-surface-2 text-app-text" : "text-muted hover:bg-surface-2 hover:text-app-text"}`} aria-pressed={tag.id === selectedTagId} onClick={() => setSelectedTagId(tag.id)}>
-                <Tag size={13} className="shrink-0" /><span className="min-w-0 flex-1 truncate">{tag.displayName}</span><span className="shrink-0 text-[10px]">{tag.memberCount ?? "—"}</span>
+                <TagRegular fontSize={13} className="shrink-0" /><span className="min-w-0 flex-1 truncate">{tag.displayName}</span><span className="shrink-0 text-[10px]">{tag.memberCount ?? "—"}</span>
               </button>
             </li>)}
           </ul>
@@ -219,8 +228,8 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
             <input value={editedName} onChange={(event) => setEditedName(event.target.value)} maxLength={40} disabled={Boolean(pending) || isArchived} className="min-h-8 rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-60" />
           </label>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void saveName()} disabled={Boolean(pending) || !canManageSelectedTag || !editedName.trim() || editedName.trim() === selectedTag.displayName}>{pending === "rename" ? <LoaderCircle size={12} className="animate-spin" /> : <Check size={12} />}{t("team-tags.saveName")}</button>
-            {!confirmDeleteTag ? <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-danger/30 px-2 text-[10px] text-danger hover:bg-danger/10 disabled:opacity-60" onClick={() => setConfirmDeleteTag(true)} disabled={Boolean(pending) || !canManageSelectedTag}><Trash2 size={12} />{t("team-tags.deleteTag")}</button> : <>
+            <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void saveName()} disabled={Boolean(pending) || !canManageSelectedTag || !editedName.trim() || editedName.trim() === selectedTag.displayName}>{pending === "rename" ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : <CheckmarkRegular fontSize={12} />}{t("team-tags.saveName")}</button>
+            {!confirmDeleteTag ? <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-danger/30 px-2 text-[10px] text-danger hover:bg-danger/10 disabled:opacity-60" onClick={() => setConfirmDeleteTag(true)} disabled={Boolean(pending) || !canManageSelectedTag}><DeleteRegular fontSize={12} />{t("team-tags.deleteTag")}</button> : <>
               <span className="text-[10px] text-danger">{t("team-tags.permanentDelete")}</span>
               <button type="button" className="min-h-7 rounded-md border border-danger/30 px-2 text-[10px] text-danger disabled:opacity-60" onClick={() => void removeTag()} disabled={Boolean(pending) || !canManageSelectedTag}>{pending === "delete-tag" ? t("team-tags.deleting") : t("team-tags.confirm")}</button>
               <button type="button" className="min-h-7 rounded-md px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => setConfirmDeleteTag(false)} disabled={Boolean(pending)}>{t("team-tags.cancel")}</button>
@@ -230,7 +239,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
           {loadingMembers && members.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.loadingPeople")}</p> : members.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.noPeople")}</p> : <ul className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto p-0">
             {members.map((member) => <li key={member.id} className="flex min-h-8 items-center gap-2 rounded-md bg-surface-1 px-2 text-xs">
               <UserProfileHoverTarget person={{ id: member.userId, displayName: member.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer truncate">{member.displayName || member.userId}</span>}</UserProfileHoverTarget>
-              {!confirmRemoveMember && canManageSelectedTag ? <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:border-danger/30 hover:text-danger" aria-label={t("team-tags.removePerson", { name: member.displayName || member.userId })} onClick={() => setConfirmRemoveMember(member.id)} disabled={Boolean(pending)}><UserMinus size={13} /></button> : confirmRemoveMember === member.id && canManageSelectedTag ? <>
+              {!confirmRemoveMember && canManageSelectedTag ? <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:border-danger/30 hover:text-danger" aria-label={t("team-tags.removePerson", { name: member.displayName || member.userId })} onClick={() => setConfirmRemoveMember(member.id)} disabled={Boolean(pending)}><PersonSubtractRegular fontSize={13} /></button> : confirmRemoveMember === member.id && canManageSelectedTag ? <>
                 <button type="button" className="min-h-7 rounded border border-danger/30 px-2 text-[10px] text-danger" onClick={() => void removeMember(member)} disabled={Boolean(pending)}>{pending === `member:${member.id}` ? t("team-tags.removing") : t("team-tags.confirm")}</button>
                 <button type="button" className="min-h-7 rounded px-1 text-[10px] text-muted" onClick={() => setConfirmRemoveMember("")} disabled={Boolean(pending)}>{t("team-tags.cancel")}</button>
               </> : null}
@@ -266,7 +275,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
         {issue && <p className="m-0 text-xs text-danger" role="alert">{issue}</p>}
         {isArchived && <p className="m-0 text-xs text-muted">{t("team-tags.archivedReadOnly")}</p>}
         <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 self-start rounded-md border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent disabled:opacity-60" disabled={Boolean(pending) || isArchived || !newName.trim() || !selectedUserIds.length || selectedUserIds.length > 25}>
-          {pending === "create" ? <LoaderCircle size={13} className="animate-spin" /> : <Plus size={13} />}{pending === "create" ? t("team-tags.creating") : t("team-tags.create")}
+          {pending === "create" ? <SpinnerIosRegular fontSize={13} className="animate-spin" /> : <AddRegular fontSize={13} />}{pending === "create" ? t("team-tags.creating") : t("team-tags.create")}
         </button>
       </form>
     </div>

@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { formatMessage } from "../../i18n/format";
-import { Bookmark, LoaderCircle, RefreshCw, X } from "lucide-react";
+import { ArrowClockwiseRegular, BookmarkRegular, DismissRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import { useEffect } from "react";
 import { formatDate } from "../../i18n/format";
 
@@ -69,7 +69,7 @@ export function SavedMessagesDialog({
       >
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
-            <Bookmark className="shrink-0 text-brand-bright" size={19} aria-hidden="true" />
+            <BookmarkRegular className="shrink-0 text-brand-bright" fontSize={19} aria-hidden="true" />
             <div className="min-w-0">
               <h2 id="saved-messages-title" className="truncate text-base font-semibold text-app-text">{t("message-dialog.savedTitle")}</h2>
               <p className="text-xs text-muted">{t("message-dialog.savedDescription")}</p>
@@ -80,7 +80,7 @@ export function SavedMessagesDialog({
             type="button"
             aria-label={t("message-dialog.closeSaved")}
             onClick={onClose}
-          ><X size={17} /></button>
+          ><DismissRegular fontSize={17} /></button>
         </header>
 
         {issue && (
@@ -91,20 +91,20 @@ export function SavedMessagesDialog({
               type="button"
               onClick={onRetry}
               disabled={isLoading}
-            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> {t("message-dialog.retry")}</button>
+            ><ArrowClockwiseRegular className={isLoading ? "animate-spin" : ""} fontSize={13} /> {t("message-dialog.retry")}</button>
           </div>
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4" aria-live="polite">
           {isLoading && items.length === 0 && (
             <div className="flex min-h-40 flex-col items-center justify-center gap-3 text-sm text-muted" role="status">
-              <LoaderCircle className="animate-spin text-brand-bright" size={22} />
+              <SpinnerIosRegular className="animate-spin text-brand-bright" fontSize={22} />
               <span>{t("message-dialog.loadingSaved")}</span>
             </div>
           )}
           {!isLoading && !issue && items.length === 0 && (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 text-center">
-              <Bookmark className="text-muted" size={24} aria-hidden="true" />
+              <BookmarkRegular className="text-muted" fontSize={24} aria-hidden="true" />
               <b className="text-sm font-semibold text-app-text">{t("message-dialog.noneSaved")}</b>
               <span className="max-w-sm text-sm text-muted">{t("message-dialog.noneSavedHint")}</span>
             </div>
@@ -129,8 +129,8 @@ export function SavedMessagesDialog({
                     onClick={() => onRemove(item)}
                     disabled={pending}
                   >{pending
-                    ? <LoaderCircle className="animate-spin" size={13} />
-                    : <Bookmark size={13} />}{pending ? t("message-dialog.removing") : t("message-dialog.removeSaved")}</button>
+                    ? <SpinnerIosRegular className="animate-spin" fontSize={13} />
+                    : <BookmarkRegular fontSize={13} />}{pending ? t("message-dialog.removing") : t("message-dialog.removeSaved")}</button>
                 </div>
                 </li>
               );

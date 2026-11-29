@@ -1,6 +1,14 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowDown, ArrowUp, Folder, LoaderCircle, Pencil, Trash2, X } from "lucide-react";
+import {
+  ArrowDownRegular,
+  ArrowUpRegular,
+  DeleteRegular,
+  DismissRegular,
+  EditRegular,
+  FolderRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import type { ChatSection, SectionChange } from "./useChatSections";
 
 export type SectionDialog =
@@ -62,7 +70,7 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
     >
       <div className="flex items-center justify-between gap-2 pb-3">
         <h2 id="chat-section-dialog-title" className="text-sm font-semibold">{title}</h2>
-        <button className="grid size-7 place-items-center rounded-md text-muted hover:bg-surface-3" type="button" aria-label={t("chat-sections.close")} disabled={saving} onClick={onClose}><X size={16} /></button>
+        <button className="grid size-7 place-items-center rounded-md text-muted hover:bg-surface-3" type="button" aria-label={t("chat-sections.close")} disabled={saving} onClick={onClose}><DismissRegular fontSize={16} /></button>
       </div>
       {issue && <p className="mb-3 rounded-md bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{issue}</p>}
       <fieldset disabled={saving}>
@@ -79,7 +87,7 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
             <div className="flex justify-end gap-2">
               <button className={secondaryClass} type="button" onClick={onClose}>{t("chat-sections.cancel")}</button>
               <button className={`inline-flex min-h-8 items-center gap-2 rounded-md px-3 text-xs font-semibold disabled:opacity-50 ${dialog.kind === "delete" ? "bg-danger text-text-on-accent" : "bg-brand text-text-on-accent hover:bg-brand-hover"}`} type="submit" disabled={isNameForm && !name.trim()}>
-                {saving && <LoaderCircle size={13} className="animate-spin" />}
+                {saving && <SpinnerIosRegular fontSize={13} className="animate-spin" />}
                 {dialog.kind === "delete" ? t("chat-sections.deleteSection") : dialog.kind === "rename" ? t("chat-sections.saveName") : t("chat-sections.create")}
               </button>
             </div>
@@ -92,7 +100,7 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
               <button key={target.id} type="button" className={actionClass} onClick={() => onChange({
                 kind: "moveChat", chatId: dialog.id, sectionId: target.kind === "conversations" ? null : target.id,
               })}>
-                <Folder size={15} className="shrink-0 text-brand-bright" />
+                <FolderRegular fontSize={15} className="shrink-0 text-brand-bright" />
                 <span className="min-w-0 truncate">{t("chat-sections.moveTo", { arg1: target.title })}</span>
               </button>
             ))}
@@ -109,8 +117,8 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
             <OrderActions ids={sections.map((entry) => entry.id)} id={dialog.section.id}
               onMove={(targetId) => onChange({ kind: "moveSection", sectionId: dialog.section.id, targetId })} />
             {dialog.section.kind === "custom" && <>
-              <button type="button" className={actionClass} onClick={() => onAction({ kind: "rename", section: dialog.section })}><Pencil size={15} /> {t("chat-sections.rename")}</button>
-              <button type="button" className={actionClass} onClick={() => onAction({ kind: "delete", section: dialog.section })}><Trash2 size={15} className="text-danger" /> {t("chat-sections.deleteSection")}</button>
+              <button type="button" className={actionClass} onClick={() => onAction({ kind: "rename", section: dialog.section })}><EditRegular fontSize={15} /> {t("chat-sections.rename")}</button>
+              <button type="button" className={actionClass} onClick={() => onAction({ kind: "delete", section: dialog.section })}><DeleteRegular fontSize={15} className="text-danger" /> {t("chat-sections.deleteSection")}</button>
             </>}
           </div>
         )}
@@ -126,7 +134,7 @@ function OrderActions({ ids, id, onMove }: { ids: string[]; id: string; onMove: 
   const index = ids.indexOf(id);
   if (index < 0) return null;
   return <>
-    {index > 0 && <button type="button" className={actionClass} onClick={() => onMove(ids[index - 1], false)}><ArrowUp size={15} /> {t("chat-sections.moveUp")}</button>}
-    {index < ids.length - 1 && <button type="button" className={actionClass} onClick={() => onMove(ids[index + 1], true)}><ArrowDown size={15} /> {t("chat-sections.moveDown")}</button>}
+    {index > 0 && <button type="button" className={actionClass} onClick={() => onMove(ids[index - 1], false)}><ArrowUpRegular fontSize={15} /> {t("chat-sections.moveUp")}</button>}
+    {index < ids.length - 1 && <button type="button" className={actionClass} onClick={() => onMove(ids[index + 1], true)}><ArrowDownRegular fontSize={15} /> {t("chat-sections.moveDown")}</button>}
   </>;
 }

@@ -2,7 +2,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageId } from "../../i18n/messages";
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Clock3, Repeat2, X } from "lucide-react";
+import { ArrowRepeatAllRegular, ClockRegular, DismissRegular } from "@fluentui/react-icons";
 import { eventDayBounds, type CalendarEvent } from "./calendar";
 import { calendarEventAppearance } from "./calendarEventAppearance";
 
@@ -116,9 +116,9 @@ export function CalendarDayOverflowPopover({ date, events, anchor, onClose, onSe
                 </span>
                 <span className={`min-w-0 truncate text-sm font-medium text-app-text ${event.cancelled ? "line-through" : ""}`}>{event.title}</span>
                 <span className="flex items-center gap-1">
-                  {event.isRecurring && <Repeat2 size={14} className="text-muted" aria-label={t("calendar-screen.recurring")} />}
-                  {event.cancelled && <X size={14} className="text-danger" aria-label={t("calendar-screen.cancelled")} />}
-                  {!event.allDay && <Clock3 size={14} className="sr-only" aria-hidden="true" />}
+                  {event.isRecurring && <ArrowRepeatAllRegular fontSize={14} className="text-muted" aria-label={t("calendar-screen.recurring")} />}
+                  {event.cancelled && <DismissRegular fontSize={14} className="text-danger" aria-label={t("calendar-screen.cancelled")} />}
+                  {!event.allDay && <ClockRegular fontSize={14} className="sr-only" aria-hidden="true" />}
                 </span>
               </button>
             </li>;

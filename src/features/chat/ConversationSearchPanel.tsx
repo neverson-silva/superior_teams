@@ -2,7 +2,16 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import { formatMessage } from "../../i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
-import { ArrowDown, AtSign, CalendarDays, ChevronDown, LoaderCircle, Paperclip, Search, X } from "lucide-react";
+import {
+  ArrowDownRegular,
+  AttachRegular,
+  CalendarMonthRegular,
+  ChevronDownRegular,
+  DismissRegular,
+  MentionRegular,
+  SearchRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import { readAppError } from "../../lib/app-error";
 import { formatDate } from "../../i18n/format";
 
@@ -294,13 +303,13 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
   };
 
   return <aside
-    className="absolute bottom-0 right-0 top-14 z-30 flex w-[min(420px,100%)] min-w-0 flex-col border-l border-line bg-surface-1 text-app-text shadow-lg"
+    className="absolute bottom-0 right-0 top-14 z-30 flex w-[min(420px,100%)] min-w-0 flex-col border-l border-line bg-surface-1 text-app-text shadow-lg animate-profile-submenu-enter [transform-origin:right_center] motion-reduce:animate-none"
     aria-label={t("search.conversation.aria")}
     onKeyDown={closeOnEscape}
   >
     <div className="flex min-h-14 shrink-0 items-center gap-2 border-b border-line px-3">
       <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md border border-line bg-surface-2 px-2.5 focus-within:border-brand-bright">
-        <Search size={16} className="shrink-0 text-muted" />
+        <SearchRegular fontSize={16} className="shrink-0 text-muted" />
         <input
           ref={inputRef}
           value={term}
@@ -309,15 +318,15 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
           aria-label={t("search.conversation.aria")}
           className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-app-text outline-none placeholder:text-muted"
         />
-        {term && <button type="button" className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label={t("search.conversation.clear")} onClick={() => { changeTerm(""); inputRef.current?.focus(); }}><X size={14} /></button>}
+        {term && <button type="button" className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label={t("search.conversation.clear")} onClick={() => { changeTerm(""); inputRef.current?.focus(); }}><DismissRegular fontSize={14} /></button>}
       </label>
-      <button type="button" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("search.conversation.close")} title={t("search.conversation.closeTitle")} onClick={onClose}><X size={17} /></button>
+      <button type="button" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("search.conversation.close")} title={t("search.conversation.closeTitle")} onClick={onClose}><DismissRegular fontSize={17} /></button>
     </div>
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-3 py-2">
-      <button type="button" aria-pressed={filters.attachmentsOnly} onClick={() => changeFilters((current) => ({ ...current, attachmentsOnly: !current.attachmentsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.attachmentsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><Paperclip size={13} /> {t("search.conversation.attachments")}</button>
-      <button type="button" aria-pressed={filters.mentionsOnly} onClick={() => changeFilters((current) => ({ ...current, mentionsOnly: !current.mentionsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.mentionsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><AtSign size={13} /> {t("search.conversation.mentions")}</button>
+      <button type="button" aria-pressed={filters.attachmentsOnly} onClick={() => changeFilters((current) => ({ ...current, attachmentsOnly: !current.attachmentsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.attachmentsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><AttachRegular fontSize={13} /> {t("search.conversation.attachments")}</button>
+      <button type="button" aria-pressed={filters.mentionsOnly} onClick={() => changeFilters((current) => ({ ...current, mentionsOnly: !current.mentionsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.mentionsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><MentionRegular fontSize={13} /> {t("search.conversation.mentions")}</button>
       <details className="group relative">
-        <summary className="flex h-7 cursor-pointer list-none items-center gap-1 rounded-full border border-line px-2.5 text-[11px] text-muted hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright"><CalendarDays size={13} /> {t("search.conversation.date")} <ChevronDown size={12} /></summary>
+        <summary className="flex h-7 cursor-pointer list-none items-center gap-1 rounded-full border border-line px-2.5 text-[11px] text-muted hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright"><CalendarMonthRegular fontSize={13} /> {t("search.conversation.date")} <ChevronDownRegular fontSize={12} /></summary>
         <div className="absolute left-0 top-full z-40 mt-1 grid w-52 gap-2 rounded-lg border border-line bg-surface-1 p-3 shadow-lg">
           <label className="grid gap-1 text-[11px] text-muted">{t("search.conversation.from")}<input type="date" value={filters.after} onChange={(event) => changeFilters((current) => ({ ...current, after: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
           <label className="grid gap-1 text-[11px] text-muted">{t("search.conversation.to")}<input type="date" value={filters.before} onChange={(event) => changeFilters((current) => ({ ...current, before: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
@@ -328,7 +337,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
     <div ref={resultsScrollRef} className="min-h-0 flex-1 overflow-y-auto p-2.5" aria-live="polite" onScroll={handleResultsScroll}>
       {navigationError && <div className="mx-2 mb-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning" role="alert">{navigationError}</div>}
       {term.trim().length < 2 ? <div className="px-3 py-5 text-[13px] leading-5 text-muted">{t("search.conversation.prompt")}</div>
-        : loading ? <div className="flex items-center gap-2 px-3 py-5 text-[13px] text-muted"><LoaderCircle size={15} className="animate-spin" /> {t("search.conversation.searching")}</div>
+        : loading ? <div className="flex items-center gap-2 px-3 py-5 text-[13px] text-muted"><SpinnerIosRegular fontSize={15} className="animate-spin" /> {t("search.conversation.searching")}</div>
           : error ? <div className="px-3 py-5 text-[13px] text-warning" role="alert">{error}</div>
             : items.length === 0 && executedTerm && nextOffset === null ? <div className="px-3 py-5 text-[13px] text-muted">{t("search.conversation.noResults", { term: executedTerm })}</div>
               : items.length > 0 || nextOffset !== null ? <>
@@ -341,13 +350,13 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
                         <button ref={(element) => { if (element) resultButtonRefs.current.set(item.messageId, element); else resultButtonRefs.current.delete(item.messageId); }} type="button" className={`group w-full cursor-pointer rounded-md border px-3 py-2 text-left transition-colors hover:border-line hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-70 ${selectedResultId === item.messageId ? "border-line bg-surface-2" : "border-transparent bg-transparent"}`} disabled={openingMessageId !== null} onClick={() => void selectResult(item)}>
                           <span className="mb-1 flex min-w-0 items-center justify-between gap-3 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{item.isMine ? t("search.conversation.you") : item.senderName}</span><time className="shrink-0">{formatResultDate(item.createdAt, locale)}</time></span>
                           <span className="block line-clamp-2 break-words text-[12px] leading-4 text-muted group-hover:text-app-text"><HighlightedSummary text={item.summary} term={executedTerm} /></span>
-                          {openingMessageId === item.messageId && <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted"><LoaderCircle size={12} className="animate-spin" /> {t("search.conversation.opening")}</span>}
+                          {openingMessageId === item.messageId && <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted"><SpinnerIosRegular fontSize={12} className="animate-spin" /> {t("search.conversation.opening")}</span>}
                         </button>
                       </li>)}
                     </ul>
                   </section>)}
                 </div>}
-                {nextOffset !== null && <button type="button" className="mt-2 flex min-h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-[12px] text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowDown size={14} />} {items.length ? t("search.conversation.loadMore") : t("search.conversation.older")}</button>}
+                {nextOffset !== null && <button type="button" className="mt-2 flex min-h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-[12px] text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? <SpinnerIosRegular fontSize={14} className="animate-spin" /> : <ArrowDownRegular fontSize={14} />} {items.length ? t("search.conversation.loadMore") : t("search.conversation.older")}</button>}
                 {hasMoreHistory && <p className="px-3 pb-1 pt-2 text-[11px] leading-4 text-muted">{t("search.conversation.historyNote")}</p>}
               </> : null}
     </div>

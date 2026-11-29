@@ -1,38 +1,8 @@
 import type { AvatarPresence } from "../../components/Avatar";
+import { formatMessage } from "../../i18n/format";
 import type { AppLocale } from "../../i18n/locale";
 
 export type { AvatarPresence } from "../../components/Avatar";
-
-const labels: Record<AppLocale, Record<AvatarPresence, string>> = {
-  "pt-BR": {
-  online: "Disponível",
-  busy: "Ocupado",
-  "in-call": "Em chamada",
-  "in-meeting": "Em reunião",
-  dnd: "Não incomodar",
-  presenting: "Apresentando",
-  focusing: "Em foco",
-  away: "Ausente",
-  "be-right-back": "Volto logo",
-  "available-idle": "Ausente · inativo",
-  inactive: "Ausente · inativo",
-  offline: "Offline",
-  "appear-offline": "Aparecer offline",
-  "out-of-office": "Fora do escritório",
-  "out-of-office-available": "Fora do escritório · disponível",
-  "out-of-office-in-call": "Fora do escritório · em chamada",
-  unknown: "Presença desconhecida",
-  },
-  es: {
-    online: "Disponible", busy: "Ocupado", "in-call": "En una llamada", "in-meeting": "En una reunión", dnd: "No molestar", presenting: "Presentando", focusing: "Enfocado", away: "Ausente", "be-right-back": "Vuelvo enseguida", "available-idle": "Ausente · inactivo", inactive: "Ausente · inactivo", offline: "Desconectado", "appear-offline": "Aparecer desconectado", "out-of-office": "Fuera de la oficina", "out-of-office-available": "Fuera de la oficina · disponible", "out-of-office-in-call": "Fuera de la oficina · en una llamada", unknown: "Presencia desconocida",
-  },
-  "en-US": {
-    online: "Available", busy: "Busy", "in-call": "In a call", "in-meeting": "In a meeting", dnd: "Do not disturb", presenting: "Presenting", focusing: "Focusing", away: "Away", "be-right-back": "Be right back", "available-idle": "Away · inactive", inactive: "Away · inactive", offline: "Offline", "appear-offline": "Appear offline", "out-of-office": "Out of office", "out-of-office-available": "Out of office · available", "out-of-office-in-call": "Out of office · in a call", unknown: "Presence unknown",
-  },
-  fr: {
-    online: "Disponible", busy: "Occupé", "in-call": "En appel", "in-meeting": "En réunion", dnd: "Ne pas déranger", presenting: "Présentation", focusing: "Concentration", away: "Absent", "be-right-back": "De retour bientôt", "available-idle": "Absent · inactif", inactive: "Absent · inactif", offline: "Hors ligne", "appear-offline": "Apparaître hors ligne", "out-of-office": "Absent du bureau", "out-of-office-available": "Absent du bureau · disponible", "out-of-office-in-call": "Absent du bureau · en appel", unknown: "Présence inconnue",
-  },
-};
 
 const inCallValues = new Set(["inacall", "inconferencecall"]);
 const inMeetingValues = new Set(["inameeting"]);
@@ -101,9 +71,9 @@ export function describePresence(
   outOfOffice = false,
   locale: AppLocale = "pt-BR",
 ) {
-  return labels[locale][toAvatarPresence(availability, activity, outOfOffice)];
+  return presenceLabel(toAvatarPresence(availability, activity, outOfOffice), locale);
 }
 
 export function presenceLabel(presence: AvatarPresence, locale: AppLocale = "pt-BR") {
-  return labels[locale][presence];
+  return formatMessage(locale, `presence.status.${presence}`);
 }

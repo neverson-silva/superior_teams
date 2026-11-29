@@ -2,6 +2,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, type PointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Dismiss16Regular } from "@fluentui/react-icons";
 import teamsIcon from "../../assets/startup/microsoft-teams-app-icon.png";
 import { StartupExperience } from "./StartupExperience";
 
@@ -44,9 +45,7 @@ export function AuthScreen() {
           title={t("startup.dismiss")}
           onClick={closeWindow}
         >
-          <svg viewBox="0 0 16 16" className="size-4" fill="none" aria-hidden="true">
-            <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          </svg>
+          <Dismiss16Regular aria-hidden="true" />
         </button>
       </header>
       <div className="min-h-0 flex-1">

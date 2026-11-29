@@ -1,6 +1,18 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, Building2, Check, LoaderCircle, Search, ShieldCheck, Unlink, UserMinus, UserPlus, Users, X } from "lucide-react";
+import {
+  BuildingRegular,
+  CheckmarkRegular,
+  DismissRegular,
+  ErrorCircleRegular,
+  LinkDismissRegular,
+  PeopleRegular,
+  PersonAddRegular,
+  PersonSubtractRegular,
+  SearchRegular,
+  ShieldCheckmarkRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
 import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
@@ -171,7 +183,7 @@ function SharedChannelTeamsPanel({ teamId, channelId }: { teamId: string; channe
   }, [load]);
 
   return <section className="mx-4 mb-3 grid gap-1.5 rounded-md border border-line bg-surface-0 p-3" aria-label={t("team-members.sharedTeams")}>
-    <h3 className="m-0 flex items-center gap-1.5 text-[11px] font-semibold text-app-text"><Building2 size={13} />{t("team-members.linkedTeams")}</h3>
+    <h3 className="m-0 flex items-center gap-1.5 text-[11px] font-semibold text-app-text"><BuildingRegular fontSize={13} />{t("team-members.linkedTeams")}</h3>
     {isLoading && <p className="m-0 text-[10px] text-muted" role="status">{t("team-members.loadingTeams")}</p>}
     {issue && <p className="m-0 text-[10px] text-danger" role="alert">{issue.message} <button type="button" className="text-brand-bright hover:underline" onClick={() => void load(null, false)}>{t("team-members.retry")}</button></p>}
     {!isLoading && !issue && items.length === 0 && <p className="m-0 text-[10px] text-muted">{t("team-members.noLinkedTeams")}</p>}
@@ -188,7 +200,7 @@ function SharedChannelTeamsPanel({ teamId, channelId }: { teamId: string; channe
           {team.isHostTeam
             ? <span className="shrink-0 rounded-full bg-surface-2 px-2 py-1 text-[9px] text-muted">{t("team-members.host")}</span>
             : <button type="button" aria-label={t("team-members.removeTeamAccess", { team: team.displayName ?? t("team-members.genericTeam") })} className="inline-flex min-h-7 items-center gap-1 rounded border border-line px-2 text-muted hover:bg-surface-2 disabled:opacity-60" onClick={() => setConfirmingTeamId((current) => current === team.id ? null : team.id)} disabled={savingTeamId !== null}>
-              <Unlink size={12} />{t("team-members.removeLink")}
+              <LinkDismissRegular fontSize={12} />{t("team-members.removeLink")}
             </button>}
         </div>
         {expandedTeamId === team.id && <div className="grid gap-1 rounded bg-surface-1 p-2 text-muted">
@@ -461,22 +473,22 @@ function MembersDialog({
     }}>
       <section ref={dialogRef} className="flex max-h-[min(680px,86vh)] w-[min(520px,100%)] min-h-[280px] flex-col overflow-hidden rounded-xl border border-line bg-surface-1 shadow-panel focus:outline-none" role="dialog" aria-modal="true" aria-labelledby="team-members-title" tabIndex={-1} onKeyDown={handleDialogKeyDown}>
         <header className="flex shrink-0 items-center gap-3 border-b border-line px-4 py-3">
-          <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-wash text-brand-bright"><Users size={17} /></span>
+          <span className="grid size-9 shrink-0 place-items-center rounded-full bg-brand-wash text-brand-bright"><PeopleRegular fontSize={17} /></span>
           <div className="min-w-0 flex-1">
             <h2 id="team-members-title" className="m-0 truncate text-sm font-semibold text-app-text">{title}</h2>
             <p className="m-0 truncate text-xs text-muted" title={subtitle}>{subtitle}</p>
           </div>
-          <button ref={focusRef} type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("team-members.closeDialog", { title: title.toLocaleLowerCase() })} onClick={onClose}><X size={16} /></button>
+          <button ref={focusRef} type="button" className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("team-members.closeDialog", { title: title.toLocaleLowerCase() })} onClick={onClose}><DismissRegular fontSize={16} /></button>
         </header>
         {topContent}
         <label className="mx-4 my-3 flex min-h-9 items-center gap-2 rounded-md border border-line bg-surface-2 px-2.5 text-muted focus-within:border-brand">
-          <Search size={14} aria-hidden="true" />
+          <SearchRegular fontSize={14} aria-hidden="true" />
           <input className="min-w-0 flex-1 bg-transparent text-xs text-app-text outline-none placeholder:text-muted" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("team-members.searchMember")} aria-label={t("team-members.searchMembersAria")} />
         </label>
         {standardChannelNotice && <p className="mx-4 mb-3 rounded-md border border-line bg-surface-0 px-3 py-2 text-[11px] leading-4 text-muted">{t("team-members.standardNotice")}</p>}
         {searchPeople && addPerson && allowManagement && (
           <section className="mx-4 mb-3 grid gap-2 rounded-md border border-line bg-surface-0 p-3" aria-label={resolvedManagementTitle}>
-            <label className="flex items-center gap-2 text-xs font-medium text-app-text"><UserPlus size={14} /> {resolvedManagementTitle}</label>
+            <label className="flex items-center gap-2 text-xs font-medium text-app-text"><PersonAddRegular fontSize={14} /> {resolvedManagementTitle}</label>
             <input className="min-h-9 rounded-md border border-line bg-surface-1 px-3 text-xs text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright" value={directoryQuery} onChange={(event) => setDirectoryQuery(event.target.value)} placeholder={t("team-members.searchByNameEmail")} aria-label={resolvedSearchPeopleLabel} />
             {isSearchingDirectory && <p className="m-0 text-[11px] text-muted" role="status">{t("team-members.searchingDirectory")}</p>}
             {directoryIssue && <p className="m-0 text-[11px] text-danger" role="alert">{directoryIssue.message}</p>}
@@ -487,7 +499,7 @@ function MembersDialog({
                 return <li key={person.id} className="flex min-h-9 items-center gap-2 rounded px-2 hover:bg-surface-2">
                   <UserProfileHoverTarget person={{ id: person.id, displayName: person.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer"><span className="block truncate text-xs text-app-text">{person.displayName ?? identity ?? t("team-members.directoryPerson")}</span>{identity && <span className="block truncate text-[10px] text-muted">{identity}</span>}</span>}</UserProfileHoverTarget>
                   <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={alreadyMember || isAddingDirectoryPerson !== null} onClick={() => void handleAddPerson(person)}>
-                    {alreadyMember ? <><Check size={12} /> {resolvedAlreadyMemberLabel}</> : isAddingDirectoryPerson === person.id ? <><LoaderCircle size={12} className="animate-spin" /> {t("team-members.adding")}</> : <><UserPlus size={12} /> {t("team-members.add")}</>}
+                    {alreadyMember ? <><CheckmarkRegular fontSize={12} /> {resolvedAlreadyMemberLabel}</> : isAddingDirectoryPerson === person.id ? <><SpinnerIosRegular fontSize={12} className="animate-spin" /> {t("team-members.adding")}</> : <><PersonAddRegular fontSize={12} /> {t("team-members.add")}</>}
                   </button>
                 </li>;
               })}
@@ -496,21 +508,21 @@ function MembersDialog({
             {allowManualUpn && isPlausibleUpn(normalizedManualUpn) && !manualUpnAlreadySuggested && <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line px-2 py-1.5">
               <p className="m-0 min-w-0 flex-1 text-[10px] leading-4 text-muted">{manualUpnDescription ?? t("team-members.manualSharedDefault")}</p>
               <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={isAddingDirectoryPerson !== null || manualUpnAlreadyMember} onClick={() => void handleAddPerson({ id: normalizedManualUpn, displayName: null, mail: normalizedManualUpn, userPrincipalName: normalizedManualUpn })}>
-                {manualUpnAlreadyMember ? <><Check size={12} /> {t("team-members.alreadyMemberShort")}</> : isAddingDirectoryPerson === normalizedManualUpn ? <><LoaderCircle size={12} className="animate-spin" /> {t("team-members.adding")}</> : <><UserPlus size={12} /> {t("team-members.addByUpn")}</>}
+                {manualUpnAlreadyMember ? <><CheckmarkRegular fontSize={12} /> {t("team-members.alreadyMemberShort")}</> : isAddingDirectoryPerson === normalizedManualUpn ? <><SpinnerIosRegular fontSize={12} className="animate-spin" /> {t("team-members.adding")}</> : <><PersonAddRegular fontSize={12} /> {t("team-members.addByUpn")}</>}
               </button>
             </div>}
             {inviteGuestPerson && isPlausibleUpn(normalizedManualUpn) && !manualUpnAlreadySuggested && !isSearchingDirectory && !directoryIssue && <div className="grid gap-2 rounded border border-line px-2 py-2">
               {!guestInviteConfirmationFor || guestInviteConfirmationFor !== normalizedManualUpn ? <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="m-0 min-w-0 flex-1 text-[10px] leading-4 text-muted">{t("team-members.externalInviteHelp")}</p>
                 <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded border border-line px-2 text-[10px] text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={isAddingDirectoryPerson !== null} onClick={() => setGuestInviteConfirmationFor(normalizedManualUpn)}>
-                  <UserPlus size={12} />{t("team-members.inviteExternal")}
+                  <PersonAddRegular fontSize={12} />{t("team-members.inviteExternal")}
                 </button>
               </div> : <>
                 <p className="m-0 text-[10px] leading-4 text-warning">{t("team-members.inviteWarning", { email: normalizedManualUpn })}</p>
                 <div className="flex flex-wrap justify-end gap-2">
                   <button type="button" className="min-h-7 rounded px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-60" disabled={isAddingDirectoryPerson !== null} onClick={() => setGuestInviteConfirmationFor(null)}>{t("team-members.cancel")}</button>
                   <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent hover:bg-brand-hover disabled:opacity-60" disabled={isAddingDirectoryPerson !== null} onClick={() => void handleInviteGuest(normalizedManualUpn)}>
-                    {isAddingDirectoryPerson === normalizedManualUpn ? <><LoaderCircle size={12} className="animate-spin" /> {t("team-members.sendingInvite")}</> : <><Check size={12} /> {t("team-members.confirmInvite")}</>}
+                    {isAddingDirectoryPerson === normalizedManualUpn ? <><SpinnerIosRegular fontSize={12} className="animate-spin" /> {t("team-members.sendingInvite")}</> : <><CheckmarkRegular fontSize={12} /> {t("team-members.confirmInvite")}</>}
                   </button>
                 </div>
               </>}
@@ -521,14 +533,14 @@ function MembersDialog({
         )}
         {issue && (
           <div className="mx-4 mb-3 flex items-start gap-2 rounded-md border border-danger/35 bg-danger-subtle px-3 py-2.5 text-xs text-danger" role="alert">
-            <AlertCircle size={15} className="mt-0.5 shrink-0" />
+            <ErrorCircleRegular fontSize={15} className="mt-0.5 shrink-0" />
             <span className="min-w-0 flex-1">{issue.message}</span>
             <button type="button" className="shrink-0 text-brand-bright hover:underline" onClick={() => void load(null, false)}>{t("team-members.retry")}</button>
           </div>
         )}
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto px-3" aria-live="polite" aria-busy={isLoading || isLoadingMore}>
           {isLoading && members.length === 0 ? (
-            <div className="flex min-h-40 items-center justify-center gap-2 text-xs text-muted" role="status"><LoaderCircle size={16} className="animate-spin text-brand-bright" />{t("team-members.loadingMembers")}</div>
+            <div className="flex min-h-40 items-center justify-center gap-2 text-xs text-muted" role="status"><SpinnerIosRegular fontSize={16} className="animate-spin text-brand-bright" />{t("team-members.loadingMembers")}</div>
           ) : filteredMembers.length === 0 ? (
             <div className="flex min-h-32 items-center justify-center text-center text-xs text-muted">{members.length === 0 ? t("team-members.noMembersReturned") : t("team-members.noMemberMatches")}</div>
           ) : (
@@ -551,14 +563,14 @@ function MembersDialog({
                     {allowManagement && !member.isIndirect && <span className="flex shrink-0 items-center gap-1">
                       {promotePerson && !member.roles.some((value) => ["owner", "guest"].includes(value.toLocaleLowerCase())) && (ownerTarget === member.membershipId ? <>
                         <span className="text-[9px] text-warning">{t("team-members.makeOwnerQuestion")}</span>
-                        <button type="button" className="grid size-7 place-items-center rounded border border-brand/30 text-brand-bright hover:bg-brand-wash disabled:opacity-60" aria-label={t("team-members.confirmPromote", { name: member.displayName })} disabled={isPromotingMember !== null} onClick={() => void handlePromoteMember(member)}>{isPromotingMember === member.membershipId ? <LoaderCircle size={12} className="animate-spin" /> : <Check size={12} />}</button>
-                        <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:bg-surface-3 disabled:opacity-60" aria-label={t("team-members.cancelPromotion")} disabled={isPromotingMember !== null} onClick={() => setOwnerTarget(null)}><X size={12} /></button>
-                      </> : <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted transition-colors hover:border-brand/30 hover:text-brand-bright" aria-label={t("team-members.makeOwner", { name: member.displayName })} title={t("team-members.makeOwnerTitle")} onClick={() => { setOwnerTarget(member.membershipId); setRemoveTarget(null); }}><ShieldCheck size={13} /></button>)}
+                        <button type="button" className="grid size-7 place-items-center rounded border border-brand/30 text-brand-bright hover:bg-brand-wash disabled:opacity-60" aria-label={t("team-members.confirmPromote", { name: member.displayName })} disabled={isPromotingMember !== null} onClick={() => void handlePromoteMember(member)}>{isPromotingMember === member.membershipId ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : <CheckmarkRegular fontSize={12} />}</button>
+                        <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:bg-surface-3 disabled:opacity-60" aria-label={t("team-members.cancelPromotion")} disabled={isPromotingMember !== null} onClick={() => setOwnerTarget(null)}><DismissRegular fontSize={12} /></button>
+                      </> : <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted transition-colors hover:border-brand/30 hover:text-brand-bright" aria-label={t("team-members.makeOwner", { name: member.displayName })} title={t("team-members.makeOwnerTitle")} onClick={() => { setOwnerTarget(member.membershipId); setRemoveTarget(null); }}><ShieldCheckmarkRegular fontSize={13} /></button>)}
                       {removePerson && !member.roles.some((value) => value.toLocaleLowerCase() === "owner") && (removeTarget === member.membershipId ? <>
                         <span className="text-[9px] text-warning">{t("team-members.removeQuestion")}</span>
-                        <button type="button" className="grid size-7 place-items-center rounded border border-danger/30 text-danger hover:bg-danger/10 disabled:opacity-60" aria-label={t("team-members.confirmRemove", { name: member.displayName, scope: resolvedRemoveScope })} disabled={isRemovingMember !== null} onClick={() => void handleRemoveMember(member)}>{isRemovingMember === member.membershipId ? <LoaderCircle size={12} className="animate-spin" /> : <Check size={12} />}</button>
-                        <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:bg-surface-3 disabled:opacity-60" aria-label={t("team-members.cancelRemoval")} disabled={isRemovingMember !== null} onClick={() => setRemoveTarget(null)}><X size={12} /></button>
-                      </> : <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted transition-colors hover:border-danger/30 hover:text-danger" aria-label={t("team-members.removeMember", { name: member.displayName, scope: resolvedRemoveScope })} onClick={() => { setRemoveTarget(member.membershipId); setOwnerTarget(null); }}><UserMinus size={13} /></button>)}
+                        <button type="button" className="grid size-7 place-items-center rounded border border-danger/30 text-danger hover:bg-danger/10 disabled:opacity-60" aria-label={t("team-members.confirmRemove", { name: member.displayName, scope: resolvedRemoveScope })} disabled={isRemovingMember !== null} onClick={() => void handleRemoveMember(member)}>{isRemovingMember === member.membershipId ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : <CheckmarkRegular fontSize={12} />}</button>
+                        <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:bg-surface-3 disabled:opacity-60" aria-label={t("team-members.cancelRemoval")} disabled={isRemovingMember !== null} onClick={() => setRemoveTarget(null)}><DismissRegular fontSize={12} /></button>
+                      </> : <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted transition-colors hover:border-danger/30 hover:text-danger" aria-label={t("team-members.removeMember", { name: member.displayName, scope: resolvedRemoveScope })} onClick={() => { setRemoveTarget(member.membershipId); setOwnerTarget(null); }}><PersonSubtractRegular fontSize={13} /></button>)}
                     </span>}
                   </div>
                 );
@@ -569,7 +581,7 @@ function MembersDialog({
         <footer className="flex min-h-12 shrink-0 items-center justify-between gap-3 border-t border-line px-4 text-[10px] text-muted">
           <span>{members.length} {members.length === 1 ? t("team-members.memberLoaded") : t("team-members.membersLoaded")}</span>
           {cursor && <button type="button" className="inline-flex min-h-8 items-center gap-2 rounded-md border border-line px-3 text-xs text-app-text transition-colors hover:bg-surface-2 disabled:opacity-60" onClick={() => void load(cursor, true)} disabled={isLoadingMore}>
-            {isLoadingMore && <LoaderCircle size={13} className="animate-spin" />}{isLoadingMore ? t("team-members.loading") : t("team-members.loadMoreMembers")}
+            {isLoadingMore && <SpinnerIosRegular fontSize={13} className="animate-spin" />}{isLoadingMore ? t("team-members.loading") : t("team-members.loadMoreMembers")}
           </button>}
         </footer>
       </section>

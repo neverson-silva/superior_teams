@@ -53,7 +53,18 @@ export type CalendarAttendanceRecordList = { records: CalendarAttendanceRecord[]
 export type CalendarAttendee = { name: string | null; email: string | null; attendeeType: string | null; response: string | null };
 export type CalendarEventAttendees = { attendees: CalendarAttendee[]; hiddenByEvent: boolean; truncated: boolean };
 export type CalendarScheduleConflict = { status: string; startsAt: string; endsAt: string };
-export type CalendarAvailability = { schedules: { email: string; conflicts: CalendarScheduleConflict[] }[] };
+export type CalendarWorkingHours = {
+  daysOfWeek: string[];
+  startTime: string;
+  endTime: string;
+  timeZone: string | null;
+};
+export type CalendarSchedule = {
+  email: string;
+  conflicts: CalendarScheduleConflict[];
+  workingHours?: CalendarWorkingHours;
+};
+export type CalendarAvailability = { schedules: CalendarSchedule[] };
 
 export function loadCalendarEventAttendees(eventId: string) {
   return invoke<CalendarEventAttendees>("get_calendar_event_attendees", { eventId });
@@ -131,8 +142,8 @@ export async function syncPreferredCalendarRangeToCache() {
       });
     });
   }
-  const { calendarView: view, calendarAnchorDate: anchorDate } = useAppStore.getState();
-  const selected = parseLocalDateKey(anchorDate);
+  const { calendarView: view } = useAppStore.getState();
+  const selected = addDays(new Date(), 0);
   const start = view === "month" ? monthGridStart(selected) : view === "day" ? selected : weekStart(selected);
   const end = addDays(start, view === "month" ? monthGridDayCount(selected) : view === "day" ? 1 : 7);
   return syncCalendarRangeToCache(start, end);

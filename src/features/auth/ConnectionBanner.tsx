@@ -1,5 +1,5 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { RefreshCw, WifiOff } from "lucide-react";
+import { ArrowClockwiseRegular, WifiOffRegular } from "@fluentui/react-icons";
 import { useAuthStore } from "../../stores/auth.store";
 
 export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
@@ -23,7 +23,7 @@ export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
       aria-live="assertive"
     >
       <div className="flex min-w-0 items-center gap-2.5 max-md:items-start">
-        <WifiOff className="mt-0.5 shrink-0 text-auth-banner-icon" size={18} aria-hidden="true" />
+        <WifiOffRegular className="mt-0.5 shrink-0 text-auth-banner-icon" fontSize={18} aria-hidden="true" />
         <div className="flex min-w-0 flex-col gap-0.5 text-sm leading-snug">
           <span>{heading}</span>
           <small className="text-xs text-auth-banner-muted">{issue.message}</small>
@@ -35,7 +35,7 @@ export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
         disabled={retrying}
         onClick={onRetry}
       >
-        <RefreshCw className={retrying ? "animate-spin" : ""} size={15} aria-hidden="true" />
+        <ArrowClockwiseRegular className={retrying ? "animate-spin" : ""} fontSize={15} aria-hidden="true" />
         {retrying ? t("auth-banner.syncing") : t("auth-banner.retry")}
       </button>
     </section>

@@ -162,6 +162,17 @@ pub struct CalendarEventAttendees {
 pub struct CalendarSchedule {
     pub email: String,
     pub conflicts: Vec<CalendarScheduleConflict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_hours: Option<CalendarWorkingHours>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarWorkingHours {
+    pub days_of_week: Vec<String>,
+    pub start_time: String,
+    pub end_time: String,
+    pub time_zone: Option<String>,
 }
 
 #[derive(Serialize)]

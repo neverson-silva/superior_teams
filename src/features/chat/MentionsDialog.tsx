@@ -1,6 +1,13 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { formatMessage } from "../../i18n/format";
-import { AtSign, Check, CheckCheck, LoaderCircle, RefreshCw, X } from "lucide-react";
+import {
+  ArrowClockwiseRegular,
+  CheckmarkRegular,
+  DismissRegular,
+  MailAllReadRegular,
+  MentionRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import { useEffect } from "react";
 import { formatDate } from "../../i18n/format";
 
@@ -93,7 +100,7 @@ export function MentionsDialog({
       >
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
-            <AtSign className="shrink-0 text-brand-bright" size={19} aria-hidden="true" />
+            <MentionRegular className="shrink-0 text-brand-bright" fontSize={19} aria-hidden="true" />
             <div className="min-w-0">
               <h2 id="mentions-title" className="truncate text-base font-semibold text-app-text">{t("message-dialog.mentionsTitle")}</h2>
               <p className="text-xs text-muted">{t("message-dialog.mentionsDescription")}</p>
@@ -106,14 +113,14 @@ export function MentionsDialog({
               onClick={onMarkAllRead}
               disabled={unreadCount === 0 || isMarkingAllRead || isLoading}
             >{isMarkingAllRead
-              ? <LoaderCircle className="animate-spin" size={13} />
-              : <CheckCheck size={13} />}{isMarkingAllRead ? t("message-dialog.updating") : t("message-dialog.markAllRead")}</button>
+              ? <SpinnerIosRegular className="animate-spin" fontSize={13} />
+              : <MailAllReadRegular fontSize={13} />}{isMarkingAllRead ? t("message-dialog.updating") : t("message-dialog.markAllRead")}</button>
             <button
               className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright"
               type="button"
               aria-label={t("message-dialog.closeMentions")}
               onClick={onClose}
-            ><X size={17} /></button>
+            ><DismissRegular fontSize={17} /></button>
           </div>
         </header>
 
@@ -125,20 +132,20 @@ export function MentionsDialog({
               type="button"
               onClick={onRetry}
               disabled={isLoading}
-            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> {t("message-dialog.retry")}</button>
+            ><ArrowClockwiseRegular className={isLoading ? "animate-spin" : ""} fontSize={13} /> {t("message-dialog.retry")}</button>
           </div>
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4" aria-live="polite">
           {isLoading && items.length === 0 && (
             <div className="flex min-h-48 flex-col items-center justify-center gap-3 text-sm text-muted" role="status">
-              <LoaderCircle className="animate-spin text-brand-bright" size={22} />
+              <SpinnerIosRegular className="animate-spin text-brand-bright" fontSize={22} />
               <span>{t("message-dialog.loadingMentions")}</span>
             </div>
           )}
           {!isLoading && !issue && items.length === 0 && (
             <div className="flex min-h-48 flex-col items-center justify-center gap-2 text-center">
-              <Check className="text-good" size={24} aria-hidden="true" />
+              <CheckmarkRegular className="text-good" fontSize={24} aria-hidden="true" />
               <b className="text-sm font-semibold text-app-text">{t("message-dialog.noMentions")}</b>
               <span className="max-w-sm text-sm text-muted">{t("message-dialog.noMentionsHint")}</span>
             </div>
@@ -170,14 +177,14 @@ export function MentionsDialog({
                         type="button"
                         onClick={() => onMarkRead(mention)}
                         disabled={isMarking}
-                      >{isMarking ? <LoaderCircle className="animate-spin" size={13} /> : <Check size={13} />}{isMarking ? t("message-dialog.updating") : t("message-dialog.markRead")}</button>}
+                      >{isMarking ? <SpinnerIosRegular className="animate-spin" fontSize={13} /> : <CheckmarkRegular fontSize={13} />}{isMarking ? t("message-dialog.updating") : t("message-dialog.markRead")}</button>}
                       <button
                         className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
                         type="button"
                         onClick={() => onOpenConversation(mention)}
                         disabled={isOpening || (!canOpenChat && !canOpenChannel)}
                         title={canOpenChat ? t("message-dialog.openRelatedConversation") : canOpenChannel ? t("message-dialog.openMentionChannel") : t("message-dialog.noNavigableMention")}
-                      >{isOpening && <LoaderCircle className="animate-spin" size={13} />}{isOpening ? t("message-dialog.opening") : canOpenChat ? t("message-dialog.openConversation") : canOpenChannel ? t("message-dialog.openChannel") : t("message-dialog.unavailableLocation")}</button>
+                      >{isOpening && <SpinnerIosRegular className="animate-spin" fontSize={13} />}{isOpening ? t("message-dialog.opening") : canOpenChat ? t("message-dialog.openConversation") : canOpenChannel ? t("message-dialog.openChannel") : t("message-dialog.unavailableLocation")}</button>
                     </div>
                   </article>
                 </li>

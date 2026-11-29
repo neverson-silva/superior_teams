@@ -1,12 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  boundMessageContext,
   mergeMessageCursors,
   mergeBoundedMessageRecords,
   shouldCompensateMessageResize,
   stableMessageRenderKey,
   transitionMessageScroll,
 } from "./message-scroll-policy.ts";
+
+test("opening a pin bounds the history around the target and retains gaps on both sides", () => {
+  const items = Array.from({ length: 12 }, (_, id) => ({ id: String(id), chatId: "chat" }));
+  const context = { chatId: "chat", targetMessageId: "5", items, hasMoreOlder: false, hasMoreNewer: false };
+  const bounded = boundMessageContext(context, "chat", "5", 4);
+  assert.deepEqual(bounded.items.map((message) => message.id), ["3", "4", "5", "6"]);
+  assert.equal(bounded.hasMoreOlder, true);
+  assert.equal(bounded.hasMoreNewer, true);
+  assert.equal(boundMessageContext(context, "another-chat", "5", 4), null);
+  assert.equal(boundMessageContext(context, "chat", "6", 4), null);
+  assert.equal(boundMessageContext({ ...context, items: items.filter((message) => message.id !== "5") }, "chat", "5", 4), null);
+});
 
 test("chat open positions once, then follows only while in latest mode", () => {
   let mode = transitionMessageScroll("READING_HISTORY", "OPEN_CHAT");

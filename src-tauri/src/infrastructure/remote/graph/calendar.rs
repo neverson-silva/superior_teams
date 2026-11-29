@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use base64::Engine;
-use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use session::{Method, Request};
@@ -14,8 +14,8 @@ use crate::{
         CalendarAttendanceReport, CalendarAttendanceReportList, CalendarAttendee,
         CalendarAvailability, CalendarCategory, CalendarEvent, CalendarEventAttendees,
         CalendarPersonalPatch, CalendarRange, CalendarResponse, CalendarSchedule,
-        CalendarScheduleConflict, CalendarTranscript, CalendarTranscriptList, EditCalendarEvent,
-        ForwardCalendarEvent, ScheduleMeeting,
+        CalendarScheduleConflict, CalendarTranscript, CalendarTranscriptList, CalendarWorkingHours,
+        EditCalendarEvent, ForwardCalendarEvent, ScheduleMeeting,
     },
     errors::AppError,
 };
@@ -45,8 +45,9 @@ struct GraphScheduleCollection {
 #[serde(rename_all = "camelCase")]
 struct GraphScheduleInformation {
     schedule_id: String,
-    #[serde(default)]
-    schedule_items: Vec<GraphScheduleItem>,
+    schedule_items: Option<Vec<GraphScheduleItem>>,
+    working_hours: Option<GraphScheduleWorkingHours>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +62,45 @@ struct GraphScheduleItem {
 #[serde(rename_all = "camelCase")]
 struct GraphScheduleDateTime {
     date_time: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphScheduleWorkingHours {
+    days_of_week: Option<Vec<String>>,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    time_zone: Option<GraphWorkingTimeZone>,
+}
+
+#[derive(Deserialize)]
+struct GraphWorkingTimeZone {
+    #[serde(rename = "@odata.type")]
+    odata_type: Option<String>,
+    name: Option<String>,
+}
+
+impl GraphScheduleWorkingHours {
+    fn into_domain(self) -> Option<CalendarWorkingHours> {
+        let start = NaiveTime::parse_from_str(self.start_time.as_deref()?, "%H:%M:%S%.f").ok()?;
+        let end = NaiveTime::parse_from_str(self.end_time.as_deref()?, "%H:%M:%S%.f").ok()?;
+        let time_zone = self.time_zone.and_then(|zone| {
+            // Exchange custom zones carry their own DST rules, distinct from named zones.
+            if zone.odata_type.as_deref().is_some_and(|kind| {
+                kind.trim_start_matches('#')
+                    .eq_ignore_ascii_case("microsoft.graph.customTimeZone")
+            }) {
+                return None;
+            }
+            zone.name.filter(|name| !name.trim().is_empty())
+        });
+        Some(CalendarWorkingHours {
+            days_of_week: self.days_of_week.unwrap_or_default(),
+            start_time: start.format("%H:%M:%S").to_string(),
+            end_time: end.format("%H:%M:%S").to_string(),
+            time_zone,
+        })
+    }
 }
 
 fn graph_schedule_time(value: &str) -> Result<String, AppError> {
@@ -364,6 +404,7 @@ impl GraphClient {
             .map(|schedule| {
                 let conflicts = schedule
                     .schedule_items
+                    .unwrap_or_default()
                     .into_iter()
                     .filter(|item| !matches!(item.status.as_str(), "free" | "workingElsewhere"))
                     .map(|item| {
@@ -374,9 +415,17 @@ impl GraphClient {
                         })
                     })
                     .collect::<Result<Vec<_>, AppError>>()?;
+                let working_hours = if schedule.error.is_none() {
+                    schedule
+                        .working_hours
+                        .and_then(GraphScheduleWorkingHours::into_domain)
+                } else {
+                    None
+                };
                 Ok(CalendarSchedule {
                     email: schedule.schedule_id,
                     conflicts,
+                    working_hours,
                 })
             })
             .collect::<Result<Vec<_>, AppError>>()?;

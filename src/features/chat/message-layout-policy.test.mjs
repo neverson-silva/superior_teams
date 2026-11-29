@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy.ts";
+import { continuesMessageGroup, latestSentMessageId, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy.ts";
 
 const message = (senderName, overrides = {}) => ({
   senderId: senderName.toLowerCase().replaceAll(" ", "-"),
@@ -43,22 +43,44 @@ test("date changes and system events break a message group", () => {
   assert.equal(messageRowSpacingClass(first, system), "pb-chat-event-transition");
 });
 
+test("grouping compares normalized author identities and rejects blank identities and reversed order", () => {
+  const first = message("Antigo nome", { senderId: "8:orgid:ANA" });
+  assert.equal(continuesMessageGroup(first, message("Novo nome", { senderId: "ana" })), true);
+  assert.equal(continuesMessageGroup(first, message("Antigo nome", { senderId: "another-ana" })), false);
+  const anonymous = message("", { senderId: null });
+  assert.equal(continuesMessageGroup(anonymous, anonymous), false);
+  assert.equal(continuesMessageGroup(first, { ...first, createdAt: "2026-11-20T09:59:59-03:00" }), false);
+  assert.equal(continuesMessageGroup(first, { ...first, createdAt: "2026-11-20T10:05:01-03:00" }), false);
+  assert.equal(continuesMessageGroup(first, { ...first, deliveryState: "deleted" }), false);
+});
+
 test("the final row has no artificial trailing gap", () => {
   assert.equal(messageRowSpacingClass(message("Vitor Hugo"), undefined), "pb-0");
 });
 
-test("incoming bubbles keep the small left-side corner tip", () => {
-  assert.equal(messageBubbleRadiusClass(false, false, false), "rounded-tl-sm");
-  assert.equal(messageBubbleRadiusClass(false, false, true), "rounded-tl-sm");
-  assert.equal(messageBubbleRadiusClass(false, true, true), "rounded-tl-sm");
-  assert.equal(messageBubbleRadiusClass(false, true, false), "rounded-tl-sm");
+test("incoming bubbles square only the top-left corner even when grouped", () => {
+  assert.equal(messageBubbleRadiusClass(false, false), "rounded-tl-none!");
+  assert.equal(messageBubbleRadiusClass(false, true), "rounded-tl-none!");
 });
 
-test("outgoing grouped bubbles flatten only the joined right corners", () => {
-  assert.equal(messageBubbleRadiusClass(true, false, false), "");
-  assert.equal(messageBubbleRadiusClass(true, false, true), "rounded-br-none");
-  assert.equal(messageBubbleRadiusClass(true, true, true), "rounded-tr-none rounded-br-none");
-  assert.equal(messageBubbleRadiusClass(true, true, false), "rounded-tr-none");
+test("only the latest confirmed own send in a complete recent window has a sent badge", () => {
+  const sent = (isMine, chatId = "chat") => ({ isMine, chatId, deliveryState: "sent" });
+  const cursors = ["1", "2", "3", "local:pending", "local:failed"].map((id) => ({ id }));
+  const records = new Map([
+    ["1", sent(true)], ["2", sent(true)], ["3", sent(false)],
+    ["local:pending", { ...sent(true), deliveryState: "pending" }],
+    ["local:failed", { ...sent(true), deliveryState: "failed" }],
+  ]);
+  assert.equal(latestSentMessageId(cursors, records, "chat", false), "2");
+  assert.equal(latestSentMessageId(cursors, records, "chat", true), null);
+  assert.equal(latestSentMessageId(cursors, records, "other", false), null);
+  records.delete("3");
+  assert.equal(latestSentMessageId(cursors, records, "chat", false), null);
+});
+
+test("outgoing bubbles square the top-right corner and preserve the previous bottom grouping rule", () => {
+  assert.equal(messageBubbleRadiusClass(true, false), "rounded-tr-none!");
+  assert.equal(messageBubbleRadiusClass(true, true), "rounded-tr-none! rounded-br-none");
 });
 
 test("chat bubble tokens match the measured Teams web group-chat sample", async () => {

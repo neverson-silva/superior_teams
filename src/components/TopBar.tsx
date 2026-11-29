@@ -3,7 +3,21 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Bell, Building2, Check, ChevronLeft, ChevronRight, ExternalLink, Home, LogOut, MessageSquareText, Minus, Square, UserRound, X } from "lucide-react";
+import {
+  AlertRegular,
+  BuildingRegular,
+  ChatRegular,
+  CheckmarkRegular,
+  ChevronLeftRegular,
+  ChevronRightRegular,
+  DismissRegular,
+  HomeRegular,
+  OpenRegular,
+  PersonRegular,
+  SignOutRegular,
+  SquareRegular,
+  SubtractRegular,
+} from "@fluentui/react-icons";
 import { useAuthStore } from "../stores/auth.store";
 import { MessageSearch } from "../features/search/MessageSearch";
 import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "../features/search/search-types";
@@ -12,6 +26,7 @@ import { shouldShowAccountPresenceIndicator } from "../lib/account-identity";
 import { useCurrentTeamsUserId } from "../features/chat/useCurrentTeamsUserId";
 import { presenceKey, usePresenceStore } from "../stores/presence.store";
 import { PresenceIndicator } from "./Avatar";
+import { AppNavigationIcon } from "./AppNavigationIcon";
 import { ProfilePhoto } from "./ProfilePhoto";
 import type { MessageId } from "../i18n/messages";
 
@@ -264,9 +279,9 @@ export function TopBar({
 
   const windowControls = (
     <div className="-mr-[10px] ml-0 flex shrink-0 items-stretch gap-0.5 max-[900px]:[&>button]:w-10" aria-label={t("top-bar.windowControls")}>
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.minimize")} title={t("top-bar.minimize")} onClick={minimizeWindow}><Minus size={16} /></button>
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.maximize")} title={t("top-bar.maximize")} onClick={toggleWindowSize}><Square size={13} /></button>
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-window-controls-desktop-background hover:text-text-on-accent" type="button" aria-label={t("top-bar.close")} title={t("top-bar.close")} onClick={closeWindow}><X size={16} /></button>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.minimize")} title={t("top-bar.minimize")} onClick={minimizeWindow}><SubtractRegular fontSize={16} /></button>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.maximize")} title={t("top-bar.maximize")} onClick={toggleWindowSize}><SquareRegular fontSize={13} /></button>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-window-controls-desktop-background hover:text-text-on-accent" type="button" aria-label={t("top-bar.close")} title={t("top-bar.close")} onClick={closeWindow}><DismissRegular fontSize={16} /></button>
     </div>
   );
   const profileName = profile?.displayName || profile?.mail || profile?.userPrincipalName;
@@ -377,9 +392,13 @@ export function TopBar({
       <div className="flex h-full min-w-0 items-center justify-self-start">
       </div>
       <div className="flex min-w-0 items-center justify-self-center gap-2 max-[900px]:gap-1">
-        <div className="flex shrink-0 items-center gap-px max-[680px]:hidden" aria-label={t("top-bar.navigation")}>
-          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("top-bar.back")}><ArrowLeft size={18} /></button>
-          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("top-bar.forward")}><ArrowRight size={18} /></button>
+        <div className="flex shrink-0 items-center gap-px max-[680px]:hidden" role="group" aria-label={t("top-bar.navigation")}>
+          <button type="button" disabled className="inline-flex size-8 items-center justify-center rounded-[7px] border-0 bg-transparent text-muted" aria-label={t("top-bar.back")}>
+            <AppNavigationIcon glyph="chevronLeft" className="size-4.5" />
+          </button>
+          <button type="button" disabled className="inline-flex size-8 items-center justify-center rounded-[7px] border-0 bg-transparent text-muted" aria-label={t("top-bar.forward")}>
+            <AppNavigationIcon glyph="chevronRight" className="size-4.5" />
+          </button>
         </div>
         <MessageSearch
           authStatus={authStatus}
@@ -419,7 +438,7 @@ export function TopBar({
               <div className="flex h-9 items-center justify-between gap-3 px-3 pt-1">
                 <span className="truncate text-[13px] font-semibold text-app-text">{t("top-bar.accountTitle")}</span>
                 {authStatus === "authenticated" || signingOut ? <button type="button" aria-label={t("top-bar.signOutAria")} className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-wait disabled:opacity-60" onClick={() => void signOut()} disabled={signingOut || authStatus !== "authenticated"}>
-                  <LogOut size={13} aria-hidden="true" />{signingOut ? t("top-bar.signingOut") : t("top-bar.signOut")}
+                  <SignOutRegular fontSize={13} aria-hidden="true" />{signingOut ? t("top-bar.signingOut") : t("top-bar.signOut")}
                 </button> : <span className="shrink-0 text-[11px] text-muted">{t("top-bar.disconnected")}</span>}
               </div>
               <div className="flex min-w-0 items-center gap-3 px-3 py-2">
@@ -433,25 +452,25 @@ export function TopBar({
                   <p className="truncate text-sm font-semibold leading-5">{profile?.displayName || t("top-bar.microsoftAccount")}</p>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2">
                     <p className="min-w-0 flex-1 truncate text-[11px] leading-4 text-muted">{profile?.mail || profile?.userPrincipalName || t("top-bar.identityUnavailable")}</p>
-                    <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-4 text-muted transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={() => void openAccountPortal()}>{t("top-bar.showAccount")} <ExternalLink size={12} /></button>
+                    <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-4 text-muted transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={() => void openAccountPortal()}>{t("top-bar.showAccount")} <OpenRegular fontSize={12} /></button>
                   </div>
                 </div>
               </div>
               {profileUserId && <div className="grid gap-0 px-2 pb-2">
                 <ProfileMenuRow icon={<PresenceIndicator presence={accountPresence} label={presenceDisplay.label} variant="compact" ringClassName="border-transparent" />} label={presenceDisplay.label} onClick={(event) => openProfileSubmenu("presence", event)} submenuExpanded={profileMenuPage === "presence"} trailing="chevron" />
-                <ProfileMenuRow icon={<Bell size={16} />} label={t("top-bar.pauseNotifications")} onClick={(event) => openProfileSubmenu("notifications", event)} submenuExpanded={profileMenuPage === "notifications"} trailing="chevron" />
-                <ProfileMenuRow icon={<Home size={16} />} label={workLocation === "office" ? t("top-bar.inOffice") : workLocation === "remote" ? t("top-bar.remoteWork") : t("top-bar.setWorkLocation")} onClick={(event) => openProfileSubmenu("work-location", event)} submenuExpanded={profileMenuPage === "work-location"} trailing="chevron" />
-                <ProfileMenuRow icon={<MessageSquareText size={16} />} label={presence?.statusMessage ? t("top-bar.statusMessage") : t("top-bar.setStatusMessage")} onClick={(event) => { setStatusMessageDraft(presence?.statusMessage ?? ""); openProfileSubmenu("status-message", event); }} submenuExpanded={profileMenuPage === "status-message"} trailing="chevron" />
+                <ProfileMenuRow icon={<AlertRegular fontSize={16} />} label={t("top-bar.pauseNotifications")} onClick={(event) => openProfileSubmenu("notifications", event)} submenuExpanded={profileMenuPage === "notifications"} trailing="chevron" />
+                <ProfileMenuRow icon={<HomeRegular fontSize={16} />} label={workLocation === "office" ? t("top-bar.inOffice") : workLocation === "remote" ? t("top-bar.remoteWork") : t("top-bar.setWorkLocation")} onClick={(event) => openProfileSubmenu("work-location", event)} submenuExpanded={profileMenuPage === "work-location"} trailing="chevron" />
+                <ProfileMenuRow icon={<ChatRegular fontSize={16} />} label={presence?.statusMessage ? t("top-bar.statusMessage") : t("top-bar.setStatusMessage")} onClick={(event) => { setStatusMessageDraft(presence?.statusMessage ?? ""); openProfileSubmenu("status-message", event); }} submenuExpanded={profileMenuPage === "status-message"} trailing="chevron" />
               </div>}
               <div className="border-t border-line bg-surface-0/70 px-2 py-2">
                 <button type="button" className="flex min-h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-xs font-medium transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void useAuthStore.getState().startSignIn()} disabled={authStatus !== "authenticated"}>
-                  <span className="grid size-5 shrink-0 place-items-center text-muted"><UserRound size={16} /></span>{t("top-bar.connectAnotherAccount")}
+                  <span className="grid size-5 shrink-0 place-items-center text-muted"><PersonRegular fontSize={16} /></span>{t("top-bar.connectAnotherAccount")}
                 </button>
               </div>
             </section>
             {profileMenuPage !== "home" && <section id="profile-menu-submenu" ref={profileMenuSubmenuRef} role="group" aria-label={profileMenuPage === "presence" ? t("top-bar.status") : profileMenuPage === "notifications" ? t("top-bar.pauseNotifications") : profileMenuPage === "work-location" ? t("top-bar.workLocation") : t("top-bar.statusMessage")} style={{ top: profileSubmenuPosition.top, left: profileSubmenuPosition.left, width: profileSubmenuPosition.width }} className="animate-profile-submenu-enter fixed z-[1001] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
               <div className="flex h-10 items-center gap-2 border-b border-line px-2.5">
-                <button type="button" aria-label={t("top-bar.backToProfile")} className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={returnToProfileMenu}><ChevronLeft size={16} /></button>
+                <button type="button" aria-label={t("top-bar.backToProfile")} className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={returnToProfileMenu}><ChevronLeftRegular fontSize={16} /></button>
                 <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold">{profileMenuPage === "presence" ? t("top-bar.status") : profileMenuPage === "notifications" ? t("top-bar.pauseNotifications") : profileMenuPage === "work-location" ? t("top-bar.workLocation") : t("top-bar.statusMessage")}</h2>
               </div>
               <div className="max-h-[calc(100dvh-112px)] overflow-y-auto px-3 py-2">
@@ -460,15 +479,15 @@ export function TopBar({
                   <ul className="grid gap-0" aria-label={t("top-bar.chooseStatus")}>
                     {presenceChoices.map((choice) => {
                       const selected = effectivePresence?.availability.toLocaleLowerCase() === choice.availability.toLocaleLowerCase();
-                      return <li key={choice.value}><button type="button" aria-pressed={selected} className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 px-2 text-left text-xs leading-5 transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60 ${selected ? "bg-brand-wash text-app-text hover:bg-surface-2" : "bg-transparent hover:bg-surface-2"}`} disabled={presencePending || authStatus !== "authenticated"} onClick={() => void changePresence(choice)}><span className="grid size-5 shrink-0 place-items-center"><PresenceIndicator presence={toAvatarPresence(choice.availability, choice.activity)} label={choice.label} variant="compact" ringClassName="border-chat-menu-background" /></span><span className="min-w-0 flex-1 truncate text-xs">{choice.label}</span><span className="grid size-4 shrink-0 place-items-center">{selected && <Check size={14} className="text-brand-bright" />}</span></button></li>;
+                      return <li key={choice.value}><button type="button" aria-pressed={selected} className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 px-2 text-left text-xs leading-5 transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60 ${selected ? "bg-brand-wash text-app-text hover:bg-surface-2" : "bg-transparent hover:bg-surface-2"}`} disabled={presencePending || authStatus !== "authenticated"} onClick={() => void changePresence(choice)}><span className="grid size-5 shrink-0 place-items-center"><PresenceIndicator presence={toAvatarPresence(choice.availability, choice.activity)} label={choice.label} variant="compact" ringClassName="border-chat-menu-background" /></span><span className="min-w-0 flex-1 truncate text-xs">{choice.label}</span><span className="grid size-4 shrink-0 place-items-center">{selected && <CheckmarkRegular fontSize={14} className="text-brand-bright" />}</span></button></li>;
                     })}
                   </ul>
                   <div className="mt-2 border-t border-line pt-2">
                     <label className="flex min-h-8 items-center justify-between gap-2 text-[11px] text-muted" htmlFor="presence-duration"><span className="leading-4">{t("top-bar.resetStatusAfter")}</span><select id="presence-duration" className="min-h-8 w-28 rounded-md border border-line bg-surface-0 px-2 text-xs text-app-text focus-visible:outline-2 focus-visible:outline-brand" value={presenceDuration} onChange={(event) => setPresenceDuration(event.target.value as PresenceDuration)} disabled={presencePending}><option value="oneHour">{t("top-bar.oneHour")}</option><option value="fourHours">{t("top-bar.fourHours")}</option><option value="oneDay">{t("top-bar.oneDay")}</option></select></label>
                   </div>
                 </>}
-                {profileMenuPage === "notifications" && <div className="grid gap-0"><p className="px-2 pb-1 text-[11px] leading-4 text-muted">{t("top-bar.notificationsPaused")}</p>{(["oneHour", "fourHours", "oneDay"] as const).map((duration) => <button key={duration} type="button" className="flex min-h-8 w-full cursor-pointer items-center justify-between rounded-md px-2 text-left text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending} onClick={() => void changePresence(presenceChoices.find((choice) => choice.value === "doNotDisturb")!, duration)}>{duration === "oneHour" ? t("top-bar.forOneHour") : duration === "fourHours" ? t("top-bar.forFourHours") : t("top-bar.forOneDay")}<ChevronRight size={14} className="text-muted" /></button>)}</div>}
-                {profileMenuPage === "work-location" && <div className="grid gap-0"><p className="mb-1 px-2 text-xs leading-4 text-muted">{t("top-bar.locationActiveToday")}</p><ProfileMenuRow icon={<Building2 size={15} />} label={t("top-bar.inOffice")} onClick={() => void changeWorkLocation("office")} disabled={workLocationPending} selected={workLocation === "office"} trailing="none" /><ProfileMenuRow icon={<Home size={15} />} label={t("top-bar.remoteWork")} onClick={() => void changeWorkLocation("remote")} disabled={workLocationPending} selected={workLocation === "remote"} trailing="none" /><ProfileMenuRow icon={<X size={15} />} label={t("top-bar.clearWorkLocation")} onClick={() => void changeWorkLocation("clear")} disabled={workLocationPending} trailing="none" />{workLocationPending && <p className="px-2 pt-1 text-xs text-muted" role="status">{t("top-bar.savingTeams")}</p>}</div>}
+                {profileMenuPage === "notifications" && <div className="grid gap-0"><p className="px-2 pb-1 text-[11px] leading-4 text-muted">{t("top-bar.notificationsPaused")}</p>{(["oneHour", "fourHours", "oneDay"] as const).map((duration) => <button key={duration} type="button" className="flex min-h-8 w-full cursor-pointer items-center justify-between rounded-md px-2 text-left text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending} onClick={() => void changePresence(presenceChoices.find((choice) => choice.value === "doNotDisturb")!, duration)}>{duration === "oneHour" ? t("top-bar.forOneHour") : duration === "fourHours" ? t("top-bar.forFourHours") : t("top-bar.forOneDay")}<ChevronRightRegular fontSize={14} className="text-muted" /></button>)}</div>}
+                {profileMenuPage === "work-location" && <div className="grid gap-0"><p className="mb-1 px-2 text-xs leading-4 text-muted">{t("top-bar.locationActiveToday")}</p><ProfileMenuRow icon={<BuildingRegular fontSize={15} />} label={t("top-bar.inOffice")} onClick={() => void changeWorkLocation("office")} disabled={workLocationPending} selected={workLocation === "office"} trailing="none" /><ProfileMenuRow icon={<HomeRegular fontSize={15} />} label={t("top-bar.remoteWork")} onClick={() => void changeWorkLocation("remote")} disabled={workLocationPending} selected={workLocation === "remote"} trailing="none" /><ProfileMenuRow icon={<DismissRegular fontSize={15} />} label={t("top-bar.clearWorkLocation")} onClick={() => void changeWorkLocation("clear")} disabled={workLocationPending} trailing="none" />{workLocationPending && <p className="px-2 pt-1 text-xs text-muted" role="status">{t("top-bar.savingTeams")}</p>}</div>}
                 {profileMenuPage === "status-message" && <form className="grid gap-2" onSubmit={(event) => void saveStatusMessage(event)}>
                   {presence?.statusMessage && <p className="whitespace-pre-wrap break-words rounded-md bg-surface-2 px-2 py-1.5 text-xs leading-4 text-muted">{t("top-bar.current")} {presence.statusMessage}</p>}
                   <label className="text-[11px] leading-4 text-muted" htmlFor="presence-status-message">{t("top-bar.statusMessageLabel")}</label>
@@ -514,6 +533,6 @@ function ProfileMenuRow({
   return <button type="button" aria-current={selected ? "true" : undefined} aria-expanded={submenuExpanded} aria-controls={submenuExpanded ? "profile-menu-submenu" : undefined} className={`flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md border-0 px-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60 ${active ? "bg-brand-wash text-app-text hover:bg-surface-2" : "bg-transparent hover:bg-surface-2"}`} onClick={onClick} disabled={disabled}>
     <span className="grid size-5 shrink-0 place-items-center text-muted">{icon}</span>
     <span className="min-w-0 flex-1"><span className="block truncate text-xs leading-5">{label}</span>{detail && <span className="block truncate text-[11px] text-muted">{detail}</span>}</span>
-    <span className="grid size-4 shrink-0 place-items-center">{selected ? <Check size={14} className="text-brand-bright" /> : trailing === "chevron" ? <ChevronRight size={14} className="text-muted" /> : null}</span>
+    <span className="grid size-4 shrink-0 place-items-center">{selected ? <CheckmarkRegular fontSize={14} className="text-brand-bright" /> : trailing === "chevron" ? <ChevronRightRegular fontSize={14} className="text-muted" /> : null}</span>
   </button>;
 }

@@ -8,7 +8,8 @@ use crate::{
     errors::AppError,
 };
 use base64::Engine as _;
-use tauri::State;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const CHAT_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 const CHAT_CATALOG_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -205,6 +206,161 @@ pub async fn get_cached_chat(
     state: State<'_, AppState>,
 ) -> Result<Option<Conversation>, AppError> {
     state.engine.cached_chat(chat_id).await
+}
+
+pub(super) const CHAT_WINDOW_PREFIX: &str = "chat-";
+const CHAT_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn chat_window_label(account_id: &str, chat_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(account_id.as_bytes());
+    digest.update([0]);
+    digest.update(chat_id.as_bytes());
+    format!("{CHAT_WINDOW_PREFIX}{:x}", digest.finalize())
+}
+
+pub(super) fn close_chat_windows(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(CHAT_WINDOW_PREFIX) {
+            let _ = window.destroy();
+        }
+    }
+}
+
+fn chat_window_error(error: tauri::Error) -> AppError {
+    AppError::new("chat_window", error.to_string())
+}
+
+async fn load_chat_for_window(state: &AppState, chat_id: &str) -> Result<Conversation, AppError> {
+    if let Some(chat) = state.engine.cached_chat(chat_id.to_owned()).await? {
+        return Ok(chat);
+    }
+    if chat_id == "48:notes"
+        && let Some(mut chat) = state
+            .engine
+            .load_section_chats(vec![chat_id.to_owned()], false)
+            .await?
+            .items
+            .into_iter()
+            .next()
+    {
+        if let Some(name) = state
+            .engine
+            .cached_current_user_profile()
+            .await?
+            .and_then(|profile| profile.display_name)
+        {
+            chat.title = name;
+        }
+        return Ok(chat);
+    }
+    Err(AppError::new(
+        "chat_not_found",
+        "A conversa não está no cache da conta.",
+    ))
+}
+
+#[tauri::command]
+pub async fn open_chat_window(
+    app: AppHandle,
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let (account_id, chat) = tokio::time::timeout(CHAT_WINDOW_TIMEOUT, async {
+        let account_id =
+            state.database.current_user_id().await?.ok_or_else(|| {
+                AppError::new("auth_required", "A conta local não foi confirmada.")
+            })?;
+        let chat = load_chat_for_window(&state, &chat_id).await?;
+        Ok::<_, AppError>((account_id, chat))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "chat_window",
+            "A abertura da janela da conversa excedeu o tempo limite.",
+        )
+    })??;
+    let label = chat_window_label(&account_id, &chat_id);
+    if let Some(window) = app.get_webview_window(&label) {
+        window.unminimize().map_err(chat_window_error)?;
+        return window.set_focus().map_err(chat_window_error);
+    }
+
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("chat", &chat_id);
+    let query = query.finish();
+    let result = WebviewWindowBuilder::new(
+        &app,
+        &label,
+        WebviewUrl::App(format!("chat.html?{query}").into()),
+    )
+    .title(chat.title)
+    .inner_size(840.0, 680.0)
+    .min_inner_size(500.0, 360.0)
+    .focused(true)
+    .build();
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => match app.get_webview_window(&label) {
+            Some(window) => window.set_focus().map_err(chat_window_error),
+            None => Err(chat_window_error(error)),
+        },
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachedChatSnapshot {
+    chat: Conversation,
+    profile: crate::domain::user::CurrentUserProfile,
+    authenticated: bool,
+}
+
+#[tauri::command]
+pub async fn get_detached_chat_snapshot(
+    window: WebviewWindow,
+    chat_id: String,
+    state: State<'_, AppState>,
+) -> Result<DetachedChatSnapshot, AppError> {
+    tokio::time::timeout(CHAT_WINDOW_TIMEOUT, async {
+        let account_id =
+            state.database.current_user_id().await?.ok_or_else(|| {
+                AppError::new("auth_required", "A conta local não foi confirmada.")
+            })?;
+        if window.label() != chat_window_label(&account_id, &chat_id) {
+            return Err(AppError::new(
+                "auth_required",
+                "A janela não pertence à conta atual.",
+            ));
+        }
+        let chat = load_chat_for_window(&state, &chat_id).await?;
+        let profile = state.engine.cached_current_user_profile().await?;
+        let authenticated = state.auth.has_saved_session().await?;
+        if state.database.current_user_id().await?.as_deref() != Some(account_id.as_str()) {
+            return Err(AppError::new(
+                "auth_required",
+                "A conta local mudou durante a abertura.",
+            ));
+        }
+        Ok(DetachedChatSnapshot {
+            chat,
+            profile: profile.unwrap_or(crate::domain::user::CurrentUserProfile {
+                id: account_id,
+                display_name: None,
+                mail: None,
+                user_principal_name: None,
+            }),
+            authenticated,
+        })
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "chat_window",
+            "A leitura da janela da conversa excedeu o tempo limite.",
+        )
+    })?
 }
 
 #[tauri::command]
@@ -713,16 +869,38 @@ pub async fn send_message(
 
 #[tauri::command]
 pub async fn send_rich_message(
+    window: WebviewWindow,
     chat_id: String,
     blocks: Vec<crate::domain::message_content::OutgoingBlock>,
     client_message_id: String,
     is_important: bool,
     state: State<'_, AppState>,
 ) -> Result<Message, AppError> {
-    state
+    let account = state.database.current_user_id().await.ok().flatten();
+    let result = state
         .engine
-        .send_rich_message(chat_id, blocks, client_message_id, is_important)
-        .await
+        .send_rich_message(chat_id.clone(), blocks, client_message_id, is_important)
+        .await;
+    if let Some(account) = account
+        && state
+            .database
+            .current_user_id()
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(account.as_str())
+    {
+        let _ = window.app_handle().emit(
+            "chat-cache-changed",
+            serde_json::json!({
+                "accountId": account,
+                "chatId": chat_id,
+                "sourceWindow": window.label(),
+            }),
+        );
+    }
+    result
 }
 
 #[tauri::command]
@@ -860,15 +1038,31 @@ pub async fn add_chat_website_tab(
 
 #[tauri::command]
 pub async fn set_chat_message_pinned(
+    window: WebviewWindow,
     chat_id: String,
     message_id: String,
     pinned: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    let account = state.database.current_user_id().await.ok().flatten();
     state
         .engine
-        .set_chat_message_pinned(chat_id, message_id, pinned)
-        .await
+        .set_chat_message_pinned(chat_id.clone(), message_id, pinned)
+        .await?;
+    if let Some(account) = account
+        && state.database.current_user_id().await.ok().flatten().as_deref()
+            == Some(account.as_str())
+    {
+        let _ = window.app_handle().emit(
+            "chat-pins-cache-changed",
+            serde_json::json!({
+                "accountId": account,
+                "chatId": chat_id,
+                "sourceWindow": window.label(),
+            }),
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]

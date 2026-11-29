@@ -1,7 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageId } from "../../i18n/messages";
 import type { StartupStage } from "./startup-types";
-import { ArrowRight, LoaderCircle, RefreshCw } from "lucide-react";
+import { ArrowClockwiseRegular, ArrowRightRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import teamsIcon from "../../assets/startup/microsoft-teams-app-icon.png";
 
 export type { StartupStage };
@@ -99,7 +99,7 @@ export function StartupExperience({
               <p className="max-w-[320px] text-[12px] leading-[18px] text-startup-danger">{message}</p>
             ) : (
               <p className="flex items-center gap-2 text-[11px] leading-[18px] text-startup-muted">
-                <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                <SpinnerIosRegular fontSize={24} className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 {t("startup.signingIn")}
               </p>
             )}
@@ -113,9 +113,9 @@ export function StartupExperience({
             onClick={onAction}
             disabled={actionDisabled || busy}
           >
-            {busy ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : error ? <RefreshCw className="size-4" aria-hidden="true" /> : null}
+            {busy ? <SpinnerIosRegular fontSize={24} className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : error ? <ArrowClockwiseRegular fontSize={24} className="size-4" aria-hidden="true" /> : null}
             <span>{busy ? t("startup.signingIn") : buttonText}</span>
-            {!busy && !error && <ArrowRight className="size-4" aria-hidden="true" />}
+            {!busy && !error && <ArrowRightRegular fontSize={24} className="size-4" aria-hidden="true" />}
           </button>
         )}
 

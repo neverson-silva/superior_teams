@@ -24,3 +24,6 @@ export const tauriStateStorage: StateStorage = {
 /** Pass this to Zustand's persist middleware to opt a store into file persistence. */
 export const createTauriJSONStorage = () =>
   createJSONStorage(() => tauriStateStorage);
+
+export const watchTauriStorageKey = (name: string, onChange: () => void) =>
+  store.onKeyChange<string>(name, onChange);

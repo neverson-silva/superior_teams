@@ -32,6 +32,8 @@ const PAGE_SIZE: usize = 50;
 const MAX_RECENT_CATCHUP_PAGES: usize = 5;
 const MAX_UNREAD_CHAT_IDS: usize = 200;
 
+type ChatOperationLocks = tauri::async_runtime::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageSyncStats {
@@ -86,8 +88,8 @@ pub struct MessageEngine<R: MessageRemote> {
     background_chat_catalog_complete: Arc<AtomicBool>,
     chat_catalog_page_requests: Arc<AtomicU64>,
     history_sync: Arc<tauri::async_runtime::Mutex<()>>,
-    chat_sync_locks:
-        Arc<tauri::async_runtime::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    chat_sync_locks: Arc<ChatOperationLocks>,
+    chat_pin_locks: Arc<ChatOperationLocks>,
     sync_permits: Arc<tokio::sync::Semaphore>,
     remote_page_requests: Arc<AtomicU64>,
     fresh_sync_skips: Arc<AtomicU64>,
@@ -109,6 +111,7 @@ impl<R: MessageRemote> MessageEngine<R> {
             chat_catalog_page_requests: Arc::new(AtomicU64::new(0)),
             history_sync: Arc::default(),
             chat_sync_locks: Arc::default(),
+            chat_pin_locks: Arc::default(),
             sync_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             remote_page_requests: Arc::new(AtomicU64::new(0)),
             fresh_sync_skips: Arc::new(AtomicU64::new(0)),
@@ -866,7 +869,14 @@ impl<R: MessageRemote> MessageEngine<R> {
     }
 
     async fn chat_sync_gate(&self, chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut gates = self.chat_sync_locks.lock().await;
+        Self::chat_operation_gate(&self.chat_sync_locks, chat_id).await
+    }
+
+    async fn chat_operation_gate(
+        locks: &ChatOperationLocks,
+        chat_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = locks.lock().await;
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(chat_id).and_then(Weak::upgrade) {
             return gate;
@@ -2013,6 +2023,10 @@ impl<R: MessageRemote> MessageEngine<R> {
 
     pub async fn pinned_chat_message_ids(&self, chat_id: String) -> Result<Vec<String>, AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
+        let account = self.database.current_user_id().await?;
+        let gate = Self::chat_operation_gate(&self.chat_pin_locks, &chat_id).await;
+        let _pin = gate.lock().await;
+        self.require_pin_cache_account(account.as_deref()).await?;
         let conversation = self
             .database
             .conversation_by_id(chat_id.clone())
@@ -2038,6 +2052,8 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "O Graph demorou para responder sobre as mensagens fixadas.",
             )
         })??;
+        let _account = self.history_sync.lock().await;
+        self.require_pin_cache_account(account.as_deref()).await?;
         self.database
             .replace_cached_pinned_chat_message_ids(chat_id, ids.clone())
             .await?;
@@ -2063,6 +2079,7 @@ impl<R: MessageRemote> MessageEngine<R> {
     ) -> Result<Message, AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
         validate_chat_message_action_id(&message_id, "message")?;
+        let account = self.database.current_user_id().await?;
         self.database
             .conversation_by_id(chat_id.clone())
             .await?
@@ -2095,6 +2112,8 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "A mensagem fixada não corresponde à conversa solicitada.",
             ));
         }
+        let _account = self.history_sync.lock().await;
+        self.require_pin_cache_account(account.as_deref()).await?;
         self.database.apply_message_change(message.clone()).await?;
         self.message_cache.insert(message.clone());
         Ok(message)
@@ -2245,6 +2264,10 @@ impl<R: MessageRemote> MessageEngine<R> {
     ) -> Result<(), AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
         validate_chat_message_action_id(&message_id, "message")?;
+        let account = self.database.current_user_id().await?;
+        let gate = Self::chat_operation_gate(&self.chat_pin_locks, &chat_id).await;
+        let _pin = gate.lock().await;
+        self.require_pin_cache_account(account.as_deref()).await?;
         let message = self
             .database
             .get_message(chat_id.clone(), message_id.clone())
@@ -2274,9 +2297,21 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "O Graph demorou para confirmar a alteração da fixação.",
             )
         })??;
+        let _account = self.history_sync.lock().await;
+        self.require_pin_cache_account(account.as_deref()).await?;
         self.database
             .set_cached_chat_message_pinned(chat_id, message_id, pinned)
             .await
+    }
+
+    async fn require_pin_cache_account(&self, account: Option<&str>) -> Result<(), AppError> {
+        if account.is_some() && self.database.current_user_id().await?.as_deref() == account {
+            return Ok(());
+        }
+        Err(AppError::new(
+            "auth_required",
+            "A conta ativa mudou durante a ação de mensagem fixada.",
+        ))
     }
 
     pub async fn change_message_reaction(
@@ -2571,6 +2606,7 @@ fn validate_chat_message_action_id(value: &str, kind: &str) -> Result<(), AppErr
 
 fn normalize_create_chat_input(mut input: CreateChatInput) -> Result<CreateChatInput, AppError> {
     let mut seen_recipients = HashSet::new();
+    let allow_direct_object_id = input.recipients.len() == 1 && input.guest_recipients.is_empty();
     let mut normalize_recipients = |source: Vec<String>| -> Result<Vec<String>, AppError> {
         let mut normalized = Vec::with_capacity(source.len());
         for recipient in source {
@@ -2578,16 +2614,23 @@ fn normalize_create_chat_input(mut input: CreateChatInput) -> Result<CreateChatI
             if recipient.is_empty() {
                 continue;
             }
-            if recipient.len() > 256
-                || !recipient.contains('@')
-                || !recipient.split_once('@').is_some_and(|(name, domain)| {
-                    !name.is_empty() && !domain.is_empty() && !domain.contains('@')
-                })
-                || recipient.chars().any(|character| {
-                    character.is_whitespace()
-                        || character.is_control()
-                        || matches!(character, '\'' | '"' | '/' | '\\' | '?' | '&' | '=')
-                })
+            // Graph explicitly accepts a directory object ID in a one-to-one
+            // user's binding. A selected profile can identify the recipient
+            // without relying on their email alias or a mutable UPN.
+            let is_object_id = allow_direct_object_id
+                && uuid::Uuid::parse_str(recipient).is_ok_and(|id| {
+                    !id.is_nil() && id.to_string().eq_ignore_ascii_case(recipient)
+                });
+            if !is_object_id
+                && (recipient.len() > 256
+                    || !recipient.split_once('@').is_some_and(|(name, domain)| {
+                        !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+                    })
+                    || recipient.chars().any(|character| {
+                        character.is_whitespace()
+                            || character.is_control()
+                            || matches!(character, '\'' | '"' | '/' | '\\' | '?' | '&' | '=')
+                    }))
             {
                 return Err(AppError::new(
                     "invalid_chat_recipient",

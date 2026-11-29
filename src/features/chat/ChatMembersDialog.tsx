@@ -1,6 +1,13 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, LoaderCircle, UserRoundMinus, Users, UserRoundPlus, X } from "lucide-react";
+import {
+  DismissRegular,
+  ErrorCircleRegular,
+  PeopleRegular,
+  PersonAddRegular,
+  PersonSubtractRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import { readAppError } from "../../lib/app-error";
 import type { AuthIssue } from "../../stores/auth.store";
 import type { DirectoryPerson } from "./chat-types";
@@ -137,21 +144,21 @@ export function ChatMembersDialog({
     }}>
       <section ref={dialogRef} className="flex max-h-[min(560px,calc(100vh-40px))] w-[min(420px,100%)] flex-col overflow-hidden rounded-[14px] border border-line bg-surface-1 shadow-[0_18px_60px_var(--chat-members-dialog-box-shadow)]" role="dialog" aria-modal="true" aria-labelledby="chat-members-title">
         <header className="flex min-h-[62px] shrink-0 items-center gap-3 border-b border-line px-4 py-3">
-          <div className="grid size-9 shrink-0 place-items-center rounded-full bg-brand/10 text-brand-bright"><Users size={17} /></div>
+          <div className="grid size-9 shrink-0 place-items-center rounded-full bg-brand/10 text-brand-bright"><PeopleRegular fontSize={17} /></div>
           <div className="min-w-0 flex-1">
             <h2 id="chat-members-title" className="m-0 text-sm font-semibold">{t("chat-members.participants")}</h2>
             <p className="m-0 mt-0.5 truncate text-[11px] text-muted" title={chatTitle}>{chatTitle}</p>
           </div>
           <button ref={closeButtonRef} type="button" className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("chat-members.close")} onClick={onClose}>
-            <X size={17} />
+            <DismissRegular fontSize={17} />
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto p-3" aria-live="polite">
           {isLoading ? (
-            <div className="flex min-h-24 items-center justify-center gap-2 text-xs text-muted"><LoaderCircle className="animate-spin" size={19} /><span>{t("chat-members.loading")}</span></div>
+            <div className="flex min-h-24 items-center justify-center gap-2 text-xs text-muted"><SpinnerIosRegular className="animate-spin" fontSize={19} /><span>{t("chat-members.loading")}</span></div>
           ) : issue ? (
             <div className="flex min-h-24 flex-col items-center justify-center gap-2 text-center text-xs text-danger" role="alert">
-              <AlertCircle size={17} />
+              <ErrorCircleRegular fontSize={17} />
               <span>{issue.message}</span>
               <button type="button" className="min-h-8 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text hover:bg-surface-3" onClick={onRetry}>{t("chat-members.retry")}</button>
             </div>
@@ -191,7 +198,7 @@ export function ChatMembersDialog({
                 <p className="m-0 mt-1 text-[10px] text-muted">{t("chat-members.guestHelp")}</p>
                 <div className="mt-1.5" aria-live="polite">
                   {directoryQuery.trim().length > 0 && directoryQuery.trim().length < 2 && <p className="m-0 text-[10px] text-muted">{t("chat-members.minChars")}</p>}
-                  {isSearchingPeople && <p className="m-0 inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />{t("chat-members.searching")}</p>}
+                  {isSearchingPeople && <p className="m-0 inline-flex items-center gap-1.5 text-[10px] text-muted"><SpinnerIosRegular fontSize={12} className="animate-spin" />{t("chat-members.searching")}</p>}
                   {directoryIssue && <p className="m-0 text-[10px] text-warning" role="status">{directoryIssue}</p>}
                   {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p className="m-0 text-[10px] text-muted">{t("chat-members.noPeople")}</p>}
                 </div>
@@ -206,7 +213,7 @@ export function ChatMembersDialog({
                         {address && <span className="block truncate text-[10px] text-muted">{address}</span>}
                       </span>}</UserProfileHoverTarget>
                       <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface-2 px-2 text-[10px] font-medium text-app-text hover:border-brand hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!address || alreadyMember || Boolean(addingUserId) || Boolean(removingUserId)} onClick={() => void addPerson(person)}>
-                        {addingUserId === person.id ? <LoaderCircle size={12} className="animate-spin" /> : alreadyMember ? null : <UserRoundPlus size={12} />}
+                        {addingUserId === person.id ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : alreadyMember ? null : <PersonAddRegular fontSize={12} />}
                         {isCurrentUser ? t("chat-members.youAlready") : alreadyMember ? t("chat-members.already") : addingUserId === person.id ? t("chat-members.adding") : addAsGuest ? t("chat-members.addGuest") : t("chat-members.add")}
                       </button>
                     </li>;
@@ -229,15 +236,15 @@ export function ChatMembersDialog({
                       {canRemove && (confirmRemoveId === member.userId ? <span className="ml-auto inline-flex shrink-0 items-center gap-1">
                         <span className="sr-only">{t("chat-members.confirmRemove", { name: name })}</span>
                         <button type="button" className="inline-flex min-h-7 items-center rounded-md bg-danger/10 px-2 text-[10px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => onRemove(member.userId!)}>
-                          {removingUserId === member.userId ? <LoaderCircle size={12} className="animate-spin" /> : t("chat-members.confirm")}
+                          {removingUserId === member.userId ? <SpinnerIosRegular fontSize={12} className="animate-spin" /> : t("chat-members.confirm")}
                         </button>
                         <button type="button" className="inline-flex min-h-7 items-center rounded-md px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(null)}>{t("chat-members.cancel")}</button>
-                      </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={t("chat-members.removeFromGroup", { name: name })} title={t("chat-members.removeTitle")} disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><UserRoundMinus size={14} /></button>)}
+                      </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={t("chat-members.removeFromGroup", { name: name })} title={t("chat-members.removeTitle")} disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><PersonSubtractRegular fontSize={14} /></button>)}
                     </li>}</UserProfileHoverTarget>
                   );
                 })}
               </ul>
-              {actionIssue && <div className="mt-3 flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 p-2 text-[11px] text-danger" role="alert"><AlertCircle size={15} className="mt-0.5 shrink-0" /><span>{actionIssue}</span></div>}
+              {actionIssue && <div className="mt-3 flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 p-2 text-[11px] text-danger" role="alert"><ErrorCircleRegular fontSize={15} className="mt-0.5 shrink-0" /><span>{actionIssue}</span></div>}
             </>
           )}
         </div>

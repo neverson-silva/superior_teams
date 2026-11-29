@@ -54,6 +54,10 @@ const GRAPH_MESSAGE_NEXT_PREFIX: &str = "graph-message:next:";
 const DIRECTORY_SEARCH_SCOPE: &str = "User.ReadBasic.All";
 const DIRECTORY_SEARCH_LIMIT: usize = 8;
 
+fn chat_read_scope_unavailable(error: &AppError) -> bool {
+    matches!(error.code.as_str(), "graph_forbidden" | "graph_scope_unavailable")
+}
+
 #[derive(Clone)]
 pub struct GraphClient {
     auth: Arc<AuthService>,
@@ -589,7 +593,7 @@ impl GraphClient {
             let page: ODataPage<GraphChat> = self.get_json(&url, "Chat.ReadBasic").await?;
             for chat in page.value {
                 if remaining.remove(&chat.id) {
-                    let is_unread = chat.unread_state();
+                    let is_unread = chat.unread_state(current_user_id);
                     unread_states.push(ChatUnreadState {
                         chat_id: chat.id,
                         is_unread,
@@ -2028,6 +2032,7 @@ struct GraphChat {
 struct GraphChatPreview {
     created_date_time: Option<String>,
     is_deleted: Option<bool>,
+    message_type: Option<String>,
     body: Option<GraphBody>,
     from: Option<GraphFrom>,
 }
@@ -2205,20 +2210,46 @@ impl GraphBody {
 }
 
 impl GraphChat {
-    fn unread_state(&self) -> Option<bool> {
-        let preview_created_at = self
-            .last_message_preview
+    fn unread_state(&self, current_user_id: &str) -> Option<bool> {
+        let preview = self.last_message_preview.as_ref()?;
+        if preview.is_deleted == Some(true)
+            || preview.message_type.as_deref().is_some_and(|message_type| {
+                message_type.eq_ignore_ascii_case("systemEvent")
+                    || message_type.eq_ignore_ascii_case("chatEvent")
+                    || message_type.eq_ignore_ascii_case("systemEventMessage")
+            })
+        {
+            return Some(false);
+        }
+
+        let preview_created_at = preview.created_date_time.as_deref()?;
+        let sender_id = preview
+            .from
             .as_ref()
-            .and_then(|message| message.created_date_time.as_deref())?;
-        let last_read_at = self
+            .and_then(|from| from.user.as_ref())
+            .and_then(|sender| sender.id.as_deref());
+        let last_from_me = sender_id.is_some_and(|sender| same_user(sender, current_user_id));
+        if last_from_me {
+            return Some(false);
+        }
+
+        if let Some(last_read_at) = self
             .viewpoint
             .as_ref()
-            .and_then(|viewpoint| viewpoint.last_message_read_date_time.as_deref())?;
-        compare_graph_timestamps(preview_created_at, last_read_at)
+            .and_then(|viewpoint| viewpoint.last_message_read_date_time.as_deref())
+        {
+            return compare_graph_timestamps(preview_created_at, last_read_at);
+        }
+
+        // A missing read horizon means Teams has no recorded read time for this
+        // chat. Match the native read-horizon behavior: an incoming last message
+        // is unread, while our own last message is not.
+        let sender_id = sender_id?;
+        Some(!same_user(sender_id, current_user_id))
     }
 
     fn into_conversation(self, current_user_id: &str) -> Conversation {
-        let is_unread = self.unread_state();
+        let is_unread = self.unread_state(current_user_id);
         // Graph occasionally reports a meeting thread as a group chat. The
         // Teams thread id is the stable discriminator used by the chat service.
         let chat_type = if self.id.to_ascii_lowercase().starts_with("19:meeting_") {
@@ -2937,7 +2968,27 @@ impl MessageRemote for GraphClient {
     }
 
     fn pinned_chat_message_ids(&self, chat_id: String) -> RemoteFuture<'_, Vec<String>> {
-        Box::pin(async move { self.list_graph_pinned_chat_message_ids(&chat_id).await })
+        Box::pin(async move {
+            let result = self.list_graph_pinned_chat_message_ids(&chat_id).await;
+            if !matches!(&result, Err(error) if chat_read_scope_unavailable(error)) {
+                return result;
+            }
+
+            let session = self.auth.session().await?;
+            let pins = chatsvc::Pins::new(&session)
+                .chat_pins(&chat_id)
+                .await
+                .map_err(|error| match error {
+                    chatsvc::Error::AccessDenied => AppError::new("teams_forbidden", error.to_string()),
+                    chatsvc::Error::Session(error) => map_teams_session_error(error),
+                    _ => AppError::new("pinned_messages_unavailable", error.to_string()),
+                })?;
+            let mut seen = HashSet::new();
+            Ok(pins.into_iter().map(|pin| pin.message_id)
+                .filter(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
+                    && seen.insert(id.clone()))
+                .collect())
+        })
     }
 
     fn set_chat_message_pinned(
@@ -2959,8 +3010,16 @@ impl MessageRemote for GraphClient {
         current_user_id: String,
     ) -> RemoteFuture<'_, Message> {
         Box::pin(async move {
-            self.get_graph_chat_message_by_id(&chat_id, &message_id, &current_user_id)
-                .await
+            let result = self.get_graph_chat_message_by_id(&chat_id, &message_id, &current_user_id).await;
+            if !matches!(&result, Err(error) if chat_read_scope_unavailable(error)) {
+                return result;
+            }
+            self.chat_service
+                .search_message_context(&chat_id, &message_id, &current_user_id)
+                .await?
+                .into_iter()
+                .find(|message| message.id == message_id)
+                .ok_or_else(|| AppError::new("message_context_missing", "O Teams não retornou a mensagem solicitada."))
         })
     }
 

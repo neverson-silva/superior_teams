@@ -1,7 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { formatMessage } from "../../i18n/format";
 import { useEffect, useState } from "react";
-import { Clock3, RefreshCw, Users } from "lucide-react";
+import { ArrowClockwiseRegular, ClockRegular, PeopleRegular } from "@fluentui/react-icons";
 import { CalendarDialog } from "./CalendarDialog";
 import { formatDate as formatLocalizedDate } from "../../i18n/format";
 
@@ -82,7 +82,7 @@ export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string
   return (
     <CalendarDialog title={selected ? t("calendar-attendance.title") : t("calendar-attendance.reports")} busy={loading} onClose={onClose}>
       <div className="grid max-h-[min(70vh,_620px)] gap-3 overflow-auto p-4">
-        {loading && <p className="flex items-center gap-2 text-sm text-muted" role="status"><RefreshCw size={15} className="animate-spin" /> {t("calendar-attendance.loading")}</p>}
+        {loading && <p className="flex items-center gap-2 text-sm text-muted" role="status"><ArrowClockwiseRegular fontSize={15} className="animate-spin" /> {t("calendar-attendance.loading")}</p>}
         {issue && <p className="text-sm text-danger" role="alert">{issue}</p>}
         {!loading && selected && <button type="button" className="w-fit text-sm font-medium text-brand hover:underline" onClick={() => { setSelected(null); setRecords([]); setIssue(""); }}>{t("calendar-attendance.allReports")}</button>}
         {!loading && !issue && selected && <>
@@ -94,8 +94,8 @@ export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string
                 <span className="truncate text-sm font-medium text-app-text">{record.displayName || record.emailAddress || t("calendar-attendance.unidentified")}</span>
                 {record.emailAddress && record.displayName && <span className="truncate text-xs text-muted">{record.emailAddress}</span>}
                 <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
-                  {record.role && <span className="inline-flex items-center gap-1"><Users size={12} /> {record.role}</span>}
-                  <span className="inline-flex items-center gap-1"><Clock3 size={12} /> {formatDuration(record.totalAttendanceInSeconds, locale)}</span>
+                  {record.role && <span className="inline-flex items-center gap-1"><PeopleRegular fontSize={12} /> {record.role}</span>}
+                  <span className="inline-flex items-center gap-1"><ClockRegular fontSize={12} /> {formatDuration(record.totalAttendanceInSeconds, locale)}</span>
                   {record.intervals.length > 0 && <span>{formatDate(record.intervals[0].joinedAt, locale)} – {formatDate(record.intervals[record.intervals.length - 1]?.leftAt ?? null, locale)}</span>}
                 </span>
               </li>

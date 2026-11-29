@@ -1,6 +1,18 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { CalendarClock, Check, Clock3, Expand, MapPin, MessageSquare, MoreHorizontal, RefreshCw, Send, Video, X } from "lucide-react";
+import {
+  ArrowClockwiseRegular,
+  CalendarClockRegular,
+  ChatEmptyRegular,
+  CheckmarkRegular,
+  ClockRegular,
+  DismissRegular,
+  LocationRegular,
+  MaximizeRegular,
+  MoreHorizontalRegular,
+  SendRegular,
+  VideoRegular,
+} from "@fluentui/react-icons";
 import { calendarIssue, clockTime, loadCalendarEventAttendees, type CalendarAttendee, type CalendarEvent, type CalendarResponse } from "./calendar";
 import { formatDate } from "../../i18n/format";
 import type { MessageId } from "../../i18n/messages";
@@ -109,29 +121,29 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
         <div className="min-h-0 overflow-y-auto">
           <header className="flex items-start gap-3 px-5 pb-4 pt-4">
             <h2 className="m-0 min-w-0 flex-1 text-[19px] font-semibold leading-6 text-app-text">{event.title}</h2>
-            <button type="button" aria-expanded={expanded} className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={expanded ? t("calendar.eventPopover.shrink") : t("calendar.eventPopover.expand")} title={expanded ? t("calendar.eventPopover.reduce") : t("calendar.eventPopover.expandShort")} onClick={() => setExpanded((value) => !value)}><Expand size={17} /></button>
+            <button type="button" aria-expanded={expanded} className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={expanded ? t("calendar.eventPopover.shrink") : t("calendar.eventPopover.expand")} title={expanded ? t("calendar.eventPopover.reduce") : t("calendar.eventPopover.expandShort")} onClick={() => setExpanded((value) => !value)}><MaximizeRegular fontSize={17} /></button>
           </header>
 
           {(joinUrl || event.threadId) && <div className="flex gap-2 px-4 pb-3">
-            {joinUrl && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => onJoin(joinUrl)}><Video size={15} /> {t("calendar.eventPopover.join")}</button>}
-            {event.threadId && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => onOpenChat(event.threadId!)}><MessageSquare size={15} /> {t("calendar.eventPopover.chat")}</button>}
+            {joinUrl && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => onJoin(joinUrl)}><VideoRegular fontSize={15} /> {t("calendar.eventPopover.join")}</button>}
+            {event.threadId && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => onOpenChat(event.threadId!)}><ChatEmptyRegular fontSize={15} /> {t("calendar.eventPopover.chat")}</button>}
           </div>}
 
           <div className="mx-5 border-t border-line" />
-          <DetailRow icon={<Clock3 size={17} />}>
+          <DetailRow icon={<ClockRegular fontSize={17} />}>
             <div className="min-w-0 py-3 text-[13px] text-app-text">
               <p className="m-0 capitalize">{event.allDay ? `${formatDate(start, { weekday: "short", day: "numeric", month: "short", year: "2-digit" }, locale)} · ${t("calendar.eventPopover.allDay")}` : `${formatDate(start, { weekday: "short", day: "numeric", month: "short", year: "2-digit" }, locale)} ${clockTime(start)} – ${clockTime(end)}`}</p>
-              {event.isRecurring && <span className="mt-1 inline-flex items-center gap-1 text-muted"><RefreshCw size={12} /> {t("calendar.eventPopover.series")}</span>}
+              {event.isRecurring && <span className="mt-1 inline-flex items-center gap-1 text-muted"><ArrowClockwiseRegular fontSize={12} /> {t("calendar.eventPopover.series")}</span>}
             </div>
           </DetailRow>
           <div className="mx-5 border-t border-line" />
 
-          <DetailRow icon={<MapPin size={17} />}>
+          <DetailRow icon={<LocationRegular fontSize={17} />}>
             <p className="m-0 py-3 text-[13px] text-app-text">{event.location || (joinUrl ? t("calendar.eventPopover.teamsMeeting") : t("calendar.eventPopover.noLocation"))}</p>
           </DetailRow>
           <div className="mx-5 border-t border-line" />
 
-          <DetailRow icon={<MessageSquare size={17} />}>
+          <DetailRow icon={<ChatEmptyRegular fontSize={17} />}>
             <div className="min-w-0 py-3">
               <p className="m-0 text-[13px] text-app-text">{event.isOrganizer ? t("calendar.eventPopover.organized") : `${event.organizerName || t("calendar.eventPopover.organizer")} ${t("calendar.eventPopover.invited")}`}</p>
               {attendeesLoading ? <p className="mb-0 mt-1 text-xs text-muted">{t("calendar.eventPopover.loading")}</p> : attendeeIssue ? <p className="mb-0 mt-1 text-xs text-muted">{attendeeIssue}</p> : attendees.length > 0 && <p className="mb-0 mt-1 text-xs text-muted">{accepted} {t("calendar.eventPopover.accepted")}{declined ? `, ${declined} ${t("calendar.eventPopover.declined")}` : ""}{noResponse ? `, ${t("calendar.eventPopover.noReply")} ${noResponse}` : ""}</p>}
@@ -148,7 +160,7 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
           </div>}
 
           <div className="mx-5 border-t border-line" />
-          <DetailRow icon={<CalendarClock size={17} />}>
+          <DetailRow icon={<CalendarClockRegular fontSize={17} />}>
             <div className="min-w-0 py-3 text-[13px] text-muted">
               <p className={`m-0 whitespace-pre-wrap ${expanded ? "" : "line-clamp-4"}`}>{event.description || t("calendar.eventPopover.description")}</p>
             </div>
@@ -167,12 +179,12 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
               <label className="sr-only" htmlFor="calendar-response-comment">{t("calendar.eventPopover.addMessage")}</label>
               <input id="calendar-response-comment" maxLength={500} value={comment} onChange={(e) => setComment(e.target.value)} placeholder={t("calendar.eventPopover.addMessage")} className="mt-2 h-9 w-full rounded-md border border-line bg-surface-1 px-2.5 text-xs text-app-text placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright" />
               <footer className="mt-3 flex flex-wrap items-center gap-2">
-                <button type="button" disabled={busy} className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60" onClick={() => onRespond("accept", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id)}><Check size={15} className="text-good" /> {t("calendar.eventPopover.accept")}</button>
-                <button type="button" disabled={busy} className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60" onClick={() => onRespond("decline", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id)}><X size={15} className="text-danger" /> {t("calendar.eventPopover.decline")}</button>
+                <button type="button" disabled={busy} className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60" onClick={() => onRespond("accept", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id)}><CheckmarkRegular fontSize={15} className="text-good" /> {t("calendar.eventPopover.accept")}</button>
+                <button type="button" disabled={busy} className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60" onClick={() => onRespond("decline", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id)}><DismissRegular fontSize={15} className="text-danger" /> {t("calendar.eventPopover.decline")}</button>
                 <div className="relative ml-auto">
-                  <button type="button" aria-label={t("calendar.eventPopover.more")} className="grid h-9 w-9 cursor-pointer place-items-center rounded-md border border-line bg-surface-1 text-muted hover:bg-surface-3" onClick={() => setMoreOpen((open) => !open)}><MoreHorizontal size={17} /></button>
+                  <button type="button" aria-label={t("calendar.eventPopover.more")} className="grid h-9 w-9 cursor-pointer place-items-center rounded-md border border-line bg-surface-1 text-muted hover:bg-surface-3" onClick={() => setMoreOpen((open) => !open)}><MoreHorizontalRegular fontSize={17} /></button>
                   {moreOpen && <div className="absolute bottom-full right-0 z-10 mb-1 w-48 rounded-md border border-line bg-surface-3 p-1 shadow-xl">
-                    <button type="button" disabled={busy} className="w-full cursor-pointer rounded px-3 py-2 text-left text-xs hover:bg-surface-2 disabled:cursor-wait" onClick={() => { onRespond("tentativelyAccept", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id); setMoreOpen(false); }}><Send size={13} className="mr-2 inline" /> {t("calendar.eventPopover.maybe")}</button>
+                    <button type="button" disabled={busy} className="w-full cursor-pointer rounded px-3 py-2 text-left text-xs hover:bg-surface-2 disabled:cursor-wait" onClick={() => { onRespond("tentativelyAccept", comment, sendEmail, replyScope === "series" && event.seriesMasterId ? event.seriesMasterId : event.id); setMoreOpen(false); }}><SendRegular fontSize={13} className="mr-2 inline" /> {t("calendar.eventPopover.maybe")}</button>
                     {joinUrl && <button type="button" className="w-full cursor-pointer rounded px-3 py-2 text-left text-xs hover:bg-surface-2" onClick={() => { onTranscript(joinUrl); setMoreOpen(false); }}>{t("calendar.eventPopover.transcripts")}</button>}
                     {joinUrl && <button type="button" className="w-full cursor-pointer rounded px-3 py-2 text-left text-xs hover:bg-surface-2" onClick={() => { onAttendance(joinUrl); setMoreOpen(false); }}>{t("calendar.eventPopover.attendance")}</button>}
                     {event.isOrganizer && <button type="button" className="w-full cursor-pointer rounded px-3 py-2 text-left text-xs hover:bg-surface-2" onClick={() => { onEdit(); setMoreOpen(false); }}>{t("calendar.eventPopover.edit")}</button>}

@@ -41,6 +41,9 @@ enum RealtimeSignal {
         conversation_id: String,
         refresh_list: bool,
     },
+    PinsChanged {
+        conversation_id: String,
+    },
     MessageReceived {
         conversation_id: String,
         message_id: String,
@@ -117,6 +120,7 @@ impl TeamsRealtime {
         &self,
         app: AppHandle,
         user_ids: Vec<String>,
+        update_subscription: bool,
     ) -> Result<PresenceSnapshotSummary, AppError> {
         let status = self.auth.status().await?;
         if !status.authenticated {
@@ -127,7 +131,7 @@ impl TeamsRealtime {
         }
         let mut users = normalize_user_ids(user_ids).into_iter().collect::<Vec<_>>();
         users.sort_unstable();
-        {
+        if update_subscription {
             let mut watch = self.presence_watch.lock().await;
             if watch.user_ids != users {
                 watch.user_ids.clone_from(&users);
@@ -240,20 +244,22 @@ impl TeamsRealtime {
         }
         // The startup barrier needs the initial snapshot, not completion of the
         // realtime handshake. Keep subscription setup alive in the background.
-        let auth = self.auth.clone();
-        let presence_watch = self.presence_watch.clone();
-        let subscription_gate = self.presence_subscription_gate.clone();
-        tauri::async_runtime::spawn(async move {
-            if subscribe_current_presence(auth, presence_watch, subscription_gate)
-                .await
-                .is_err()
-            {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "[presence] live subscription was not confirmed; retaining the last confirmed presence state"
-                );
-            }
-        });
+        if update_subscription {
+            let auth = self.auth.clone();
+            let presence_watch = self.presence_watch.clone();
+            let subscription_gate = self.presence_subscription_gate.clone();
+            tauri::async_runtime::spawn(async move {
+                if subscribe_current_presence(auth, presence_watch, subscription_gate)
+                    .await
+                    .is_err()
+                {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[presence] live subscription was not confirmed; retaining the last confirmed presence state"
+                    );
+                }
+            });
+        }
         if !fetched_any && !valid_cache.is_empty() {
             #[cfg(debug_assertions)]
             eprintln!(
@@ -494,6 +500,11 @@ fn realtime_signal(event: RealtimeEvent) -> Option<RealtimeSignal> {
             StatusKind::MessageLoss => Some(RealtimeSignal::MessageLoss),
         },
         RealtimeEvent::Message(message) => {
+            if message.kind == EventKind::PinsChanged {
+                return message
+                    .conversation_id
+                    .map(|conversation_id| RealtimeSignal::PinsChanged { conversation_id });
+            }
             if message.kind == EventKind::NewMessage {
                 if let (Some(conversation_id), Some(message_id)) =
                     (message.conversation_id.clone(), message.message_id.clone())
@@ -555,6 +566,21 @@ mod tests {
             realtime_signal(event(EventKind::ThreadUpdate)),
             Some(RealtimeSignal::ConversationChanged { .. })
         ));
+    }
+
+    #[test]
+    fn pinned_items_changes_are_emitted_as_chat_invalidation() {
+        let event = RealtimeEvent::Message(MessageEvent {
+            resource_type: "NewMessage".into(),
+            kind: EventKind::PinsChanged,
+            conversation_id: Some("chat-1".into()),
+            message_id: None,
+            received_at: Utc::now(),
+        });
+        let value = serde_json::to_value(realtime_signal(event).expect("pin signal available"))
+            .expect("pin signal serializes");
+        assert_eq!(value["kind"], "pinsChanged");
+        assert_eq!(value["conversationId"], "chat-1");
     }
 
     #[test]

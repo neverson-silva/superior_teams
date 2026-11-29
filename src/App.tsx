@@ -5,12 +5,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { RefreshCw } from "lucide-react";
+import { ArrowClockwiseRegular } from "@fluentui/react-icons";
 import { AppRail } from "./components/AppRail";
 import { TopBar } from "./components/TopBar";
 import { AuthScreen } from "./features/auth/AuthScreen";
 import { StartupExperience } from "./features/auth/StartupExperience";
-import { startChatSyncService } from "./features/chat/chat-sync-service";
+import { publishChatSync, startChatSyncService } from "./features/chat/chat-sync-service";
 import { availabilityFollowIds, availabilityFollowName, normalizeTeamsIdentity } from "./features/chat/presence-follow";
 
 import {
@@ -29,7 +29,8 @@ import { isReauthenticationIssue, useAuthStore } from "./stores/auth.store";
 import { readAppError } from "./lib/app-error";
 import { usePresenceStore } from "./stores/presence.store";
 import type { GlobalSearchCalendarEvent, GlobalSearchCategory, GlobalSearchPerson } from "./features/search/search-types";
-import { UserProfileHoverProvider, type ProfileHoverAction } from "./features/chat/UserProfileHoverCard";
+import { UserProfileHoverProvider, type ProfileHoverView } from "./features/chat/UserProfileHoverCard";
+import { profileChatAccountId, sendQuickProfileMessage, type ProfileChatTarget } from "./features/chat/profile-chat";
 
 const ChatScreen = lazy(() => import("./features/chat/ChatScreen").then((module) => ({ default: module.ChatScreen })));
 const TeamsScreen = lazy(() => import("./features/teams/TeamsScreen").then((module) => ({ default: module.TeamsScreen })));
@@ -41,15 +42,15 @@ export type AppScreen = "chat" | "teams" | "calendar" | "settings" | "search";
 type SearchConversationRequest = { chatId: string; messageId?: string; requestId: string };
 type TeamChannelNavigationRequest = { channelId: string; messageId?: string; requestId: string };
 type SearchPageRequest = { query: string; category: GlobalSearchCategory };
-type SearchProfileRequest = { person: GlobalSearchPerson; requestId: string };
-type ProfileHoverActionRequest = { person: GlobalSearchPerson; action: ProfileHoverAction; requestId: string };
+type SearchProfileRequest = { person: GlobalSearchPerson; view: ProfileHoverView; requestId: string };
+type ProfileHoverActionRequest = { person: ProfileChatTarget; accountId: string; requestId: string };
 type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
 
 function LocalizedLoadingFallback() {
   const { t } = useLocale();
 
-  return <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-app-bg text-sm text-muted" role="status" aria-live="polite"><RefreshCw size={16} className="animate-spin" aria-hidden="true" />{t("app-shell.loadingArea")}</div>;
+  return <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-app-bg text-sm text-muted" role="status" aria-live="polite"><ArrowClockwiseRegular fontSize={16} className="animate-spin" aria-hidden="true" />{t("app-shell.loadingArea")}</div>;
 }
 
 type PresenceNotificationState = { availability: string; observedAt: number };
@@ -79,6 +80,7 @@ export default function App() {
   const [nativeWindowMaterial, setNativeWindowMaterial] = useState(false);
   const [mainWindowPresented, setMainWindowPresented] = useState(false);
   const mainWindowPresentedRef = useRef(mainWindowPresented);
+  const appSurfaceRef = useRef<HTMLDivElement>(null);
   mainWindowPresentedRef.current = mainWindowPresented;
   const [mainFirstFramePresented, setMainFirstFramePresented] = useState(false);
   const [startupChatSnapshot, setStartupChatSnapshot] = useState<ChatStartupSnapshot | null>(null);
@@ -298,7 +300,7 @@ export default function App() {
           }
           // Refresh chat rows as soon as the bounded page is durable. Notification
           // policy and native banner delivery continue independently afterwards.
-          window.dispatchEvent(new CustomEvent("superior-teams:chat-synced", { detail: { chatId } }));
+          publishChatSync(chatId);
           if (import.meta.env.DEV) console.debug("[realtime-delivery] sync-complete", {
             remoteSyncMs: Math.round(performance.now() - startedAt),
           });
@@ -572,6 +574,10 @@ export default function App() {
       started = true;
       window.cancelAnimationFrame(frame);
       window.clearTimeout(fallbackTimer);
+      const surface = appSurfaceRef.current;
+      if (surface && !surface.contains(document.activeElement)) {
+        surface.focus({ preventScroll: true });
+      }
       void invoke("finish_startup", { authenticated: authStatus === "authenticated" })
         .catch(() => {})
         .finally(() => {
@@ -800,6 +806,7 @@ export default function App() {
     setSearchPageRequest(null);
     setSearchConversationRequest(null);
     setSearchProfileRequest(null);
+    setProfileHoverActionRequest(null);
     setTeamChannelNavigationRequest(null);
     setCalendarSearchNavigationRequest(null);
     searchReturnScreenRef.current = "chat";
@@ -821,14 +828,18 @@ export default function App() {
     setSearchConversationRequest({ chatId, messageId, requestId: crypto.randomUUID() });
   }, [navigateScreen]);
 
-  const openSearchPerson = useCallback((person: GlobalSearchPerson) => {
+  const openSearchPerson = useCallback((person: GlobalSearchPerson, view: ProfileHoverView = "overview") => {
     navigateScreen("chat");
-    setSearchProfileRequest({ person, requestId: crypto.randomUUID() });
+    setSearchProfileRequest({ person, view, requestId: crypto.randomUUID() });
   }, [navigateScreen]);
 
-  const dispatchProfileHoverAction = useCallback((person: { id: string; displayName: string }, action: ProfileHoverAction) => {
+  const finishSearchProfile = useCallback((requestId: string) => {
+    setSearchProfileRequest((current) => current?.requestId === requestId ? null : current);
+  }, []);
+
+  const dispatchProfileHoverAction = useCallback((person: ProfileChatTarget) => {
     navigateScreen("chat");
-    setProfileHoverActionRequest({ person, action, requestId: crypto.randomUUID() });
+    setProfileHoverActionRequest({ person, accountId: profileChatAccountId(), requestId: crypto.randomUUID() });
   }, [navigateScreen]);
 
   const finishProfileHoverAction = useCallback((requestId: string) => {
@@ -931,8 +942,8 @@ export default function App() {
   );
 
   return (
-    <UserProfileHoverProvider onShowMore={openSearchPerson} onAction={dispatchProfileHoverAction}>
-    <div data-native-window-material={nativeWindowMaterial ? "true" : "false"} className={`group/app isolate flex h-full min-h-0 flex-col overflow-hidden rounded-window [clip-path:inset(0_round_12px)] font-sans text-app-text ${nativeWindowMaterial ? "bg-transparent" : "bg-app-bg"}`}>
+    <UserProfileHoverProvider onShowMore={openSearchPerson} onAction={dispatchProfileHoverAction} onQuickMessage={sendQuickProfileMessage}>
+    <div ref={appSurfaceRef} tabIndex={-1} data-native-window-material={nativeWindowMaterial ? "true" : "false"} className={`group/app isolate flex h-full min-h-0 flex-col overflow-hidden rounded-window [clip-path:inset(0_round_12px)] font-sans text-app-text focus:outline-none ${nativeWindowMaterial ? "bg-transparent" : "bg-app-bg"}`}>
       <TopBar
         authStatus={authStatus}
         onOpenConversation={openSearchConversation}
@@ -965,6 +976,7 @@ export default function App() {
                 searchConversationRequest={searchConversationRequest}
                 searchProfileRequest={searchProfileRequest}
                 onSearchConversationRequestHandled={finishSearchConversationRequest}
+                onSearchProfileRequestHandled={finishSearchProfile}
                 profileHoverActionRequest={profileHoverActionRequest}
                 onProfileHoverActionHandled={finishProfileHoverAction}
                 showCallPanel={callPanelOpen}

@@ -1,7 +1,7 @@
 import { useLocale } from "../i18n/LocaleProvider";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, Copy, Gauge, MemoryStick, X } from "lucide-react";
+import { CopyRegular, DismissRegular, GaugeRegular, PulseRegular, RamRegular } from "@fluentui/react-icons";
 import { readChatOpenMetrics } from "../features/chat/chat-open-metrics";
 import { readStartupTimeline } from "../features/chat/startup-metrics";
 import { readMessageImageLoadStats } from "../lib/message-media";
@@ -174,15 +174,15 @@ export function PerformanceDiagnostics() {
 
   return open ? <aside className="fixed bottom-4 right-4 z-[100] w-[min(390px,calc(100vw-2rem))] rounded-xl border border-line bg-surface-1 p-4 text-app-text shadow-xl" aria-label={t("performance-diagnostics.label")}>
     <header className="mb-3 flex items-center justify-between">
-      <h2 className="m-0 flex items-center gap-2 text-sm font-semibold"><Activity size={16} /> {t("performance-diagnostics.performance")}</h2>
+      <h2 className="m-0 flex items-center gap-2 text-sm font-semibold"><PulseRegular fontSize={16} /> {t("performance-diagnostics.performance")}</h2>
       <div className="flex items-center gap-1">
-        <button className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2 text-xs hover:bg-surface-3" type="button" onClick={() => void copyReport()}><Copy size={13} /> {copyLabel}</button>
-        <button className="inline-flex size-8 items-center justify-center rounded-md text-muted hover:bg-surface-2" type="button" aria-label={t("performance-diagnostics.close")} onClick={() => setOpen(false)}><X size={15} /></button>
+        <button className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2 text-xs hover:bg-surface-3" type="button" onClick={() => void copyReport()}><CopyRegular fontSize={13} /> {copyLabel}</button>
+        <button className="inline-flex size-8 items-center justify-center rounded-md text-muted hover:bg-surface-2" type="button" aria-label={t("performance-diagnostics.close")} onClick={() => setOpen(false)}><DismissRegular fontSize={15} /></button>
       </div>
     </header>
     <section className="grid grid-cols-2 gap-2 text-xs">
-      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><Gauge size={13} /> {t("performance-diagnostics.fpsWindow")}</span><b className="mt-1 block text-base">{frameSample?.fps ?? "—"}</b><span className="text-muted">p95 {frameSample ? `${frameSample.p95FrameMs} ms` : "—"} · {t("performance-diagnostics.slowFrames")} {frameSample ? `${frameSample.droppedPercent}%` : "—"}</span></div>
-      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><MemoryStick size={13} /> {t("performance-diagnostics.messageCache")}</span><b className="mt-1 block text-base">{cache ? formatMiB(cache.usedBytes, locale) : "—"}</b><span className="text-muted">{t("performance-diagnostics.of")} {cache ? formatMiB(cache.budgetBytes, locale) : "—"} · {formatNumber(cache?.entries ?? 0, undefined, locale)} {t("performance-diagnostics.records")} · {formatNumber(cache?.evictions ?? 0, undefined, locale)} {t("performance-diagnostics.evictions")}</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><GaugeRegular fontSize={13} /> {t("performance-diagnostics.fpsWindow")}</span><b className="mt-1 block text-base">{frameSample?.fps ?? "—"}</b><span className="text-muted">p95 {frameSample ? `${frameSample.p95FrameMs} ms` : "—"} · {t("performance-diagnostics.slowFrames")} {frameSample ? `${frameSample.droppedPercent}%` : "—"}</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><RamRegular fontSize={13} /> {t("performance-diagnostics.messageCache")}</span><b className="mt-1 block text-base">{cache ? formatMiB(cache.usedBytes, locale) : "—"}</b><span className="text-muted">{t("performance-diagnostics.of")} {cache ? formatMiB(cache.budgetBytes, locale) : "—"} · {formatNumber(cache?.entries ?? 0, undefined, locale)} {t("performance-diagnostics.records")} · {formatNumber(cache?.evictions ?? 0, undefined, locale)} {t("performance-diagnostics.evictions")}</span></div>
     </section>
     <section className="mt-2 grid grid-cols-2 gap-2 text-xs">
       <div className="rounded-lg bg-surface-2 p-2"><span className="text-muted">{t("performance-diagnostics.clickToRender")}</span><b className="mt-1 block text-base">p50 {chatOpenMetrics.p50Ms == null ? "—" : `${chatOpenMetrics.p50Ms} ms`}</b><span className="text-muted">p95 {chatOpenMetrics.p95Ms == null ? "—" : `${chatOpenMetrics.p95Ms} ms`} · {chatOpenMetrics.samples} {t("performance-diagnostics.openings")}</span></div>

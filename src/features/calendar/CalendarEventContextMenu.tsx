@@ -1,6 +1,19 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDownToLine, ArrowRight, CalendarPlus, Check, Copy, ExternalLink, LockKeyhole, Printer, Send, Shapes, Tag, Trash2 } from "lucide-react";
+import {
+  ArrowDownloadRegular,
+  ArrowRightRegular,
+  CalendarAddRegular,
+  CheckmarkRegular,
+  CopyRegular,
+  DeleteRegular,
+  LockClosedRegular,
+  OpenRegular,
+  PrintRegular,
+  SendRegular,
+  ShapesRegular,
+  TagRegular,
+} from "@fluentui/react-icons";
 import type { CalendarEvent } from "./calendar";
 
 import { readAppError } from "../../lib/app-error";
@@ -58,32 +71,32 @@ export function CalendarEventContextMenu({ event, x, y, categories, categoriesLo
     catch (error) { setIssue(readAppError(error, t("calendar-menu.actionError")).message); }
     finally { setPending(false); }
   };
-  const submenuButton = (id: string, label: string, icon: ReactNode, tint = "text-muted") => <button type="button" disabled={pending} className={row} aria-haspopup="menu" aria-expanded={submenu === id} onMouseEnter={() => setSubmenu(id)} onFocus={() => setSubmenu(id)} onClick={() => setSubmenu(submenu === id ? null : id)}><span className={tint}>{icon}</span><span className="flex-1">{label}</span><ArrowRight size={16} className="text-muted" /></button>;
-  const action = (label: string, icon: ReactNode, fn: () => void | Promise<void>, tint = "text-muted", selected = false) => <button type="button" role="menuitemradio" aria-checked={selected} disabled={pending} className={row} onClick={() => void act(fn)}><span className={tint}>{icon}</span><span className="flex-1">{label}</span>{selected && <Check size={15} className="text-brand-bright" />}</button>;
+  const submenuButton = (id: string, label: string, icon: ReactNode, tint = "text-muted") => <button type="button" disabled={pending} className={row} aria-haspopup="menu" aria-expanded={submenu === id} onMouseEnter={() => setSubmenu(id)} onFocus={() => setSubmenu(id)} onClick={() => setSubmenu(submenu === id ? null : id)}><span className={tint}>{icon}</span><span className="flex-1">{label}</span><ArrowRightRegular fontSize={16} className="text-muted" /></button>;
+  const action = (label: string, icon: ReactNode, fn: () => void | Promise<void>, tint = "text-muted", selected = false) => <button type="button" role="menuitemradio" aria-checked={selected} disabled={pending} className={row} onClick={() => void act(fn)}><span className={tint}>{icon}</span><span className="flex-1">{label}</span>{selected && <CheckmarkRegular fontSize={15} className="text-brand-bright" />}</button>;
 
   return <div className="fixed inset-0 z-[120]" role="presentation" onContextMenu={(e) => { e.preventDefault(); onClose(); }}>
     <section ref={ref} role="menu" aria-label={t("calendar-menu.options", { title: event.title })} className="absolute w-[min(258px,calc(100vw-16px))] overflow-visible rounded-md border border-line bg-chat-menu-background p-1 shadow-xl animate-profile-menu-enter motion-reduce:animate-none" style={{ top, left }} onMouseLeave={() => setSubmenu(null)}>
-      <button type="button" role="menuitem" className={row} onClick={() => { onPrint(); onClose(); }}><Printer size={19} className="text-muted" />{t("calendar-menu.print")}</button>
+      <button type="button" role="menuitem" className={row} onClick={() => { onPrint(); onClose(); }}><PrintRegular fontSize={19} className="text-muted" />{t("calendar-menu.print")}</button>
       <Divider />
-      <div className="relative">{submenuButton("open", t("calendar-menu.open"), <ExternalLink size={19} />)}
-        {submenu === "open" && <Submenu side={submenuSide}>{action(t("calendar-menu.details"), <ExternalLink size={17} />, onOpen)}{event.joinUrl && action(t("calendar-menu.join"), <CalendarPlus size={17} />, onJoin, "text-brand-bright")}</Submenu>}
+      <div className="relative">{submenuButton("open", t("calendar-menu.open"), <OpenRegular fontSize={19} />)}
+        {submenu === "open" && <Submenu side={submenuSide}>{action(t("calendar-menu.details"), <OpenRegular fontSize={17} />, onOpen)}{event.joinUrl && action(t("calendar-menu.join"), <CalendarAddRegular fontSize={17} />, onJoin, "text-brand-bright")}</Submenu>}
       </div>
-      <div className="relative">{submenuButton("forward", t("calendar-menu.forward"), <Send size={19} />, "text-brand-bright")}
-        {submenu === "forward" && <Submenu side={submenuSide}><button type="button" role="menuitem" className={row} onClick={() => { setForwardOpen(true); setSubmenu(null); }}><Send size={17} className="text-brand-bright" />{t("calendar-menu.email")}</button></Submenu>}
+      <div className="relative">{submenuButton("forward", t("calendar-menu.forward"), <SendRegular fontSize={19} />, "text-brand-bright")}
+        {submenu === "forward" && <Submenu side={submenuSide}><button type="button" role="menuitem" className={row} onClick={() => { setForwardOpen(true); setSubmenu(null); }}><SendRegular fontSize={17} className="text-brand-bright" />{t("calendar-menu.email")}</button></Submenu>}
       </div>
-      <div className="relative">{submenuButton("showAs", t("calendar-menu.showAs"), <Shapes size={19} />)}
-      {submenu === "showAs" && <Submenu side={submenuSide}>{([["free",t("calendar-menu.free")],["workingElsewhere",t("calendar-menu.elsewhere")],["tentative",t("calendar-menu.tentative")],["busy",t("calendar-menu.busy")],["oof",t("calendar-menu.oof")]] as const).map(([value,label])=>action(label,<Shapes size={16}/>,()=>onShowAs(value),"text-muted",event.showAs===value))}</Submenu>}
+      <div className="relative">{submenuButton("showAs", t("calendar-menu.showAs"), <ShapesRegular fontSize={19} />)}
+      {submenu === "showAs" && <Submenu side={submenuSide}>{([["free",t("calendar-menu.free")],["workingElsewhere",t("calendar-menu.elsewhere")],["tentative",t("calendar-menu.tentative")],["busy",t("calendar-menu.busy")],["oof",t("calendar-menu.oof")]] as const).map(([value,label])=>action(label,<ShapesRegular fontSize={16}/>,()=>onShowAs(value),"text-muted",event.showAs===value))}</Submenu>}
       </div>
-      <div className="relative">{submenuButton("categories", t("calendar-menu.categorize"), <Tag size={19} />, "text-brand-bright")}
+      <div className="relative">{submenuButton("categories", t("calendar-menu.categorize"), <TagRegular fontSize={19} />, "text-brand-bright")}
       {submenu === "categories" && <Submenu side={submenuSide}>{categoriesLoading ? <p className="px-3 py-2 text-xs text-muted">{t("calendar-menu.loading")}</p> : categories.length ? categories.map((category) => {
         const enabled = event.categories.some((name) => name.toLocaleLowerCase() === category.name.toLocaleLowerCase());
         return action(category.name, <CategoryDot color={category.color} />, () => onCategorize(enabled ? event.categories.filter((name) => name !== category.name) : [...event.categories, category.name]), "text-muted", enabled);
-      }) : <p className="px-3 py-2 text-xs text-muted">{t("calendar-menu.noCategories")}</p>}{event.categories.length > 0 && <><Divider />{action(t("calendar-menu.clearCategories"), <Tag size={16}/>, () => onCategorize([]))}</>}</Submenu>}</div>
-      <button type="button" role="menuitemcheckbox" aria-checked={event.sensitivity === "private"} disabled={pending} className={row} onClick={() => void act(() => onPrivate(event.sensitivity !== "private"))}><LockKeyhole size={19} className="text-warning" /><span className="flex-1">{t("calendar-menu.private")}</span>{event.sensitivity === "private" && <Check size={15} className="text-brand-bright" />}</button>
+      }) : <p className="px-3 py-2 text-xs text-muted">{t("calendar-menu.noCategories")}</p>}{event.categories.length > 0 && <><Divider />{action(t("calendar-menu.clearCategories"), <TagRegular fontSize={16}/>, () => onCategorize([]))}</>}</Submenu>}</div>
+      <button type="button" role="menuitemcheckbox" aria-checked={event.sensitivity === "private"} disabled={pending} className={row} onClick={() => void act(() => onPrivate(event.sensitivity !== "private"))}><LockClosedRegular fontSize={19} className="text-warning" /><span className="flex-1">{t("calendar-menu.private")}</span>{event.sensitivity === "private" && <CheckmarkRegular fontSize={15} className="text-brand-bright" />}</button>
       <Divider />
-      <button type="button" role="menuitem" disabled={pending} className={row} onClick={() => void act(onDuplicate)}><Copy size={19} className="text-muted" />{t("calendar-menu.duplicate")}</button>
-      <button type="button" role="menuitem" className={row} onClick={onSaveIcs}><ArrowDownToLine size={19} className="text-muted" />{t("calendar-menu.saveIcs")}</button>
-      {event.isRecurring ? <div className="relative">{submenuButton("delete", t("calendar-menu.delete"), <Trash2 size={19} />, "text-danger")}{submenu === "delete" && <Submenu side={submenuSide}>{action(t("calendar-menu.deleteOccurrence"), <Trash2 size={17} />, () => onDelete(event.id), "text-danger")}{event.seriesMasterId && action(t("calendar-menu.deleteSeries"), <Trash2 size={17} />, () => onDelete(event.seriesMasterId!), "text-danger")}</Submenu>}</div> : <button type="button" role="menuitem" className={row} onClick={() => { onDelete(event.id); onClose(); }}><Trash2 size={19} className="text-danger" /><span className="flex-1">{t("calendar-menu.delete")}</span></button>}
+      <button type="button" role="menuitem" disabled={pending} className={row} onClick={() => void act(onDuplicate)}><CopyRegular fontSize={19} className="text-muted" />{t("calendar-menu.duplicate")}</button>
+      <button type="button" role="menuitem" className={row} onClick={onSaveIcs}><ArrowDownloadRegular fontSize={19} className="text-muted" />{t("calendar-menu.saveIcs")}</button>
+      {event.isRecurring ? <div className="relative">{submenuButton("delete", t("calendar-menu.delete"), <DeleteRegular fontSize={19} />, "text-danger")}{submenu === "delete" && <Submenu side={submenuSide}>{action(t("calendar-menu.deleteOccurrence"), <DeleteRegular fontSize={17} />, () => onDelete(event.id), "text-danger")}{event.seriesMasterId && action(t("calendar-menu.deleteSeries"), <DeleteRegular fontSize={17} />, () => onDelete(event.seriesMasterId!), "text-danger")}</Submenu>}</div> : <button type="button" role="menuitem" className={row} onClick={() => { onDelete(event.id); onClose(); }}><DeleteRegular fontSize={19} className="text-danger" /><span className="flex-1">{t("calendar-menu.delete")}</span></button>}
       {issue && <p className="m-1 rounded bg-danger-subtle px-2 py-1 text-xs text-danger" role="alert">{issue}</p>}
     </section>
     {forwardOpen && <div className="fixed inset-0 z-[121] grid place-items-center bg-overlay-modal p-4" onMouseDown={(e)=>{if(e.target===e.currentTarget)setForwardOpen(false)}}>

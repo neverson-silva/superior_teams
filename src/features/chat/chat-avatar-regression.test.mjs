@@ -114,11 +114,11 @@ test("group avatar grids stay clean while offline X and away clock share one out
   assert.doesNotMatch(groupAvatar, /PresenceIndicator|presenceKey/);
 
   const avatar = readFileSync(new URL("../../components/Avatar.tsx", import.meta.url), "utf8");
-  assert.match(avatar, /sm:\s*"size-3\.5"[\s\S]*?md:\s*"size-4"[\s\S]*?lg:\s*"size-5"[\s\S]*?xl:\s*"size-6"/);
-  assert.match(avatar, /sm:\s*"size-2\.5"[\s\S]*?md:\s*"size-3"[\s\S]*?lg:\s*"size-3\.5"[\s\S]*?xl:\s*"size-4\.5"/);
-  assert.match(avatar, /sm:\s*"absolute -bottom-2 -right-2"/);
-  assert.match(avatar, /const symbolColor = isOffline \? "text-text-on-accent"/);
-  assert.match(avatar, /strokeWidth=\{2\.2\}/);
+  assert.match(avatar, /avatar:\s*"size-presence-badge-avatar"/);
+  assert.match(avatar, /avatar:\s*"absolute bottom-0 right-0 z-10"/);
+  assert.match(avatar, /\$\{badgeVariantClasses\[variant\]\}/);
+  assert.match(avatar, /isAwayGlyph && <svg[^>]*className="block size-full"/);
+  assert.match(avatar, /isOffline && <svg[^>]*className="block size-full text-muted"/);
 });
 
 test("dark outgoing chat bubbles retain the requested Teams-like background", () => {
@@ -126,7 +126,7 @@ test("dark outgoing chat bubbles retain the requested Teams-like background", ()
   const darkTheme = styles.match(/:root,\s*:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
   assert.match(darkTheme, /--message-outgoing:\s*#2B2B40\s*;/);
   const chatScreen = readFileSync(new URL("./ChatScreen.tsx", import.meta.url), "utf8");
-  assert.match(chatScreen, /message\.isMine\s*\?\s*"rounded-tr-sm bg-message-outgoing text-message-outgoing-text"/);
+  assert.match(chatScreen, /message\.isMine\s*\?\s*"bg-message-outgoing text-message-outgoing-text"/);
 });
 
 test("a missing current-user photo does not suppress the normal user-photo fallback", () => {

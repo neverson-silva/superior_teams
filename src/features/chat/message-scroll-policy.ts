@@ -58,6 +58,26 @@ export function mergeMessageCursors(current: MessageCursor[], incoming: MessageC
   );
 }
 
+export function boundMessageContext<T extends { id: string; chatId: string }>(
+  context: { chatId: string; targetMessageId: string; items: T[]; hasMoreOlder: boolean; hasMoreNewer: boolean },
+  chatId: string,
+  messageId: string,
+  limit: number,
+) {
+  if (context.chatId !== chatId || context.targetMessageId !== messageId
+    || context.items.some((message) => message.chatId !== chatId)) return null;
+  const targetIndex = context.items.findIndex((message) => message.id === messageId);
+  if (targetIndex < 0) return null;
+
+  const start = Math.max(0, Math.min(targetIndex - Math.floor(limit / 2), context.items.length - limit));
+  const end = start + limit;
+  return {
+    items: context.items.slice(start, end),
+    hasMoreOlder: context.hasMoreOlder || start > 0,
+    hasMoreNewer: context.hasMoreNewer || end < context.items.length,
+  };
+}
+
 export function mergeBoundedMessageRecords<T extends { id: string }>(
   current: Map<string, T>,
   incoming: T[],

@@ -1,7 +1,15 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageId } from "../../i18n/messages";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, CalendarDays, Hash, LoaderCircle, MessageSquareText, Search, Users } from "lucide-react";
+import {
+  ArrowLeftRegular,
+  CalendarMonthRegular,
+  ChatRegular,
+  NumberSymbolRegular,
+  PeopleRegular,
+  SearchRegular,
+  SpinnerIosRegular,
+} from "@fluentui/react-icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ProfilePhoto } from "../../components/ProfilePhoto";
 import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
@@ -301,9 +309,9 @@ export function GlobalSearchResultsScreen({
   return (
     <section className="global-search-results flex h-full min-h-0 flex-col overflow-hidden bg-app-bg text-app-text" aria-label={t("search.global.ariaResults")}>
       <header className="flex shrink-0 items-center gap-3 border-b border-line bg-surface-1 px-5 py-3">
-        <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" type="button" onClick={onBack} aria-label={t("search.global.back")}><ArrowLeft size={18} /></button>
+        <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" type="button" onClick={onBack} aria-label={t("search.global.back")}><ArrowLeftRegular fontSize={18} /></button>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-xs text-muted"><Search size={13} /> {t("search.global.results")}</div>
+          <div className="flex items-center gap-2 text-xs text-muted"><SearchRegular fontSize={13} /> {t("search.global.results")}</div>
           <h1 className="mt-1 truncate text-base font-semibold">{query}</h1>
         </div>
           <span className="hidden text-xs text-muted sm:inline">{t(`search.categories.${category}` as MessageId)}</span>
@@ -330,7 +338,7 @@ export function GlobalSearchResultsScreen({
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-        {(localLoading || remoteLoading) && count === 0 && <div className="flex items-center gap-2 py-5 text-sm text-muted" role="status"><LoaderCircle className="animate-spin" size={16} /> {t("search.global.loading")}</div>}
+        {(localLoading || remoteLoading) && count === 0 && <div className="flex items-center gap-2 py-5 text-sm text-muted" role="status"><SpinnerIosRegular className="animate-spin" fontSize={16} /> {t("search.global.loading")}</div>}
         {localIssue && <p className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning" role="status">{localIssue}</p>}
         {remoteIssue && <p className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning" role="status">{remoteIssue}</p>}
 
@@ -357,23 +365,23 @@ export function GlobalSearchResultsScreen({
 
         {channelItems.length > 0 && <section className="mb-6" aria-label={t("search.categories.channels")}>
           <h2 className="mb-2 text-sm font-semibold">{t("search.categories.channels")}</h2>
-          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{channelItems.map((item) => <button key={item.id} type="button" onClick={() => { const id = channelIdFromHistoryId(item.id); if (id) onOpenChannel(id); }} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-3 text-left hover:bg-surface-2"><Hash size={18} className="shrink-0 text-muted" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{t("search.global.channel")}</span></span></button>)}</div>
+          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{channelItems.map((item) => <button key={item.id} type="button" onClick={() => { const id = channelIdFromHistoryId(item.id); if (id) onOpenChannel(id); }} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-3 text-left hover:bg-surface-2"><NumberSymbolRegular fontSize={18} className="shrink-0 text-muted" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{t("search.global.channel")}</span></span></button>)}</div>
         </section>}
 
         {chatItems.length > 0 && <section className="mb-6" aria-label={category === "meetings" ? t("search.global.meetingChats") : t("search.global.groupChats")}>
           <h2 className="mb-2 text-sm font-semibold">{category === "meetings" ? t("search.global.meetingChats") : t("search.global.groupChats")}</h2>
-          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{chatItems.map((item) => <button key={item.id} type="button" onClick={() => onOpenConversation(item.id)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-3 text-left hover:bg-surface-2"><Users size={18} className="shrink-0 text-muted" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{item.preview}</span></span></button>)}</div>
+          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{chatItems.map((item) => <button key={item.id} type="button" onClick={() => onOpenConversation(item.id)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 p-3 text-left hover:bg-surface-2"><PeopleRegular fontSize={18} className="shrink-0 text-muted" /><span className="min-w-0"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{item.preview}</span></span></button>)}</div>
         </section>}
 
         {visibleMeetings.length > 0 && <section className="mb-6" aria-label={t("search.categories.meetings")}>
           <h2 className="mb-2 text-sm font-semibold">{t("search.categories.meetings")}</h2>
-          <div className="flex flex-col gap-2">{visibleMeetings.map((item) => <button key={item.id} type="button" onClick={() => onOpenCalendarEvent(item)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 px-4 py-3 text-left hover:bg-surface-2"><CalendarDays size={18} className="shrink-0 text-muted" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{formatDate(item.startsAt, locale)}{item.location ? ` · ${item.location}` : ""}</span></span></button>)}</div>
+          <div className="flex flex-col gap-2">{visibleMeetings.map((item) => <button key={item.id} type="button" onClick={() => onOpenCalendarEvent(item)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 px-4 py-3 text-left hover:bg-surface-2"><CalendarMonthRegular fontSize={18} className="shrink-0 text-muted" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{formatDate(item.startsAt, locale)}{item.location ? ` · ${item.location}` : ""}</span></span></button>)}</div>
         </section>}
 
-        {!localLoading && !remoteLoading && !count && !localIssue && !remoteIssue && <div className="flex min-h-36 flex-col items-center justify-center text-center text-sm text-muted"><Search size={24} className="mb-2 opacity-50" /><p>{t("search.global.noResults", { category: t(categoryResultLabel(category)).toLocaleLowerCase(locale) })}</p><p className="mt-1 text-xs">{t("search.global.localScope")}</p></div>}
+        {!localLoading && !remoteLoading && !count && !localIssue && !remoteIssue && <div className="flex min-h-36 flex-col items-center justify-center text-center text-sm text-muted"><SearchRegular fontSize={24} className="mb-2 opacity-50" /><p>{t("search.global.noResults", { category: t(categoryResultLabel(category)).toLocaleLowerCase(locale) })}</p><p className="mt-1 text-xs">{t("search.global.localScope")}</p></div>}
         {count > 0 && <p className="pb-4 text-xs text-muted">{t("search.global.sourceNote")}</p>}
       </div>
-      <footer className="flex shrink-0 items-center gap-2 border-t border-line bg-surface-1 px-5 py-2.5 text-xs text-muted"><MessageSquareText size={14} /> {t("search.global.footer")}</footer>
+      <footer className="flex shrink-0 items-center gap-2 border-t border-line bg-surface-1 px-5 py-2.5 text-xs text-muted"><ChatRegular fontSize={14} /> {t("search.global.footer")}</footer>
     </section>
   );
 }

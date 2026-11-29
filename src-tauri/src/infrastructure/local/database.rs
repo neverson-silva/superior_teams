@@ -582,7 +582,7 @@ impl Database {
     ) -> Result<Vec<String>, AppError> {
         self.run(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT message_id FROM pinned_chat_messages WHERE chat_id=?1 ORDER BY updated_at, message_id",
+                "SELECT message_id FROM pinned_chat_messages WHERE chat_id=?1 ORDER BY updated_at, rowid",
             )?;
             let ids = statement
                 .query_map([chat_id], |row| row.get(0))?
@@ -1282,7 +1282,25 @@ impl Database {
                         [conversation.id.as_str()],
                     )?;
                 }
+                let previous_last_message_at: Option<String> = transaction
+                    .query_row(
+                        "SELECT last_message_at FROM conversations WHERE id=?1",
+                        [conversation.id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
                 merge_conversation_preview(&transaction, &mut conversation)?;
+                let has_newer_activity = match (
+                    conversation.last_message_at.as_deref(),
+                    previous_last_message_at.as_deref(),
+                ) {
+                    (Some(current), Some(previous)) => {
+                        compare_message_times(current, previous) == Ordering::Greater
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
                 let search_title = normalize_search_text(&conversation.title);
                 let search_preview = normalize_search_text(&conversation.preview);
                 if let Some(photo_ref) = conversation.avatar_photo_ref.as_deref() {
@@ -1310,12 +1328,16 @@ impl Database {
                      search_preview=excluded.search_preview,
                      last_message_at=excluded.last_message_at, chat_type=excluded.chat_type,
                      is_unread=CASE
+                         WHEN conversations.is_unread_override=0 AND ?14=1
+                         THEN excluded.is_unread
                          WHEN conversations.is_unread_override IS NOT NULL
                              AND (excluded.is_unread IS NULL
                                   OR conversations.is_unread_override != excluded.is_unread)
                          THEN conversations.is_unread_override
                          ELSE excluded.is_unread END,
                      is_unread_override=CASE
+                         WHEN conversations.is_unread_override=0 AND ?14=1
+                         THEN NULL
                          WHEN excluded.is_unread IS NOT NULL
                              AND conversations.is_unread_override=excluded.is_unread
                          THEN NULL ELSE conversations.is_unread_override END,
@@ -1340,6 +1362,7 @@ impl Database {
                         conversation.avatar_photo_ref,
                         conversation.catalog_order,
                         sidebar_activity_at,
+                        i64::from(has_newer_activity),
                     ],
                 )?;
             }
@@ -3611,7 +3634,7 @@ mod tests {
         db.save_conversations(vec![conversation()]).await.unwrap();
         db.replace_cached_pinned_chat_message_ids(
             "chat-test".into(),
-            vec!["m1".into(), "m2".into(), "m1".into()],
+            vec!["m2".into(), "m1".into(), "m2".into()],
         )
         .await
         .unwrap();
@@ -3619,7 +3642,7 @@ mod tests {
             db.cached_pinned_chat_message_ids("chat-test".into())
                 .await
                 .unwrap(),
-            vec!["m1", "m2"]
+            vec!["m2", "m1"]
         );
         drop(db);
 
@@ -3629,7 +3652,7 @@ mod tests {
                 .cached_pinned_chat_message_ids("chat-test".into())
                 .await
                 .unwrap(),
-            vec!["m1", "m2"]
+            vec!["m2", "m1"]
         );
         reopened
             .set_cached_chat_message_pinned("chat-test".into(), "m1".into(), false)

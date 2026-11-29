@@ -1,9 +1,20 @@
-import { Building2, Clock3, Hand, Lightbulb, PawPrint, Smile, Sparkles, Users, Utensils, Volleyball } from "lucide-react";
+import {
+  AnimalPawPrintRegular,
+  BuildingRegular,
+  ClockRegular,
+  EmojiRegular,
+  FoodRegular,
+  HandRightRegular,
+  LightbulbRegular,
+  PeopleRegular,
+  SparkleRegular,
+  SportRegular,
+} from "@fluentui/react-icons";
 
 export type EmojiEntry = { glyph: string; label: string };
-export type EmojiCategory = { id: string; label: string; icon: typeof Smile; items: EmojiEntry[] };
+export type EmojiCategory = { id: string; label: string; icon: typeof EmojiRegular; items: EmojiEntry[] };
 export const categories: EmojiCategory[] = [
-  { id: "smileys", label: "Smileys", icon: Smile, items: [
+  { id: "smileys", label: "Smileys", icon: EmojiRegular, items: [
     ["😀", "Rosto sorridente"], ["😃", "Rosto sorridente com olhos grandes"], ["😄", "Rosto sorridente com olhos sorridentes"],
     ["😁", "Rosto radiante"], ["😆", "Rosto sorridente de olhos fechados"], ["😅", "Rosto sorridente com suor"],
     ["🤣", "Rolando de rir"], ["😂", "Rindo com lágrimas"], ["🙂", "Sorriso"],
@@ -45,7 +56,7 @@ export const categories: EmojiCategory[] = [
     ["🕳️", "Buraco"], ["💬", "Balão de fala"], ["🗨️", "Balão de fala à esquerda"],
     ["🗯️", "Balão de raiva"], ["💭", "Balão de pensamento"], ["💤", "Dormindo"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "gestures", label: "Gestos de mão", icon: Hand, items: [
+  { id: "gestures", label: "Gestos de mão", icon: HandRightRegular, items: [
     ["👋", "Acenando"], ["🤚", "Mão levantada"], ["🖐️", "Mão aberta"],
     ["✋", "Mão levantada"], ["🖖", "Saudação vulcana"], ["🫱", "Mão para a direita"],
     ["🫲", "Mão para a esquerda"], ["🫳", "Mão com palma para baixo"], ["🫴", "Mão com palma para cima"],
@@ -61,7 +72,7 @@ export const categories: EmojiCategory[] = [
     ["🤝", "Aperto de mãos"], ["🙏", "Mãos juntas"], ["✍️", "Escrevendo"],
     ["💅", "Esmalte"], ["🤳", "Selfie"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "people", label: "Pessoas", icon: Users, items: [
+  { id: "people", label: "Pessoas", icon: PeopleRegular, items: [
     ["👶", "Bebê"], ["🧒", "Criança"], ["👦", "Menino"],
     ["👧", "Menina"], ["🧑", "Pessoa"], ["👨", "Homem"],
     ["👩", "Mulher"], ["🧓", "Pessoa idosa"], ["👴", "Homem idoso"],
@@ -92,7 +103,7 @@ export const categories: EmojiCategory[] = [
     ["💑", "Casal com coração"], ["👪", "Família"], ["🗣️", "Silhueta falando"],
     ["👤", "Silhueta"], ["👥", "Silhuetas"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "animals", label: "Animais", icon: PawPrint, items: [
+  { id: "animals", label: "Animais", icon: AnimalPawPrintRegular, items: [
     ["🐶", "Cachorro"], ["🐱", "Gato"], ["🐭", "Rato"],
     ["🐹", "Hamster"], ["🐰", "Coelho"], ["🦊", "Raposa"],
     ["🐻", "Urso"], ["🐼", "Panda"], ["🐻‍❄️", "Urso polar"],
@@ -150,7 +161,7 @@ export const categories: EmojiCategory[] = [
     ["⛈️", "Tempestade"], ["❄️", "Floco de neve"], ["☃️", "Boneco de neve"],
     ["🌊", "Onda"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "food", label: "Comida", icon: Utensils, items: [
+  { id: "food", label: "Comida", icon: FoodRegular, items: [
     ["🍏", "Maçã verde"], ["🍎", "Maçã vermelha"], ["🍐", "Pera"],
     ["🍊", "Laranja"], ["🍋", "Limão"], ["🍌", "Banana"],
     ["🍉", "Melancia"], ["🍇", "Uvas"], ["🍓", "Morango"],
@@ -192,7 +203,7 @@ export const categories: EmojiCategory[] = [
     ["🧂", "Sal"], ["🥄", "Colher"], ["🍴", "Garfo e faca"],
     ["🥢", "Hashi"], ["🧊", "Gelo"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "travel", label: "Viagem e lugares", icon: Sparkles, items: [
+  { id: "travel", label: "Viagem e lugares", icon: SparkleRegular, items: [
     ["🚗", "Carro"], ["🚕", "Táxi"], ["🚙", "SUV"],
     ["🚌", "Ônibus"], ["🚎", "Trólebus"], ["🏎️", "Carro de corrida"],
     ["🚓", "Carro de polícia"], ["🚑", "Ambulância"], ["🚒", "Caminhão de bombeiros"],
@@ -235,7 +246,7 @@ export const categories: EmojiCategory[] = [
     ["🚊", "Bonde"], ["🚝", "Monotrilho"], ["🚄", "Trem de alta velocidade"],
     ["🚅", "Trem-bala"], ["🚃", "Vagão"], ["🚋", "Vagão de bonde"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "activities", label: "Atividades", icon: Volleyball, items: [
+  { id: "activities", label: "Atividades", icon: SportRegular, items: [
     ["⚽", "Futebol"], ["🏀", "Basquete"], ["🏈", "Futebol americano"],
     ["⚾", "Beisebol"], ["🥎", "Softball"], ["🎾", "Tênis"],
     ["🏐", "Vôlei"], ["🏉", "Rúgbi"], ["🥏", "Frisbee"],
@@ -276,7 +287,7 @@ export const categories: EmojiCategory[] = [
     ["🎄", "Árvore de Natal"], ["🎅", "Papai Noel"], ["🎆", "Fogos de artifício"],
     ["🎇", "Estrelinha"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "objects", label: "Objetos", icon: Lightbulb, items: [
+  { id: "objects", label: "Objetos", icon: LightbulbRegular, items: [
     ["👓", "Óculos"], ["🕶️", "Óculos escuros"], ["🥽", "Óculos de proteção"],
     ["🥼", "Jaleco"], ["🦺", "Colete de segurança"], ["👔", "Gravata"],
     ["👕", "Camiseta"], ["👖", "Calça jeans"], ["🧣", "Cachecol"],
@@ -354,7 +365,7 @@ export const categories: EmojiCategory[] = [
     ["🧼", "Sabonete"], ["🫧", "Bolhas"], ["🪥", "Escova de dentes"],
     ["🧽", "Esponja"], ["🧯", "Extintor"], ["🛒", "Carrinho"],
   ].map(([glyph, label]) => ({ glyph, label })) },
-  { id: "symbols", label: "Símbolos", icon: Sparkles, items: [
+  { id: "symbols", label: "Símbolos", icon: SparkleRegular, items: [
     ["❤️", "Coração vermelho"], ["🧡", "Coração laranja"], ["💛", "Coração amarelo"],
     ["💚", "Coração verde"], ["💙", "Coração azul"], ["💜", "Coração roxo"],
     ["🖤", "Coração preto"], ["🤍", "Coração branco"], ["🤎", "Coração marrom"],
@@ -464,7 +475,7 @@ export function teamsEmojiAsset(glyph: string) {
 }
 
 export const categoryTabs = [
-  { id: "recent", label: "Recentes", icon: Clock3 },
+  { id: "recent", label: "Recentes", icon: ClockRegular },
   ...categories.map(({ id, label, icon }) => ({ id, label, icon })),
-  { id: "organization", label: "O emoji da sua organização", icon: Building2 },
+  { id: "organization", label: "O emoji da sua organização", icon: BuildingRegular },
 ];

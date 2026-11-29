@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeftRegular, ChevronRightRegular } from "@fluentui/react-icons";
 import { addDays, calendarWeekdayDate } from "./calendar";
 import { firstDayOfWeek } from "../../i18n/locale";
 import { formatDate } from "../../i18n/format";
@@ -31,8 +31,8 @@ export function MiniMonth({ days, selectedDay, onSelect, highlightDays = true }:
       <header className="mb-2 flex items-center justify-between gap-2">
         <b className="truncate text-xs font-semibold capitalize text-app-text">{formatDate(month, { month: "long", year: "numeric" }, locale)}</b>
         <div className="flex items-center">
-          <button type="button" className="grid h-7 w-7 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.previousMonth")} onClick={() => changeMonth(-1)}><ChevronLeft size={15} /></button>
-          <button type="button" className="grid h-7 w-7 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.nextMonth")} onClick={() => changeMonth(1)}><ChevronRight size={15} /></button>
+          <button type="button" className="grid h-7 w-7 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.previousMonth")} onClick={() => changeMonth(-1)}><ChevronLeftRegular fontSize={15} /></button>
+          <button type="button" className="grid h-7 w-7 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.nextMonth")} onClick={() => changeMonth(1)}><ChevronRightRegular fontSize={15} /></button>
         </div>
       </header>
       <div className="grid grid-cols-7 text-center" aria-hidden="true">

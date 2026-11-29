@@ -1,7 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CircleX, LoaderCircle } from "lucide-react";
+import { DismissCircleRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import { useState } from "react";
 import { isReauthenticationIssue, useAuthStore } from "../../stores/auth.store";
 
@@ -85,7 +85,7 @@ export function ReauthBanner({
       aria-live="assertive"
     >
       <div className="flex min-w-0 items-center gap-2.5 max-md:items-start">
-        <CircleX className="mt-0.5 shrink-0 text-warning" size={18} aria-hidden="true" />
+        <DismissCircleRegular className="mt-0.5 shrink-0 text-warning" fontSize={18} aria-hidden="true" />
         <div className="flex min-w-0 flex-col gap-0.5 text-sm leading-snug">
           <span>{needsTeamsAccess
             ? t("auth-banner.needsTeamsAccess")
@@ -103,7 +103,7 @@ export function ReauthBanner({
         onClick={() => void enterAgain()}
       >
         {busy
-          ? <LoaderCircle className="mx-auto animate-spin" size={17} aria-label={actionPhase === "sync" ? t("auth-banner.loadingChats") : t("auth-banner.verifying")} />
+          ? <SpinnerIosRegular className="mx-auto animate-spin" fontSize={17} aria-label={actionPhase === "sync" ? t("auth-banner.loadingChats") : t("auth-banner.verifying")} />
           : showSignIn ? t("auth-banner.signIn") : t("auth-banner.retry")}
       </button>
     </section>

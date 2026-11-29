@@ -1,3 +1,5 @@
+const conversationRail = "mx-auto w-full max-w-chat-rail min-w-0 px-5 @sm/chat:px-8 @2xl/chat:px-9";
+
 /** Shared Tailwind v4 class groups for the conversation surface.
  * Keep these presentation-only: virtual row sizing and interaction state stay
  * owned by the existing React components and layout policies.
@@ -5,16 +7,15 @@
 export const chatUiStyles = {
   conversationLayout: {
     shell: "relative grid h-full min-h-0 w-full grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(400px,1fr)_var(--call-pane-width)] overflow-hidden bg-app-bg transition-[grid-template-columns] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(360px,1fr)] max-[900px]:grid-cols-[var(--chat-list-width)_var(--chat-list-divider-width)_minmax(310px,1fr)] max-[740px]:grid-cols-[minmax(0,1fr)]",
-    pane: "relative flex min-h-0 min-w-0 flex-col bg-surface-1",
-    stream: "message-stream flex min-h-0 flex-1 flex-col overflow-y-auto overflow-anchor-none px-3 pt-2 pb-3 font-chat [scrollbar-color:var(--surface-3)_transparent] [scrollbar-width:thin] focus-visible:outline-2 focus-visible:outline-brand-bright",
-    messageViewport: "mx-auto flex min-h-full w-full max-w-[1024px] min-w-0 flex-col px-4 sm:px-8",
-    composerRow: "mx-auto grid w-full max-w-[1024px] shrink-0 grid-cols-1 px-4 sm:px-8 lg:w-[calc(100%-24px)] lg:grid-cols-[30px_minmax(0,1fr)] lg:gap-x-[9px]",
+    pane: "@container/chat relative flex min-h-0 min-w-0 flex-col bg-surface-1",
+    stream: "message-stream flex min-h-0 flex-1 flex-col overflow-y-auto overflow-anchor-none pt-2 pb-3 font-chat [scrollbar-color:var(--surface-3)_transparent] [scrollbar-width:thin] focus-visible:outline-2 focus-visible:outline-brand-bright",
+    messageViewport: `${conversationRail} flex min-h-full flex-col`,
+    composerRow: `${conversationRail} grid shrink-0 grid-cols-1 @sm/chat:grid-cols-[var(--spacing-avatar-chat)_minmax(0,1fr)] @sm/chat:gap-x-chat-avatar-gutter`,
   },
   messageLayout: {
-    incomingArticle: "group @container grid grid-cols-[30px_minmax(0,1fr)] grid-rows-[auto_auto] items-start gap-x-[9px]",
+    incomingArticle: "group @container grid grid-cols-[var(--spacing-avatar-chat)_minmax(0,1fr)] grid-rows-[auto_auto] items-start gap-x-chat-avatar-gutter",
     outgoingArticle: "group @container flex justify-end",
-    avatarCell: "col-start-1 row-start-2 pt-0.5",
-    skippedAvatar: "col-start-1 row-start-2 h-avatar-chat w-avatar-chat shrink-0",
+    avatarCell: "col-start-1 row-start-2 self-start leading-none",
     incomingColumn: "relative col-start-2 row-start-2 flex min-w-0 max-w-[min(84%,800px)] flex-col items-start",
     outgoingColumn: "relative flex min-w-0 max-w-[min(84%,800px)] flex-col items-end",
     messageGroup: "group/message relative w-fit max-w-full",
@@ -23,15 +24,15 @@ export const chatUiStyles = {
     loadingVirtualRow: "virtual-message-row absolute left-0 top-0 w-full pb-1.5",
   },
   messageTypography: {
-    senderHeader: "mb-chat-header-gap flex min-w-0 max-w-full flex-row items-baseline gap-2 text-chat-meta",
-    senderName: "truncate text-chat-sender font-medium text-chat-message-sender",
+    senderHeader: "mb-chat-header-gap flex min-w-0 max-w-full flex-row items-baseline gap-1.5 text-chat-meta",
+    senderName: "truncate text-chat-sender text-chat-message-sender",
     timestamp: "shrink-0 text-chat-meta text-muted",
     content: "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]",
   },
   messageMetadata: {
     incomingHeader: "col-start-2 row-start-1",
-    outgoingTime: "self-end text-chat-meta text-muted",
-    sentState: "absolute -right-4 bottom-1 text-muted",
+    outgoingTime: "mb-chat-header-gap self-end text-chat-meta text-muted",
+    deliveryState: "absolute bottom-0.5 left-full ml-1.5 inline-flex size-3.5 items-center justify-center",
   },
   messageBubble: {
     incoming: "relative max-w-full rounded-chat-message border-0 bg-message-incoming px-chat-message-inline pt-chat-message-top pb-chat-message-bottom text-chat-body text-message-incoming-text [&_p]:m-0",
@@ -67,11 +68,11 @@ export const chatUiStyles = {
     boundedList: "w-max max-w-[min(77cqw,800px)] shrink-0",
   },
   composer: {
-    form: "relative col-start-1 mx-3 mb-2 flex shrink-0 flex-col overflow-visible rounded-md border border-line bg-composer-bg font-chat lg:col-start-2 lg:mx-0",
-    actionButton: "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50",
-    formatButton: "inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50",
-    compactTextArea: "min-w-0 min-h-8 max-h-40 flex-1 resize-none overflow-y-hidden bg-transparent px-2 py-1.5 pr-40 text-sm leading-5 text-app-text outline-none placeholder:text-muted [&::-webkit-scrollbar]:hidden [scrollbar-width:none]",
-    expandedTextArea: "min-h-24 max-h-40 w-full flex-1 resize-none bg-transparent px-2 py-2 text-sm leading-5 text-app-text outline-none placeholder:text-muted [&::-webkit-scrollbar]:hidden [scrollbar-width:none]",
-    sendButton: "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50",
+    form: "@container/composer relative col-start-1 mb-2 flex shrink-0 flex-col overflow-visible rounded-md border border-line bg-composer-bg font-chat after:pointer-events-none after:absolute after:inset-x-1.5 after:-bottom-px after:h-0.5 after:rounded-full after:bg-brand-bright after:opacity-0 after:transition-opacity has-[textarea:focus]:after:opacity-100 motion-reduce:after:transition-none @sm/chat:col-start-2",
+    actionButton: "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50",
+    formatButton: "inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-app-text transition-colors enabled:cursor-pointer enabled:hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:opacity-50",
+    compactTextArea: "min-h-9 max-h-40 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2.5 py-2 text-sm leading-5 font-normal text-app-text outline-none placeholder:text-muted",
+    expandedTextArea: "min-h-24 max-h-40 w-full flex-1 resize-none overflow-y-auto bg-transparent px-2.5 py-2 text-sm leading-5 font-normal text-app-text outline-none placeholder:text-muted",
+    sendButton: "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-brand-bright transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-not-allowed disabled:text-muted disabled:opacity-50",
   },
 } as const;

@@ -1,20 +1,20 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { loadCurrentUserPhoto, loadProfilePhoto, readCachedProfilePhoto } from "../lib/profile-photos";
 
 export function ProfilePhoto({
   userId,
   displayName,
   fallback,
+  loadingFallback,
   currentUser = false,
   className = "absolute inset-0 size-full rounded-[inherit] object-cover",
-  onPhotoStateChange,
 }: {
   userId: string | null;
   displayName: string | null;
   fallback?: ReactNode;
+  loadingFallback?: ReactNode;
   currentUser?: boolean;
   className?: string;
-  onPhotoStateChange?: (state: "loading" | "ready" | "empty") => void;
 }) {
   const [photo, setPhoto] = useState<{ userId: string; src: string | null } | undefined>(() => {
     if (!userId) return undefined;
@@ -23,8 +23,6 @@ export function ProfilePhoto({
   });
   const [failed, setFailed] = useState<string>();
   const [retryState, setRetryState] = useState({ userId: "", attempt: 0 });
-  const onPhotoStateChangeRef = useRef(onPhotoStateChange);
-  onPhotoStateChangeRef.current = onPhotoStateChange;
   const retryAttempt = retryState.userId === userId ? retryState.attempt : 0;
 
   useEffect(() => {
@@ -32,16 +30,15 @@ export function ProfilePhoto({
     let retryTimer: number | undefined;
     if (!userId) {
       setPhoto(undefined);
-      onPhotoStateChangeRef.current?.("empty");
       return () => { active = false; };
     }
-    if (readCachedProfilePhoto(userId) === undefined) onPhotoStateChangeRef.current?.("loading");
     const loadPhoto = currentUser ? loadCurrentUserPhoto : loadProfilePhoto;
     const applyPhoto = (src: string | null) => {
-      if (active) {
-        setPhoto({ userId, src });
-        onPhotoStateChangeRef.current?.(src ? "loading" : "empty");
-      }
+      if (!active) return;
+      setPhoto((previous) => {
+        if (previous?.userId === userId && previous.src === src) return previous;
+        return { userId, src };
+      });
     };
     const retryCurrentUserPhoto = () => {
       if (!active || !currentUser) return;
@@ -66,9 +63,7 @@ export function ProfilePhoto({
         applyPhoto(fallback);
         return;
       }
-      if (!active || !currentUser) return;
-      setPhoto({ userId, src: null });
-      onPhotoStateChangeRef.current?.("empty");
+      applyPhoto(null);
       retryCurrentUserPhoto();
     });
     return () => {
@@ -79,8 +74,9 @@ export function ProfilePhoto({
 
   const src = photo?.userId === userId ? photo.src : null;
   if (src && src !== failed) {
-    return <img className={className} src={src} alt="" draggable={false} decoding="async" onLoad={() => onPhotoStateChangeRef.current?.("ready")} onError={() => { setFailed(src); onPhotoStateChangeRef.current?.("empty"); }} />;
+    return <img className={className} src={src} alt="" draggable={false} decoding="async" onError={() => setFailed(src)} />;
   }
+  if (loadingFallback && userId && photo?.userId !== userId) return loadingFallback;
   if (fallback) return fallback;
   return <>{profileInitials(displayName)}</>;
 }

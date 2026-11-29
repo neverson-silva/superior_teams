@@ -32,8 +32,8 @@ type Props = {
   onHide: () => void;
 };
 
-const itemClass = "flex min-h-5 w-full cursor-pointer items-center gap-1 rounded-[4px] px-1.5 text-left text-[8px] leading-[10px] font-normal text-app-text transition-colors duration-100 hover:bg-surface-3 focus-visible:bg-surface-3 focus-visible:outline-none disabled:cursor-default disabled:opacity-55";
-const divider = "my-0.5 h-px shrink-0 bg-line";
+const itemClass = "flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-[4px] px-2.5 text-left text-[13px] leading-5 font-normal text-app-text transition-colors duration-100 hover:bg-surface-3 focus-visible:bg-surface-3 focus-visible:outline-none disabled:cursor-default disabled:opacity-55";
+const divider = "my-1.5 h-px shrink-0 bg-line";
 
 export function ChatContextMenu(props: Props) {
   const { t } = useLocale();
@@ -70,8 +70,8 @@ export function ChatContextMenu(props: Props) {
   useLayoutEffect(() => {
     const updatePosition = () => {
       const bounds = menuRef.current?.getBoundingClientRect();
-      const width = bounds?.width ?? 227;
-      const height = bounds?.height ?? 373;
+      const width = bounds?.width ?? 280;
+      const height = bounds?.height ?? 400;
       const left = anchor === "end" ? x - width : x;
       const preferredTop = anchor === "end" ? y - height - 6 : y;
       const fallbackTop = anchor === "end" ? y + 6 : y;
@@ -167,7 +167,7 @@ export function ChatContextMenu(props: Props) {
       className={`${itemClass} ${options.danger ? "text-danger" : ""}`}
       onClick={() => { onClick(); onClose(); }}
     >
-      <TeamsFluentIcon name={icon} size={10} className={`shrink-0 ${options.accent ? "text-brand-bright" : options.danger ? "text-danger" : "text-muted"}`} />
+      <TeamsFluentIcon name={icon} size={17} className={`shrink-0 ${options.accent ? "text-brand-bright" : options.danger ? "text-danger" : "text-muted"}`} />
       <span className="min-w-0 flex-1 truncate">{label}</span>
     </button>
   );
@@ -175,7 +175,7 @@ export function ChatContextMenu(props: Props) {
   const menu = (
     <div
       ref={menuRef}
-      className="fixed z-[12000] h-[373px] w-[227px] max-h-[calc(100dvh-16px)] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1 text-[8px] leading-[10px] font-normal text-app-text shadow-2xl animate-profile-menu-enter motion-reduce:animate-none"
+      className="fixed z-[12000] max-h-[calc(100dvh-16px)] w-[280px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1.5 text-[13px] leading-5 font-normal text-app-text shadow-2xl animate-profile-menu-enter motion-reduce:animate-none"
       style={{ left: position.x, top: position.y }}
       role="menu"
       aria-label={t("chat-context.actionsFor", { arg1: chat.title })}
@@ -204,13 +204,13 @@ export function ChatContextMenu(props: Props) {
             }
           }}
         >
-          <TeamsFluentIcon name="star" size={10} className="shrink-0 text-muted" />
+          <TeamsFluentIcon name="star" size={17} className="shrink-0 text-muted" />
           <span className="min-w-0 flex-1 truncate">{t("chat-context.moveToSection")}</span>
-          <TeamsFluentIcon name="chevronRight" size={10} className="shrink-0 text-muted" />
+          <TeamsFluentIcon name="chevronRight" size={16} className="shrink-0 text-muted" />
         </button>
         {moveOpen && createPortal(<div
           ref={submenuRef}
-          className="fixed z-[12001] max-h-[calc(100dvh-16px)] w-[200px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1 text-[8px] leading-[10px] font-normal text-app-text shadow-2xl animate-profile-submenu-enter motion-reduce:animate-none"
+          className="fixed z-[12001] max-h-[calc(100dvh-16px)] w-[240px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1.5 text-[13px] leading-5 font-normal text-app-text shadow-2xl animate-profile-submenu-enter motion-reduce:animate-none"
           style={{ top: submenuPosition.top, left: submenuPosition.left }}
           role="menu"
           aria-label={t("chat-context.moveToSection")}
@@ -221,19 +221,19 @@ export function ChatContextMenu(props: Props) {
         >
           {moveTargets.map((section) => (
             <button key={section.id} type="button" role="menuitem" className={`${itemClass} ${section.id === currentSection?.id ? "bg-surface-3" : ""}`} onClick={() => { onMove(section.id); onClose(); }}>
-              <TeamsFluentIcon name="star" size={10} className="shrink-0 text-muted" />
+              <TeamsFluentIcon name="star" size={17} className="shrink-0 text-muted" />
               <span className="min-w-0 flex-1 truncate">{section.title}</span>
             </button>
           ))}
           <div className={divider} />
           <button type="button" role="menuitem" className={itemClass} onClick={() => { onCreateSection(); onClose(); }}>
-            <TeamsFluentIcon name="star" size={10} className="shrink-0 text-muted" />
+            <TeamsFluentIcon name="star" size={17} className="shrink-0 text-muted" />
             <span className="min-w-0 flex-1 truncate">{t("chat-context.newSection")}</span>
           </button>
         </div>, document.body)}
       </div>
       <button type="button" role="menuitem" className={itemClass} disabled={!muteReady} onClick={() => { onMute(); onClose(); }}>
-        <TeamsFluentIcon name={muted ? "alert" : "alertOff"} size={10} className="shrink-0 text-muted" />
+        <TeamsFluentIcon name={muted ? "alert" : "alertOff"} size={17} className="shrink-0 text-muted" />
         <span className="min-w-0 flex-1 truncate">{muteReady ? muted ? t("chat-context.unmute") : t("chat-context.mute") : t("chat-context.loadingMute")}</span>
       </button>
       {availabilityFollowSupported && action(

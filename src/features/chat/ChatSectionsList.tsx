@@ -1,6 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRightRegular } from "@fluentui/react-icons";
 import { ChatSectionDialog, type SectionDialog } from "./ChatSectionDialog";
 import { compareConversationsByActivity, type Conversation } from "./chat-types";
 import type { ChatAnchor, ChatSection, ChatSectionsState, SectionChange } from "./useChatSections";
@@ -8,17 +8,17 @@ import type { ChatAnchor, ChatSection, ChatSectionsState, SectionChange } from "
 type DragItem = { kind: "chat" | "section"; id: string };
 type DropTarget = { sectionId: string; anchor?: ChatAnchor };
 
-export function ChatSectionsList({ state, chats, renderChat, fetchingChats, searching }: {
+export function ChatSectionsList({ state, chats, renderChat, fetchingChats }: {
   state: ChatSectionsState;
   chats: Conversation[];
   renderChat: (chat: Conversation) => ReactNode;
   fetchingChats: boolean;
-  searching: boolean;
 }) {
   const { t } = useLocale();
 
   const { sections, loading, saving, issue, change, clearIssue } = state;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [mountedSections, setMountedSections] = useState<Record<string, boolean>>({});
   const [dialog, setDialog] = useState<SectionDialog | null>(null);
   const [dragged, setDragged] = useState<DragItem | null>(null);
   const [target, setTarget] = useState<DropTarget | null>(null);
@@ -28,6 +28,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
   useEffect(() => {
     if (sections === null) {
       setExpanded({});
+      setMountedSections({});
       setDialog(null);
     }
   }, [sections]);
@@ -135,7 +136,8 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
             const chat = byId.get(id);
             return chat ? [chat] : [];
           });
-        const isOpen = searching ? rows.length > 0 : expanded[section.id] ?? section.expanded;
+        const isOpen = expanded[section.id] ?? section.expanded;
+        const hasMountedRows = mountedSections[section.id] ?? isOpen;
         return (
           <section
             key={section.id}
@@ -147,7 +149,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
           >
             <div className={`group flex min-h-8 items-center rounded-md px-1.5 transition-colors ${target?.sectionId === section.id && !target.anchor ? "bg-brand/20 ring-1 ring-inset ring-brand" : ""}`}>
               <div
-                className={`min-w-0 flex-1 rounded-md ${searching ? "cursor-default" : "cursor-pointer"} ${dragged?.kind === "section" && dragged.id === section.id ? "opacity-50" : ""}`}
+                className={`min-w-0 flex-1 cursor-pointer rounded-md ${dragged?.kind === "section" && dragged.id === section.id ? "opacity-50" : ""}`}
                 title={!isFallback(section) ? t("chat-sections.sectionMoveHint") : undefined}
                 draggable={!isFallback(section) && canOrganize}
                 onDragStart={(event) => {
@@ -162,20 +164,35 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
               >
                 <button
                   type="button"
-                  className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md pl-1 text-left text-[10px] font-semibold tracking-widest text-muted uppercase transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-default"
+                  className="flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md pl-1 text-left text-[10px] font-semibold tracking-widest text-muted uppercase transition-colors duration-200 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright motion-reduce:transition-none"
                   aria-expanded={isOpen}
                   aria-label={`${isFallback(section) ? section.kind === "favorites" ? t("chat-sections.favorites") : t("chat-sections.conversations") : section.title}${!isFallback(section) ? t("chat-sections.sectionEditHint") : ""}`}
-                  disabled={searching}
-                  onClick={() => setExpanded((current) => ({ ...current, [section.id]: !isOpen }))}
+                  onClick={() => {
+                    const nextOpen = !isOpen;
+                    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+                    setMountedSections((current) => ({
+                      ...current,
+                      [section.id]: nextOpen || !reduceMotion,
+                    }));
+                    setExpanded((current) => ({ ...current, [section.id]: nextOpen }));
+                  }}
                 >
-                  <ChevronRight size={14} className={`shrink-0 transition-transform duration-150 motion-reduce:transition-none ${isOpen ? "rotate-90" : ""}`} aria-hidden="true" />
+                  <ChevronRightRegular fontSize={14} className={`shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none ${isOpen ? "rotate-90" : ""}`} aria-hidden="true" />
                   <span className="truncate" title={section.title}>{isFallback(section) ? section.kind === "favorites" ? t("chat-sections.favorites") : t("chat-sections.conversations") : section.title}</span>
                 </button>
               </div>
             </div>
-            {isOpen && (
-              <div className="px-3">
-                {rows.map((chat) => {
+            <div
+              className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${isOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}
+              aria-hidden={!isOpen}
+              inert={!isOpen}
+              onTransitionEnd={(event) => {
+                if (event.target !== event.currentTarget || event.propertyName !== "grid-template-rows" || isOpen) return;
+                setMountedSections((current) => ({ ...current, [section.id]: false }));
+              }}
+            >
+              <div className="min-h-0 overflow-hidden px-3">
+                {hasMountedRows && rows.map((chat) => {
                   const rowAnchor = (event: DragEvent) => {
                     const bounds = event.currentTarget.getBoundingClientRect();
                     return { chatId: chat.id, after: event.clientY > bounds.top + bounds.height / 2 };
@@ -207,7 +224,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
                     </div>
                   );
                 })}
-                {rows.length === 0 && section.kind !== "conversations" && (
+                {hasMountedRows && rows.length === 0 && section.kind !== "conversations" && (
                   <p className="px-3 py-1.5 text-[11px] text-muted">
                     {fetchingChats && section.chatIds.length ? t("chat-sections.loadingChats")
                       : loading && sections === null ? t("chat-sections.loadingSections")
@@ -215,7 +232,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
                   </p>
                 )}
               </div>
-            )}
+            </div>
           </section>
         );
       })}

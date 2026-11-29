@@ -1,7 +1,23 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { CalendarDays, Check, ChevronLeft, ChevronRight, Clipboard, Link2, LoaderCircle, Plus, RefreshCw, Trash2, Clock3, MapPin, ArrowUpRight, Video, X } from "lucide-react";
+import {
+  AddRegular,
+  ArrowClockwiseRegular,
+  ArrowUpRightRegular,
+  CalendarMonthRegular,
+  CheckmarkRegular,
+  ChevronLeftRegular,
+  ChevronRightRegular,
+  ClipboardRegular,
+  ClockRegular,
+  DeleteRegular,
+  DismissRegular,
+  LinkRegular,
+  LocationRegular,
+  SpinnerIosRegular,
+  VideoRegular,
+} from "@fluentui/react-icons";
 import { CalendarDialog } from "./CalendarDialog";
 import { CalendarAttendanceDialog } from "./CalendarAttendanceDialog";
 import { CalendarTranscriptDialog } from "./CalendarTranscriptDialog";
@@ -36,9 +52,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
 
   const view = useAppStore((state) => state.calendarView);
   const setView = useAppStore((state) => state.setCalendarView);
-  const anchorDate = useAppStore((state) => state.calendarAnchorDate);
-  const setAnchorDate = useAppStore((state) => state.setCalendarAnchorDate);
-  const selectedDay = useMemo(() => parseLocalDateKey(anchorDate), [anchorDate]);
+  const [todayKey, setTodayKey] = useState(() => localDateKey(new Date()));
+  const [browsedDateKey, setBrowsedDateKey] = useState<string | null>(null);
+  const selectedDateKey = browsedDateKey ?? todayKey;
+  const selectedDay = useMemo(() => parseLocalDateKey(selectedDateKey), [selectedDateKey]);
   const week = useMemo(() => weekStart(selectedDay, locale), [selectedDay, locale]);
   const accountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
   const currentUserName = useAuthStore((state) => state.currentUserProfile?.displayName?.trim() ?? "");
@@ -93,6 +110,25 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay, locale), index))
     : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays, locale]);
   const selectedEvent = selected && (result?.events.find((event) => event.id === selected.id) ?? selected);
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    let midnightTimer: number | undefined;
+    const refreshToday = () => {
+      window.clearTimeout(midnightTimer);
+      const now = new Date();
+      setTodayKey(localDateKey(now));
+      midnightTimer = window.setTimeout(refreshToday, addDays(now, 1).getTime() - now.getTime());
+    };
+    refreshToday();
+    window.addEventListener("focus", refreshToday);
+    document.addEventListener("visibilitychange", refreshToday);
+    return () => {
+      window.clearTimeout(midnightTimer);
+      window.removeEventListener("focus", refreshToday);
+      document.removeEventListener("visibilitychange", refreshToday);
+    };
+  }, [active]);
 
   useEffect(() => {
     if (active) void prepareInstantMeeting().catch(() => {});
@@ -178,12 +214,12 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   useEffect(() => {
     const request = navigationRequest;
     if (!request || !active || pendingSearchNavigationRef.current !== request.requestId || pending) return;
-    if (anchorDate !== localDateKey(new Date(request.startsAt))) return;
+    if (selectedDateKey !== localDateKey(new Date(request.startsAt))) return;
     const event = events.find((item) => item.id === request.eventId);
     if (event) select(event);
     pendingSearchNavigationRef.current = null;
     onNavigationHandled?.(request.requestId);
-  }, [active, anchorDate, events, navigationRequest?.requestId, onNavigationHandled, pending]);
+  }, [active, selectedDateKey, events, navigationRequest?.requestId, onNavigationHandled, pending]);
 
   const nextEvents = events
     .filter((event) => !event.cancelled && new Date(event.endsAt).getTime() > Date.now())
@@ -203,8 +239,12 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   }
 
   function navigateToDate(day: Date) {
-    const date = new Date(day.getFullYear(), day.getMonth(), day.getDate());
-    setAnchorDate(localDateKey(date));
+    setBrowsedDateKey(localDateKey(day));
+  }
+
+  function navigateToToday() {
+    setTodayKey(localDateKey(new Date()));
+    setBrowsedDateKey(null);
   }
 
   function navigatePeriod(direction: -1 | 1) {
@@ -406,31 +446,31 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     }}>
       <header className="z-10 flex min-h-[58px] shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface-1 px-4 py-2 shadow-sm max-[900px]:gap-1.5 max-[680px]:min-h-[88px]">
         <div className="mr-2 flex items-center gap-2 text-brand-bright">
-          <CalendarDays size={21} aria-hidden="true" />
+          <CalendarMonthRegular fontSize={21} aria-hidden="true" />
           <h1 className="m-0 whitespace-nowrap text-[17px] font-semibold tracking-tight text-app-text">{t("calendar-screen.calendar")}</h1>
         </div>
         <div className="flex items-center rounded-lg border border-line bg-surface-1 p-0.5">
-          <button type="button" className="h-8 cursor-pointer rounded-md px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => navigateToDate(new Date())}>{t("calendar-screen.today")}</button>
+          <button type="button" className="h-8 cursor-pointer rounded-md px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={navigateToToday}>{t("calendar-screen.today")}</button>
           <span className="mx-0.5 h-4 w-px bg-line" aria-hidden="true" />
-          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.previousPeriod")} onClick={() => navigatePeriod(-1)}><ChevronLeft size={17} /></button>
-          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.nextPeriod")} onClick={() => navigatePeriod(1)}><ChevronRight size={17} /></button>
+          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.previousPeriod")} onClick={() => navigatePeriod(-1)}><ChevronLeftRegular fontSize={17} /></button>
+          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.nextPeriod")} onClick={() => navigatePeriod(1)}><ChevronRightRegular fontSize={17} /></button>
         </div>
         <h2 className="m-0 min-w-0 truncate px-1 text-sm font-semibold text-app-text max-[680px]:order-5 max-[680px]:w-full">{periodTitle}</h2>
         <div className="flex-1" />
         <div className="flex items-center rounded-lg border border-line bg-surface-1 p-0.5" role="group" aria-label={t("calendar-screen.view")}>
           {([["week", t("calendar-screen.week")], ["month", t("calendar-screen.month")], ["day", t("calendar-screen.day")]] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)} className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${view === value ? "bg-surface-3 text-app-text" : "text-muted hover:bg-surface-3 hover:text-app-text"}`}>{label}</button>)}
         </div>
-        <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label={t("calendar-screen.refresh")} title={t("calendar-screen.refresh")} disabled={pending} onClick={reload}><RefreshCw size={15} className={pending ? "animate-spin" : ""} /></button>
+        <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label={t("calendar-screen.refresh")} title={t("calendar-screen.refresh")} disabled={pending} onClick={reload}><ArrowClockwiseRegular fontSize={15} className={pending ? "animate-spin" : ""} /></button>
         <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label={t("calendar-screen.startNow")} title={t("calendar-screen.startNow")} disabled={quickMeetingPending} onClick={() => void startMeetingNow()}>
-          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">{t("calendar-screen.startNow")}</span>
+          <VideoRegular fontSize={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">{t("calendar-screen.startNow")}</span>
         </button>
         <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label={t("calendar-screen.newMeeting")} onClick={() => setScheduling(true)}>
-          <Plus size={16} /><span className="max-[680px]:hidden">{t("calendar-screen.newMeeting")}</span>
+          <AddRegular fontSize={16} /><span className="max-[680px]:hidden">{t("calendar-screen.newMeeting")}</span>
         </button>
       </header>
       {((issue && !result) || pending || result?.truncated) && (
         <div className={`flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-4 text-xs ${issue ? "bg-danger-subtle text-danger" : "bg-surface-2 text-muted"}`} role={issue ? "alert" : "status"}>
-          {pending && !issue && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}
+          {pending && !issue && <ArrowClockwiseRegular fontSize={13} className="animate-spin" aria-hidden="true" />}
           {(issue && !result) || (pending ? (result ? t("calendar-screen.updating") : t("calendar-screen.loadingEvents")) : t("calendar-screen.truncated"))}
         </div>
       )}
@@ -453,15 +493,15 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
                     {!event.allDay && appearance.pill && <span className={`mt-0.5 h-9 w-1 shrink-0 rounded-full ${appearance.pill}`} aria-hidden="true" />}
                     <span className="min-w-0 flex-1">
                       <span className={`block truncate text-[13px] font-semibold ${appearance.text} ${event.cancelled ? "line-through" : ""}`}>{event.title}</span>
-                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><Clock3 size={12} />{event.allDay ? t("calendar-screen.allDay") : `${clockTime(new Date(event.startsAt))} – ${clockTime(new Date(event.endsAt))}`}</span>
-                      {event.location && <span className="mt-1 flex items-center gap-1 truncate text-[10px] text-muted"><MapPin size={11} />{event.location}</span>}
+                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><ClockRegular fontSize={12} />{event.allDay ? t("calendar-screen.allDay") : `${clockTime(new Date(event.startsAt))} – ${clockTime(new Date(event.endsAt))}`}</span>
+                      {event.location && <span className="mt-1 flex items-center gap-1 truncate text-[10px] text-muted"><LocationRegular fontSize={11} />{event.location}</span>}
                     </span>
-                    <ArrowUpRight size={13} className="mt-0.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" />
+                    <ArrowUpRightRegular fontSize={13} className="mt-0.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" />
                   </button>
                 </li>; })}
               </ul>
             ) : <div className="rounded-lg border border-dashed border-line bg-surface-1 p-4 text-center">
-              <CalendarDays size={20} className="mx-auto mb-2 text-muted" aria-hidden="true" />
+              <CalendarMonthRegular fontSize={20} className="mx-auto mb-2 text-muted" aria-hidden="true" />
               <p className="m-0 text-xs font-medium text-app-text">{t("calendar-screen.emptyDay")}</p>
               <p className="mb-0 mt-1 text-[11px] text-muted">{t("calendar-screen.emptyDayHelp")}</p>
             </div>}
@@ -540,7 +580,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
                 onClick={() => void confirmDeleteEvent()}
                 disabled={cancelPending}
               >
-                {cancelPending ? <RefreshCw size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                {cancelPending ? <ArrowClockwiseRegular fontSize={14} className="animate-spin" /> : <DeleteRegular fontSize={14} />}
                 {cancelPending ? t("calendar-screen.deleting") : t("calendar-screen.deleteEvent")}
               </button>
             </footer>
@@ -647,7 +687,7 @@ function QuickMeetingStartDialog({
             onClick={onClose}
             className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md border border-line bg-transparent text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-text disabled:cursor-wait disabled:opacity-50"
           >
-            <X size={18} strokeWidth={1.5} aria-hidden="true" />
+            <DismissRegular fontSize={18} aria-hidden="true" />
           </button>
         </header>
 
@@ -669,10 +709,10 @@ function QuickMeetingStartDialog({
 
         {meeting && (
           <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-line bg-surface-1 px-2 py-1.5">
-            <Link2 size={14} className="shrink-0 text-muted" aria-hidden="true" />
+            <LinkRegular fontSize={14} className="shrink-0 text-muted" aria-hidden="true" />
             <span className="min-w-0 flex-1 break-all text-xs text-muted">{meeting.joinUrl}</span>
             <button type="button" onClick={onCopyLink} className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded border border-line px-2 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright">
-              {copied ? <Check size={13} className="text-good" /> : <Clipboard size={13} />}
+              {copied ? <CheckmarkRegular fontSize={13} className="text-good" /> : <ClipboardRegular fontSize={13} />}
               {copied ? t("meeting.quickMeetingLinkCopied") : t("meeting.quickMeetingCopyLink")}
             </button>
           </div>
@@ -680,7 +720,7 @@ function QuickMeetingStartDialog({
 
         {pending && (
           <p className="mt-2 flex items-center gap-2 text-xs text-muted" role="status">
-            <LoaderCircle size={14} className="animate-spin text-brand-bright" aria-hidden="true" />
+            <SpinnerIosRegular fontSize={14} className="animate-spin text-brand-bright" aria-hidden="true" />
             {t("meeting.quickMeetingPreparing")}
           </p>
         )}
@@ -693,7 +733,7 @@ function QuickMeetingStartDialog({
             onClick={onStart}
             className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-sm font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[160px]"
           >
-            {pendingAction === "start" ? <LoaderCircle size={16} className="animate-spin" /> : <Video size={16} strokeWidth={1.7} />}
+            {pendingAction === "start" ? <SpinnerIosRegular fontSize={16} className="animate-spin" /> : <VideoRegular fontSize={16} />}
             {t("meeting.quickMeetingStart")}
           </button>
           <button
@@ -702,7 +742,7 @@ function QuickMeetingStartDialog({
             onClick={onGetLink}
             className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#686868] bg-transparent px-2 text-sm font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[min(100%,_266px)]"
           >
-            {pendingAction === "link" ? <LoaderCircle size={16} className="animate-spin" /> : <Link2 size={18} strokeWidth={1.7} />}
+            {pendingAction === "link" ? <SpinnerIosRegular fontSize={16} className="animate-spin" /> : <LinkRegular fontSize={18} />}
             {t("meeting.quickMeetingGetLink")}
           </button>
         </footer>
