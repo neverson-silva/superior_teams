@@ -27,7 +27,9 @@ pub struct CalendarEvent {
     pub response: Option<String>,
 }
 
-fn default_sensitivity() -> String { "normal".into() }
+fn default_sensitivity() -> String {
+    "normal".into()
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

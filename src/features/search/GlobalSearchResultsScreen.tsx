@@ -308,7 +308,7 @@ export function GlobalSearchResultsScreen({
       <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-5 py-2" aria-label="Categorias da pesquisa">
         {globalSearchCategories.map((item) => (
           <button key={item.id} type="button" aria-pressed={category === item.id} onClick={() => setCategory(item.id)}
-            className={`min-h-8 shrink-0 cursor-pointer rounded-full px-3 text-xs transition-colors ${category === item.id ? "bg-brand-bright text-text-on-accent" : "bg-surface-2 text-muted hover:bg-surface-3 hover:text-app-text"}`}>
+            className={`min-h-8 shrink-0 cursor-pointer rounded-full px-3 text-xs transition-colors ${category === item.id ? "bg-search-category-selected text-text-on-accent" : "bg-surface-2 text-muted hover:bg-surface-3 hover:text-app-text"}`}>
             {item.label}
           </button>
         ))}

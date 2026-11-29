@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { warmStartupMessageMedia } from "../../lib/message-media";
-import { readAppError } from "../../lib/app-error";
 import { hydrateCachedProfilePhotos } from "../../lib/profile-photos";
 import type { Conversation } from "./chat-types";
 import type { Message } from "./ChatScreen";
@@ -35,9 +34,11 @@ const LOCAL_STARTUP_DEADLINE_MS = 10_000;
 const INITIAL_SYNC_DEADLINE_MS = 45_000;
 
 /**
- * Refresh the first catalog page and reconcile only the chat that will open.
- * The background sync service continues paging the catalog and recent-message
- * windows alongside the first frame; older history remains lazy.
+ * Refresh the first catalog page and resolve which cached chat should open.
+ * Message reconciliation is deliberately left to the background sync service:
+ * the first frame must be able to open from SQLite even if Teams is slow or a
+ * message endpoint never returns. The background service prioritizes this chat
+ * as soon as the local snapshot has been read.
  */
 export async function syncInitialChatData(
   onProgress: (progress: InitialChatSyncProgress) => void,
@@ -57,26 +58,15 @@ export async function syncInitialChatData(
     withDeadline(invoke<string | null>("get_last_selected_chat_id"), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente."),
   ]);
   const uniqueChatIds = [...new Set(chatIds)];
-  let chatToOpen = selectedChatId && uniqueChatIds.includes(selectedChatId)
+  const chatToOpen = selectedChatId && uniqueChatIds.includes(selectedChatId)
     ? selectedChatId
     : firstPage.items[0]?.id ?? uniqueChatIds[0] ?? null;
 
-  if (chatToOpen) {
-    onProgress({ phase: "messages", completed: 0, total: 1 });
-    let changed: boolean;
-    try {
-      changed = await withDeadline(invoke<boolean>("sync_chat_messages_if_due_for_startup", { chatId: chatToOpen }), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente.");
-    } catch (error) {
-      const fallbackChatId = firstPage.items[0]?.id;
-      if (readAppError(error).code !== "chat_not_found" || !fallbackChatId || fallbackChatId === chatToOpen) throw error;
-      chatToOpen = fallbackChatId;
-      changed = await withDeadline(invoke<boolean>("sync_chat_messages_if_due_for_startup", { chatId: chatToOpen }), deadlineAt, "A sincronização inicial ultrapassou 45 segundos. Tente novamente.");
-    }
-    if (changed) window.dispatchEvent(new CustomEvent("superior-teams:chat-synced", { detail: { chatId: chatToOpen } }));
-    onProgress({ phase: "messages", completed: 1, total: 1 });
-  } else {
-    onProgress({ phase: "messages", completed: 0, total: 0 });
-  }
+  // Do not wait for the remote latest-messages call here. It can be slow or
+  // stalled independently of the catalog and must not hold the entire window
+  // behind the splash. `startChatSyncService(chatToOpen)` runs immediately
+  // after local hydration and emits chat-synced when its SQLite write finishes.
+  onProgress({ phase: "messages", completed: 0, total: 0 });
 
   return { conversationCount: uniqueChatIds.length, catalogPages, selectedChatId: chatToOpen };
 }

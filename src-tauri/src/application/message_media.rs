@@ -17,8 +17,8 @@ use crate::{
     errors::AppError,
     infrastructure::{
         local::{
-            message_media::{MediaReady, MediaReference, MediaStorageStats},
             database::Database,
+            message_media::{MediaReady, MediaReference, MediaStorageStats},
         },
         remote::graph::detected_image_type,
     },
@@ -234,10 +234,16 @@ pub(crate) fn start_background_worker(app: AppHandle) {
                     if let Ok(Ok(Some(fresh))) = tokio::time::timeout(
                         Duration::from_secs(8),
                         state.graph.chat_service_message_for_media_repair(
-                            &reference.chat_id, &reference.message_id, &account,
+                            &reference.chat_id,
+                            &reference.message_id,
+                            &account,
                         ),
-                    ).await
-                        && state.database.repair_message_media_sources(job.clone(), fresh).await?
+                    )
+                    .await
+                        && state
+                            .database
+                            .repair_message_media_sources(job.clone(), fresh)
+                            .await?
                     {
                         return Ok(true);
                     }
@@ -256,7 +262,9 @@ pub(crate) fn start_background_worker(app: AppHandle) {
                 })
                 .await;
                 if matches!(repair, Ok(Ok(true))) {
-                    state.engine.invalidate_message_record(&reference.chat_id, &reference.message_id);
+                    state
+                        .engine
+                        .invalidate_message_record(&reference.chat_id, &reference.message_id);
                     let _ = app.emit_to(
                         "main",
                         "message-media-reference-repaired",

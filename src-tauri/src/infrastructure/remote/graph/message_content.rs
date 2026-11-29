@@ -21,12 +21,27 @@ pub(super) fn parse_message_content(
 }
 
 pub(super) fn parse_channel_media_content(
-    html: &str, attachments: Vec<Value>, mentions: Vec<Value>, team: &str, channel: &str, parent: Option<&str>, message: &str,
+    html: &str,
+    attachments: Vec<Value>,
+    mentions: Vec<Value>,
+    team: &str,
+    channel: &str,
+    parent: Option<&str>,
+    message: &str,
 ) -> MessageContent {
-    let mut parsed = parse_markup(html, attachments, mentions, Some((team, channel, parent, message)));
+    let mut parsed = parse_markup(
+        html,
+        attachments,
+        mentions,
+        Some((team, channel, parent, message)),
+    );
     parsed.attachments.clear();
     let has_image = parsed.media_blocks().next().is_some();
-    if has_image { parsed } else { MessageContent::default() }
+    if has_image {
+        parsed
+    } else {
+        MessageContent::default()
+    }
 }
 
 fn parse_markup(
@@ -38,9 +53,15 @@ fn parse_markup(
     let document = Html::parse_fragment(html);
     let mut blocks = Vec::new();
     let mut context = MarkupContext {
-        mention_ids: mentions.iter().filter_map(|mention| {
-            mention.get("id").or_else(|| mention.get("itemid")).and_then(chatsvc::id_text)
-        }).collect(),
+        mention_ids: mentions
+            .iter()
+            .filter_map(|mention| {
+                mention
+                    .get("id")
+                    .or_else(|| mention.get("itemid"))
+                    .and_then(chatsvc::id_text)
+            })
+            .collect(),
         mention_user_ids: mention_user_ids(&mentions),
         remaining_nodes: MAX_MARKUP_NODES,
         channel,
@@ -72,7 +93,9 @@ fn append_attachment_media(content: &mut MessageContent, context: &MarkupContext
             .and_then(|_| attachment.get("content"))
         {
             if let Some(json) = data.as_str() {
-                if json.len() <= 131_072 && let Ok(parsed) = serde_json::from_str::<Value>(json) {
+                if json.len() <= 131_072
+                    && let Ok(parsed) = serde_json::from_str::<Value>(json)
+                {
                     collect_card_images(&parsed, context, &mut media, &mut remaining_nodes, 0);
                 }
             } else {
@@ -80,26 +103,51 @@ fn append_attachment_media(content: &mut MessageContent, context: &MarkupContext
             }
         }
         if media.len() < 32 {
-            let is_image = attachment.get("contentType").and_then(Value::as_str)
+            let is_image = attachment
+                .get("contentType")
+                .and_then(Value::as_str)
                 .is_some_and(|kind| kind.starts_with("image/"));
-            let field = if is_image { "contentUrl" } else { "thumbnailUrl" };
-            if let Some(source) = attachment.get(field).and_then(Value::as_str).and_then(|url| context.classify_image(url)) {
-                media.push(MessageBlock::Image { source, alt: String::new(), width: None, height: None, inline_emoji: false });
+            let field = if is_image {
+                "contentUrl"
+            } else {
+                "thumbnailUrl"
+            };
+            if let Some(source) = attachment
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(|url| context.classify_image(url))
+            {
+                media.push(MessageBlock::Image {
+                    source,
+                    alt: String::new(),
+                    width: None,
+                    height: None,
+                    inline_emoji: false,
+                });
             }
         }
     }
-    let mut known = content.media_blocks().filter_map(|block| match block {
-        MessageBlock::Image { source, .. } => serde_json::to_string(source).ok(),
-        _ => None,
-    }).collect::<HashSet<_>>();
+    let mut known = content
+        .media_blocks()
+        .filter_map(|block| match block {
+            MessageBlock::Image { source, .. } => serde_json::to_string(source).ok(),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
     content.blocks.extend(media.into_iter().filter(|block| {
-        let MessageBlock::Image { source, .. } = block else { return false };
+        let MessageBlock::Image { source, .. } = block else {
+            return false;
+        };
         serde_json::to_string(source).is_ok_and(|source| known.insert(source))
     }));
 }
 
 fn collect_card_images(
-    node: &Value, context: &MarkupContext<'_>, media: &mut Vec<MessageBlock>, remaining: &mut usize, depth: usize,
+    node: &Value,
+    context: &MarkupContext<'_>,
+    media: &mut Vec<MessageBlock>,
+    remaining: &mut usize,
+    depth: usize,
 ) {
     if *remaining == 0 || media.len() == 32 || depth > MAX_MARKUP_DEPTH {
         return;
@@ -109,15 +157,29 @@ fn collect_card_images(
         Value::Array(items) => {
             for item in items {
                 collect_card_images(item, context, media, remaining, depth + 1);
-                if *remaining == 0 || media.len() == 32 { break; }
+                if *remaining == 0 || media.len() == 32 {
+                    break;
+                }
             }
         }
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str) == Some("Image")
-                && let Some(source) = object.get("url").and_then(Value::as_str).and_then(|url| context.classify_image(url))
+                && let Some(source) = object
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(|url| context.classify_image(url))
             {
-                let alt = object.get("altText").and_then(Value::as_str).unwrap_or_default();
-                media.push(MessageBlock::Image { source, alt: alt.chars().take(256).collect(), width: None, height: None, inline_emoji: false });
+                let alt = object
+                    .get("altText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                media.push(MessageBlock::Image {
+                    source,
+                    alt: alt.chars().take(256).collect(),
+                    width: None,
+                    height: None,
+                    inline_emoji: false,
+                });
             } else {
                 for key in ["body", "items", "columns", "images", "card"] {
                     if let Some(value) = object.get(key) {
@@ -133,8 +195,10 @@ fn collect_card_images(
 pub(crate) fn recover_attachment_media(content: &mut MessageContent) -> bool {
     let before = content.blocks.len();
     let context = MarkupContext {
-        mention_ids: HashSet::new(), mention_user_ids: HashMap::new(),
-        remaining_nodes: MAX_MARKUP_NODES, channel: None,
+        mention_ids: HashSet::new(),
+        mention_user_ids: HashMap::new(),
+        remaining_nodes: MAX_MARKUP_NODES,
+        channel: None,
     };
     append_attachment_media(content, &context);
     content.blocks.len() > before
@@ -145,8 +209,17 @@ pub(super) fn parse_message_text(
     attachments: Vec<Value>,
     mentions: Vec<Value>,
 ) -> MessageContent {
-    let blocks = if text.is_empty() { Vec::new() } else { vec![MessageBlock::Text { text }] };
-    let mut content = MessageContent { blocks, attachments, mentions, meeting_event: None };
+    let blocks = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![MessageBlock::Text { text }]
+    };
+    let mut content = MessageContent {
+        blocks,
+        attachments,
+        mentions,
+        meeting_event: None,
+    };
     recover_attachment_media(&mut content);
     content
 }
@@ -224,7 +297,8 @@ struct MarkupContext<'a> {
 impl MarkupContext<'_> {
     fn classify_image(&self, source: &str) -> Option<ImageSource> {
         if let Some((team, channel, parent, message)) = self.channel
-            && let Some(id) = hosted_content_id_for_channel_message(source, team, channel, parent, message)
+            && let Some(id) =
+                hosted_content_id_for_channel_message(source, team, channel, parent, message)
         {
             return Some(ImageSource::Hosted { id });
         }
@@ -233,33 +307,36 @@ impl MarkupContext<'_> {
 }
 
 fn mention_user_ids(mentions: &[Value]) -> HashMap<String, String> {
-    mentions.iter().filter_map(|mention| {
-        let mention_id = mention
-            .get("id")
-            .or_else(|| mention.get("itemid"))
-            .and_then(chatsvc::id_text)?;
-        let raw_user_id = if let Some(mentioned) = mention.get("mentioned") {
-            mentioned.get("user")?.get("id")?.as_str()?
-        } else {
-            // ChatSvc correlates the mention span's itemid with its properties.mentions entry.
-            mention.get("itemid")?;
-            match mention.get("mentionType") {
-                None => {}
-                Some(kind) if kind.as_str() == Some("person") => {}
-                _ => return None,
-            }
-            let mri = mention.get("mri")?.as_str()?;
-            mri.get(..8)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))?;
-            mri
-        };
-        let user_id = match raw_user_id.get(..8) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("8:orgid:") => &raw_user_id[8..],
-            _ => raw_user_id,
-        };
-        let user_id = uuid::Uuid::parse_str(user_id).ok()?;
-        (!user_id.is_nil()).then(|| (mention_id, user_id.to_string()))
-    }).collect()
+    mentions
+        .iter()
+        .filter_map(|mention| {
+            let mention_id = mention
+                .get("id")
+                .or_else(|| mention.get("itemid"))
+                .and_then(chatsvc::id_text)?;
+            let raw_user_id = if let Some(mentioned) = mention.get("mentioned") {
+                mentioned.get("user")?.get("id")?.as_str()?
+            } else {
+                // ChatSvc correlates the mention span's itemid with its properties.mentions entry.
+                mention.get("itemid")?;
+                match mention.get("mentionType") {
+                    None => {}
+                    Some(kind) if kind.as_str() == Some("person") => {}
+                    _ => return None,
+                }
+                let mri = mention.get("mri")?.as_str()?;
+                mri.get(..8)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))?;
+                mri
+            };
+            let user_id = match raw_user_id.get(..8) {
+                Some(prefix) if prefix.eq_ignore_ascii_case("8:orgid:") => &raw_user_id[8..],
+                _ => raw_user_id,
+            };
+            let user_id = uuid::Uuid::parse_str(user_id).ok()?;
+            (!user_id.is_nil()).then(|| (mention_id, user_id.to_string()))
+        })
+        .collect()
 }
 
 fn walk(
@@ -277,7 +354,8 @@ fn walk(
             if !text.is_empty() {
                 let text = text.replace(['\r', '\n', '\t'], " ");
                 if !text.bytes().all(|byte| byte == b' ')
-                    || (!blocks.is_empty() && !ends_with_text_newline(blocks)
+                    || (!blocks.is_empty()
+                        && !ends_with_text_newline(blocks)
                         && !matches!(blocks.last(), Some(MessageBlock::List { .. })))
                 {
                     push_text(blocks, text);
@@ -309,28 +387,46 @@ fn walk(
                     return;
                 };
                 let preview = item_text("preview").unwrap_or_default();
-                let media = item("preview").into_iter().flat_map(|preview| preview.descendants())
+                let media = item("preview")
+                    .into_iter()
+                    .flat_map(|preview| preview.descendants())
                     .filter_map(|node| {
-                        let Node::Element(element) = node.value() else { return None };
+                        let Node::Element(element) = node.value() else {
+                            return None;
+                        };
                         let (attribute, inline_emoji) = match element.name() {
-                            "img" => ("src", element.attr("itemtype").is_some_and(|value|
-                                is_skype_item_type(value, "Emoji") || is_skype_item_type(value, "CustomEmoji"))),
+                            "img" => (
+                                "src",
+                                element.attr("itemtype").is_some_and(|value| {
+                                    is_skype_item_type(value, "Emoji")
+                                        || is_skype_item_type(value, "CustomEmoji")
+                                }),
+                            ),
                             "customemoji" => ("source", true),
                             _ => return None,
                         };
                         let url = element.attr(attribute)?;
-                        let emoji_url = (element.name() == "img").then(|| inline_emoji_url(element)).flatten();
+                        let emoji_url = (element.name() == "img")
+                            .then(|| inline_emoji_url(element))
+                            .flatten();
                         let inline_emoji = inline_emoji || emoji_url.is_some();
-                        let source = emoji_url.map(|url| ImageSource::Teams { url: url.into() })
+                        let source = emoji_url
+                            .map(|url| ImageSource::Teams { url: url.into() })
                             .or_else(|| context.classify_image(url))?;
                         // Relative hosted IDs inside a quote may belong to the quoted
                         // message. Use only complete references in this position.
-                        (!matches!(source, ImageSource::Hosted { .. })).then(|| MessageBlock::Image {
-                            source, alt: element.attr("alt").unwrap_or_default().to_owned(),
-                            width: None, height: None,
-                            inline_emoji,
+                        (!matches!(source, ImageSource::Hosted { .. })).then(|| {
+                            MessageBlock::Image {
+                                source,
+                                alt: element.attr("alt").unwrap_or_default().to_owned(),
+                                width: None,
+                                height: None,
+                                inline_emoji,
+                            }
                         })
-                    }).take(16).collect();
+                    })
+                    .take(16)
+                    .collect();
                 let time = item_text("time").or_else(|| quote_time_from_id(&message_id));
                 blocks.push(MessageBlock::Quote {
                     message_id,
@@ -345,7 +441,16 @@ fn walk(
             }
             let mention_id = match tag {
                 "at" => element.attr("id"),
-                "span" if matches!(element.attr("itemtype"), Some("http://schema.skype.com/Mention" | "https://schema.skype.com/Mention")) => element.attr("itemid"),
+                "span"
+                    if matches!(
+                        element.attr("itemtype"),
+                        Some(
+                            "http://schema.skype.com/Mention" | "https://schema.skype.com/Mention"
+                        )
+                    ) =>
+                {
+                    element.attr("itemid")
+                }
                 _ => None,
             };
             if mention_id.is_some_and(|id| context.mention_ids.contains(id)) {
@@ -353,7 +458,8 @@ fn walk(
                 if !text.trim().is_empty() {
                     blocks.push(MessageBlock::Mention {
                         text,
-                        user_id: mention_id.and_then(|id| context.mention_user_ids.get(id).cloned()),
+                        user_id: mention_id
+                            .and_then(|id| context.mention_user_ids.get(id).cloned()),
                     });
                     return;
                 }
@@ -361,9 +467,15 @@ fn walk(
             if matches!(tag, "ol" | "ul") {
                 let mut items = Vec::new();
                 for item in node.children() {
-                    let Node::Element(li) = item.value() else { continue };
-                    if li.name() != "li" { continue }
-                    if context.remaining_nodes == 0 || items.len() >= MAX_BLOCKS { break }
+                    let Node::Element(li) = item.value() else {
+                        continue;
+                    };
+                    if li.name() != "li" {
+                        continue;
+                    }
+                    if context.remaining_nodes == 0 || items.len() >= MAX_BLOCKS {
+                        break;
+                    }
                     context.remaining_nodes -= 1;
                     let mut children = Vec::new();
                     for child in item.children() {
@@ -416,8 +528,15 @@ fn walk(
             }
             if tag == "customemoji" {
                 blocks.push(MessageBlock::Image {
-                    source: element.attr("source").and_then(|url| context.classify_image(url))
-                        .filter(|source| matches!(source, ImageSource::Hosted { .. } | ImageSource::Teams { .. }))
+                    source: element
+                        .attr("source")
+                        .and_then(|url| context.classify_image(url))
+                        .filter(|source| {
+                            matches!(
+                                source,
+                                ImageSource::Hosted { .. } | ImageSource::Teams { .. }
+                            )
+                        })
                         .unwrap_or(ImageSource::Unavailable),
                     alt: element.attr("alt").unwrap_or_default().trim().to_owned(),
                     width: None,
@@ -442,13 +561,16 @@ fn walk(
                 let alt = element.attr("alt").unwrap_or_default();
                 let item_type = element.attr("itemtype").unwrap_or_default();
                 let emoji_url = inline_emoji_url(element);
-                let custom_emoji = is_skype_item_type(item_type, "CustomEmoji") || emoji_url.is_some();
+                let custom_emoji =
+                    is_skype_item_type(item_type, "CustomEmoji") || emoji_url.is_some();
                 let emoji_item = is_skype_item_type(item_type, "Emoji");
-                if emoji_item && alt.chars().any(|character| !character.is_ascii()) && !custom_emoji {
+                if emoji_item && alt.chars().any(|character| !character.is_ascii()) && !custom_emoji
+                {
                     push_text(blocks, alt.to_owned());
                     return;
                 }
-                let source = emoji_url.map(|url| ImageSource::Teams { url: url.into() })
+                let source = emoji_url
+                    .map(|url| ImageSource::Teams { url: url.into() })
                     .or_else(|| context.classify_image(url))
                     .unwrap_or(ImageSource::Unavailable);
                 let dimension = |name: &str| {
@@ -470,7 +592,9 @@ fn walk(
                 if !blocks.is_empty() {
                     ensure_text_newline_suffix(blocks, 1);
                 }
-                if node.children().all(|child| matches!(child.value(), Node::Text(text) if text.trim().is_empty())) {
+                if node.children().all(
+                    |child| matches!(child.value(), Node::Text(text) if text.trim().is_empty()),
+                ) {
                     push_text(blocks, "\n".into());
                 } else {
                     for child in node.children() {
@@ -581,8 +705,10 @@ fn normalize_text_blocks(blocks: &mut Vec<MessageBlock>) {
         {
             *text = trim_boundary_blank_lines(text, true);
         }
-        if matches!(blocks.get(index), Some(MessageBlock::Quote { .. } | MessageBlock::List { .. }))
-            && index > 0
+        if matches!(
+            blocks.get(index),
+            Some(MessageBlock::Quote { .. } | MessageBlock::List { .. })
+        ) && index > 0
             && let Some(MessageBlock::Text { text }) = blocks.get_mut(index - 1)
         {
             *text = trim_boundary_blank_lines(text, false);
@@ -661,8 +787,11 @@ pub(super) fn classify_image_source(source: &str) -> Option<ImageSource> {
 }
 
 fn is_skype_item_type(value: &str, name: &str) -> bool {
-    value.strip_prefix("http://").or_else(|| value.strip_prefix("https://"))
-        .and_then(|value| value.strip_prefix("schema.skype.com/")) == Some(name)
+    value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .and_then(|value| value.strip_prefix("schema.skype.com/"))
+        == Some(name)
 }
 
 pub(super) fn is_custom_emoji_image_url(source: &str) -> bool {
@@ -670,7 +799,8 @@ pub(super) fn is_custom_emoji_image_url(source: &str) -> bool {
 }
 
 fn inline_emoji_url(element: &scraper::node::Element) -> Option<url::Url> {
-    let object_id = element.attr("itemtype")
+    let object_id = element
+        .attr("itemtype")
         .filter(|kind| is_skype_item_type(kind, "CustomEmoji"))
         .and_then(|_| element.attr("itemid"))
         .and_then(chatsvc::custom_emoji)
@@ -684,7 +814,9 @@ fn custom_emoji_image_url(source: &str, item_object_id: Option<&str>) -> Option<
     }
     let mut url = url::Url::parse(source).ok()?;
     let host = url.host_str()?;
-    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
         || url.password().is_some()
         || !(host.ends_with(".asyncgw.teams.microsoft.com") || host.ends_with(".asm.skype.com"))
     {
@@ -693,11 +825,15 @@ fn custom_emoji_image_url(source: &str, item_object_id: Option<&str>) -> Option<
     let parts: Vec<_> = url.path_segments()?.collect();
     match parts.as_slice() {
         ["v1", "objects", id, "views", "imgt2_anim"]
-            if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') => {}
+            if !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') => {}
         // ChatSvc can use both locators for the same emoji. Use the AMS
         // object identifier from itemid to confirm the tenant alias.
         ["v1", tenant, "objects", id, "views", "imgt2_anim"]
-            if tenant.len() == 36 && uuid::Uuid::parse_str(tenant).is_ok()
+            if tenant.len() == 36
+                && uuid::Uuid::parse_str(tenant).is_ok()
                 && item_object_id == Some(*id) =>
         {
             url.set_path(&format!("/v1/objects/{id}/views/imgt2_anim"));
@@ -745,12 +881,15 @@ fn decode_hosted_segment(raw: &str) -> Option<String> {
     }
     let form_value = format!("id={}", raw.replace('+', "%2B"));
     let segment = url::form_urlencoded::parse(form_value.as_bytes())
-        .next().map(|(_, segment)| segment.into_owned())?;
+        .next()
+        .map(|(_, segment)| segment.into_owned())?;
     (!matches!(segment.as_str(), "" | "." | "..")
         && segment.len() <= 512
-        && segment.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b':' | b'@' | b'.' | b'_' | b'-' | b'+' | b'=' | b'/')))
-        .then_some(segment)
+        && segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b':' | b'@' | b'.' | b'_' | b'-' | b'+' | b'=' | b'/')
+        }))
+    .then_some(segment)
 }
 
 pub(super) fn hosted_content_id_for_message(
@@ -857,12 +996,22 @@ mod tests {
 
     #[test]
     fn repeated_custom_emoji_references_share_the_normalized_ams_source() {
-        let url = "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgt2_anim";
-        let alias = url.replace("/v1/objects/", "/v1/12345678-1234-4234-8234-123456789abc/objects/");
-        let image = |source: &str, object: &str| format!(
-            "<img itemtype=\"http://schema.skype.com/CustomEmoji\" itemid=\"sample-emoji;{object}\" alt=\"sample-emoji\" src=\"{source}\">"
+        let url =
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgt2_anim";
+        let alias = url.replace(
+            "/v1/objects/",
+            "/v1/12345678-1234-4234-8234-123456789abc/objects/",
         );
-        let mut html = format!("<p>Veja {}{}", image(url, "0-wus-test"), image(&alias, "0-wus-test").repeat(8));
+        let image = |source: &str, object: &str| {
+            format!(
+                "<img itemtype=\"http://schema.skype.com/CustomEmoji\" itemid=\"sample-emoji;{object}\" alt=\"sample-emoji\" src=\"{source}\">"
+            )
+        };
+        let mut html = format!(
+            "<p>Veja {}{}",
+            image(url, "0-wus-test"),
+            image(&alias, "0-wus-test").repeat(8)
+        );
         html.push_str("</p><img src=\"https://eu-api.asm.skype.com/v1/objects/test/views/imgo\">");
         let parsed = parse_message_content(&html, vec![], vec![]);
         assert_eq!(parsed.media_blocks().count(), 10);
@@ -871,36 +1020,76 @@ mod tests {
                 inline_emoji: true, source: ImageSource::Teams { url: actual }, alt, ..
             } if actual == url && alt == "sample-emoji"));
         }
-        assert!(matches!(parsed.media_blocks().last(), Some(MessageBlock::Image { inline_emoji: false, .. })));
+        assert!(matches!(
+            parsed.media_blocks().last(),
+            Some(MessageBlock::Image {
+                inline_emoji: false,
+                ..
+            })
+        ));
         assert_eq!(parsed.preview().matches(":sample-emoji:").count(), 9);
         assert_eq!(parsed.preview().matches("Enviou uma imagem").count(), 1);
         assert!(classify_image_source(&url.replace(".com/", ".com.example.invalid/")).is_none());
         assert!(classify_image_source(&url.replace("/views/imgt2_anim", "/views/other")).is_none());
         let mismatched = parse_message_content(&image(&alias, "different-object"), vec![], vec![]);
-        assert!(matches!(mismatched.media_blocks().next(), Some(MessageBlock::Image {
-            inline_emoji: true, source: ImageSource::Unavailable, ..
-        })));
+        assert!(matches!(
+            mismatched.media_blocks().next(),
+            Some(MessageBlock::Image {
+                inline_emoji: true,
+                source: ImageSource::Unavailable,
+                ..
+            })
+        ));
 
         let graph = parse_message_content(
             r#"<p><customemoji alt="sample-emoji" source="../hostedContents/aWQ9/$value"></customemoji></p>"#,
-            vec![], vec![],
+            vec![],
+            vec![],
         );
-        assert!(matches!(graph.media_blocks().next(), Some(MessageBlock::Image {
+        assert!(
+            matches!(graph.media_blocks().next(), Some(MessageBlock::Image {
             inline_emoji: true, source: ImageSource::Hosted { id }, ..
-        }) if id == "aWQ9"));
+        }) if id == "aWQ9")
+        );
     }
 
     #[test]
     fn decodes_opaque_hosted_id_and_scopes_channel_reply_images() {
         assert_eq!(
             classify_image_source("../hostedContents/Ab%2Bc%2F%3D/$value"),
-            Some(ImageSource::Hosted { id: "Ab+c/=".to_owned() }),
+            Some(ImageSource::Hosted {
+                id: "Ab+c/=".to_owned()
+            }),
         );
         let html = r#"<img src="https://graph.microsoft.com/v1.0/teams/team/channels/19%3Ac%40thread.tacv2/messages/root/replies/reply/hostedContents/Ab%2B/$value">"#;
-        let scoped = parse_channel_media_content(html, vec![], vec![], "team", "19:c@thread.tacv2", Some("root"), "reply");
-        assert!(matches!(&scoped.blocks[0], MessageBlock::Image { source: ImageSource::Hosted { id }, .. } if id == "Ab+"));
-        let wrong_scope = parse_channel_media_content(html, vec![], vec![], "team", "19:c@thread.tacv2", Some("another"), "reply");
-        assert!(matches!(&wrong_scope.blocks[0], MessageBlock::Image { source: ImageSource::Unavailable, .. }));
+        let scoped = parse_channel_media_content(
+            html,
+            vec![],
+            vec![],
+            "team",
+            "19:c@thread.tacv2",
+            Some("root"),
+            "reply",
+        );
+        assert!(
+            matches!(&scoped.blocks[0], MessageBlock::Image { source: ImageSource::Hosted { id }, .. } if id == "Ab+")
+        );
+        let wrong_scope = parse_channel_media_content(
+            html,
+            vec![],
+            vec![],
+            "team",
+            "19:c@thread.tacv2",
+            Some("another"),
+            "reply",
+        );
+        assert!(matches!(
+            &wrong_scope.blocks[0],
+            MessageBlock::Image {
+                source: ImageSource::Unavailable,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1053,11 +1242,15 @@ mod tests {
             vec![],
         );
 
-        assert!(matches!(
-            parsed.blocks.as_slice(),
-            [MessageBlock::Text { text: before }, MessageBlock::Quote { .. }, MessageBlock::Text { text: after }]
-                if before == "Antes" && after == "Resposta"
-        ), "quote boundaries should not retain whitespace-only lines: {:?}", parsed.blocks);
+        assert!(
+            matches!(
+                parsed.blocks.as_slice(),
+                [MessageBlock::Text { text: before }, MessageBlock::Quote { .. }, MessageBlock::Text { text: after }]
+                    if before == "Antes" && after == "Resposta"
+            ),
+            "quote boundaries should not retain whitespace-only lines: {:?}",
+            parsed.blocks
+        );
     }
 
     #[test]
@@ -1097,22 +1290,59 @@ mod tests {
                 <ol start="7" reversed><li>Primeiro<ul><li><a href="https://example.com/a">link</a></li></ul></li>
                 <li value="3"><span itemtype="http://schema.skype.com/Mention" itemid="1">Ana</span></li></ol>"#,
             vec![],
-            vec![serde_json::json!({ "id": 0 }), serde_json::json!({ "itemid": "1" })],
+            vec![
+                serde_json::json!({ "id": 0 }),
+                serde_json::json!({ "itemid": "1" }),
+            ],
         );
-        assert_eq!(parsed.blocks[0], MessageBlock::Text { text: "Neverson e ".into() });
-        assert_eq!(parsed.blocks[1], MessageBlock::Mention { text: "Neverson".into(), user_id: None });
-        assert_eq!(parsed.blocks[2], MessageBlock::Text { text: " com Neverson.".into() });
-        let MessageBlock::List { ordered: true, start: Some(7), reversed: true, items } = &parsed.blocks[3] else {
+        assert_eq!(
+            parsed.blocks[0],
+            MessageBlock::Text {
+                text: "Neverson e ".into()
+            }
+        );
+        assert_eq!(
+            parsed.blocks[1],
+            MessageBlock::Mention {
+                text: "Neverson".into(),
+                user_id: None
+            }
+        );
+        assert_eq!(
+            parsed.blocks[2],
+            MessageBlock::Text {
+                text: " com Neverson.".into()
+            }
+        );
+        let MessageBlock::List {
+            ordered: true,
+            start: Some(7),
+            reversed: true,
+            items,
+        } = &parsed.blocks[3]
+        else {
             panic!("expected the original ordered list");
         };
-        assert!(matches!(&items[0].blocks[1], MessageBlock::List { ordered: false, .. }));
+        assert!(matches!(
+            &items[0].blocks[1],
+            MessageBlock::List { ordered: false, .. }
+        ));
         assert_eq!(items[1].value, Some(3));
-        assert_eq!(items[1].blocks, vec![MessageBlock::Mention { text: "Ana".into(), user_id: None }]);
+        assert_eq!(
+            items[1].blocks,
+            vec![MessageBlock::Mention {
+                text: "Ana".into(),
+                user_id: None
+            }]
+        );
 
         let serialized = serde_json::to_string(&parsed).unwrap();
         let restored: MessageContent = serde_json::from_str(&serialized).unwrap();
         assert_eq!(restored, parsed);
-        assert_eq!(restored.preview(), "Neverson e Neverson com Neverson. Primeiro link Ana");
+        assert_eq!(
+            restored.preview(),
+            "Neverson e Neverson com Neverson. Primeiro link Ana"
+        );
     }
 
     #[test]
@@ -1129,15 +1359,22 @@ mod tests {
 
         let payload = serde_json::to_value(parsed).unwrap();
         assert_eq!(payload["blocks"][0]["kind"], "text");
-        assert_eq!(payload["blocks"][1], serde_json::json!({
-            "kind": "mention", "text": "Bo", "userId": id,
-        }));
-        assert_eq!(payload["blocks"][3], serde_json::json!({
-            "kind": "mention", "text": "@everyone",
-        }));
+        assert_eq!(
+            payload["blocks"][1],
+            serde_json::json!({
+                "kind": "mention", "text": "Bo", "userId": id,
+            })
+        );
+        assert_eq!(
+            payload["blocks"][3],
+            serde_json::json!({
+                "kind": "mention", "text": "@everyone",
+            })
+        );
         let legacy: MessageBlock = serde_json::from_value(serde_json::json!({
             "kind": "mention", "text": "Bo", "user_id": id,
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(serde_json::to_value(legacy).unwrap(), payload["blocks"][1]);
     }
 

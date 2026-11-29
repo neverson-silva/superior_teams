@@ -88,19 +88,6 @@ pub async fn start_sign_in(app: AppHandle, state: State<'_, AppState>) -> Result
     open_microsoft_login_window(app, login.authorize_url, "Entrar com a Microsoft").await
 }
 
-#[tauri::command]
-pub async fn start_meeting_calendar_consent(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    if let Some(window) = app.get_webview_window("microsoft-login") {
-        let _ = window.set_focus();
-        return Ok(());
-    }
-    let login = state.auth.begin_meeting_calendar_consent().await?;
-    open_microsoft_login_window(app, login.authorize_url, "Permissões de reuniões e agenda").await
-}
-
 async fn open_microsoft_login_window(
     app: AppHandle,
     authorize_url: String,
@@ -167,13 +154,6 @@ async fn open_microsoft_login_window(
         }
     });
     Ok(())
-}
-
-#[tauri::command]
-pub async fn validate_meeting_calendar_permissions(
-    state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    state.auth.validate_meeting_calendar_permissions().await
 }
 
 #[tauri::command]
@@ -254,14 +234,17 @@ pub async fn current_user_profile(
 pub async fn get_cached_current_user_profile(
     state: State<'_, AppState>,
 ) -> Result<Option<CurrentUserProfile>, AppError> {
-    tokio::time::timeout(LOCAL_ACCOUNT_READ_TIMEOUT, state.engine.cached_current_user_profile())
-        .await
-        .map_err(|_| {
-            AppError::new(
-                "local_profile_read_timeout",
-                "A leitura do perfil salvo demorou demais. Tente novamente.",
-            )
-        })?
+    tokio::time::timeout(
+        LOCAL_ACCOUNT_READ_TIMEOUT,
+        state.engine.cached_current_user_profile(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "local_profile_read_timeout",
+            "A leitura do perfil salvo demorou demais. Tente novamente.",
+        )
+    })?
 }
 
 fn fill_missing_profile_fields(profile: &mut CurrentUserProfile, fallback: CurrentUserProfile) {
@@ -373,13 +356,21 @@ pub async fn set_current_user_work_location(
 pub async fn current_user_photo(state: State<'_, AppState>) -> Result<Option<String>, AppError> {
     let account = state.database.current_user_id().await?;
     if let Some(account) = account.as_ref()
-        && let Some(photo) = state.database.cached_profile_photos(vec![account.clone()]).await?.remove(account).flatten()
+        && let Some(photo) = state
+            .database
+            .cached_profile_photos(vec![account.clone()])
+            .await?
+            .remove(account)
+            .flatten()
     {
         return Ok(Some(photo));
     }
     let photo = state.graph.current_user_photo().await?;
     if let (Some(account), Some(photo)) = (account, photo.as_ref()) {
-        state.database.save_account_profile_photos(account.clone(), [(account, Some(photo.clone()))].into()).await?;
+        state
+            .database
+            .save_account_profile_photos(account.clone(), [(account, Some(photo.clone()))].into())
+            .await?;
     }
     Ok(photo)
 }
@@ -423,12 +414,15 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 
 #[tauri::command]
 pub async fn has_local_account_identity(state: State<'_, AppState>) -> Result<bool, AppError> {
-    tokio::time::timeout(LOCAL_ACCOUNT_READ_TIMEOUT, state.engine.has_local_account_identity())
-        .await
-        .map_err(|_| {
-            AppError::new(
-                "local_account_read_timeout",
-                "A leitura da identidade local demorou demais. Tente novamente.",
-            )
-        })?
+    tokio::time::timeout(
+        LOCAL_ACCOUNT_READ_TIMEOUT,
+        state.engine.has_local_account_identity(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "local_account_read_timeout",
+            "A leitura da identidade local demorou demais. Tente novamente.",
+        )
+    })?
 }

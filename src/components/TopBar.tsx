@@ -66,22 +66,18 @@ function getProfileSubmenuPosition(parentLeft: number, width: number, anchor: DO
 
 export function TopBar({
   authStatus,
-  activeChatId,
   onOpenConversation,
   onOpenPerson,
   onOpenChannel,
   onOpenCalendarEvent,
   onShowResults,
-  onFindInCurrentChat,
 }: {
   authStatus: "checking" | "authenticated" | "needs-attention" | "anonymous";
-  activeChatId: string;
   onOpenConversation: (chatId: string, messageId?: string) => void;
   onOpenPerson: (person: GlobalSearchPerson) => void;
   onOpenChannel: (channelId: string) => void;
   onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
   onShowResults: (query: string, category: GlobalSearchCategory) => void;
-  onFindInCurrentChat: () => void;
 }) {
   const profile = useAuthStore((state) => state.currentUserProfile);
   const profileIssue = useAuthStore((state) => state.profileIssue);
@@ -109,8 +105,6 @@ export function TopBar({
   const [statusMessageSaved, setStatusMessageSaved] = useState(false);
   const platform = getDesktopPlatform();
   const appWindow = isTauri() ? getCurrentWindow() : null;
-  const lastMaximizeToggleAt = useRef(0);
-  const lastTitlebarPointerDownAt = useRef(0);
   const dragStart = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const profileMenuPanelRef = useRef<HTMLElement>(null);
@@ -232,10 +226,7 @@ export function TopBar({
   }, [applyPresenceUpdates, authStatus, profile?.id, profileUserId]);
 
   const minimizeWindow = () => appWindow?.minimize();
-  const toggleWindowSize = () => {
-    lastMaximizeToggleAt.current = Date.now();
-    return appWindow?.toggleMaximize();
-  };
+  const toggleWindowSize = () => appWindow?.toggleMaximize();
   const closeWindow = () => appWindow?.close();
   const isInteractiveTarget = (target: EventTarget) =>
     target instanceof Element && Boolean(target.closest("button, input, label, a, textarea, select, [role='button'], [role='search'], [role='dialog']"));
@@ -243,17 +234,6 @@ export function TopBar({
   const handleTitlebarPointerDown = (event: PointerEvent<HTMLElement>) => {
     if (event.button !== 0 || isInteractiveTarget(event.target)) return;
 
-    const now = Date.now();
-    if (now - lastTitlebarPointerDownAt.current < 400) {
-      lastTitlebarPointerDownAt.current = 0;
-      dragStart.current = null;
-      event.preventDefault();
-      event.stopPropagation();
-      toggleWindowSize();
-      return;
-    }
-
-    lastTitlebarPointerDownAt.current = now;
     dragStart.current = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
   };
 
@@ -263,23 +243,13 @@ export function TopBar({
     if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 4) return;
 
     dragStart.current = null;
-    lastTitlebarPointerDownAt.current = 0;
     void appWindow?.startDragging();
   };
 
-  const handleTitlebarMouseDown = (event: MouseEvent<HTMLElement>) => {
-    if (event.button !== 0 || event.detail < 2 || isInteractiveTarget(event.target)) return;
-    if (Date.now() - lastMaximizeToggleAt.current < 300) return;
-
-    event.preventDefault();
-    event.stopPropagation();
-    dragStart.current = null;
-    lastTitlebarPointerDownAt.current = 0;
-    toggleWindowSize();
-  };
-
   const handleTitlebarDoubleClick = (event: MouseEvent<HTMLElement>) => {
-    if (isInteractiveTarget(event.target) || Date.now() - lastMaximizeToggleAt.current < 300) return;
+    // The custom title-bar content is inside the WebView, so AppKit does not
+    // consistently receive its double-click. Handle it once here on every OS.
+    if (isInteractiveTarget(event.target)) return;
     toggleWindowSize();
   };
 
@@ -407,7 +377,6 @@ export function TopBar({
       onPointerMove={handleTitlebarPointerMove}
       onPointerUp={() => { dragStart.current = null; }}
       onPointerCancel={() => { dragStart.current = null; }}
-      onMouseDown={handleTitlebarMouseDown}
       onDoubleClick={handleTitlebarDoubleClick}
     >
       <div className="flex h-full min-w-0 items-center justify-self-start">
@@ -419,11 +388,9 @@ export function TopBar({
         </div>
         <MessageSearch
           authStatus={authStatus}
-          activeChatId={activeChatId}
           onOpenConversation={onOpenConversation}
           onOpenPerson={onOpenPerson}
           onShowResults={onShowResults}
-          onFindInCurrentChat={onFindInCurrentChat}
           onOpenChannel={onOpenChannel}
           onOpenCalendarEvent={onOpenCalendarEvent}
         />

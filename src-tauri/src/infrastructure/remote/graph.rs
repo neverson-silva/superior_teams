@@ -278,36 +278,78 @@ impl GraphClient {
         })
     }
 
-    pub async fn chat_user_org_chart(&self, user_id: &str) -> Result<crate::domain::user::ChatUserOrgChart, AppError> {
+    pub async fn chat_user_org_chart(
+        &self,
+        user_id: &str,
+    ) -> Result<crate::domain::user::ChatUserOrgChart, AppError> {
         if uuid::Uuid::parse_str(user_id).is_err() {
-            return Err(AppError::new("account_identity_missing", "O identificador do usuário é inválido."));
+            return Err(AppError::new(
+                "account_identity_missing",
+                "O identificador do usuário é inválido.",
+            ));
         }
-        let manager_url = format!("{GRAPH_ROOT}/users/{user_id}/manager?$select=id,displayName,jobTitle");
-        let reports_url = format!("{GRAPH_ROOT}/users/{user_id}/directReports?$select=id,displayName,jobTitle");
+        let manager_url =
+            format!("{GRAPH_ROOT}/users/{user_id}/manager?$select=id,displayName,jobTitle");
+        let reports_url =
+            format!("{GRAPH_ROOT}/users/{user_id}/directReports?$select=id,displayName,jobTitle");
         validate_graph_url(&manager_url)?;
         validate_graph_url(&reports_url)?;
-        let requests = [Request::get(manager_url.clone()), Request::get(reports_url.clone())];
-        let mut responses = self.auth.session().await?
+        let requests = [
+            Request::get(manager_url.clone()),
+            Request::get(reports_url.clone()),
+        ];
+        let mut responses = self
+            .auth
+            .session()
+            .await?
             .batch(&requests, &Scope::graph("User.ReadBasic.All"))
             .await
             .map_err(|error| map_graph_session_error(error, "User.ReadBasic.All"))?
             .into_iter();
-        let manager = responses.next().ok_or_else(|| AppError::new("graph_response", "O Microsoft Graph não retornou o organograma."))?;
-        let reports = responses.next().ok_or_else(|| AppError::new("graph_response", "O Microsoft Graph não retornou o organograma."))?;
+        let manager = responses.next().ok_or_else(|| {
+            AppError::new(
+                "graph_response",
+                "O Microsoft Graph não retornou o organograma.",
+            )
+        })?;
+        let reports = responses.next().ok_or_else(|| {
+            AppError::new(
+                "graph_response",
+                "O Microsoft Graph não retornou o organograma.",
+            )
+        })?;
         if manager.status != 404 && !manager.is_success() {
-            return Err(map_graph_session_error(session::Error::api(manager.status, &manager_url, manager.body), "User.ReadBasic.All"));
+            return Err(map_graph_session_error(
+                session::Error::api(manager.status, &manager_url, manager.body),
+                "User.ReadBasic.All",
+            ));
         }
         if !reports.is_success() {
-            return Err(map_graph_session_error(session::Error::api(reports.status, &reports_url, reports.body), "User.ReadBasic.All"));
+            return Err(map_graph_session_error(
+                session::Error::api(reports.status, &reports_url, reports.body),
+                "User.ReadBasic.All",
+            ));
         }
-        let manager = manager.is_success().then(|| serde_json::from_value(manager.body).ok()).flatten();
-        let direct_reports = reports.body.get("value").cloned()
+        let manager = manager
+            .is_success()
+            .then(|| serde_json::from_value(manager.body).ok())
+            .flatten();
+        let direct_reports = reports
+            .body
+            .get("value")
+            .cloned()
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
-        Ok(crate::domain::user::ChatUserOrgChart { manager, direct_reports })
+        Ok(crate::domain::user::ChatUserOrgChart {
+            manager,
+            direct_reports,
+        })
     }
 
-    async fn fetch_teams_user_profile(&self, user_id: &str) -> Result<chatsvc::UserProfile, AppError> {
+    async fn fetch_teams_user_profile(
+        &self,
+        user_id: &str,
+    ) -> Result<chatsvc::UserProfile, AppError> {
         if uuid::Uuid::parse_str(user_id).is_err() {
             return Err(AppError::new(
                 "account_identity_missing",
@@ -699,7 +741,9 @@ impl GraphClient {
             .value
             .into_iter()
             .filter(|message| {
-                message.created_date_time.as_deref()
+                message
+                    .created_date_time
+                    .as_deref()
                     .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
             })
             .map(|mut message| {
@@ -1203,7 +1247,9 @@ impl GraphClient {
         message_id: &str,
         current_user_id: &str,
     ) -> Result<Option<Message>, AppError> {
-        self.chat_service.message_for_media_repair(chat_id, message_id, current_user_id).await
+        self.chat_service
+            .message_for_media_repair(chat_id, message_id, current_user_id)
+            .await
     }
 
     async fn get_graph_chat_message_by_id(
@@ -1859,12 +1905,18 @@ pub(crate) fn detected_image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn stable_message_image_identity(chat: &str, message: &str, kind: &str, value: &str) -> String {
+pub(crate) fn stable_message_image_identity(
+    chat: &str,
+    message: &str,
+    kind: &str,
+    value: &str,
+) -> String {
     if matches!(kind, "hosted" | "discover") {
         return format!("{kind}\0{chat}\0{message}\0{value}");
     }
     if kind == "teams" {
-        if let Some((source_chat, message, id)) = message_content::graph_hosted_image_reference(value)
+        if let Some((source_chat, message, id)) =
+            message_content::graph_hosted_image_reference(value)
             && source_chat == chat
         {
             return format!("hosted\0{source_chat}\0{message}\0{id}");
@@ -3246,8 +3298,14 @@ fn resolve_hosted_image_ids(blocks: &mut [MessageBlock], hosted_contents: &[Grap
 
     for block in blocks {
         match block {
-            MessageBlock::Image { source: ImageSource::Hosted { id }, .. } => {
-                if let Some(hosted) = hosted_contents.iter().find(|item| item.temporary_id.as_deref() == Some(id.as_str())) {
+            MessageBlock::Image {
+                source: ImageSource::Hosted { id },
+                ..
+            } => {
+                if let Some(hosted) = hosted_contents
+                    .iter()
+                    .find(|item| item.temporary_id.as_deref() == Some(id.as_str()))
+                {
                     *id = hosted.id.clone();
                 }
             }
@@ -3274,13 +3332,21 @@ impl GraphMessage {
         let sender_name = sender
             .and_then(|user| user.display_name)
             .unwrap_or_else(|| "Microsoft Teams".to_string());
-        let body_text = self.body.as_ref().and_then(|body| body.content.as_deref()).unwrap_or_default();
+        let body_text = self
+            .body
+            .as_ref()
+            .and_then(|body| body.content.as_deref())
+            .unwrap_or_default();
         let mut content = if self.deleted_date_time.is_some() {
             MessageContent::default()
         } else {
             let attachments = self.attachments.clone().unwrap_or_default();
             let mentions = self.mentions.unwrap_or_default();
-            if self.body.as_ref().is_some_and(|body| body.content_type.as_deref() == Some("text")) {
+            if self
+                .body
+                .as_ref()
+                .is_some_and(|body| body.content_type.as_deref() == Some("text"))
+            {
                 message_content::parse_message_text(body_text.to_owned(), attachments, mentions)
             } else {
                 message_content::parse_message_content(body_text, attachments, mentions)

@@ -88,12 +88,12 @@ export function WeekGrid({ days, events, onSelect, selectedEventId, selectedDay,
   }, [days.length]);
 
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={days.length === 1 ? "Calendário diário" : "Calendário semanal"}>
-    <div className="grid shrink-0 border-b border-line bg-surface-0" style={{ gridTemplateColumns: gridColumns }}>
+    <div className="grid shrink-0 border-b border-line bg-surface-1" style={{ gridTemplateColumns: gridColumns }}>
       <div className="flex items-end justify-center border-r border-line px-1 pb-2 text-[10px] text-muted-2">{timeZoneLabel()}</div>
       {days.map((day) => {
         const isToday = sameDay(day, today);
         const selected = sameDay(day, selectedDay);
-        return <button key={day.getTime()} type="button" onClick={() => onSelectDay(day)} aria-label={fullDate.format(day)} aria-pressed={selected} aria-current={isToday ? "date" : undefined} className={`flex h-[58px] min-w-0 cursor-pointer flex-col justify-center border-r border-line px-3 text-left transition-colors hover:bg-surface-2 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${isToday ? "bg-surface-2" : "bg-surface-0"}`}>
+        return <button key={day.getTime()} type="button" onClick={() => onSelectDay(day)} aria-label={fullDate.format(day)} aria-pressed={selected} aria-current={isToday ? "date" : undefined} className={`flex h-[58px] min-w-0 cursor-pointer flex-col justify-center border-r border-line px-3 text-left transition-colors hover:bg-surface-2 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${isToday ? "bg-surface-2" : "bg-surface-1"}`}>
           <span className="flex items-baseline gap-2"><strong className={`text-[19px] font-medium leading-6 ${isToday ? "text-brand-bright" : "text-app-text"}`}>{day.getDate()}</strong><span className={`truncate text-[11px] capitalize ${isToday ? "text-brand-bright" : "text-muted"}`}>{weekday.format(day).replace(".", "")}</span></span>
         </button>;
       })}

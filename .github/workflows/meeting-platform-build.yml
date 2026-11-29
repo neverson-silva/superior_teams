@@ -1,0 +1,67 @@
+name: Meeting platform builds
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meeting-platform-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-2022, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> src-tauri/target
+
+      - name: Install Linux desktop and media dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential curl file libasound2-dev libayatana-appindicator3-dev \
+            libdrm-dev libgbm-dev libgtk-3-dev libpipewire-0.3-dev libsecret-1-dev \
+            libssl-dev libva-dev libwebkit2gtk-4.1-dev librsvg2-dev libx11-dev \
+            libxcb1-dev libxcomposite-dev libxdamage-dev libxdo-dev libxext-dev \
+            libxfixes-dev libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev \
+            libwayland-dev mold pkg-config patchelf wget
+      - name: Install Rusty's Linux WebRTC toolchain
+        if: runner.os == 'Linux'
+        uses: ./rusty-teams-main/.github/actions/setup-linux
+
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Linux desktop app
+        if: runner.os == 'Linux'
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+        env:
+          CC: clang-21
+          CXX: clang++-21
+
+      - name: Build macOS or Windows desktop app
+        if: runner.os != 'Linux'
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml

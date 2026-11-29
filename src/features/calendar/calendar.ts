@@ -186,10 +186,6 @@ export function respondToCalendarEvent(eventId: string, response: CalendarRespon
   return invoke<void>("respond_to_calendar_event", { eventId, response, comment: comment?.trim() || null, sendResponse });
 }
 
-export function openMeeting(joinUrl: string) {
-  return invoke<void>("open_calendar_meeting", { joinUrl });
-}
-
 export function calendarIssue(error: unknown, fallback: string) {
   if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
     if ("code" in error && error.code === "auth_required") {

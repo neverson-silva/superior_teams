@@ -30,15 +30,21 @@ fn apply_native_window_corner_radius(window: &tauri::WebviewWindow) -> Result<()
     };
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
     view.setWantsLayer(true);
-    let layer = view.layer().ok_or_else(|| "A view AppKit não criou sua camada.".to_string())?;
+    let layer = view
+        .layer()
+        .ok_or_else(|| "A view AppKit não criou sua camada.".to_string())?;
     layer.setCornerRadius(12.0);
     layer.setMasksToBounds(true);
     Ok(())
 }
 
 use application::{
-    activity_engine::ActivityEngine, call_history_engine::CallHistoryEngine,
-    chat_sections::ChatSections, meeting_engine::MeetingEngine, message_engine::MessageEngine,
+    activity_engine::ActivityEngine,
+    call_history_engine::CallHistoryEngine,
+    chat_sections::ChatSections,
+    meeting_call::MeetingCallManager,
+    meeting_engine::MeetingEngine,
+    message_engine::MessageEngine,
     message_media::{self, MediaService},
     teams_engine::TeamsEngine,
 };
@@ -56,7 +62,8 @@ pub struct AppState {
     pub database: Database,
     pub(crate) media: MediaService,
     pub engine: MessageEngine<GraphClient>,
-    pub meetings: MeetingEngine<GraphClient, GraphClient>,
+    pub meetings: MeetingEngine<GraphClient>,
+    pub meeting_call: MeetingCallManager,
     pub teams: TeamsEngine<GraphClient>,
     pub auth: Arc<AuthService>,
     pub graph: GraphClient,
@@ -166,6 +173,15 @@ fn show_auth_window(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 fn show_authenticated_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    // `finish_startup` can be reached more than once during auth recovery. Do
+    // not resize or recenter a window the user is already using (especially if
+    // it is zoomed/maximized or has been moved to another monitor).
+    if window.is_visible().unwrap_or(false) {
+        window.show().map_err(|error| error.to_string())?;
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
     window
         .set_max_size(None::<tauri::LogicalSize<f64>>)
         .map_err(|error| error.to_string())?;
@@ -196,36 +212,126 @@ pub fn run() {
         .on_permission_request(|webview, kind| {
             use tauri::webview::{PermissionKind, PermissionResponse};
 
-            // The meeting window is the only surface that captures local media.
-            // Keep the native browser/OS consent flow on macOS and Windows. On
-            // Linux, WebKitGTK maps `Default` to `Deny`, so allow only the two
-            // capture permissions requested by the local pre-join preview.
+            // The operating system still owns the first camera/microphone
+            // authorization. Allow this local meeting WebView so its per-window
+            // browser permission does not prompt again for every call.
             if !webview.label().starts_with("meeting-") {
                 return PermissionResponse::Default;
             }
 
             match kind {
-                PermissionKind::Camera | PermissionKind::Microphone => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        PermissionResponse::Allow
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        PermissionResponse::Default
-                    }
-                }
+                PermissionKind::Camera | PermissionKind::Microphone => PermissionResponse::Allow,
                 _ => PermissionResponse::Default,
             }
         })
         .register_asynchronous_uri_scheme_protocol("message-media", |ctx, request, responder| {
             if ctx.webview_label() != "main" {
-                responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).unwrap());
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
                 return;
             }
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
                 responder.respond(message_media::local_response(app, request).await);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("meeting-media", |ctx, request, responder| {
+            if !ctx.webview_label().starts_with("meeting-") {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(403)
+                        .body(Vec::new())
+                        .unwrap(),
+                );
+                return;
+            }
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let (key, since) = request.uri().query().map_or((None, None), |query| {
+                    let mut key = None;
+                    let mut since = None;
+                    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                        match name.as_ref() {
+                            "key" => key = Some(value.into_owned()),
+                            "since" => since = value.parse::<u64>().ok(),
+                            _ => {}
+                        }
+                    }
+                    (key, since)
+                });
+                let frame = key.map(|key| app.state::<AppState>().meeting_call.frame(&key, since));
+                let response = match frame {
+                    Some(application::meeting_call::FrameRead::UpdatedBgra(
+                        revision,
+                        width,
+                        height,
+                        pixels,
+                    )) => tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/x-bgra")
+                        .header("X-Frame-Revision", revision.to_string())
+                        .header("X-Frame-Width", width.to_string())
+                        .header("X-Frame-Height", height.to_string())
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        // The preview reader is a WebView fetch from a custom
+                        // URI scheme. These metadata headers are not CORS
+                        // safelisted, so expose them or the renderer sees null
+                        // dimensions and silently leaves its canvas black.
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "X-Frame-Revision, X-Frame-Width, X-Frame-Height",
+                        )
+                        .body(pixels)
+                        .unwrap(),
+                    Some(application::meeting_call::FrameRead::UpdatedI420(
+                        revision,
+                        width,
+                        height,
+                        chroma_width,
+                        chroma_height,
+                        pixels,
+                    )) => tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/x-i420")
+                        .header("X-Frame-Format", "i420")
+                        .header("X-Frame-Revision", revision.to_string())
+                        .header("X-Frame-Width", width.to_string())
+                        .header("X-Frame-Height", height.to_string())
+                        .header("X-Frame-Chroma-Width", chroma_width.to_string())
+                        .header("X-Frame-Chroma-Height", chroma_height.to_string())
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "X-Frame-Format, X-Frame-Revision, X-Frame-Width, X-Frame-Height, X-Frame-Chroma-Width, X-Frame-Chroma-Height",
+                        )
+                        .body(pixels)
+                        .unwrap(),
+                    Some(application::meeting_call::FrameRead::Unchanged(revision)) => {
+                        tauri::http::Response::builder()
+                            .status(204)
+                            .header("X-Frame-Revision", revision.to_string())
+                            .header("Cache-Control", "no-store")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Access-Control-Expose-Headers", "X-Frame-Revision")
+                            .body(Vec::new())
+                            .unwrap()
+                    }
+                    Some(application::meeting_call::FrameRead::Missing) | None => {
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .header("Cache-Control", "no-store")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(Vec::new())
+                            .unwrap()
+                    }
+                };
+                responder.respond(response);
             });
         })
         .plugin(tauri_plugin_dialog::init())
@@ -239,7 +345,9 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             let native_window_material_enabled = {
-                use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+                use window_vibrancy::{
+                    NSVisualEffectMaterial, NSVisualEffectState, apply_vibrancy,
+                };
 
                 app.get_webview_window("main").is_some_and(|window| {
                     if let Err(error) = apply_native_window_corner_radius(&window) {
@@ -287,12 +395,15 @@ pub fn run() {
             let activity = ActivityEngine::new(ChatServiceActivityClient::new(auth.clone()));
             let realtime = TeamsRealtime::new(auth.clone(), database.clone());
             let engine = MessageEngine::new(database.clone(), graph.clone());
-            let meetings = MeetingEngine::new(graph.clone(), graph.clone());
+            let meetings = MeetingEngine::new(graph.clone());
             app.manage(AppState {
                 database: database.clone(),
                 media: MediaService::default(),
                 engine,
                 meetings,
+                meeting_call: MeetingCallManager::new(
+                    app.path().app_cache_dir()?.join("meeting-backgrounds"),
+                ),
                 teams: TeamsEngine::new(database.clone(), graph.clone()),
                 auth,
                 graph,
@@ -324,8 +435,6 @@ pub fn run() {
             auth::watch_chat_presence,
             auth::get_cached_chat_presence,
             auth::start_sign_in,
-            auth::start_meeting_calendar_consent,
-            auth::validate_meeting_calendar_permissions,
             auth::show_startup_splash_after_sign_in,
             auth::current_user_profile,
             auth::get_cached_current_user_profile,
@@ -350,8 +459,6 @@ pub fn run() {
             chat::set_last_selected_chat_id,
             chat::refresh_chats,
             chat::get_chat_members,
-            chat::get_chat_call_link,
-            chat::get_chat_call_link_for_mode,
             chat::get_chat_display_user_id,
             chat::get_chat_avatar_members,
             chat::get_chat_avatar_photos,
@@ -445,8 +552,26 @@ pub fn run() {
             calendar::update_calendar_personal_fields,
             calendar::forward_calendar_event,
             calendar::duplicate_calendar_event,
-            calendar::open_calendar_meeting,
             meeting::create_instant_meeting,
+            meeting::prepare_instant_meeting,
+            meeting::list_meeting_backgrounds,
+            meeting::list_meeting_cameras,
+            meeting::list_meeting_audio_devices,
+            meeting::get_meeting_prejoin_participants,
+            meeting::start_meeting_preview,
+            meeting::stop_meeting_preview,
+            meeting::set_meeting_preview_background,
+            meeting::set_meeting_preview_effects,
+            meeting::join_meeting,
+            meeting::set_meeting_microphone,
+            meeting::set_meeting_camera,
+            meeting::leave_meeting,
+            meeting::close_meeting_window,
+            meeting::prepare_meeting_share,
+            meeting::start_meeting_portal_share,
+            meeting::start_meeting_share_source,
+            meeting::stop_meeting_share,
+            meeting::send_meeting_reaction,
             teams::list_joined_teams,
             teams::load_channel_reaction_image,
             teams::create_team,

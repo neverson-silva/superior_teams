@@ -1,12 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  CalendarDays, Camera, Check, ChevronRight, Clock3, Copy, Mic, MicOff, Phone, PhoneIncoming,
-  PhoneMissed, PhoneOutgoing, RefreshCw, Video, VideoOff, X,
+  CalendarDays, ChevronRight, Clock3, Phone, PhoneIncoming,
+  PhoneMissed, PhoneOutgoing, RefreshCw, Video, X,
 } from "lucide-react";
 import { readAppError } from "../../lib/app-error";
 import { isReauthenticationIssue, useAuthStore } from "../../stores/auth.store";
-import { addDays, calendarIssue, eventDayBounds, loadCalendarRange, openMeeting, type CalendarEvent } from "../calendar/calendar";
+import { addDays, calendarIssue, eventDayBounds, loadCalendarRange, type CalendarEvent } from "../calendar/calendar";
+import { openMeetingPrejoinWindow } from "../meeting/meeting";
+import { meetingCopy } from "../meeting/meeting-copy";
 import type { Conversation } from "./chat-types";
 
 type CallHistoryEntry = {
@@ -28,10 +30,6 @@ export function CallsSidebar({
   ready,
   open,
   chats,
-  canStartMeeting,
-  meetingPending,
-  meetingLink,
-  onStartMeeting,
   onOpenChat,
   onClose,
   onNavigate,
@@ -39,10 +37,6 @@ export function CallsSidebar({
   ready: boolean;
   open: boolean;
   chats: Pick<Conversation, "id" | "avatarMembers">[];
-  canStartMeeting: boolean;
-  meetingPending: boolean;
-  meetingLink: string | null;
-  onStartMeeting: () => void;
   onOpenChat: (chatId: string) => void;
   onClose: () => void;
   onNavigate: () => void;
@@ -53,8 +47,6 @@ export function CallsSidebar({
   const [callsLoading, setCallsLoading] = useState(false);
   const [callsIssue, setCallsIssue] = useState("");
   const [callsAttempt, setCallsAttempt] = useState(0);
-  const [cameraPreviewEnabled, setCameraPreviewEnabled] = useState(true);
-  const [micMuted, setMicMuted] = useState(false);
   const [agenda, setAgenda] = useState<{ dayKey: string; events: CalendarEvent[] } | null>(null);
   const [agendaLoading, setAgendaLoading] = useState(false);
   const [agendaIssue, setAgendaIssue] = useState("");
@@ -62,8 +54,6 @@ export function CallsSidebar({
   const agendaRequest = useRef(0);
   const [openingEventId, setOpeningEventId] = useState<string | null>(null);
   const [openingIssue, setOpeningIssue] = useState("");
-  const [copyIssue, setCopyIssue] = useState("");
-  const [copied, setCopied] = useState(false);
 
   const today = new Date();
   const dayKey = `${today.getFullYear()}-${today.getMonth()}-${today.getDate()}`;
@@ -133,24 +123,12 @@ export function CallsSidebar({
   const meetingCount = calls.filter((call) => call.isMeeting).length;
   const callDuration = calls.reduce((total, call) => total + (call.durationSeconds ?? 0), 0);
 
-  const copyMeetingLink = async () => {
-    if (!meetingLink) return;
-    setCopyIssue("");
-    setCopied(false);
-    try {
-      await navigator.clipboard.writeText(meetingLink);
-      setCopied(true);
-    } catch {
-      setCopyIssue("Não foi possível copiar o link nesta janela.");
-    }
-  };
-
   const joinEvent = async (event: CalendarEvent) => {
     if (!event.joinUrl) return;
     setOpeningIssue("");
     setOpeningEventId(event.id);
     try {
-      await openMeeting(event.joinUrl);
+      await openMeetingPrejoinWindow(event.title, event.joinUrl);
     } catch (error) {
       setOpeningIssue(calendarIssue(error, "Não foi possível abrir a reunião."));
     } finally {
@@ -184,34 +162,9 @@ export function CallsSidebar({
           <section className="shrink-0 rounded-xl border border-line bg-surface-2 p-3.5">
             <div className="mb-3 flex items-center gap-3">
               <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><Video size={19} /></span>
-              <div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">Chamada direta</h3><p className="mt-0.5 text-xs leading-5 text-muted">Ligue para as pessoas desta conversa pelo Teams.</p></div>
+              <div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{meetingCopy().meetingTitle}</h3><p className="mt-0.5 text-xs leading-5 text-muted">{meetingCopy().calendarOnly}</p></div>
             </div>
-            <div className="flex gap-2">
-              <button className="inline-flex min-h-10 min-w-0 flex-1 items-center justify-center gap-2 rounded-lg border border-brand bg-brand px-3 text-sm font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover active:bg-brand-pressed disabled:cursor-not-allowed disabled:opacity-50" type="button" disabled={!canStartMeeting || meetingPending} onClick={onStartMeeting}><Video size={16} />{meetingPending ? "Preparando…" : "Iniciar chamada"}</button>
-              <button className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface-1 px-2.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50" type="button" disabled={!meetingLink || meetingPending} onClick={() => void copyMeetingLink()} title={meetingLink ? "Copiar link da chamada" : "Inicie uma chamada para obter o link"}>{copied ? <Check size={14} className="text-good" /> : <Copy size={14} />}<span>{copied ? "Copiado" : "Link"}</span></button>
-            </div>
-            {copyIssue && <p className="mt-2 text-[10px] text-warning" role="status">{copyIssue}</p>}
-            {!canStartMeeting && <p className="mt-2 text-center text-[11px] text-muted">Abra uma conversa para iniciar uma chamada.</p>}
-          </section>
-
-          <section className="shrink-0 overflow-hidden rounded-xl border border-line bg-surface-2">
-            <div className="flex items-center gap-2.5 border-b border-line px-3 py-2.5"><span className="grid size-8 place-items-center rounded-lg bg-surface-3 text-brand-bright"><Camera size={16} /></span><div className="min-w-0 flex-1"><h3 className="text-xs font-semibold text-app-text">Prévia da câmera</h3><p className="text-[10px] text-muted">Demonstração visual · sem acesso ao dispositivo</p></div><span className="rounded-full border border-line bg-surface-1 px-2 py-1 text-[9px] font-medium text-muted">SIMULADA</span></div>
-            <div className="relative mx-3 mt-3 flex aspect-video items-center justify-center overflow-hidden rounded-lg border border-line bg-surface-0">
-              <div aria-hidden="true" className="absolute inset-0 bg-linear-to-br from-brand-wash via-surface-0 to-surface-2 opacity-80" />
-              <div className="relative flex -translate-y-3 flex-col items-center gap-2 text-muted">
-                <span className={`grid size-16 place-items-center rounded-full border-2 ${cameraPreviewEnabled ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-2 text-muted"}`}><span className="text-xl font-semibold">{cameraPreviewEnabled ? "NB" : <VideoOff size={22} />}</span></span>
-                <span className="rounded-full border border-line bg-surface-1/90 px-2.5 py-1 text-[10px] text-app-text">Sua prévia</span>
-              </div>
-              <span className="absolute left-2 top-2 inline-flex items-center gap-1.5 rounded-md border border-line bg-surface-0/90 px-2 py-1 text-[10px] text-app-text"><span className={`size-1.5 rounded-full ${cameraPreviewEnabled ? "bg-good" : "bg-muted"}`} />{cameraPreviewEnabled ? "Vídeo ativo" : "Vídeo desativado"}</span>
-              <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1 rounded-lg border border-line bg-surface-0/90 p-1">
-                  <button type="button" onClick={() => setCameraPreviewEnabled((enabled) => !enabled)} aria-label={cameraPreviewEnabled ? "Desativar prévia simulada da câmera" : "Ativar prévia simulada da câmera"} aria-pressed={cameraPreviewEnabled} className={`grid size-8 place-items-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-brand ${cameraPreviewEnabled ? "bg-brand text-text-on-accent" : "text-muted hover:bg-surface-2"}`}><Video size={15} /></button>
-                  <button type="button" onClick={() => setMicMuted((muted) => !muted)} aria-label={micMuted ? "Ativar microfone simulado" : "Silenciar microfone simulado"} aria-pressed={micMuted} className={`grid size-8 place-items-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-brand ${micMuted ? "bg-danger-subtle text-danger" : "text-muted hover:bg-surface-2"}`}>{micMuted ? <MicOff size={15} /> : <Mic size={15} />}</button>
-                </div>
-                <span className="max-w-[55%] truncate rounded-md border border-line bg-surface-0/90 px-2 py-2 text-[10px] text-muted">Câmera simulada</span>
-              </div>
-            </div>
-            <p className="px-3 pb-3 pt-2 text-[10px] leading-4 text-muted">Os botões alteram somente esta demonstração; nenhum áudio ou vídeo é capturado.</p>
+            <button className="inline-flex min-h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-brand bg-brand px-3 text-sm font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-brand" type="button" onClick={onNavigate}><CalendarDays size={16} />{meetingCopy().openCalendar}<ChevronRight size={15} /></button>
           </section>
 
           <section className="shrink-0 rounded-xl border border-line bg-surface-2 p-3">

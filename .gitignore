@@ -24,7 +24,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-rusty-teams-main/
 better-teams/
 artifacts/
 Microsoft Teams.app
+rusty-teams-main/

@@ -28,7 +28,12 @@ pub enum MessageBlock {
     },
     Mention {
         text: String,
-        #[serde(rename = "userId", alias = "user_id", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "userId",
+            alias = "user_id",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         user_id: Option<String>,
     },
     List {
@@ -54,7 +59,11 @@ pub enum MessageBlock {
         alt: String,
         width: Option<u32>,
         height: Option<u32>,
-        #[serde(default, rename = "inlineEmoji", skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            rename = "inlineEmoji",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
         inline_emoji: bool,
     },
 }
@@ -126,15 +135,17 @@ impl MessageContent {
     pub fn leaf_blocks(&self) -> impl Iterator<Item = &MessageBlock> {
         let mut current = self.blocks.iter();
         let mut stack = Vec::new();
-        std::iter::from_fn(move || loop {
-            match current.next() {
-                Some(MessageBlock::List { items, .. }) if !items.is_empty() => {
-                    stack.push(std::mem::replace(&mut current, items[0].blocks.iter()));
-                    stack.extend(items.iter().skip(1).rev().map(|item| item.blocks.iter()));
+        std::iter::from_fn(move || {
+            loop {
+                match current.next() {
+                    Some(MessageBlock::List { items, .. }) if !items.is_empty() => {
+                        stack.push(std::mem::replace(&mut current, items[0].blocks.iter()));
+                        stack.extend(items.iter().skip(1).rev().map(|item| item.blocks.iter()));
+                    }
+                    Some(MessageBlock::List { .. }) => {}
+                    Some(block) => return Some(block),
+                    None => current = stack.pop()?,
                 }
-                Some(MessageBlock::List { .. }) => {}
-                Some(block) => return Some(block),
-                None => current = stack.pop()?,
             }
         })
     }
@@ -142,7 +153,15 @@ impl MessageContent {
     pub fn preview(&self) -> String {
         let block_images = self
             .leaf_blocks()
-            .filter(|block| matches!(block, MessageBlock::Image { inline_emoji: false, .. }))
+            .filter(|block| {
+                matches!(
+                    block,
+                    MessageBlock::Image {
+                        inline_emoji: false,
+                        ..
+                    }
+                )
+            })
             .count();
         let attachments = self.attachment_preview_counts();
         let block_gifs = self
@@ -171,7 +190,11 @@ impl MessageContent {
                 }
                 MessageBlock::Mention { text, .. } => descriptions.push(text.trim().to_owned()),
                 MessageBlock::Code { .. } => descriptions.push("Bloco de código".to_owned()),
-                MessageBlock::Image { inline_emoji: true, alt, .. } => {
+                MessageBlock::Image {
+                    inline_emoji: true,
+                    alt,
+                    ..
+                } => {
                     descriptions.push(emoji_preview(alt));
                 }
                 MessageBlock::Image { .. } if !image_inserted => {
@@ -220,24 +243,30 @@ impl MessageContent {
     }
 
     pub fn has_attachment_preview(&self) -> bool {
-        self.leaf_blocks()
-            .any(|block| matches!(block, MessageBlock::Image { inline_emoji: false, .. }))
-            || self.attachments.iter().any(|attachment| {
-                attachment.as_object().is_some_and(|attachment| {
-                    let content_type = attachment
-                        .get("contentType")
-                        .or_else(|| attachment.get("contenttype"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_lowercase();
-                    content_type != "forwardedmessagereference"
-                        && content_type != "messagereference"
-                        && (attachment.contains_key("contentType")
-                            || attachment.contains_key("contenttype")
-                            || attachment.contains_key("name"))
-                })
+        self.leaf_blocks().any(|block| {
+            matches!(
+                block,
+                MessageBlock::Image {
+                    inline_emoji: false,
+                    ..
+                }
+            )
+        }) || self.attachments.iter().any(|attachment| {
+            attachment.as_object().is_some_and(|attachment| {
+                let content_type = attachment
+                    .get("contentType")
+                    .or_else(|| attachment.get("contenttype"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                content_type != "forwardedmessagereference"
+                    && content_type != "messagereference"
+                    && (attachment.contains_key("contentType")
+                        || attachment.contains_key("contenttype")
+                        || attachment.contains_key("name"))
             })
+        })
     }
 
     pub fn is_attachment_only(&self) -> bool {
@@ -350,7 +379,13 @@ fn emoji_preview(alt: &str) -> String {
 }
 
 fn image_block_is_gif(block: &MessageBlock) -> bool {
-    let MessageBlock::Image { source, alt, inline_emoji: false, .. } = block else {
+    let MessageBlock::Image {
+        source,
+        alt,
+        inline_emoji: false,
+        ..
+    } = block
+    else {
         return false;
     };
     let source_url = match source {

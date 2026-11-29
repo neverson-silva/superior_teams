@@ -1,11 +1,224 @@
 use crate::{AppState, domain::meeting::InstantMeeting, errors::AppError};
-use tauri::State;
+use serde_json::Value;
+use tauri::{State, WebviewWindow};
 
 #[tauri::command]
 pub async fn create_instant_meeting(
     title: String,
-    chat_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<InstantMeeting, AppError> {
-    state.meetings.create_instant_meeting(title, chat_id).await
+    state.meetings.create_instant_meeting(title).await
+}
+
+#[tauri::command]
+pub async fn prepare_instant_meeting(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meetings.prepare_instant_meeting().await
+}
+
+#[tauri::command]
+pub async fn list_meeting_backgrounds(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::application::meeting_call::MeetingBackgroundOption>, AppError> {
+    let session = state.auth.session().await?;
+    state.meeting_call.backgrounds(&session).await
+}
+
+#[tauri::command]
+pub fn list_meeting_cameras(
+    state: State<'_, AppState>,
+) -> Vec<crate::application::meeting_call::MeetingCameraOption> {
+    state.meeting_call.cameras()
+}
+
+#[tauri::command]
+pub fn list_meeting_audio_devices(
+    state: State<'_, AppState>,
+) -> Vec<crate::application::meeting_call::MeetingAudioDeviceOption> {
+    state.meeting_call.audio_devices()
+}
+
+#[tauri::command]
+pub async fn get_meeting_prejoin_participants(
+    join_url: String,
+    meeting_data: Option<Value>,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::application::meeting_call::MeetingPrejoinParticipant>, AppError> {
+    if join_url.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let session = state.auth.session().await?;
+    state
+        .meeting_call
+        .prejoin_participants(session, join_url, meeting_data)
+        .await
+}
+
+#[tauri::command]
+pub async fn start_meeting_preview(
+    camera_id: Option<String>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<u64, AppError> {
+    state.meeting_call.start_preview(window, camera_id).await
+}
+
+#[tauri::command]
+pub async fn stop_meeting_preview(
+    preview_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    if let Some(preview_id) = preview_id {
+        state.meeting_call.stop_preview_generation(preview_id).await;
+    } else {
+        state.meeting_call.stop_preview().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_meeting_preview_background(
+    background_choice: Option<String>,
+    background_image_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let needs_session = background_choice
+        .as_deref()
+        .is_some_and(|choice| !matches!(choice, "none" | "blur" | "custom"));
+    let session = if needs_session {
+        Some(state.auth.session().await?)
+    } else {
+        None
+    };
+    state
+        .meeting_call
+        .set_preview_background(
+            session.as_ref(),
+            background_choice.as_deref(),
+            background_image_path.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn set_meeting_preview_effects(
+    camera_effects: crate::application::meeting_call::MeetingCameraEffects,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.meeting_call.set_preview_effects(camera_effects).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn join_meeting(
+    join_url: String,
+    meeting_data: Option<Value>,
+    camera_on: bool,
+    microphone_on: bool,
+    audio_mode: Option<String>,
+    camera_id: Option<String>,
+    camera_label: Option<String>,
+    microphone_id: Option<String>,
+    microphone_label: Option<String>,
+    speaker_id: Option<String>,
+    speaker_label: Option<String>,
+    background_choice: Option<String>,
+    background_image_path: Option<String>,
+    camera_effects: Option<crate::application::meeting_call::MeetingCameraEffects>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let session = state.auth.session().await?;
+    state
+        .meeting_call
+        .join(
+            window,
+            session,
+            join_url,
+            meeting_data,
+            camera_on,
+            microphone_on,
+            audio_mode,
+            camera_id,
+            camera_label,
+            microphone_id,
+            microphone_label,
+            speaker_id,
+            speaker_label,
+            background_choice,
+            background_image_path,
+            camera_effects,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn set_meeting_microphone(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.meeting_call.set_microphone(enabled).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_camera(enabled: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_camera(enabled).await
+}
+
+#[tauri::command]
+pub async fn leave_meeting(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.leave().await
+}
+
+#[tauri::command]
+pub async fn close_meeting_window(
+    joined: bool,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    if joined {
+        let _ = state.meeting_call.leave().await;
+    }
+    state.meeting_call.stop_preview().await;
+    window
+        .destroy()
+        .map_err(|error| AppError::new("meeting_window_close", error.to_string()))
+}
+
+#[tauri::command]
+pub async fn prepare_meeting_share(state: State<'_, AppState>) -> Result<bool, AppError> {
+    state.meeting_call.prepare_screen_share().await
+}
+
+#[tauri::command]
+pub async fn start_meeting_portal_share(
+    kind: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.meeting_call.start_portal_share(&kind).await
+}
+
+#[tauri::command]
+pub async fn start_meeting_share_source(
+    id: u64,
+    kind: String,
+    title: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state
+        .meeting_call
+        .start_share_source(id, &kind, title)
+        .await
+}
+
+#[tauri::command]
+pub async fn stop_meeting_share(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.stop_screen_share().await
+}
+
+#[tauri::command]
+pub async fn send_meeting_reaction(
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.meeting_call.send_reaction(&name).await
 }

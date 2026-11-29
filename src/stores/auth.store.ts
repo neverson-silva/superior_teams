@@ -65,7 +65,7 @@ function withDeadline<T>(promise: Promise<T>, timeoutMs: number, code: string): 
   });
 }
 
-type MicrosoftAuthCommand = "start_sign_in" | "start_meeting_calendar_consent";
+type MicrosoftAuthCommand = "start_sign_in";
 
 async function completeMicrosoftAuthorization(command: MicrosoftAuthCommand) {
   let unlisten: UnlistenFn | undefined;
@@ -139,7 +139,6 @@ type AuthStore = {
   validateChatSession: () => Promise<boolean>;
   loadCurrentUserProfile: (force?: boolean) => Promise<void>;
   startSignIn: () => Promise<boolean>;
-  requestMeetingCalendarPermissions: () => Promise<boolean>;
   signOut: () => Promise<boolean>;
   requireReauthentication: (issue: AuthIssue) => void;
   setConnectionIssue: (issue: AuthIssue | null) => void;
@@ -384,15 +383,12 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     try {
       await completeMicrosoftAuthorization("start_sign_in");
       if (requestGeneration !== authGeneration) return false;
-      if (shouldShowStartupSplash) {
-        await invoke("show_startup_splash_after_sign_in");
-        startupSplashShown = true;
-        if (requestGeneration !== authGeneration) return false;
-      }
-      // Publish the authenticated status only after validation and cache
-      // preparation, including when this login renews an expired session.
-      await invoke("validate_chat_session");
-      if (requestGeneration !== authGeneration) return false;
+      // The OAuth callback and auth_status already confirm the Microsoft
+      // session. Do not hold the transition behind validate_chat_session:
+      // that Teams-service request can stall independently and used to leave
+      // the splash covering the app with its initial "Restaurando" message.
+      // Chat startup performs the real sync with bounded requests, while the
+      // regular session validation remains a background check after reveal.
       try {
         await prepareLocalAccountCache();
         if (requestGeneration !== authGeneration) return false;
@@ -406,6 +402,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         return false;
       }
       if (requestGeneration !== authGeneration) return false;
+      if (shouldShowStartupSplash) {
+        await invoke("show_startup_splash_after_sign_in");
+        startupSplashShown = true;
+        if (requestGeneration !== authGeneration) return false;
+      }
       set({
         status: "authenticated", connectionState: "checking", canSignIn: true, signingIn: false,
         issue: null, profileVerified: false, profileIssue: null, profileReady: true, profileCacheSafe: true,
@@ -433,26 +434,6 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       if (startupSplashShown && requestGeneration === authGeneration && get().status !== "authenticated") {
         await invoke("finish_startup", { authenticated: false }).catch(() => {});
       }
-    }
-  },
-  requestMeetingCalendarPermissions: async () => {
-    if (get().signingIn || get().signingOut || get().status !== "authenticated") return false;
-    const requestGeneration = authGeneration;
-    set({ signingIn: true, connectionIssue: null });
-    try {
-      await completeMicrosoftAuthorization("start_meeting_calendar_consent");
-      if (requestGeneration !== authGeneration) return false;
-      await invoke("validate_meeting_calendar_permissions");
-      if (requestGeneration !== authGeneration) return false;
-      set({ signingIn: false, connectionIssue: null });
-      return true;
-    } catch (error) {
-      if (requestGeneration !== authGeneration) return false;
-      const issue = readAppError(error, "Não foi possível liberar as permissões de reuniões e agenda.");
-      set({ signingIn: false, connectionIssue: issue });
-      return false;
-    } finally {
-      if (requestGeneration === authGeneration && get().signingIn) set({ signingIn: false });
     }
   },
   signOut: async () => {
@@ -553,15 +534,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     dataRetryResult: success ? "success" : "failure",
     dataRetryMessage: message ?? null,
   }),
-  expireSession: (issue) => set({
-    status: "anonymous",
-    connectionState: "unknown",
-    issue: issue ?? null,
-    connectionIssue: null,
-    currentUserProfile: null,
-    profileVerified: false,
-    profileIssue: null,
-    profileReady: false,
-    profileCacheSafe: false,
+  expireSession: (issue) => get().requireReauthentication(issue ?? {
+    code: "auth_required",
+    message: "A sessão Microsoft expirou. Entre novamente para continuar.",
   }),
 }));

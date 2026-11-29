@@ -122,7 +122,10 @@ impl<R: MessageRemote> MessageEngine<R> {
     pub async fn list_cached_chats(&self) -> Result<ConversationPage, AppError> {
         let mut page = self.database.list_conversations_page(0, PAGE_SIZE).await?;
         // Startup may read this cache while the catalog request is in flight.
-        page.has_more |= self.chat_next_link.try_lock().is_ok_and(|cursor| cursor.is_some());
+        page.has_more |= self
+            .chat_next_link
+            .try_lock()
+            .is_ok_and(|cursor| cursor.is_some());
         Ok(page)
     }
 
@@ -164,11 +167,15 @@ impl<R: MessageRemote> MessageEngine<R> {
             self.remote.chat_details(chat_id, current_user_id),
         )
         .await
-        .map_err(|_| AppError::new(
-            "chat_search_resolve_timeout",
-            "O Teams demorou para abrir a conversa encontrada.",
-        ))??;
-        self.database.save_conversations(vec![conversation.clone()]).await?;
+        .map_err(|_| {
+            AppError::new(
+                "chat_search_resolve_timeout",
+                "O Teams demorou para abrir a conversa encontrada.",
+            )
+        })??;
+        self.database
+            .save_conversations(vec![conversation.clone()])
+            .await?;
         Ok(conversation)
     }
 
@@ -491,7 +498,11 @@ impl<R: MessageRemote> MessageEngine<R> {
             ));
         }
         const CONTEXT_PAGE: usize = 30;
-        let target = match self.database.get_message(chat_id.clone(), message_id.clone()).await? {
+        let target = match self
+            .database
+            .get_message(chat_id.clone(), message_id.clone())
+            .await?
+        {
             Some(message) => message,
             None => {
                 // Global Graph search can find messages older than the local
@@ -499,9 +510,10 @@ impl<R: MessageRemote> MessageEngine<R> {
                 // the selected ID, persist it through the same local-store path,
                 // then build the usual context from the index.
                 let current_user_id = self.display_user().await?;
-                let messages = self.remote.search_message_context(
-                    chat_id.clone(), message_id.clone(), current_user_id,
-                ).await?;
+                let messages = self
+                    .remote
+                    .search_message_context(chat_id.clone(), message_id.clone(), current_user_id)
+                    .await?;
                 if !messages.iter().any(|message| message.id == message_id) {
                     return Err(AppError::new(
                         "message_context_missing",
@@ -509,11 +521,15 @@ impl<R: MessageRemote> MessageEngine<R> {
                     ));
                 }
                 self.database.save_graph_messages(messages).await?;
-                self.database.get_message(chat_id.clone(), message_id.clone()).await?
-                    .ok_or_else(|| AppError::new(
-                        "message_context_missing",
-                        "A mensagem encontrada não foi salva no histórico local.",
-                    ))?
+                self.database
+                    .get_message(chat_id.clone(), message_id.clone())
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "message_context_missing",
+                            "A mensagem encontrada não foi salva no histórico local.",
+                        )
+                    })?
             }
         };
         let before = self
@@ -2552,10 +2568,13 @@ mod direct_call_tests {
 
     #[test]
     fn builds_documented_teams_direct_call_deep_link() {
-        let url = teams_direct_call_url(&[
-            "person.one@example.com".to_owned(),
-            "person.two@example.com".to_owned(),
-        ], true)
+        let url = teams_direct_call_url(
+            &[
+                "person.one@example.com".to_owned(),
+                "person.two@example.com".to_owned(),
+            ],
+            true,
+        )
         .expect("a call link should be built for resolved UPNs");
         let parsed = url::Url::parse(&url).expect("the call link should be a URL");
         let query = parsed

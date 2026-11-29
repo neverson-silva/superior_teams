@@ -12,8 +12,8 @@ use crate::{
     domain::calendar::{
         CalendarAttendanceInterval, CalendarAttendanceRecord, CalendarAttendanceRecordList,
         CalendarAttendanceReport, CalendarAttendanceReportList, CalendarAttendee,
-        CalendarAvailability, CalendarEvent, CalendarEventAttendees, CalendarRange,
-        CalendarCategory, CalendarPersonalPatch, CalendarResponse, CalendarSchedule,
+        CalendarAvailability, CalendarCategory, CalendarEvent, CalendarEventAttendees,
+        CalendarPersonalPatch, CalendarRange, CalendarResponse, CalendarSchedule,
         CalendarScheduleConflict, CalendarTranscript, CalendarTranscriptList, EditCalendarEvent,
         ForwardCalendarEvent, ScheduleMeeting,
     },
@@ -77,87 +77,220 @@ impl GraphClient {
     pub async fn list_calendar_categories(&self) -> Result<Vec<CalendarCategory>, AppError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Page { value: Vec<Item> }
+        struct Page {
+            value: Vec<Item>,
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Item { display_name: String, color: Option<String> }
-        let page: Page = self.request_json(Request::get(graph_url(&["me", "outlook", "masterCategories"])?), "MailboxSettings.Read").await?;
-        Ok(page.value.into_iter().filter(|item| !item.display_name.trim().is_empty()).take(100)
-            .map(|item| CalendarCategory { name: item.display_name, color: item.color.unwrap_or_else(|| "none".into()) }).collect())
+        struct Item {
+            display_name: String,
+            color: Option<String>,
+        }
+        let page: Page = self
+            .request_json(
+                Request::get(graph_url(&["me", "outlook", "masterCategories"])?),
+                "MailboxSettings.Read",
+            )
+            .await?;
+        Ok(page
+            .value
+            .into_iter()
+            .filter(|item| !item.display_name.trim().is_empty())
+            .take(100)
+            .map(|item| CalendarCategory {
+                name: item.display_name,
+                color: item.color.unwrap_or_else(|| "none".into()),
+            })
+            .collect())
     }
 
-    pub async fn update_calendar_personal_fields(&self, patch: CalendarPersonalPatch) -> Result<CalendarEvent, AppError> {
+    pub async fn update_calendar_personal_fields(
+        &self,
+        patch: CalendarPersonalPatch,
+    ) -> Result<CalendarEvent, AppError> {
         validate_calendar_event_id(&patch.event_id)?;
         if let Some(value) = patch.show_as.as_deref() {
-            if !matches!(value, "free" | "workingElsewhere" | "tentative" | "busy" | "oof") {
-                return Err(AppError::new("calendar_show_as", "A disponibilidade escolhida é inválida."));
+            if !matches!(
+                value,
+                "free" | "workingElsewhere" | "tentative" | "busy" | "oof"
+            ) {
+                return Err(AppError::new(
+                    "calendar_show_as",
+                    "A disponibilidade escolhida é inválida.",
+                ));
             }
         }
         if let Some(value) = patch.sensitivity.as_deref() {
             if !matches!(value, "normal" | "personal" | "private" | "confidential") {
-                return Err(AppError::new("calendar_sensitivity", "A privacidade escolhida é inválida."));
+                return Err(AppError::new(
+                    "calendar_sensitivity",
+                    "A privacidade escolhida é inválida.",
+                ));
             }
         }
-        if patch.categories.as_ref().is_some_and(|items| items.len() > 25 || items.iter().any(|name| name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control))) {
-            return Err(AppError::new("calendar_categories", "A lista de categorias é inválida."));
+        if patch.categories.as_ref().is_some_and(|items| {
+            items.len() > 25
+                || items.iter().any(|name| {
+                    name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control)
+                })
+        }) {
+            return Err(AppError::new(
+                "calendar_categories",
+                "A lista de categorias é inválida.",
+            ));
         }
         let mut body = serde_json::Map::new();
-        if let Some(value) = patch.show_as { body.insert("showAs".into(), json!(value)); }
-        if let Some(value) = patch.categories { body.insert("categories".into(), json!(value)); }
-        if let Some(value) = patch.sensitivity { body.insert("sensitivity".into(), json!(value)); }
-        if body.is_empty() { return Err(AppError::new("calendar_patch_empty", "Nenhuma alteração foi escolhida.")); }
+        if let Some(value) = patch.show_as {
+            body.insert("showAs".into(), json!(value));
+        }
+        if let Some(value) = patch.categories {
+            body.insert("categories".into(), json!(value));
+        }
+        if let Some(value) = patch.sensitivity {
+            body.insert("sensitivity".into(), json!(value));
+        }
+        if body.is_empty() {
+            return Err(AppError::new(
+                "calendar_patch_empty",
+                "Nenhuma alteração foi escolhida.",
+            ));
+        }
         let mut request = Request::get(graph_url(&["me", "events", &patch.event_id])?);
         request.method = Method::Patch;
         request.body = Some(serde_json::Value::Object(body));
         let event: GraphEvent = self.request_json(request, "Calendars.ReadWrite").await?;
-        event.into_domain().ok_or_else(|| AppError::new("graph_response", "O Graph atualizou o evento, mas a resposta veio incompleta."))
+        event.into_domain().ok_or_else(|| {
+            AppError::new(
+                "graph_response",
+                "O Graph atualizou o evento, mas a resposta veio incompleta.",
+            )
+        })
     }
 
-    pub async fn forward_calendar_event(&self, input: ForwardCalendarEvent) -> Result<(), AppError> {
+    pub async fn forward_calendar_event(
+        &self,
+        input: ForwardCalendarEvent,
+    ) -> Result<(), AppError> {
         validate_calendar_event_id(&input.event_id)?;
         let recipients = validate_calendar_recipients(input.recipients)?;
         let comment = input.comment.unwrap_or_default();
         if comment.chars().count() > 2000 || comment.chars().any(char::is_control) {
-            return Err(AppError::new("calendar_forward_comment", "O comentário de encaminhamento é inválido."));
+            return Err(AppError::new(
+                "calendar_forward_comment",
+                "O comentário de encaminhamento é inválido.",
+            ));
         }
-        let mut request = Request::with_body(Method::Post, graph_url(&["me", "events", &input.event_id, "forward"])?, json!({
-            "comment": comment,
-            "toRecipients": recipients.into_iter().map(|address| json!({"emailAddress":{"address":address}})).collect::<Vec<_>>(),
-        }));
-        request.headers.push(("Content-Type".into(), "application/json".into()));
+        let mut request = Request::with_body(
+            Method::Post,
+            graph_url(&["me", "events", &input.event_id, "forward"])?,
+            json!({
+                "comment": comment,
+                "toRecipients": recipients.into_iter().map(|address| json!({"emailAddress":{"address":address}})).collect::<Vec<_>>(),
+            }),
+        );
+        request
+            .headers
+            .push(("Content-Type".into(), "application/json".into()));
         let response = self.request(request, "Calendars.Read").await?;
-        if !matches!(response.status, 202 | 200 | 204) { return Err(AppError::new("graph_response", "O Graph não confirmou o encaminhamento do convite.")); }
+        if !matches!(response.status, 202 | 200 | 204) {
+            return Err(AppError::new(
+                "graph_response",
+                "O Graph não confirmou o encaminhamento do convite.",
+            ));
+        }
         Ok(())
     }
 
-    pub async fn duplicate_calendar_event(&self, event_id: &str) -> Result<CalendarEvent, AppError> {
+    pub async fn duplicate_calendar_event(
+        &self,
+        event_id: &str,
+    ) -> Result<CalendarEvent, AppError> {
         validate_calendar_event_id(event_id)?;
-        let mut source: serde_json::Value = self.request_json(utc_request(graph_url(&["me", "events", event_id])?), "Calendars.ReadWrite").await?;
-        let Some(source) = source.as_object_mut() else { return Err(AppError::new("graph_response", "O Graph retornou um evento inválido.")); };
+        let mut source: serde_json::Value = self
+            .request_json(
+                utc_request(graph_url(&["me", "events", event_id])?),
+                "Calendars.ReadWrite",
+            )
+            .await?;
+        let Some(source) = source.as_object_mut() else {
+            return Err(AppError::new(
+                "graph_response",
+                "O Graph retornou um evento inválido.",
+            ));
+        };
         let mut body = serde_json::Map::new();
-        for key in ["subject", "start", "end", "isAllDay", "location", "body", "attendees", "categories", "showAs", "sensitivity", "isReminderOn", "reminderMinutesBeforeStart", "responseRequested", "allowNewTimeProposals", "isOnlineMeeting", "onlineMeetingProvider"] {
-            if let Some(value) = source.get(key) { body.insert(key.to_owned(), value.clone()); }
+        for key in [
+            "subject",
+            "start",
+            "end",
+            "isAllDay",
+            "location",
+            "body",
+            "attendees",
+            "categories",
+            "showAs",
+            "sensitivity",
+            "isReminderOn",
+            "reminderMinutesBeforeStart",
+            "responseRequested",
+            "allowNewTimeProposals",
+            "isOnlineMeeting",
+            "onlineMeetingProvider",
+        ] {
+            if let Some(value) = source.get(key) {
+                body.insert(key.to_owned(), value.clone());
+            }
         }
         if body.get("isAllDay").and_then(serde_json::Value::as_bool) != Some(true) {
             move_past_duplicate_to_tomorrow(&mut body);
         }
-        if let Some(content) = body.get("body").and_then(serde_json::Value::as_object).and_then(|item| item.get("content")).and_then(serde_json::Value::as_str).map(str::to_owned) {
+        if let Some(content) = body
+            .get("body")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|item| item.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        {
             let lower = content.to_ascii_lowercase();
-            let cut = ["microsoft teams meeting", "microsoft teams need help", "________________"]
-                .iter().filter_map(|marker| lower.find(marker)).min();
+            let cut = [
+                "microsoft teams meeting",
+                "microsoft teams need help",
+                "________________",
+            ]
+            .iter()
+            .filter_map(|marker| lower.find(marker))
+            .min();
             if let Some(index) = cut {
-                if let Some(content) = body.get_mut("body").and_then(serde_json::Value::as_object_mut).and_then(|item| item.get_mut("content")) {
-                    *content = json!(content.as_str().unwrap_or_default().get(..index).unwrap_or_default());
+                if let Some(content) = body
+                    .get_mut("body")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|item| item.get_mut("content"))
+                {
+                    *content = json!(
+                        content
+                            .as_str()
+                            .unwrap_or_default()
+                            .get(..index)
+                            .unwrap_or_default()
+                    );
                 }
             }
         }
-        let title = body.get("subject").and_then(serde_json::Value::as_str).unwrap_or("Evento");
+        let title = body
+            .get("subject")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Evento");
         body.insert("subject".into(), json!(format!("{title} (cópia)")));
         let mut request = Request::get(graph_url(&["me", "events"])?);
         request.method = Method::Post;
         request.body = Some(serde_json::Value::Object(body));
         let event: GraphEvent = self.request_json(request, "Calendars.ReadWrite").await?;
-        event.into_domain().ok_or_else(|| AppError::new("graph_response", "O Graph criou a cópia, mas não retornou os dados do evento."))
+        event.into_domain().ok_or_else(|| {
+            AppError::new(
+                "graph_response",
+                "O Graph criou a cópia, mas não retornou os dados do evento.",
+            )
+        })
     }
 
     pub async fn get_calendar_availability(
@@ -973,29 +1106,71 @@ impl GraphClient {
 }
 
 fn move_past_duplicate_to_tomorrow(body: &mut serde_json::Map<String, serde_json::Value>) {
-    let Some(start) = body.get("start").and_then(serde_json::Value::as_object).and_then(|date| date.get("dateTime")).and_then(serde_json::Value::as_str) else { return; };
-    let Some(end) = body.get("end").and_then(serde_json::Value::as_object).and_then(|date| date.get("dateTime")).and_then(serde_json::Value::as_str) else { return; };
-    let (Some(start_time), Some(end_time)) = (parse_graph_datetime(start), parse_graph_datetime(end)) else { return; };
-    if start_time >= Utc::now() { return; }
+    let Some(start) = body
+        .get("start")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|date| date.get("dateTime"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    let Some(end) = body
+        .get("end")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|date| date.get("dateTime"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    let (Some(start_time), Some(end_time)) =
+        (parse_graph_datetime(start), parse_graph_datetime(end))
+    else {
+        return;
+    };
+    if start_time >= Utc::now() {
+        return;
+    }
     let shift = Duration::days(1);
     let new_start = shift_graph_datetime(start, shift, start_time);
     let new_end = shift_graph_datetime(end, shift, end_time);
-    if let Some(value) = body.get_mut("start").and_then(serde_json::Value::as_object_mut).and_then(|date| date.get_mut("dateTime")) { *value = json!(new_start); }
-    if let Some(value) = body.get_mut("end").and_then(serde_json::Value::as_object_mut).and_then(|date| date.get_mut("dateTime")) { *value = json!(new_end); }
+    if let Some(value) = body
+        .get_mut("start")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|date| date.get_mut("dateTime"))
+    {
+        *value = json!(new_start);
+    }
+    if let Some(value) = body
+        .get_mut("end")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|date| date.get_mut("dateTime"))
+    {
+        *value = json!(new_end);
+    }
 }
 
 fn shift_graph_datetime(value: &str, shift: Duration, parsed: DateTime<Utc>) -> String {
-    if value.ends_with('Z') || value.contains('+') || value.get(11..).is_some_and(|time| time.contains('-')) {
+    if value.ends_with('Z')
+        || value.contains('+')
+        || value.get(11..).is_some_and(|time| time.contains('-'))
+    {
         (parsed + shift).to_rfc3339_opts(SecondsFormat::Millis, true)
     } else {
-        (parsed.naive_utc() + shift).format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+        (parsed.naive_utc() + shift)
+            .format("%Y-%m-%dT%H:%M:%S%.f")
+            .to_string()
     }
 }
 
 fn parse_graph_datetime(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value).ok().map(|time| time.with_timezone(&Utc)).or_else(|| {
-        NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|time| time.and_utc())
-    })
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+        .or_else(|| {
+            NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()
+                .map(|time| time.and_utc())
+        })
 }
 
 fn validate_reminder(minutes: Option<i32>) -> Result<(), AppError> {
@@ -1131,21 +1306,56 @@ impl GraphEvent {
 }
 
 fn validate_calendar_event_id(event_id: &str) -> Result<(), AppError> {
-    if event_id.trim().is_empty() || event_id.len() > 2048 || event_id.chars().any(char::is_control) {
-        Err(AppError::new("calendar_event_id", "O identificador do evento é inválido."))
-    } else { Ok(()) }
+    if event_id.trim().is_empty() || event_id.len() > 2048 || event_id.chars().any(char::is_control)
+    {
+        Err(AppError::new(
+            "calendar_event_id",
+            "O identificador do evento é inválido.",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn validate_calendar_recipients(recipients: Vec<String>) -> Result<Vec<String>, AppError> {
     let mut result = Vec::new();
-    for address in recipients.into_iter().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()) {
-        let Some((local, host)) = address.split_once('@') else { return Err(AppError::new("calendar_forward_recipients", "Confira os endereços de email dos destinatários.")); };
-        if address.len() > 254 || local.is_empty() || !host.contains('.') || host.contains('@') || address.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>')) {
-            return Err(AppError::new("calendar_forward_recipients", "Confira os endereços de email dos destinatários."));
+    for address in recipients
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        let Some((local, host)) = address.split_once('@') else {
+            return Err(AppError::new(
+                "calendar_forward_recipients",
+                "Confira os endereços de email dos destinatários.",
+            ));
+        };
+        if address.len() > 254
+            || local.is_empty()
+            || !host.contains('.')
+            || host.contains('@')
+            || address
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>'))
+        {
+            return Err(AppError::new(
+                "calendar_forward_recipients",
+                "Confira os endereços de email dos destinatários.",
+            ));
         }
-        if !result.iter().any(|current: &String| current.eq_ignore_ascii_case(&address)) { result.push(address); }
+        if !result
+            .iter()
+            .any(|current: &String| current.eq_ignore_ascii_case(&address))
+        {
+            result.push(address);
+        }
     }
-    if result.is_empty() || result.len() > 100 { return Err(AppError::new("calendar_forward_recipients", "Informe de 1 a 100 destinatários.")); }
+    if result.is_empty() || result.len() > 100 {
+        return Err(AppError::new(
+            "calendar_forward_recipients",
+            "Informe de 1 a 100 destinatários.",
+        ));
+    }
     Ok(result)
 }
 

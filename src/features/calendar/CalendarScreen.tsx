@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, ChevronLeft, ChevronRight, Plus, RefreshCw, Trash2, Clock3, MapPin, ArrowUpRight, Video } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { CalendarDays, Check, ChevronLeft, ChevronRight, Clipboard, Link2, LoaderCircle, Plus, RefreshCw, Trash2, Clock3, MapPin, ArrowUpRight, Video, X } from "lucide-react";
 import { CalendarDialog } from "./CalendarDialog";
 import { CalendarAttendanceDialog } from "./CalendarAttendanceDialog";
 import { CalendarTranscriptDialog } from "./CalendarTranscriptDialog";
@@ -8,14 +9,14 @@ import { ScheduleMeetingDialog } from "./ScheduleMeetingDialog";
 import { CalendarEventPopover } from "./CalendarEventPopover";
 import { CalendarEventContextMenu } from "./CalendarEventContextMenu";
 import { calendarEventAppearance } from "./calendarEventAppearance";
-import { createInstantMeeting, openMeetingPrejoinWindow } from "../meeting/meeting";
+import { createInstantMeeting, openMeetingPrejoinWindow, openPendingInstantMeetingPrejoinWindow, prepareInstantMeeting, type InstantMeeting, type PendingMeetingPrejoin } from "../meeting/meeting";
+import { meetingCopy } from "../meeting/meeting-copy";
 import { WeekGrid } from "./WeekGrid";
 import { MonthGrid } from "./MonthGrid";
 import { useAppStore } from "../../stores/app.store";
 import { useAuthStore } from "../../stores/auth.store";
-import { readAppError } from "../../lib/app-error";
 import {
-  addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, openMeeting, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
+  addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
   type CalendarResponse,
   type CalendarCategory, type CalendarEvent, type CalendarRange,
 } from "./calendar";
@@ -38,6 +39,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   const selectedDay = useMemo(() => parseLocalDateKey(anchorDate), [anchorDate]);
   const week = useMemo(() => weekStart(selectedDay), [selectedDay]);
   const accountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
+  const currentUserName = useAuthStore((state) => state.currentUserProfile?.displayName?.trim() ?? "");
   const [attempt, setAttempt] = useState(0);
   const [forceRefreshAttempt, setForceRefreshAttempt] = useState<number | null>(null);
   const [calendar, setCalendar] = useState<{ key: string; data: CalendarRange }>();
@@ -54,9 +56,13 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   const [cancelPending, setCancelPending] = useState(false);
   const [responsePending, setResponsePending] = useState(false);
   const [scheduling, setScheduling] = useState(false);
-  const [quickMeetingPending, setQuickMeetingPending] = useState(false);
+  const [quickMeetingAction, setQuickMeetingAction] = useState<"start" | "link" | null>(null);
+  const quickMeetingPending = quickMeetingAction !== null;
   const [quickMeetingIssue, setQuickMeetingIssue] = useState("");
-  const [quickMeetingNeedsConsent, setQuickMeetingNeedsConsent] = useState(false);
+  const [quickMeetingOpen, setQuickMeetingOpen] = useState(false);
+  const [quickMeetingTitle, setQuickMeetingTitle] = useState("");
+  const [quickMeeting, setQuickMeeting] = useState<InstantMeeting | null>(null);
+  const [quickMeetingCopied, setQuickMeetingCopied] = useState(false);
   const [editingEvent, setEditingEvent] = useState<CalendarEvent | null>(null);
   const [contextEvent, setContextEvent] = useState<{ event: CalendarEvent; x: number; y: number } | null>(null);
   const [categories, setCategories] = useState<CalendarCategory[]>([]);
@@ -85,6 +91,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay), index))
     : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays]);
   const selectedEvent = selected && (result?.events.find((event) => event.id === selected.id) ?? selected);
+
+  useEffect(() => {
+    if (active) void prepareInstantMeeting().catch(() => {});
+  }, [active, accountId]);
 
   useEffect(() => {
     if (!navigationRequest || !active || pendingSearchNavigationRef.current === navigationRequest.requestId) return;
@@ -200,66 +210,61 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     navigateToDate(next);
   }
 
-  async function launchQuickMeeting() {
-    const meeting = await createInstantMeeting("Reunião instantânea");
-    await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
-  }
-
   function showQuickMeetingError(error: unknown) {
-    const issue = readAppError(error, "Não foi possível preparar a reunião.");
-    setQuickMeetingIssue(calendarIssue(error, "Não foi possível preparar a reunião."));
-    setQuickMeetingNeedsConsent(["graph_forbidden", "graph_scope_unavailable", "graph_admin_consent_denied"].includes(issue.code ?? ""));
+    setQuickMeetingIssue(calendarIssue(error, meetingCopy().quickMeetingFailed));
   }
 
-  async function startMeetingNow() {
+  function startMeetingNow() {
     if (quickMeetingPending) return;
-    setQuickMeetingPending(true);
+    const copy = meetingCopy();
+    setQuickMeetingOpen(true);
+    setQuickMeetingTitle(currentUserName ? copy.quickMeetingDefaultName(currentUserName) : copy.instantTitle);
+    setQuickMeeting(null);
+    setQuickMeetingCopied(false);
     setQuickMeetingIssue("");
-    setQuickMeetingNeedsConsent(false);
+  }
+
+  async function createQuickMeeting(action: "start" | "link") {
+    const title = quickMeetingTitle.trim();
+    if (!title || quickMeetingPending) return;
+    setQuickMeetingAction(action);
+    setQuickMeetingIssue("");
+    setQuickMeetingCopied(false);
+    let pendingPrejoin: PendingMeetingPrejoin | null = null;
     try {
-      await launchQuickMeeting();
-    } catch (error) {
-      const issue = readAppError(error, "Não foi possível preparar a reunião.");
-      const needsConsent = issue.code === "graph_scope_unavailable"
-        || (issue.code === "graph_forbidden" && /insufficient permissions/i.test(issue.message));
-      if (!needsConsent) {
-        showQuickMeetingError(error);
+      if (action === "start") {
+        pendingPrejoin = openPendingInstantMeetingPrejoinWindow(title);
+        const meetingRequest = createInstantMeeting(title);
+        const [meeting] = await Promise.all([meetingRequest, pendingPrejoin.ready]);
+        await pendingPrejoin.complete(meeting);
+        setQuickMeetingOpen(false);
         return;
       }
-      setQuickMeetingIssue("Solicitando à Microsoft acesso às reuniões e à agenda…");
-      const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
-      if (!granted) {
-        const permissionIssue = useAuthStore.getState().connectionIssue;
-        showQuickMeetingError(permissionIssue ?? error);
-        return;
-      }
-      setQuickMeetingIssue("");
+
+      const meeting = await createInstantMeeting(title);
+      setQuickMeeting(meeting);
       try {
-        await launchQuickMeeting();
-      } catch (retryError) {
-        showQuickMeetingError(retryError);
+        await navigator.clipboard.writeText(meeting.joinUrl);
+        setQuickMeetingCopied(true);
+      } catch {
+        // Keep the generated URL visible so it can be copied manually.
+        setQuickMeetingIssue(meetingCopy().quickMeetingCopyFailed);
       }
+    } catch (error) {
+      if (pendingPrejoin) void pendingPrejoin.close();
+      showQuickMeetingError(error);
     } finally {
-      setQuickMeetingPending(false);
+      setQuickMeetingAction(null);
     }
   }
 
-  async function grantMeetingCalendarPermissions() {
-    if (quickMeetingPending) return;
-    setQuickMeetingPending(true);
+  async function copyQuickMeetingLink() {
+    if (!quickMeeting) return;
     try {
-      const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
-      if (!granted) {
-        showQuickMeetingError(useAuthStore.getState().connectionIssue ?? { message: "A Microsoft não liberou as permissões de reuniões e agenda." });
-        return;
-      }
-      setQuickMeetingIssue("");
-      setQuickMeetingNeedsConsent(false);
-      await launchQuickMeeting();
-    } catch (error) {
-      showQuickMeetingError(error);
-    } finally {
-      setQuickMeetingPending(false);
+      await navigator.clipboard.writeText(quickMeeting.joinUrl);
+      setQuickMeetingCopied(true);
+    } catch {
+      setQuickMeetingIssue(meetingCopy().quickMeetingCopyFailed);
     }
   }
 
@@ -286,10 +291,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     reload();
   }
 
-  async function joinMeeting(url: string) {
+  async function joinMeeting(url: string, title: string) {
     setJoinIssue("");
     try {
-      await openMeeting(url);
+      await openMeetingPrejoinWindow(title, url);
     } catch (error) {
       setJoinIssue(calendarIssue(error, "Não foi possível abrir a reunião."));
     }
@@ -396,7 +401,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       closeSelected();
       setContextEvent({ event, x: e.clientX, y: e.clientY });
     }}>
-      <header className="z-10 flex min-h-[58px] shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface-0 px-4 py-2 shadow-sm max-[900px]:gap-1.5 max-[680px]:min-h-[88px]">
+      <header className="z-10 flex min-h-[58px] shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface-1 px-4 py-2 shadow-sm max-[900px]:gap-1.5 max-[680px]:min-h-[88px]">
         <div className="mr-2 flex items-center gap-2 text-brand-bright">
           <CalendarDays size={21} aria-hidden="true" />
           <h1 className="m-0 whitespace-nowrap text-[17px] font-semibold tracking-tight text-app-text">Calendário</h1>
@@ -414,13 +419,12 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         </div>
         <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label="Atualizar agenda" title="Atualizar agenda" disabled={pending} onClick={reload}><RefreshCw size={15} className={pending ? "animate-spin" : ""} /></button>
         <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Reunir agora" title="Reunir agora" disabled={quickMeetingPending} onClick={() => void startMeetingNow()}>
-          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">{quickMeetingPending ? "Preparando…" : "Reunir agora"}</span>
+          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">Reunir agora</span>
         </button>
         <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Nova reunião" onClick={() => setScheduling(true)}>
           <Plus size={16} /><span className="max-[680px]:hidden">Nova reunião</span>
         </button>
       </header>
-      {quickMeetingIssue && <div className="flex min-h-9 shrink-0 items-center gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-xs text-warning" role="alert"><span className="min-w-0 flex-1">{quickMeetingIssue}</span>{quickMeetingNeedsConsent && <button type="button" disabled={quickMeetingPending} className="shrink-0 cursor-pointer rounded-md border border-warning/40 px-2.5 py-1 font-medium text-warning hover:bg-warning/10 focus-visible:outline-2 focus-visible:outline-warning disabled:cursor-wait disabled:opacity-60" onClick={() => void grantMeetingCalendarPermissions()}>{quickMeetingPending ? "Aguardando a Microsoft…" : "Solicitar aprovação para reuniões e agenda"}</button>}</div>}
       {((issue && !result) || pending || result?.truncated) && (
         <div className={`flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-4 text-xs ${issue ? "bg-danger-subtle text-danger" : "bg-surface-2 text-muted"}`} role={issue ? "alert" : "status"}>
           {pending && !issue && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}
@@ -429,7 +433,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       )}
       <div className={`grid min-h-0 flex-1 overflow-hidden bg-surface-1 ${view === "week" ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_260px] max-[1100px]:grid-cols-[minmax(0,1fr)_240px] max-[900px]:grid-cols-1"}`}>
         {view === "month" ? <MonthGrid days={days} events={events} selectedDay={selectedDay} selectedEventId={selectedEvent?.id} onSelect={select} onSelectDay={navigateToDate} /> : <WeekGrid days={days} events={events} onSelect={select} selectedEventId={selectedEvent?.id} selectedDay={selectedDay} onSelectDay={navigateToDate} showAllDayRow={view === "day"} />}
-        {view !== "week" && <aside className="flex min-h-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-0 p-4 max-[900px]:hidden" aria-label="Agenda do dia">
+        {view !== "week" && <aside className="flex min-h-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-1 p-4 max-[900px]:hidden" aria-label="Agenda do dia">
           <MiniMonth days={days} selectedDay={selectedDay} onSelect={navigateToDate} highlightDays={false} />
           <section className="flex flex-col gap-2" aria-labelledby="selected-day-heading">
             <header className="flex items-end justify-between gap-2">
@@ -488,7 +492,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         busy={responsePending}
         issue={joinIssue}
         onClose={closeSelected}
-        onJoin={(url) => void joinMeeting(url)}
+        onJoin={(url) => void joinMeeting(url, selectedEvent.title)}
         onOpenChat={onOpenChat}
         onTranscript={setTranscriptJoinUrl}
         onAttendance={setAttendanceJoinUrl}
@@ -502,7 +506,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         event={contextEvent.event} x={contextEvent.x} y={contextEvent.y} categories={categories} categoriesLoading={categoriesLoading}
         onClose={() => setContextEvent(null)} onPrint={() => printEvent(contextEvent.event)}
         onOpen={() => { const item = contextEvent.event; setContextEvent(null); select(item); }}
-        onJoin={() => { const url = contextEvent.event.joinUrl; setContextEvent(null); if (url) void joinMeeting(url); }}
+        onJoin={() => { const event = contextEvent.event; setContextEvent(null); if (event.joinUrl) void joinMeeting(event.joinUrl, event.title); }}
         onForward={(recipients, comment) => forwardCalendarEvent({ eventId: contextEvent.event.id, recipients, comment })}
         onShowAs={(showAs) => updatePersonalFields({ showAs })}
         onCategorize={(names) => updatePersonalFields({ categories: names })}
@@ -540,6 +544,26 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
           </div>
         </CalendarDialog>
       )}
+      {quickMeetingOpen && createPortal(
+        <QuickMeetingStartDialog
+          title={quickMeetingTitle}
+          meeting={quickMeeting}
+          pendingAction={quickMeetingAction}
+          copied={quickMeetingCopied}
+          issue={quickMeetingIssue}
+          onTitleChange={(title) => {
+            setQuickMeetingTitle(title);
+            setQuickMeeting(null);
+            setQuickMeetingCopied(false);
+            setQuickMeetingIssue("");
+          }}
+          onStart={() => void createQuickMeeting("start")}
+          onGetLink={() => void createQuickMeeting("link")}
+          onCopyLink={() => void copyQuickMeetingLink()}
+          onClose={() => { if (!quickMeetingPending) setQuickMeetingOpen(false); }}
+        />,
+        document.body,
+      )}
     </section>
   );
 }
@@ -554,4 +578,131 @@ function formatDateRange(start: Date, end: Date) {
 
 function titleCaseFirst(value: string) {
   return value.charAt(0).toLocaleUpperCase("pt-BR") + value.slice(1);
+}
+
+function QuickMeetingStartDialog({
+  title,
+  meeting,
+  pendingAction,
+  copied,
+  issue,
+  onTitleChange,
+  onStart,
+  onGetLink,
+  onCopyLink,
+  onClose,
+}: {
+  title: string;
+  meeting: InstantMeeting | null;
+  pendingAction: "start" | "link" | null;
+  copied: boolean;
+  issue: string;
+  onTitleChange: (title: string) => void;
+  onStart: () => void;
+  onGetLink: () => void;
+  onCopyLink: () => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const copy = meetingCopy();
+  const pending = pendingAction !== null;
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    const previousFocus = document.activeElement;
+    dialog?.showModal();
+    return () => {
+      dialog?.close();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="message-change-dialog fixed [inset:0] [width:min(600px,_calc(100vw_-_32px))] [max-height:calc(100dvh_-_32px)] [margin:auto] overflow-auto [border:1px_solid_var(--line)] [border-radius:9px] bg-[#292929] p-0 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[quick-meeting-enter_180ms_cubic-bezier(0.2,0.8,0.2,1)_both] motion-reduce:animate-none"
+      aria-labelledby="quick-meeting-title"
+      aria-busy={pending}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!pending) onClose();
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !pending) onClose();
+      }}
+    >
+      <section className="px-5 pb-6 pt-5 sm:px-[25px] sm:pb-[34px] sm:pt-[21px]">
+        <header className="flex min-h-8 items-center gap-3">
+          <h2 id="quick-meeting-title" className="m-0 min-w-0 flex-1 text-[20px] font-semibold leading-tight tracking-tight text-app-text">
+            {copy.quickMeetingTitle}
+          </h2>
+          <button
+            type="button"
+            aria-label={copy.quickMeetingClose}
+            disabled={pending}
+            onClick={onClose}
+            className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md border border-line bg-transparent text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-text disabled:cursor-wait disabled:opacity-50"
+          >
+            <X size={18} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+        </header>
+
+        <div className="mt-6 sm:mt-6">
+          <label htmlFor="quick-meeting-name" className="mb-1.5 block text-sm font-normal leading-5 text-app-text">
+            {copy.quickMeetingName}
+          </label>
+          <input
+            id="quick-meeting-name"
+            type="text"
+            autoFocus
+            maxLength={120}
+            value={title}
+            disabled={pending}
+            onChange={(event) => onTitleChange(event.target.value)}
+            className="h-8 w-full rounded-[4px] border border-[#686868] bg-[#292929] px-2 text-sm text-app-text outline-none transition-[border-color,box-shadow] placeholder:text-muted focus:border-app-text focus-visible:ring-1 focus-visible:ring-app-text disabled:opacity-70"
+          />
+        </div>
+
+        {meeting && (
+          <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-line bg-surface-1 px-2 py-1.5">
+            <Link2 size={14} className="shrink-0 text-muted" aria-hidden="true" />
+            <span className="min-w-0 flex-1 break-all text-xs text-muted">{meeting.joinUrl}</span>
+            <button type="button" onClick={onCopyLink} className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded border border-line px-2 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright">
+              {copied ? <Check size={13} className="text-good" /> : <Clipboard size={13} />}
+              {copied ? copy.quickMeetingLinkCopied : copy.quickMeetingCopyLink}
+            </button>
+          </div>
+        )}
+
+        {pending && (
+          <p className="mt-2 flex items-center gap-2 text-xs text-muted" role="status">
+            <LoaderCircle size={14} className="animate-spin text-brand-bright" aria-hidden="true" />
+            {copy.quickMeetingPreparing}
+          </p>
+        )}
+        {issue && <p role="alert" className="mb-0 mt-2 rounded border border-danger-border bg-danger-subtle px-2 py-1.5 text-xs leading-4 text-danger">{issue}</p>}
+
+        <footer className="mt-5 flex flex-col justify-end gap-2 min-[700px]:flex-row min-[700px]:gap-2">
+          <button
+            type="button"
+            disabled={pending || !title.trim()}
+            onClick={onStart}
+            className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-sm font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[160px]"
+          >
+            {pendingAction === "start" ? <LoaderCircle size={16} className="animate-spin" /> : <Video size={16} strokeWidth={1.7} />}
+            {copy.quickMeetingStart}
+          </button>
+          <button
+            type="button"
+            disabled={pending || !title.trim()}
+            onClick={onGetLink}
+            className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#686868] bg-transparent px-2 text-sm font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[min(100%,_266px)]"
+          >
+            {pendingAction === "link" ? <LoaderCircle size={16} className="animate-spin" /> : <Link2 size={18} strokeWidth={1.7} />}
+            {copy.quickMeetingGetLink}
+          </button>
+        </footer>
+      </section>
+    </dialog>
+  );
 }

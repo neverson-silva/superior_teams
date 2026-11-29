@@ -6,14 +6,17 @@ use std::{
 
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use session::{Method, Request, SPACES, Scope};
+use session::{Method, Request, SPACES, Scope, Session};
 use url::Url;
 
 use super::super::{CHAT_SERVICE_RESOURCE, CHAT_SERVICE_ROOT, CHAT_SERVICE_SCOPE};
 use super::chat_people::{
     avatar_members, direct_chat_peer, display_user_from_chats, thread_member,
 };
-use super::message_content::{is_custom_emoji_image_url, parse_message_content, parse_message_text, plain_text_with_inline_emoji as plain_text};
+use super::message_content::{
+    is_custom_emoji_image_url, parse_message_content, parse_message_text,
+    plain_text_with_inline_emoji as plain_text,
+};
 use crate::{
     application::message_remote::{RemoteChatPage, RemoteMessagePage},
     domain::message::{
@@ -36,6 +39,9 @@ static CHAT_MEDIA_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::co
 const SPACES_RESOURCE: &str = "https://api.spaces.skype.com";
 const SPACES_SCOPE: &str = "authorization.readwrite";
 const SKYPE_AUTHZ_URL: &str = "https://teams.microsoft.com/api/authsvc/v1.0/authz";
+const DEFAULT_MIDDLE_TIER_BASE: &str = "https://teams.cloud.microsoft/api/mt/emea";
+const MEET_NOW_PATH: &str = "beta/me/calendarEvents/privateMeeting/schedulingService/create";
+const TEAMS_WEB_CLIENT_VERSION: &str = "1415/26091712213";
 const MAX_CHAT_AVATAR_BYTES: usize = 8 * 1_048_576;
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1_048_576;
 
@@ -51,11 +57,14 @@ pub(super) struct ChatServiceClient {
 struct CachedSkypeToken {
     value: String,
     expires_at: Instant,
+    middle_tier_base: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 struct SkypeAuthzResponse {
     tokens: Option<SkypeAuthzTokens>,
+    #[serde(rename = "regionGtms")]
+    region_gtms: Option<Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -351,11 +360,110 @@ impl ChatServiceClient {
                 )
             })?;
         let lifetime = tokens.expires_in.unwrap_or(300).saturating_sub(30).max(30);
+        let middle_tier_base = authz
+            .region_gtms
+            .as_ref()
+            .and_then(|gtms| gtms.get("middleTier"))
+            .and_then(Value::as_str)
+            .and_then(validated_middle_tier_base);
         *cached = Some(CachedSkypeToken {
             value: value.clone(),
             expires_at: Instant::now() + Duration::from_secs(lifetime),
+            middle_tier_base,
         });
         Ok(value)
+    }
+
+    pub(super) async fn create_meet_now(&self, subject: &str) -> Result<Value, AppError> {
+        let subject = subject.trim();
+        if subject.is_empty() || subject.chars().count() > 250 {
+            return Err(AppError::new(
+                "meeting_title",
+                "Informe um título de reunião com até 250 caracteres.",
+            ));
+        }
+
+        let session = self.auth.session().await?;
+        let mut skype_token = self.skype_access_token(false).await?;
+        let mut middle_tier_base = self.middle_tier_base().await;
+        let response = match self
+            .request_meet_now(&session, subject, &skype_token, &middle_tier_base)
+            .await
+        {
+            Ok(response) => response,
+            Err(session::Error::Api { status: 401, .. }) => {
+                // The AAD session retries expired bearer tokens itself. A 401
+                // after that retry can therefore be the Skype XToken; renew it
+                // once and repeat the idempotency-free create call only once.
+                skype_token = self.skype_access_token(true).await?;
+                middle_tier_base = self.middle_tier_base().await;
+                self.request_meet_now(&session, subject, &skype_token, &middle_tier_base)
+                    .await
+                    .map_err(map_meet_now_session_error)?
+            }
+            Err(error) => return Err(map_meet_now_session_error(error)),
+        };
+        let body = response.body;
+        if let Some(error) = network_block_payload_error(&body) {
+            return Err(error);
+        }
+
+        body.get("value")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    "meeting_response",
+                    "O Teams não retornou os dados da reunião instantânea.",
+                )
+            })
+    }
+
+    pub(super) async fn prepare_meet_now(&self) -> Result<(), AppError> {
+        self.skype_access_token(false).await.map(|_| ())
+    }
+
+    async fn request_meet_now(
+        &self,
+        session: &Session,
+        subject: &str,
+        skype_token: &str,
+        middle_tier_base: &str,
+    ) -> session::Result<session::ApiResponse> {
+        let url = format!("{}/{MEET_NOW_PATH}", middle_tier_base.trim_end_matches('/'));
+        let mut request = Request::with_body(
+            Method::Post,
+            url,
+            json!({
+                "meetingType": "MeetNow",
+                "isStreamEnabled": false,
+                "subject": subject,
+                "unhideChatThread": true,
+            }),
+        );
+        request.headers.extend([
+            ("Accept".to_owned(), "application/json".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("x-ms-client-type".to_owned(), "TeamsV2Web".to_owned()),
+            (
+                "x-ms-client-version".to_owned(),
+                TEAMS_WEB_CLIENT_VERSION.to_owned(),
+            ),
+            ("x-skypetoken".to_owned(), skype_token.to_owned()),
+        ]);
+
+        session
+            .send(request, &Scope::new(SPACES, "user_impersonation"))
+            .await
+    }
+
+    async fn middle_tier_base(&self) -> String {
+        self.skype_token
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|token| token.middle_tier_base.clone())
+            .unwrap_or_else(|| DEFAULT_MIDDLE_TIER_BASE.to_owned())
     }
 
     pub(super) async fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<(), AppError> {
@@ -810,20 +918,33 @@ impl ChatServiceClient {
         }
         let session = self.auth.session().await?;
         let url = chatsvc::Messages::new(&session).message_window_url(
-            chat_id, message_id, chatsvc::WindowDirection::Bidirectional, 5,
+            chat_id,
+            message_id,
+            chatsvc::WindowDirection::Bidirectional,
+            5,
         );
-        let response = session.send(Request::get(url), &chatsvc::messages::messages_scope())
-            .await.map_err(map_teams_session_error)?;
+        let response = session
+            .send(Request::get(url), &chatsvc::messages::messages_scope())
+            .await
+            .map_err(map_teams_session_error)?;
         ensure_teams_http_success(response.status, "recuperar mídia da mensagem")?;
         if let Some(error) = network_block_payload_error(&response.body) {
             return Err(error);
         }
         let records = response.body["messages"].as_array().ok_or_else(|| {
-            AppError::new("teams_message_response", "O serviço de mensagens retornou uma lista inválida.")
+            AppError::new(
+                "teams_message_response",
+                "O serviço de mensagens retornou uma lista inválida.",
+            )
         })?;
-        Ok(records.iter().find(|record| {
-            record.get("id").and_then(chatsvc::id_text).as_deref() == Some(message_id)
-        }).and_then(|record| chat_service_message(chat_id, current_user_id, record, &HashMap::new())))
+        Ok(records
+            .iter()
+            .find(|record| {
+                record.get("id").and_then(chatsvc::id_text).as_deref() == Some(message_id)
+            })
+            .and_then(|record| {
+                chat_service_message(chat_id, current_user_id, record, &HashMap::new())
+            }))
     }
 
     pub(super) async fn search_message_context(
@@ -840,19 +961,30 @@ impl ChatServiceClient {
         }
         let session = self.auth.session().await?;
         let url = chatsvc::Messages::new(&session).message_window_url(
-            chat_id, message_id, chatsvc::WindowDirection::Bidirectional, 30,
+            chat_id,
+            message_id,
+            chatsvc::WindowDirection::Bidirectional,
+            30,
         );
-        let response = session.send(Request::get(url), &chatsvc::messages::messages_scope())
-            .await.map_err(map_teams_session_error)?;
+        let response = session
+            .send(Request::get(url), &chatsvc::messages::messages_scope())
+            .await
+            .map_err(map_teams_session_error)?;
         ensure_teams_http_success(response.status, "localizar mensagem da pesquisa")?;
         if let Some(error) = network_block_payload_error(&response.body) {
             return Err(error);
         }
         let records = response.body["messages"].as_array().ok_or_else(|| {
-            AppError::new("teams_message_response", "O serviço de mensagens retornou uma lista inválida.")
+            AppError::new(
+                "teams_message_response",
+                "O serviço de mensagens retornou uma lista inválida.",
+            )
         })?;
-        let mut messages = records.iter()
-            .filter_map(|record| chat_service_message(chat_id, current_user_id, record, &HashMap::new()))
+        let mut messages = records
+            .iter()
+            .filter_map(|record| {
+                chat_service_message(chat_id, current_user_id, record, &HashMap::new())
+            })
             .collect::<Vec<_>>();
         if !messages.iter().any(|message| message.id == message_id) {
             return Err(AppError::new(
@@ -860,7 +992,11 @@ impl ChatServiceClient {
                 "A mensagem encontrada não está mais disponível no histórico desta conversa.",
             ));
         }
-        messages.sort_by(|left, right| left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id)));
+        messages.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         self.fill_message_reaction_names(&mut messages).await;
         Ok(messages)
     }
@@ -1001,6 +1137,74 @@ impl ChatServiceClient {
             messages,
             next_link,
         })
+    }
+}
+
+fn validated_middle_tier_base(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    let trusted_host = host == "teams.cloud.microsoft"
+        || host == "teams.microsoft.com"
+        || host.ends_with(".teams.microsoft.com")
+        || host == "teams.microsoft.us"
+        || host.ends_with(".teams.microsoft.us");
+    if url.scheme() != "https"
+        || !trusted_host
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().starts_with("/api/mt/")
+    {
+        return None;
+    }
+    Some(format!(
+        "https://{}{}",
+        host,
+        url.path().trim_end_matches('/')
+    ))
+}
+
+fn map_meet_now_session_error(error: session::Error) -> AppError {
+    match error {
+        session::Error::Api {
+            status: 403,
+            message,
+            body,
+            ..
+        } => {
+            let error = body.get("error").unwrap_or(&body);
+            let code = error.get("code").and_then(Value::as_str);
+            let detail = error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&message);
+            let request_id = error
+                .get("innerError")
+                .or_else(|| error.get("innererror"))
+                .and_then(|inner| inner.get("request-id").or_else(|| inner.get("requestId")))
+                .or_else(|| error.get("requestId"))
+                .and_then(Value::as_str);
+
+            let mut explanation =
+                String::from("O Teams recusou a criação da reunião instantânea (HTTP 403).");
+            if let Some(code) = code.filter(|value| !value.trim().is_empty()) {
+                explanation.push_str(&format!(" Código Teams: {code}."));
+            }
+            if !detail.eq_ignore_ascii_case("forbidden") {
+                explanation.push_str(&format!(
+                    " Detalhe Teams: {}",
+                    detail.chars().take(320).collect::<String>()
+                ));
+            }
+            if let Some(request_id) = request_id.filter(|value| !value.trim().is_empty()) {
+                explanation.push_str(&format!(" Request ID: {request_id}."));
+            }
+            AppError::new("teams_forbidden", explanation)
+        }
+        other => map_teams_session_error(other),
     }
 }
 
@@ -1441,10 +1645,11 @@ fn map_chat_service_conversation(
     let last_message_at = chat_service_message_time(last_message);
     let effective_activity_at = last_message_at.clone().filter(|_| {
         activity_moves_chat != Some(false)
-            && (chat_type != "meeting" || match message_type {
-                Some(kind) => kind == "Text" || kind.starts_with("RichText"),
-                None => !preview_content.trim().is_empty() || preview_sender_id.is_some(),
-            })
+            && (chat_type != "meeting"
+                || match message_type {
+                    Some(kind) => kind == "Text" || kind.starts_with("RichText"),
+                    None => !preview_content.trim().is_empty() || preview_sender_id.is_some(),
+                })
     });
     Some(Conversation {
         id: id.to_owned(),
@@ -1520,7 +1725,9 @@ mod conversation_activity_tests {
         conversation["lastMessage"]["originalArrivalTime"] = json!("");
         let message = &conversation["lastMessage"];
         assert!(chat_service_message_time(message).is_none());
-        assert!(chat_service_message(&mapped.id, "current-user", message, &HashMap::new()).is_none());
+        assert!(
+            chat_service_message(&mapped.id, "current-user", message, &HashMap::new()).is_none()
+        );
     }
 }
 
@@ -1631,14 +1838,19 @@ fn chat_service_timestamp(value: Option<&Value>) -> Option<String> {
 }
 
 fn chat_service_message_time(message: &Value) -> Option<String> {
-    ["originalarrivaltime", "originalArrivalTime", "composetime", "composeTime"]
-        .iter()
-        .find_map(|field| chat_service_timestamp(message.get(*field)))
-        .or_else(|| {
-            // ChatSvc uses epoch milliseconds as message IDs.
-            DateTime::<Utc>::from_timestamp_millis(chat_service_millis(message.get("id")?)?)
-                .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
-        })
+    [
+        "originalarrivaltime",
+        "originalArrivalTime",
+        "composetime",
+        "composeTime",
+    ]
+    .iter()
+    .find_map(|field| chat_service_timestamp(message.get(*field)))
+    .or_else(|| {
+        // ChatSvc uses epoch milliseconds as message IDs.
+        DateTime::<Utc>::from_timestamp_millis(chat_service_millis(message.get("id")?)?)
+            .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+    })
 }
 
 fn chat_service_messages_url(chat_id: &str, cursor: Option<&str>) -> Result<Url, AppError> {
@@ -1844,8 +2056,15 @@ fn chat_service_message(
     let content = if deleted {
         Default::default()
     } else {
-        let attachments = message.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
-        let mentions = message.get("mentions").and_then(Value::as_array).filter(|mentions| !mentions.is_empty())
+        let attachments = message
+            .get("attachments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mentions = message
+            .get("mentions")
+            .and_then(Value::as_array)
+            .filter(|mentions| !mentions.is_empty())
             .cloned()
             .or_else(|| properties["mentions"].as_array().cloned())
             .or_else(|| serde_json::from_str(properties["mentions"].as_str()?).ok())

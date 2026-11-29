@@ -4,7 +4,7 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type SetStateAction, type UIEvent } from "react";
 import {
-  AtSign, Bookmark, Check, ChevronDown, CirclePlus,
+  AtSign, Bookmark, CalendarDays, Check, ChevronDown, CirclePlus,
   Filter, Flag, GripVertical, LoaderCircle, Mail, MoreHorizontal, Pencil, Pin, Phone,
   PanelRightClose, PanelRightOpen, Search, RefreshCw, Trash2, UserRoundMinus, UserRoundPlus, Users, Video, X,
 } from "lucide-react";
@@ -43,7 +43,7 @@ import { finishChatOpenMeasurement, startChatOpenMeasurement } from "./chat-open
 import { listenForChatCatalogReady, listenForChatSync, requestChatSyncScan } from "./chat-sync-service";
 import type { ChatStartupSnapshot } from "./chat-startup-sync";
 import { CallsSidebar } from "./CallsSidebar";
-import { createInstantMeeting, openMeetingPrejoinWindow } from "../meeting/meeting";
+import { meetingCopy } from "../meeting/meeting-copy";
 import { formatMessagePreview } from "./message-preview";
 import { mergeBoundedMessageRecords, mergeMessageCursors, shouldCompensateMessageResize, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
 import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy";
@@ -79,15 +79,6 @@ type RealtimeSignal =
   | { kind: "messageReceived"; conversationId: string; messageId: string; receivedAt: number }
   | { kind: "conversationChanged"; conversationId: string; refreshList: boolean }
   | { kind: "messageLoss" };
-type CallLaunch =
-  | { phase: "creating" }
-  | { phase: "authorizing" }
-  | { phase: "opening"; joinUrl: string }
-  | { phase: "opened"; joinUrl: string }
-  | { phase: "open-failed"; joinUrl: string; message: string }
-  | { phase: "failed"; code?: string; message: string };
-type HeaderCallMode = "voice" | "video";
-
 const DEFAULT_CHAT_LIST_WIDTH = 353;
 const MIN_CHAT_LIST_WIDTH = 280;
 const MAX_CHAT_LIST_WIDTH = 500;
@@ -518,7 +509,6 @@ export function ChatScreen({
   const [messageIssue, setMessageIssue] = useState<AuthIssue | null>(null);
   const authIssue = useAuthStore((state) => state.issue);
   const authStatus = useAuthStore((state) => state.status);
-  const requestingMeetingPermissions = useAuthStore((state) => state.signingIn);
   const currentUserId = useCurrentTeamsUserId();
   const showChatPreviews = useAppStore((state) => state.showChatPreviews);
   const currentUserDisplayName = useAuthStore((state) => {
@@ -558,8 +548,6 @@ export function ChatScreen({
   const [renameChatIssue, setRenameChatIssue] = useState<AuthIssue | null>(null);
   const [messageChange, setMessageChange] = useState<{ message: Message; kind: MessageChangeKind } | null>(null);
   const [messageChangeIssue, setMessageChangeIssue] = useState<AuthIssue | null>(null);
-  const [callLaunch, setCallLaunch] = useState<CallLaunch | null>(null);
-  const [headerCallMenuOpen, setHeaderCallMenuOpen] = useState(false);
   const [isChangingMessage, setIsChangingMessage] = useState(false);
   const [restoringMessageId, setRestoringMessageId] = useState<string | null>(null);
   const [settingImportanceMessageId, setSettingImportanceMessageId] = useState<string | null>(null);
@@ -585,9 +573,6 @@ export function ChatScreen({
   const savingMessageKeyRef = useRef<string | null>(null);
   const creatingChatRef = useRef(false);
   const renamingChatRef = useRef(false);
-  const callLaunchRef = useRef(false);
-  const headerCallMenuRef = useRef<HTMLDivElement>(null);
-  const headerCallTriggerRef = useRef<HTMLButtonElement>(null);
   const changingMessageRef = useRef(false);
   const restoringMessageRef = useRef(false);
   const messageMutationTokensRef = useRef(new Map<string, string>());
@@ -681,39 +666,6 @@ export function ChatScreen({
   const hasKnownUnreadState = chats.some((chat) => chat.isUnread !== null);
   const unknownUnreadCount = chats.filter((chat) => chat.isUnread === null).length;
   const selectedChat = chats.find((chat) => chat.id === selectedChatId);
-  const groupCallHeader = selectedChat ? isGroupConversation(selectedChat) : false;
-  const headerCallOptions: { mode: HeaderCallMode; label: string; icon: typeof Phone }[] = groupCallHeader
-    ? [{ mode: "voice", label: "Chamada de voz", icon: Phone }]
-    : [
-      { mode: "voice", label: "Chamada de voz", icon: Phone },
-      { mode: "video", label: "Chamada de vídeo", icon: Video },
-    ];
-
-  useEffect(() => {
-    setHeaderCallMenuOpen(false);
-  }, [selectedChatId]);
-
-  useEffect(() => {
-    if (!headerCallMenuOpen) return;
-    const closeOutside = (event: globalThis.PointerEvent) => {
-      if (event.target instanceof Node && !headerCallMenuRef.current?.contains(event.target)) {
-        setHeaderCallMenuOpen(false);
-      }
-    };
-    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setHeaderCallMenuOpen(false);
-        headerCallTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [headerCallMenuOpen]);
-
   const { cacheEnabled: sectionCacheEnabled, remoteEnabled: sectionRemoteEnabled } = chatSectionsAvailability(
     authStatus,
     profileReady,
@@ -1174,12 +1126,6 @@ export function ChatScreen({
     if (!searchProfileRequest) return;
     setMentionProfile({ userId: searchProfileRequest.person.id, displayName: searchProfileRequest.person.displayName });
   }, [searchProfileRequest?.requestId]);
-
-  useEffect(() => {
-    const openSearch = () => openConversationSearch();
-    window.addEventListener("superior-teams:open-conversation-search", openSearch);
-    return () => window.removeEventListener("superior-teams:open-conversation-search", openSearch);
-  }, [openConversationSearch]);
 
   useEffect(() => {
     const target = pendingGlobalSearchTarget;
@@ -1794,12 +1740,10 @@ export function ChatScreen({
     closeMentionProfile();
   }, [createProfileChat, closeMentionProfile]);
 
-  const startProfileCall = useCallback(async (userId: string, withVideo: boolean) => {
-    const chatId = await createProfileChat(userId, false);
-    const url = await invoke<string>("get_chat_call_link_for_mode", { chatId, withVideo });
-    await invoke("open_external_url", { url });
+  const startProfileCall = useCallback(async (_userId: string, _withVideo: boolean) => {
     closeMentionProfile();
-  }, [createProfileChat, closeMentionProfile]);
+    onNavigate("calendar");
+  }, [closeMentionProfile, onNavigate]);
 
   const renameGroupChat = useCallback(async (topic: string) => {
     const target = renameChatTarget;
@@ -1862,78 +1806,6 @@ export function ChatScreen({
         useAuthStore.getState().requireReauthentication(searchIssue);
       }
       throw error;
-    }
-  }, []);
-
-  const createAndOpenMeeting = useCallback(async (title: string, chatId?: string) => {
-    if (callLaunchRef.current) return;
-    callLaunchRef.current = true;
-    setCallLaunch({ phase: "creating" });
-    try {
-      const createAndOpen = async () => {
-        const meeting = await createInstantMeeting(title, chatId);
-        setCallLaunch({ phase: "opening", joinUrl: meeting.joinUrl });
-        await openMeetingPrejoinWindow(meeting.title, meeting.joinUrl);
-        setCallLaunch({ phase: "opened", joinUrl: meeting.joinUrl });
-      };
-      try {
-        await createAndOpen();
-      } catch (error) {
-        const issue = readIssue(error);
-        const needsConsent = issue.code === "graph_scope_unavailable"
-          || (issue.code === "graph_forbidden" && /insufficient permissions/i.test(issue.message));
-        if (!needsConsent) throw error;
-        setCallLaunch({ phase: "authorizing" });
-        const granted = await useAuthStore.getState().requestMeetingCalendarPermissions();
-        if (!granted) {
-          const permissionIssue = useAuthStore.getState().connectionIssue;
-          setCallLaunch({
-            phase: "failed",
-            code: permissionIssue?.code ?? "graph_scope_unavailable",
-            message: permissionIssue?.message ?? "A Microsoft precisa aprovar o acesso a reuniões e agenda.",
-          });
-          return;
-        }
-        await createAndOpen();
-      }
-    } catch (error) {
-      const issue = readIssue(error);
-      if (isReauthenticationIssue(issue)) {
-        useAuthStore.getState().requireReauthentication(issue);
-        setCallLaunch(null);
-      } else {
-        setCallLaunch((current) => current?.phase === "opening"
-          ? { phase: "open-failed", joinUrl: current.joinUrl, message: issue.message }
-          : { phase: "failed", code: issue.code, message: issue.message });
-      }
-    } finally {
-      callLaunchRef.current = false;
-    }
-  }, []);
-
-  const prepareHeaderCall = useCallback((mode: HeaderCallMode) => {
-    if (!selectedChat) return;
-    setHeaderCallMenuOpen(false);
-    const label = mode === "voice" ? "Chamada de voz" : "Chamada de vídeo";
-    void createAndOpenMeeting(`${label} · ${selectedChat.title}`, selectedChat.id);
-  }, [createAndOpenMeeting, selectedChat]);
-
-  const startDirectCall = useCallback(() => {
-    if (!selectedChat) return;
-    void createAndOpenMeeting(`Reunião · ${selectedChat.title}`, selectedChat.id);
-  }, [createAndOpenMeeting, selectedChat]);
-
-  const reopenMeetingPrejoin = useCallback(async (joinUrl: string) => {
-    if (callLaunchRef.current) return;
-    callLaunchRef.current = true;
-    setCallLaunch({ phase: "opening", joinUrl });
-    try {
-      await openMeetingPrejoinWindow("Reunião do Teams", joinUrl);
-      setCallLaunch({ phase: "opened", joinUrl });
-    } catch (error) {
-      setCallLaunch({ phase: "open-failed", joinUrl, message: readIssue(error).message });
-    } finally {
-      callLaunchRef.current = false;
     }
   }, []);
 
@@ -4135,47 +4007,13 @@ export function ChatScreen({
             <button type="button" aria-pressed={conversationTab === "apps"} className={`tab relative [padding:0_8px] [border:0] text-muted bg-transparent [white-space:nowrap] max-[680px]:px-1 ${conversationTab === "apps" ? "is-active" : ""}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">Apps</span><span className="hidden max-[680px]:inline">Apps</span></button>
           </div>
           <div className="min-w-2 flex-1" aria-hidden="true" />
-          <div ref={headerCallMenuRef} className="relative z-20 shrink-0">
-            {groupCallHeader ? <button
-              ref={headerCallTriggerRef}
-              type="button"
-              className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] border-0 bg-transparent px-2.5 text-[13px] font-medium text-muted focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed"
-              disabled={!selectedChat}
-              aria-label="Reunir agora"
-              title="Reunir agora"
-              onClick={() => prepareHeaderCall("video")}
-            ><Video size={16} /><span className="max-[680px]:hidden">Reunir agora</span></button> : <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={!selectedChat}
-                aria-label="Chamada de voz"
-                title="Chamada de voz"
-                onClick={() => { void prepareHeaderCall("voice"); }}
-              ><Phone size={17} /></button>
-              <button
-                ref={headerCallTriggerRef}
-                type="button"
-                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={!selectedChat}
-                aria-label="Mais opções de chamada"
-                aria-haspopup="menu"
-                aria-expanded={headerCallMenuOpen}
-                title="Opções de chamada"
-                onClick={() => setHeaderCallMenuOpen((open) => !open)}
-              ><ChevronDown size={14} /></button>
-            </div>}
-            {headerCallMenuOpen && <div role="menu" aria-label={groupCallHeader ? "Opções de reunião" : "Opções de chamada"} className="absolute right-0 top-full mt-1 min-w-48 overflow-hidden rounded-lg border border-line bg-chat-menu-background p-1 text-app-text shadow-lg">
-              {headerCallOptions.map((option) => {
-                const Icon = option.icon;
-                const label = option.label;
-                return <button key={option.mode} type="button" role="menuitem" className="group flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-2.5 text-left text-[13px] text-app-text transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand" onClick={() => { void prepareHeaderCall(option.mode); }}>
-                  <span className="grid size-6 shrink-0 place-items-center rounded-md text-muted transition-colors group-hover:bg-brand group-hover:text-text-on-accent group-focus-visible:bg-brand group-focus-visible:text-text-on-accent"><Icon size={15} /></span>
-                  <span>{label}</span>
-                </button>;
-              })}
-            </div>}
-          </div>
+          <button
+            type="button"
+            className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] border-0 bg-transparent px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand"
+            aria-label={meetingCopy().openCalendar}
+            title={meetingCopy().openCalendar}
+            onClick={() => onNavigate("calendar")}
+          ><CalendarDays size={16} /><span className="max-[680px]:hidden">{meetingCopy().calendar}</span></button>
           <div className="flex shrink-0 items-center gap-0.5" aria-label="Ações da conversa">
             <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Participantes e adicionar pessoas" disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
             <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 header-only" type="button" aria-label="Buscar na conversa" aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title="Buscar nesta conversa" disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
@@ -4206,44 +4044,6 @@ export function ChatScreen({
             onClick={() => void (authStatus === "authenticated" ? refreshChats() : verifySessionAndLoadChats())}
             disabled={isLoadingChats || isCheckingSession}
           ><RefreshCw size={13} className={isCheckingSession || isLoadingChats ? "animate-spin" : ""} /> {isCheckingSession ? "Verificando sessão…" : isLoadingChats ? "Carregando conversas…" : authStatus === "authenticated" ? "Tentar carregar conversas" : "Verificar sessão e sincronizar"}</button>}
-        </div>}
-        {callLaunch && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${callLaunch.phase === "failed" ? "border-warning/30 bg-warning/10 text-warning" : "border-line bg-surface-2 text-app-text"}`} role="status" aria-live="polite">
-          <span className="min-w-0">{callLaunch.phase === "creating"
-            ? "Criando a reunião e preparando o pré-ingresso…"
-            : callLaunch.phase === "authorizing"
-              ? "Solicitando à Microsoft acesso às reuniões e à agenda…"
-            : callLaunch.phase === "opening"
-              ? "Abrindo a janela de pré-ingresso…"
-              : callLaunch.phase === "opened"
-                ? "Pré-ingresso aberto. Ao continuar, o cliente Microsoft Teams fará a chamada real."
-                : callLaunch.phase === "open-failed"
-                  ? `Não foi possível abrir o pré-ingresso. ${callLaunch.message}`
-                  : callLaunch.message}</span>
-          <div className="flex shrink-0 items-center gap-2">
-            {callLaunch.phase === "failed" && ["graph_scope_unavailable", "graph_forbidden", "graph_admin_consent_denied"].includes(callLaunch.code ?? "") && <button
-              className="inline-flex min-h-8 cursor-pointer items-center rounded-md border border-warning/40 bg-surface-2 px-2.5 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand"
-              type="button"
-              disabled={requestingMeetingPermissions}
-              onClick={() => void (async () => {
-                const auth = useAuthStore.getState();
-                const granted = await auth.requestMeetingCalendarPermissions();
-                if (granted && selectedChat) {
-                  setCallLaunch(null);
-                  void createAndOpenMeeting(`Reunião · ${selectedChat.title}`, selectedChat.id);
-                  return;
-                }
-                const permissionIssue = useAuthStore.getState().connectionIssue;
-                if (permissionIssue) setCallLaunch({ phase: "failed", code: permissionIssue.code ?? "graph_scope_unavailable", message: permissionIssue.message });
-              })()}
-            >{requestingMeetingPermissions ? "Aguardando a Microsoft…" : "Solicitar aprovação para reuniões e agenda"}</button>}
-            {callLaunch.phase === "open-failed" && <button
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
-              type="button"
-              onClick={() => void reopenMeetingPrejoin(callLaunch.joinUrl)}
-              disabled={callLaunchRef.current}
-            >Abrir pré-ingresso</button>}
-            <button className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label="Fechar aviso da chamada" onClick={() => setCallLaunch(null)}><X size={15} /></button>
-          </div>
         </div>}
         {selectedChat && messageIssue && <div className="flex min-h-10 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-2 text-sm text-warning" role="alert" aria-live="assertive">
           <span className="min-w-0">{messageWindow.length
@@ -4465,10 +4265,6 @@ export function ChatScreen({
         ready={mainWindowPresented}
         open={showCallPanel}
         chats={chats}
-        canStartMeeting={Boolean(selectedChat)}
-        meetingPending={callLaunch?.phase === "creating" || callLaunch?.phase === "opening"}
-        meetingLink={callLaunch && "joinUrl" in callLaunch ? callLaunch.joinUrl : null}
-        onStartMeeting={() => void startDirectCall()}
         onOpenChat={setSelectedChatId}
         onClose={onToggleCallPanel}
         onNavigate={() => onNavigate("calendar")}

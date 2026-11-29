@@ -251,23 +251,6 @@ pub async fn get_chat_members(
 }
 
 #[tauri::command]
-pub async fn get_chat_call_link(
-    chat_id: String,
-    state: State<'_, AppState>,
-) -> Result<String, AppError> {
-    state.engine.start_chat_call(chat_id).await
-}
-
-#[tauri::command]
-pub async fn get_chat_call_link_for_mode(
-    chat_id: String,
-    with_video: bool,
-    state: State<'_, AppState>,
-) -> Result<String, AppError> {
-    state.engine.start_chat_call_with_mode(chat_id, with_video).await
-}
-
-#[tauri::command]
 pub async fn get_chat_unread_states(
     chat_ids: Vec<String>,
     state: State<'_, AppState>,
@@ -362,7 +345,12 @@ pub async fn get_chat_user_profile(
         state.graph.chat_user_profile(&user_id),
     )
     .await
-    .map_err(|_| AppError::new("teams_profile_timeout", "As informações do perfil demoraram a carregar."))?
+    .map_err(|_| {
+        AppError::new(
+            "teams_profile_timeout",
+            "As informações do perfil demoraram a carregar.",
+        )
+    })?
 }
 
 #[tauri::command]
@@ -375,7 +363,12 @@ pub async fn get_chat_user_org_chart(
         state.graph.chat_user_org_chart(&user_id),
     )
     .await
-    .map_err(|_| AppError::new("teams_org_chart_timeout", "O organograma demorou a carregar."))?
+    .map_err(|_| {
+        AppError::new(
+            "teams_org_chart_timeout",
+            "O organograma demorou a carregar.",
+        )
+    })?
 }
 
 #[tauri::command]
@@ -424,9 +417,7 @@ pub async fn remove_global_search_history(
 }
 
 #[tauri::command]
-pub async fn clear_global_search_history(
-    state: State<'_, AppState>,
-) -> Result<(), AppError> {
+pub async fn clear_global_search_history(state: State<'_, AppState>) -> Result<(), AppError> {
     state.database.clear_global_search_history().await
 }
 
@@ -442,7 +433,12 @@ pub async fn search_global_cached_messages(
     chat_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::domain::search::GlobalSearchMessageResult>, AppError> {
-    state.database.search_global_cached_messages(query, category, offset, limit, sender, after, before, chat_id).await
+    state
+        .database
+        .search_global_cached_messages(
+            query, category, offset, limit, sender, after, before, chat_id,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -452,7 +448,10 @@ pub async fn search_global_cached_conversations(
     limit: usize,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::domain::search::GlobalSearchConversationResult>, AppError> {
-    state.database.search_global_cached_conversations(query, category, limit).await
+    state
+        .database
+        .search_global_cached_conversations(query, category, limit)
+        .await
 }
 
 #[tauri::command]
@@ -461,7 +460,10 @@ pub async fn search_global_cached_calendar(
     limit: usize,
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::domain::search::GlobalSearchCalendarResult>, AppError> {
-    state.database.search_global_cached_calendar(query, limit).await
+    state
+        .database
+        .search_global_cached_calendar(query, limit)
+        .await
 }
 
 #[tauri::command]
@@ -918,4 +920,3 @@ pub async fn restore_message(
 ) -> Result<Message, AppError> {
     state.engine.restore_message(chat_id, message_id).await
 }
-

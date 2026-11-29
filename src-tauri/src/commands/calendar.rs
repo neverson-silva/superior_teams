@@ -1,19 +1,21 @@
 use crate::{
     AppState,
     domain::calendar::{
-        CachedCalendarRange, CalendarAvailability, CalendarEvent, CalendarRange, CalendarResponse,
-        CalendarCategory, CalendarPersonalPatch, EditCalendarEvent, ForwardCalendarEvent, ScheduleMeeting,
+        CachedCalendarRange, CalendarAvailability, CalendarCategory, CalendarEvent,
+        CalendarPersonalPatch, CalendarRange, CalendarResponse, EditCalendarEvent,
+        ForwardCalendarEvent, ScheduleMeeting,
     },
     errors::AppError,
-    infrastructure::remote::graph::teams_meeting_url,
 };
 use std::time::Duration;
-use tauri::{AppHandle, State};
-use tauri_plugin_opener::OpenerExt;
+use tauri::State;
 
 async fn ensure_calendar_account_identity(state: &AppState) -> Result<(), AppError> {
     let current_id = state.database.current_user_id().await?;
-    if !current_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+    if !current_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
         state.engine.ensure_current_user_id().await?;
     }
     Ok(())
@@ -77,7 +79,11 @@ pub async fn sync_calendar_range_cache(
 ) -> Result<crate::domain::calendar::CalendarSyncSummary, AppError> {
     ensure_calendar_account_identity(&state).await?;
     if !force_refresh.unwrap_or(false) {
-        if state.database.calendar_range_cache_is_fresh(starts_at.clone(), ends_at.clone()).await? {
+        if state
+            .database
+            .calendar_range_cache_is_fresh(starts_at.clone(), ends_at.clone())
+            .await?
+        {
             return Ok(crate::domain::calendar::CalendarSyncSummary {
                 event_count: None,
                 skipped_fresh_cache: true,
@@ -87,13 +93,26 @@ pub async fn sync_calendar_range_cache(
     let range = match tokio::time::timeout(
         Duration::from_secs(135),
         state.graph.list_calendar_range(&starts_at, &ends_at),
-    ).await {
+    )
+    .await
+    {
         Ok(result) => result?,
-        Err(_) => return Err(AppError::new("calendar_timeout", "A agenda demorou para responder.")),
+        Err(_) => {
+            return Err(AppError::new(
+                "calendar_timeout",
+                "A agenda demorou para responder.",
+            ));
+        }
     };
     let event_count = range.events.len();
-    state.database.save_calendar_range(starts_at, ends_at, range).await?;
-    Ok(crate::domain::calendar::CalendarSyncSummary { event_count: Some(event_count), skipped_fresh_cache: false })
+    state
+        .database
+        .save_calendar_range(starts_at, ends_at, range)
+        .await?;
+    Ok(crate::domain::calendar::CalendarSyncSummary {
+        event_count: Some(event_count),
+        skipped_fresh_cache: false,
+    })
 }
 
 #[tauri::command]
@@ -204,30 +223,32 @@ pub async fn update_calendar_event(
 }
 
 #[tauri::command]
-pub async fn list_calendar_categories(state: State<'_, AppState>) -> Result<Vec<CalendarCategory>, AppError> {
+pub async fn list_calendar_categories(
+    state: State<'_, AppState>,
+) -> Result<Vec<CalendarCategory>, AppError> {
     state.graph.list_calendar_categories().await
 }
 
 #[tauri::command]
-pub async fn update_calendar_personal_fields(input: CalendarPersonalPatch, state: State<'_, AppState>) -> Result<CalendarEvent, AppError> {
+pub async fn update_calendar_personal_fields(
+    input: CalendarPersonalPatch,
+    state: State<'_, AppState>,
+) -> Result<CalendarEvent, AppError> {
     state.graph.update_calendar_personal_fields(input).await
 }
 
 #[tauri::command]
-pub async fn forward_calendar_event(input: ForwardCalendarEvent, state: State<'_, AppState>) -> Result<(), AppError> {
+pub async fn forward_calendar_event(
+    input: ForwardCalendarEvent,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
     state.graph.forward_calendar_event(input).await
 }
 
 #[tauri::command]
-pub async fn duplicate_calendar_event(event_id: String, state: State<'_, AppState>) -> Result<CalendarEvent, AppError> {
+pub async fn duplicate_calendar_event(
+    event_id: String,
+    state: State<'_, AppState>,
+) -> Result<CalendarEvent, AppError> {
     state.graph.duplicate_calendar_event(&event_id).await
-}
-
-#[tauri::command]
-pub async fn open_calendar_meeting(app: AppHandle, join_url: String) -> Result<(), AppError> {
-    let url = teams_meeting_url(&join_url)
-        .ok_or_else(|| AppError::new("meeting_url", "O link da reunião do Teams é inválido."))?;
-    app.opener()
-        .open_url(url.as_str(), None::<&str>)
-        .map_err(|_| AppError::new("meeting_open", "Não foi possível abrir o link da reunião."))
 }

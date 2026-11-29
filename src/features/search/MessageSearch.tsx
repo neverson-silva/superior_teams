@@ -18,14 +18,14 @@ function dateLabel(value: string | null | undefined) {
   return new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit" }).format(date);
 }
 
-function clampPosition(input: HTMLInputElement | null): FlyoutPosition {
+function clampPosition(searchBox: HTMLElement | null): FlyoutPosition {
   const margin = 8;
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
-  const bounds = input?.getBoundingClientRect();
-  const width = Math.min(640, Math.max(320, viewportWidth - margin * 2), bounds?.width ? Math.max(360, bounds.width) : 640);
+  const bounds = searchBox?.getBoundingClientRect();
+  const width = Math.min(viewportWidth - margin * 2, bounds?.width ?? 640);
   const left = bounds ? Math.max(margin, Math.min(bounds.left, viewportWidth - width - margin)) : margin;
-  const top = bounds ? Math.min(bounds.bottom + 8, viewportHeight - 240) : 48;
+  const top = bounds ? Math.min(bounds.bottom, viewportHeight - 240) : 48;
   return { top, left, width, maxHeight: Math.max(220, viewportHeight - top - margin) };
 }
 
@@ -36,22 +36,18 @@ function categoryToLocal(category: GlobalSearchCategory) {
 
 export function MessageSearch({
   authStatus,
-  activeChatId,
   onOpenConversation,
   onOpenPerson,
   onOpenChannel,
   onOpenCalendarEvent,
   onShowResults,
-  onFindInCurrentChat,
 }: {
   authStatus: AuthStatus;
-  activeChatId: string;
   onOpenConversation: (chatId: string, messageId?: string) => void;
   onOpenPerson: (person: GlobalSearchPerson) => void;
   onOpenChannel: (channelId: string) => void;
   onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
   onShowResults: (query: string, category: GlobalSearchCategory) => void;
-  onFindInCurrentChat: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<GlobalSearchCategory>("messages");
@@ -67,6 +63,7 @@ export function MessageSearch({
   const [position, setPosition] = useState<FlyoutPosition>({ top: 48, left: 8, width: 640, maxHeight: 600 });
   const requestId = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchBoxRef = useRef<HTMLFormElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<string[]>([]);
@@ -83,7 +80,7 @@ export function MessageSearch({
   }, [authStatus]);
 
   const show = useCallback(() => {
-    setPosition(clampPosition(inputRef.current));
+    setPosition(clampPosition(searchBoxRef.current));
     setIsOpen(true);
     if (!bootstrap) void refreshBootstrap();
   }, [bootstrap, refreshBootstrap]);
@@ -108,7 +105,7 @@ export function MessageSearch({
   }, [authStatus]);
 
   useEffect(() => {
-    const reposition = () => { if (isOpen) setPosition(clampPosition(inputRef.current)); };
+    const reposition = () => { if (isOpen) setPosition(clampPosition(searchBoxRef.current)); };
     const outside = (event: PointerEvent) => {
       if (!(event.target instanceof Node)) return;
       if (wrapperRef.current?.contains(event.target) || panelRef.current?.contains(event.target)) return;
@@ -298,20 +295,18 @@ export function MessageSearch({
 
   const optionProps = { "data-search-option": true, onKeyDown: onOptionKeyDown };
   const panel = isOpen && typeof document !== "undefined" ? createPortal(
-    <section ref={panelRef} id="teams-global-search-flyout" role="dialog" aria-label="Pesquisa global" className="fixed z-[1200] flex flex-col overflow-hidden rounded-b-lg border border-divider bg-surface-1 text-app-text shadow-2xl" style={{ top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight }}>
+    <section ref={panelRef} id="teams-global-search-flyout" role="dialog" aria-label="Pesquisa global" className="fixed z-[1200] flex flex-col overflow-hidden rounded-b-lg border border-divider bg-search-surface text-app-text shadow-2xl" style={{ top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight }}>
       <div className="shrink-0 border-b border-line px-3 pb-2 pt-2">
         <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Categorias da pesquisa">
-          {flyoutSearchCategories.map((item) => <button key={item.id} type="button" role="tab" aria-selected={category === item.id} onClick={() => setCategory(item.id)} className={`min-h-7 cursor-pointer rounded-full px-2.5 text-xs transition-colors ${category === item.id ? "bg-brand-bright text-text-on-accent" : "bg-surface-2 text-app-text hover:bg-surface-3"}`}>{item.label}</button>)}
+          {flyoutSearchCategories.map((item) => <button key={item.id} type="button" role="tab" aria-selected={category === item.id} onClick={() => setCategory(item.id)} className={`min-h-7 cursor-pointer rounded-full px-2.5 text-xs transition-colors ${category === item.id ? "bg-search-category-selected text-text-on-accent" : "bg-surface-2 text-app-text hover:bg-surface-3"}`}>{item.label}</button>)}
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
-        {activeChatId && <button type="button" {...optionProps} onClick={() => { close(); onFindInCurrentChat(); }} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm hover:bg-surface-2"><span className="grid size-8 place-items-center rounded-full bg-surface-3"><MessageSquareText size={15} /></span><span>Localizar neste chat <kbd className="text-xs text-muted">(⌘ F)</kbd></span><ChevronRight className="ml-auto text-muted" size={14} /></button>}
-
         {emptyQuery ? <>
           <div className="mt-3 px-2 text-xs text-muted">Pessoas</div>
           <div className="mt-2 grid grid-cols-7 gap-1">
             {cachedPeople.slice(0, 7).map((person) => <button key={person.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenPerson(person); }} className="flex min-w-0 cursor-pointer flex-col items-center gap-1 rounded-md p-1 text-center hover:bg-surface-2">
-              <span className="grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-[11px] leading-4">{person.displayName}</span>
+              <span className="relative grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-[11px] leading-4">{person.displayName}</span>
             </button>)}
           </div>
           <div className="mt-3 flex items-center justify-between px-2 text-xs text-muted"><span>Pesquisas recentes</span>{recentQueries.length > 0 && <button type="button" onClick={() => void clearRecentQueries()} className="cursor-pointer text-brand-bright hover:underline">Limpar</button>}</div>
@@ -328,7 +323,7 @@ export function MessageSearch({
         </> : <>
           {loading && !hasTypedResults && <p className="flex items-center gap-2 px-2.5 py-4 text-sm text-muted" role="status"><LoaderCircle className="animate-spin" size={15} /> Pesquisando…</p>}
           {issue && <p className="mx-1 my-2 rounded-md bg-warning/10 px-2.5 py-2 text-xs text-warning" role="status">{issue}</p>}
-          {category === "messages" && displayedPeople.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">Pessoas</div><div className="flex gap-1 overflow-x-auto">{displayedPeople.map((person) => <button key={person.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenPerson(person); }} className="flex w-[78px] shrink-0 cursor-pointer flex-col items-center gap-1 rounded-md p-1.5 hover:bg-surface-2"><span className="grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-center text-[11px] leading-4">{person.displayName}</span></button>)}</div></section>}
+          {category === "messages" && displayedPeople.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">Pessoas</div><div className="flex gap-1 overflow-x-auto">{displayedPeople.map((person) => <button key={person.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenPerson(person); }} className="flex w-[78px] shrink-0 cursor-pointer flex-col items-center gap-1 rounded-md p-1.5 hover:bg-surface-2"><span className="relative grid size-9 place-items-center overflow-hidden rounded-full bg-surface-3"><ProfilePhoto userId={person.id} displayName={person.displayName} /></span><span className="line-clamp-2 w-full text-center text-[11px] leading-4">{person.displayName}</span></button>)}</div></section>}
           {items.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">{category === "files" ? "Arquivos" : category === "images" ? "Imagens" : "Mensagens"}</div><div className="flex flex-col">{items.map((item) => <button key={`${item.chatId}:${item.messageId}`} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenConversation(item.chatId, item.messageId); }} className="flex w-full cursor-pointer items-start gap-2.5 rounded-md px-2.5 py-2 text-left hover:bg-surface-2"><span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-full bg-surface-3 text-muted">{category === "files" ? <FileText size={15} /> : category === "images" ? <AtSign size={15} /> : <MessageSquareText size={15} />}</span><span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2 text-xs"><span className="truncate font-medium">{item.senderName}{item.chatTitle ? ` · ${item.chatTitle}` : ""}</span><time className="shrink-0 text-muted">{dateLabel(item.createdAt)}</time></span><span className="mt-0.5 line-clamp-2 block text-sm text-muted">{item.summary}</span></span></button>)}</div></section>}
           {conversations.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">{category === "channels" ? "Canais" : category === "groups" ? "Chats em grupo" : "Conversas"}</div>{conversations.map((item) => <button key={item.id} type="button" {...optionProps} onClick={() => openCachedConversation(item)} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left hover:bg-surface-2"><span className="grid size-8 place-items-center rounded-full bg-surface-3 text-muted">{item.chatType === "channel" ? <Hash size={15} /> : <Users size={15} />}</span><span className="min-w-0 flex-1"><span className="block truncate text-sm">{item.title}</span><span className="block truncate text-xs text-muted">{item.preview}</span></span></button>)}</section>}
           {meetings.length > 0 && <section className="mb-2"><div className="px-2 py-1 text-xs text-muted">Reuniões</div>{meetings.map((item) => <button key={item.id} type="button" {...optionProps} onClick={() => { void recordSearch(query); close(); onOpenCalendarEvent(item); }} className="flex min-h-10 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left hover:bg-surface-2"><CalendarDays size={16} className="text-muted" /><span className="min-w-0 flex-1 truncate text-sm">{item.title}</span><time className="text-xs text-muted">{dateLabel(item.startsAt)}</time></button>)}</section>}
@@ -343,7 +338,7 @@ export function MessageSearch({
 
   return <>
     <div ref={wrapperRef} className="relative w-[min(620px,calc(100vw-540px))] min-w-[320px] max-[900px]:w-[min(460px,calc(100vw-540px))] max-[900px]:min-w-[240px] max-[680px]:w-full max-[680px]:min-w-0">
-      <form className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-divider bg-[#242424] px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={(event) => { event.preventDefault(); runSearch(); }}>
+      <form ref={searchBoxRef} className="m-0 flex h-8 w-full min-w-[320px] items-center gap-[10px] rounded-lg border border-divider bg-search-surface px-3 text-muted max-[900px]:min-w-[240px] max-[900px]:px-[9px] max-[680px]:ml-0 max-[680px]:w-full max-[680px]:min-w-0" role="search" onSubmit={(event) => { event.preventDefault(); runSearch(); }}>
         <Search size={18} aria-hidden="true" />
         <input ref={inputRef} type="search" value={query} onChange={(event) => setQuery(event.target.value)} onFocus={show} onKeyDown={handleKeyDown} placeholder="Pesquisar" aria-label="Pesquisar" aria-expanded={isOpen} aria-controls="teams-global-search-flyout" className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-app-text outline-none placeholder:text-muted" />
         <kbd className="text-[11px] text-muted-2 max-[680px]:hidden">⌘ E</kbd>

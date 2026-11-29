@@ -50,7 +50,7 @@ export function ChatStartupSplash() {
         setRecoveryIssue("");
         setStatus(payload.total
           ? `Sincronizando conversas recentes… ${payload.completed ?? 0} de ${payload.total}`
-          : "Finalizando a sincronização das conversas…");
+          : "Abrindo suas conversas salvas…");
       } else if (payload.status === "ready") {
         setSyncFailed(false);
         setReloadRequired(false);

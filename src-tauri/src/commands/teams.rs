@@ -377,11 +377,20 @@ pub async fn get_team_avatar_photos(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, Option<String>>, AppError> {
     if team_ids.len() > 16 || team_ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err()) {
-        return Err(AppError::new("avatar_teams", "Equipes inválidas para carregar fotos."));
+        return Err(AppError::new(
+            "avatar_teams",
+            "Equipes inválidas para carregar fotos.",
+        ));
     }
     let account = state.database.current_user_id().await?;
-    let cache_keys: Vec<_> = team_ids.iter().map(|id| format!("team-avatar:{}", id.to_ascii_lowercase())).collect();
-    let cached = state.database.cached_profile_photos(cache_keys.clone()).await?;
+    let cache_keys: Vec<_> = team_ids
+        .iter()
+        .map(|id| format!("team-avatar:{}", id.to_ascii_lowercase()))
+        .collect();
+    let cached = state
+        .database
+        .cached_profile_photos(cache_keys.clone())
+        .await?;
     let mut result = std::collections::HashMap::new();
     let mut missing = Vec::new();
     for (id, key) in team_ids.into_iter().zip(cache_keys) {
@@ -391,7 +400,9 @@ pub async fn get_team_avatar_photos(
             missing.push(id);
         }
     }
-    if missing.is_empty() { return Ok(result); }
+    if missing.is_empty() {
+        return Ok(result);
+    }
     let remote = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         state.graph.team_avatar_photos(missing),
@@ -404,9 +415,21 @@ pub async fn get_team_avatar_photos(
         )
     })??;
     if let Some(account) = account {
-        state.database.save_account_profile_photos(account, remote.iter()
-            .filter_map(|(id, photo)| Some((format!("team-avatar:{}", id.to_ascii_lowercase()), Some(photo.as_ref()?.clone()))))
-            .collect()).await?;
+        state
+            .database
+            .save_account_profile_photos(
+                account,
+                remote
+                    .iter()
+                    .filter_map(|(id, photo)| {
+                        Some((
+                            format!("team-avatar:{}", id.to_ascii_lowercase()),
+                            Some(photo.as_ref()?.clone()),
+                        ))
+                    })
+                    .collect(),
+            )
+            .await?;
     }
     result.extend(remote);
     Ok(result)

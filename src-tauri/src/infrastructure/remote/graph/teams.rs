@@ -2931,18 +2931,26 @@ fn message_into_channel_reply(
     })
 }
 
-
 fn channel_body_media(
-    message: &GraphMessage, team: &str, channel: &str, parent: Option<&str>,
+    message: &GraphMessage,
+    team: &str,
+    channel: &str,
+    parent: Option<&str>,
 ) -> crate::domain::message_content::MessageContent {
     if message.deleted_date_time.is_none()
-        && let Some(body) = message.body.as_ref().filter(|body| body.content_type.as_deref() == Some("html"))
+        && let Some(body) = message
+            .body
+            .as_ref()
+            .filter(|body| body.content_type.as_deref() == Some("html"))
     {
         return super::message_content::parse_channel_media_content(
             body.content.as_deref().unwrap_or_default(),
             message.attachments.clone().unwrap_or_default(),
             message.mentions.clone().unwrap_or_default(),
-            team, channel, parent, &message.id,
+            team,
+            channel,
+            parent,
+            &message.id,
         );
     }
     Default::default()

@@ -21,7 +21,7 @@ export function MonthGrid({ days, events, selectedDay, onSelect, selectedEventId
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label="Calendário mensal">
     <div className="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden">
       <div className="flex h-full min-h-0 min-w-0 flex-col max-[760px]:min-w-[760px]">
-        <div className="sticky top-0 z-10 grid shrink-0 grid-cols-7 border-b border-line bg-surface-0">{weekdays.map((day, index) => <div key={`${day}-${index}`} className="px-2 py-1.5 text-center text-[10px] font-semibold text-muted">{day}</div>)}</div>
+        <div className="sticky top-0 z-10 grid shrink-0 grid-cols-7 border-b border-line bg-surface-1">{weekdays.map((day, index) => <div key={`${day}-${index}`} className="px-2 py-1.5 text-center text-[10px] font-semibold text-muted">{day}</div>)}</div>
         <div className={`grid min-h-0 flex-1 border-l border-line ${weeks.length === 4 ? "grid-rows-4" : weeks.length === 5 ? "grid-rows-5" : "grid-rows-6"}`}>
       {weeks.map((week, weekIndex) => {
         const weekEvents = calendarWeekSpans(week, events);

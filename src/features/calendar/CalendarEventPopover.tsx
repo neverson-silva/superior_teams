@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { CalendarClock, Check, ChevronDown, Clock3, Expand, Link2, MapPin, MessageSquare, MoreHorizontal, RefreshCw, Send, Video, X } from "lucide-react";
+import { CalendarClock, Check, Clock3, Expand, MapPin, MessageSquare, MoreHorizontal, RefreshCw, Send, Video, X } from "lucide-react";
 import { calendarIssue, clockTime, loadCalendarEventAttendees, type CalendarAttendee, type CalendarEvent, type CalendarResponse } from "./calendar";
 
 export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJoin, onOpenChat, onTranscript, onAttendance, onEdit, onDelete, onRespond }: {
@@ -23,9 +23,7 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
   const [attendeesLoading, setAttendeesLoading] = useState(false);
   const [comment, setComment] = useState("");
   const [sendEmail, setSendEmail] = useState(true);
-  const [joinMenuOpen, setJoinMenuOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [copyNotice, setCopyNotice] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [replyScope, setReplyScope] = useState<"occurrence" | "series">("occurrence");
 
@@ -92,16 +90,6 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
   const canRespond = !event.isOrganizer && !event.cancelled && ["accepted", "tentativelyAccepted", "declined", "notResponded"].includes(event.response ?? "");
   const joinUrl = !event.cancelled ? event.joinUrl : null;
 
-  async function copyJoinLink() {
-    if (!joinUrl) return;
-    try {
-      await navigator.clipboard.writeText(joinUrl);
-      setCopyNotice("Link copiado");
-    } catch {
-      setCopyNotice("Não foi possível copiar o link neste dispositivo.");
-    }
-  }
-
   return (
     <>
       <section
@@ -119,15 +107,9 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
             <button type="button" aria-expanded={expanded} className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={expanded ? "Reduzir detalhes" : "Expandir detalhes"} title={expanded ? "Reduzir" : "Expandir"} onClick={() => setExpanded((value) => !value)}><Expand size={17} /></button>
           </header>
 
-          {(joinUrl || event.threadId || copyNotice) && <div className="flex gap-2 px-4 pb-3">
-            {joinUrl && <div className="relative flex w-fit">
-              <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-l-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => onJoin(joinUrl)}><Video size={15} /> Ingressar</button>
-              <button type="button" aria-label="Opções de ingresso" aria-expanded={joinMenuOpen} className="grid h-9 w-8 cursor-pointer place-items-center rounded-r-md border border-l-0 border-line bg-surface-1 text-muted hover:bg-surface-3" onClick={() => setJoinMenuOpen((open) => !open)}><ChevronDown size={14} /></button>
-              {joinMenuOpen && <div className="absolute left-0 top-full z-10 mt-1 w-64 rounded-md border border-line bg-surface-3 p-1 shadow-xl"><button type="button" className="flex w-full cursor-pointer items-center gap-2 rounded px-3 py-2 text-left text-xs hover:bg-surface-2" onClick={() => { onJoin(joinUrl); setJoinMenuOpen(false); }}><Video size={15} className="text-brand-bright" />Participar da reunião do Teams</button><button type="button" className="flex w-full cursor-pointer items-center gap-2 rounded px-3 py-2 text-left text-xs hover:bg-surface-2" onClick={() => { void copyJoinLink(); setJoinMenuOpen(false); }}><Link2 size={15} className="text-brand-bright" />Copiar link de adesão</button></div>}
-            </div>}
+          {(joinUrl || event.threadId) && <div className="flex gap-2 px-4 pb-3">
+            {joinUrl && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => onJoin(joinUrl)}><Video size={15} /> Ingressar</button>}
             {event.threadId && <button type="button" className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-1 px-3 text-xs font-medium text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => onOpenChat(event.threadId!)}><MessageSquare size={15} /> Chat</button>}
-            {copyNotice && !joinUrl && <span className="text-xs text-muted">{copyNotice}</span>}
-            {copyNotice && joinUrl && <span className="sr-only" role="status">{copyNotice}</span>}
           </div>}
 
           <div className="mx-5 border-t border-line" />
@@ -195,7 +177,7 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
               </footer>
             </div>
           </>}
-          {(issue || copyNotice) && <p role={issue ? "alert" : "status"} className="m-0 px-5 pb-3 text-xs text-danger">{issue || copyNotice}</p>}
+          {issue && <p role="alert" className="m-0 px-5 pb-3 text-xs text-danger">{issue}</p>}
         </div>
       </section>
     </>
