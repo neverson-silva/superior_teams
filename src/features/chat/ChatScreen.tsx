@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -15,7 +16,7 @@ import { chatSectionsAvailability, includeFavoritesSelfChat, sectionChatLoadPoli
 import { ChatContextMenu } from "./ChatContextMenu";
 import { TeamsFluentIcon } from "./TeamsFluentIcon";
 import { availabilityFollowIds, normalizeTeamsIdentity, setAvailabilityFollow } from "./presence-follow";
-import { chatContextCopy } from "./chat-context-copy";
+
 import { ChatSectionDialog, type SectionDialog } from "./ChatSectionDialog";
 import { useChatSections } from "./useChatSections";
 import { useCurrentTeamsUserId } from "./useCurrentTeamsUserId";
@@ -25,6 +26,10 @@ import type { AppScreen } from "../../App";
 import { isReauthenticationIssue, useAuthStore, type AuthIssue } from "../../stores/auth.store";
 import { readAppError } from "../../lib/app-error";
 import { useAppStore } from "../../stores/app.store";
+import { formatMessage } from "../../i18n/format";
+import type { MessageId } from "../../i18n/messages";
+
+import { formatDate } from "../../i18n/format";
 import { ChatMembersDialog, type ChatMember } from "./ChatMembersDialog";
 import { NewChatDialog } from "./NewChatDialog";
 import { RenameGroupChatDialog } from "./RenameGroupChatDialog";
@@ -38,7 +43,7 @@ import { useUserProfileHoverTarget, type ProfileHoverAction } from "./UserProfil
 import { MessageComposer, type OutgoingBlock } from "./MessageComposer";
 import { MessageActionsMenu, type MessageActionsMenuProps, type MessageMenuAnchor } from "./MessageActionsMenu";
 import { MessageForwardDialog } from "./MessageForwardDialog";
-import { messageActionsCopy } from "./message-actions-copy";
+
 import { MessageContentView, type MessageBlock, type MessageContent } from "./MessageContentView";
 import { chatUiStyles } from "./chat-ui-styles";
 import { ChatSharedFiles, type SharedChatFile } from "./ChatSharedFiles";
@@ -50,11 +55,12 @@ import { finishChatOpenMeasurement, startChatOpenMeasurement } from "./chat-open
 import { listenForChatCatalogReady, listenForChatSync, requestChatSyncScan } from "./chat-sync-service";
 import type { ChatStartupSnapshot } from "./chat-startup-sync";
 import { CallsSidebar } from "./CallsSidebar";
-import { meetingCopy } from "../meeting/meeting-copy";
+
 import { formatMessagePreview } from "./message-preview";
 import { mergeBoundedMessageRecords, mergeMessageCursors, shouldCompensateMessageResize, stableMessageRenderKey, transitionMessageScroll, type MessageCursor, type MessageScrollMode } from "./message-scroll-policy";
 import { continuesMessageGroup, messageBubbleRadiusClass, messageRowSpacingClass } from "./message-layout-policy";
 import { applyOwnReactionIntent, mergeReactionsInOrder, reconcilePendingMessageReactions, restoreOwnReaction } from "./reaction-state";
+
 
 type ConversationPage = { items: Conversation[]; hasMore: boolean };
 type ChatUnreadState = { chatId: string; isUnread: boolean | null };
@@ -129,15 +135,15 @@ function availabilityTargetForChat(chat: Conversation, currentUserId: string) {
 }
 
 function readIssue(error: unknown, trackConnection = false): AuthIssue {
-  const issue = readAppError(error, "Não foi possível atualizar as conversas.");
+  const issue = readAppError(error, formatMessage("chat-screen.refreshChatsError"));
   if (trackConnection && issue.code === "connection_lost") {
     useAuthStore.getState().setConnectionIssue(issue);
   }
   const message = issue.message.toLocaleLowerCase();
-  if (issue.code === "teams_chat_cursor" || message.includes("cursor não pertence à lista de conversas")) {
+  if (issue.code === "teams_chat_cursor" || message.includes("cursor não pertence à lista de conversas") || message.includes("cursor does not belong to the conversation list")) {
     return {
       code: "teams_chat_cursor",
-      message: "A paginação da lista ficou inválida. A sessão não precisa ser refeita; sincronize as conversas para reiniciar a lista.",
+      message: formatMessage("chat-screen.invalidChatCursor"),
     };
   }
   return issue;
@@ -310,9 +316,9 @@ function formatTime(value: string | null | undefined, includeDate = false) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat("pt-BR", includeDate
+  return formatDate(date, includeDate
     ? { day: "2-digit", month: "2-digit" }
-    : { hour: "2-digit", minute: "2-digit" }).format(date);
+    : { hour: "2-digit", minute: "2-digit" });
 }
 
 function formatChatListTime(value: string | null | undefined, now = new Date()) {
@@ -326,24 +332,23 @@ function formatChatListTime(value: string | null | undefined, now = new Date()) 
 }
 
 function formatChatTypingPreview(names: string[]) {
-  if (names.length === 1) return `${names[0]} está digitando…`;
-  if (names.length === 2) return `${names[0]} e ${names[1]} estão digitando…`;
-  if (names.length === 3) return `${names[0]}, ${names[1]} e ${names[2]} estão digitando…`;
-  return "Várias pessoas estão digitando…";
+  return formatMessage("chat-screen.typingPreviewNames", { names: names.join(", ") });
 }
 
 function formatMessageTimestamp(value: string | null | undefined, now = new Date()) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  const time = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(date);
+  const time = formatDate(date, { hour: "2-digit", minute: "2-digit" });
   const localDayNumber = (day: Date) => Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
   const daysAgo = Math.floor((localDayNumber(now) - localDayNumber(date)) / 86_400_000);
   if (daysAgo === 0) return time;
-  if (daysAgo === 1) return `Ontem, ${time}`;
-  return new Intl.DateTimeFormat("pt-BR", {
+  if (daysAgo === 1) {
+    return `${formatMessage("chat-screen.yesterday")}, ${time}`;
+  }
+  return formatDate(date, {
     day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
-  }).format(date);
+  });
 }
 
 function formatMeetingRecordingDuration(value: string) {
@@ -369,10 +374,11 @@ function formatChatEventDuration(value: string) {
 }
 
 function formatDay(value: string | undefined) {
-  if (!value) return "Mensagens recentes";
+  const recent = formatMessage("chat-screen.recentMessages");
+  if (!value) return recent;
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Mensagens recentes";
-  return new Intl.DateTimeFormat("pt-BR", { day: "numeric", month: "long", year: "numeric" }).format(date);
+  if (Number.isNaN(date.getTime())) return recent;
+  return formatDate(date, { day: "numeric", month: "long", year: "numeric" });
 }
 
 function savedMessageKey(conversationId: string, messageId: string) {
@@ -408,6 +414,10 @@ export function ChatScreen({
   onToggleCallPanel: () => void;
   mainWindowPresented: boolean;
 }) {
+  const { t, locale } = useLocale();
+
+
+
   const skippedInitialPresenceWatch = useRef(false);
   const mainWindowPresentedRef = useRef(mainWindowPresented);
   mainWindowPresentedRef.current = mainWindowPresented;
@@ -918,8 +928,8 @@ export function ChatScreen({
     }
   };
   const removeContextChatHistory = async (chat: Conversation) => {
-    const copy = chatContextCopy();
-    if (!window.confirm(copy.removeHistoryConfirm(chat.title))) return;
+
+    if (!window.confirm(t("chat-context.removeHistoryConfirm", { arg1: chat.title }))) return;
     if (pendingChatMutationIdsRef.current.has(chat.id)) return;
     pendingChatMutationIdsRef.current.add(chat.id);
     const previousSelectedChatId = selectedChatIdRef.current;
@@ -948,7 +958,7 @@ export function ChatScreen({
     const key = normalizeTeamsIdentity(target.userId);
     const followed = !availabilityFollows.has(key);
     if (!setAvailabilityFollow(currentAccountId, { userId: target.userId, displayName: target.displayName ?? chat.title }, followed)) {
-      setChatActionIssue({ code: "availability_follow_storage", message: chatContextCopy().availabilityFollowStorageError });
+      setChatActionIssue({ code: "availability_follow_storage", message: t("chat-context.availabilityFollowStorageError") });
       return;
     }
     setAvailabilityFollows((current) => {
@@ -960,7 +970,7 @@ export function ChatScreen({
   };
   const historyIssue = messageIssue ?? (isReauthenticationIssue(authIssue) ? authIssue : null);
   const issueMessage = issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable"
-    ? "Não foi possível carregar a lista de conversas. Confira o status da sessão e tente sincronizar novamente."
+    ? t("chat-screen.chatListUnavailable")
     : issue?.message;
   const graphPermissionMissing = ["graph_scope_unavailable", "graph_forbidden"]
     .includes(authIssue?.code ?? "") || ["graph_scope_unavailable", "graph_forbidden"]
@@ -969,59 +979,47 @@ export function ChatScreen({
     || issue?.code === "teams_scope_unavailable";
   const messageStateLabel = selectedChat
     ? isLoadingMessages
-      ? "Carregando mensagens…"
+      ? t("chat-screen.loadingMessages")
       : historyIssue
         ? messageWindow.length
-          ? `${messageWindow.length} mensagens locais · sincronização pendente`
-          : "Mensagens não carregadas · tente novamente"
+          ? t("chat-screen.localMessagesPending", { arg1: messageWindow.length })
+          : t("chat-screen.messagesNotLoadedRetry")
         : messageWindow.length
-          ? `${messageWindow.length} mensagens recentes carregadas`
-        : "Consulta concluída · nenhuma mensagem retornada"
+          ? t("chat-screen.recentMessagesLoaded", { arg1: messageWindow.length })
+          : t("chat-screen.noMessagesReturned")
     : isLoadingChats
-      ? "Mensagens aguardando a lista de conversas"
+      ? t("chat-screen.waitingForChats")
       : chats.length
-        ? "Mensagens não carregadas · selecione uma conversa"
+        ? t("chat-screen.selectConversation")
         : issue
-          ? "Mensagens não carregadas · lista de conversas indisponível"
-          : "Mensagens não carregadas · nenhuma conversa disponível";
+          ? t("chat-screen.chatListUnavailable")
+          : t("chat-screen.noConversationAvailable");
   const connectionHelpText = (() => {
-    if (authStatus === "anonymous") {
-      return "Não há uma sessão Teams ativa no perfil gerenciado. Entre para conectar; depois o app sincronizará as conversas automaticamente.";
-    }
-    if (authStatus === "checking") {
-      return "O app está verificando a sessão salva do Teams antes de mostrar dados locais ou buscar conversas.";
-    }
-    if (graphPermissionMissing) {
-      return "Sua sessão do Teams está conectada. O Microsoft Graph recusou a leitura da lista; entrar novamente não resolve essa permissão. Mensagens só serão carregadas depois que a lista puder ser lida.";
-    }
-    if (teamsPermissionMissing) {
-      return "Sua sessão do Teams está conectada, mas o perfil não disponibilizou o escopo necessário para ler conversas. Entrar novamente não concede essa permissão.";
-    }
-    if (isReauthenticationIssue(authIssue)) {
-      return "A sessão Teams precisa ser confirmada novamente. Use Entrar; depois o app verificará a sessão e sincronizará as conversas.";
-    }
+    if (authStatus === "anonymous") return t("chat-screen.noTeamsSession");
+    if (authStatus === "checking") return t("chat-screen.checkingTeamsSession");
+    if (graphPermissionMissing) return t("chat-screen.graphReadDenied");
+    if (teamsPermissionMissing) return t("chat-screen.teamsReadDenied");
+    if (isReauthenticationIssue(authIssue)) return t("chat-screen.reauthenticationNeeded");
     if (issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable") {
-      return authStatus === "authenticated"
-        ? "Sessão Teams confirmada. Não precisa entrar novamente: sincronize a lista. Quando ela retornar conversas, o app abrirá a primeira e carregará as mensagens recentes."
-        : "A lista não carregou e a sessão ainda não foi confirmada. Verifique a sessão; depois o app tentará sincronizar conversas e mensagens.";
+      return authStatus === "authenticated" ? t("chat-screen.cursorRecoveryAuthenticated") : t("chat-screen.cursorRecoveryUnconfirmed");
     }
     if (issue) {
       return authStatus === "authenticated"
-        ? `Sessão Teams confirmada. A sincronização da lista falhou: ${issueMessage ?? "tente sincronizar as conversas novamente."}`
-        : `A sessão ainda não foi confirmada. ${issueMessage ?? "Verifique a sessão Teams e sincronize as conversas."}`;
+        ? t("chat-screen.syncFailedAuthenticated", { arg1: issueMessage ?? formatMessage("chat-screen.refreshChatsError") })
+        : t("chat-screen.syncFailedUnconfirmed", { arg1: issueMessage ?? formatMessage("chat-screen.noTeamsSession") });
     }
-    if (chats.length) return "Sessão Teams confirmada. Selecione uma conversa; ao abrir, o app carrega as mensagens recentes automaticamente.";
-    return "Sessão Teams confirmada, mas a lista retornou zero conversas. Não há mensagens para carregar enquanto nenhuma conversa estiver disponível.";
+    if (chats.length) return t("chat-screen.selectConversationLoad");
+    return t("chat-screen.noMessagesToLoad");
   })();
   const composerPlaceholder = selectedChat
-    ? "Digite uma mensagem"
+    ? t("chat-list.conversation")
     : authStatus === "authenticated"
-      ? "Aguardando uma conversa para carregar mensagens"
+      ? t("chat-screen.waitingForChats")
       : authStatus === "checking"
-        ? "Verificando a sessão Teams…"
+        ? t("chat-screen.checkingTeamsSession")
         : isReauthenticationIssue(authIssue)
-          ? "Entre novamente no Teams para carregar conversas"
-          : "Verifique a sessão Teams para carregar conversas";
+          ? t("chat-screen.reauthenticationNeeded")
+          : t("chat-screen.noTeamsSession");
   const shouldAdjustMessageSize = useCallback((item: VirtualItem, delta: number, instance: Virtualizer<HTMLDivElement, Element>) => {
     const stream = messageStreamRef.current;
     const scrollOffset = instance.scrollOffset ?? stream?.scrollTop ?? 0;
@@ -1355,7 +1353,7 @@ export function ChatScreen({
       })
       .catch(() => {
         if (sharedFilesRequest.current === request && selectedChatIdRef.current === chatId) {
-          setSharedFilesIssue("Não foi possível ler os arquivos das mensagens locais. Tente novamente ao abrir esta aba.");
+          setSharedFilesIssue(t("chat-screen.loadingLocalFiles"));
           setSharedFiles([]);
         }
       })
@@ -1396,7 +1394,7 @@ export function ChatScreen({
       setHasMoreSharedFiles(page.hasMoreOlder);
     } catch {
       if (sharedFilesRequest.current === request && selectedChatIdRef.current === chatId) {
-        setSharedFilesIssue("Não foi possível consultar mensagens anteriores. Tente novamente.");
+        setSharedFilesIssue(t("chat-screen.olderMessagesUnavailable"));
       }
     } finally {
       if (sharedFilesRequest.current === request) setIsLoadingMoreSharedFiles(false);
@@ -1737,7 +1735,7 @@ export function ChatScreen({
         rollbackSavedState();
         setSavedActionIssue({
           code: "saved_message_unconfirmed",
-          message: "Não foi possível confirmar se a mensagem foi salva. O estado local foi restaurado; abra a lista de salvos antes de tentar novamente.",
+          message: t("chat-screen.savedStatusUnknown"),
         });
         return;
       }
@@ -1987,7 +1985,7 @@ export function ChatScreen({
         // Graph accepted the mark-unread operation, or its authoritative read
         // confirms it, so preserve the optimistic unread state.
         if (serverUnread === true) setChatActionIssue(null);
-        else setChatActionIssue({ ...issue, message: `O Teams marcou a conversa como não lida, mas o cache local não foi atualizado. ${issue.message}` });
+        else setChatActionIssue(issue);
         return;
       }
 
@@ -2005,16 +2003,16 @@ export function ChatScreen({
         setChatActionIssue({
           code: "chat_unread_unconfirmed",
           message: serverUnread === false
-            ? "O Teams não marcou a conversa como não lida. O estado anterior foi restaurado."
-            : "Não foi possível confirmar se a conversa foi marcada como não lida. O estado anterior foi restaurado; sincronize antes de tentar novamente.",
+            ? t("chat-screen-labels.markUnreadFailed")
+            : t("chat-screen-labels.markUnreadUnconfirmed"),
         });
       } else {
-        setChatActionIssue({ ...issue, message: `Não foi possível marcar a conversa como não lida. ${issue.message}` });
+        setChatActionIssue(issue);
       }
     } finally {
       setMarkingChatReadStateId(null);
     }
-  }, [markingChatReadStateId, setSelectedChatId]);
+  }, [markingChatReadStateId, setSelectedChatId, t]);
 
   const openMentionConversation = useCallback(async (mention: Mention) => {
     if (openingMentionMessageId) return;
@@ -2034,7 +2032,7 @@ export function ChatScreen({
     try {
       if (!conversation && hasMoreChatsRef.current) {
         if (loadingMoreChatsRef.current) {
-          setMentionsIssue({ code: "chat_list_busy", message: "A lista está sendo carregada. Tente abrir esta menção novamente em instantes." });
+          setMentionsIssue(readAppError({ code: "chat_list_busy" }));
           return;
         }
         loadingMoreChatsRef.current = true;
@@ -2051,7 +2049,7 @@ export function ChatScreen({
       if (!conversation) {
         setMentionsIssue({
           code: "mention_conversation_not_loaded",
-          message: "A conversa desta menção não está entre as páginas carregadas. Carregue mais conversas e tente novamente.",
+          message: t("chat-screen-labels.mentionChatMissing"),
         });
         return;
       }
@@ -2081,8 +2079,8 @@ export function ChatScreen({
       setUnreadStateIssue({
         code: "unread_session_unconfirmed",
         message: session.status === "checking"
-          ? "A sessão Teams ainda está sendo verificada. Tente consultar o filtro novamente em instantes."
-          : "A sessão Teams não está confirmada. Entre para consultar o estado de leitura.",
+          ? t("chat-screen-labels.sessionChecking")
+          : t("chat-screen-labels.sessionUnconfirmed"),
       });
       return;
     }
@@ -2104,19 +2102,51 @@ export function ChatScreen({
       setChats(nextChats);
       if (nextChats.some((chat) => chat.isUnread === null)) {
         setUnreadStateIssue({
-          code: "unread_state_partial",
-          message: "O Graph retornou apenas parte do estado de leitura. Consulte novamente para completar o filtro.",
+          ...readAppError({ code: "unread_state_partial" }),
         });
       }
     } catch (error) {
       if (requestId !== unreadRequestId.current) return;
-      const issue = readAppError(error, "Não foi possível consultar o estado de leitura no Microsoft Graph.");
+      const issue = readAppError(error, t("chat-screen.graphReadStatusFailed"));
       if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
       setUnreadStateIssue(issue);
     } finally {
       if (requestId === unreadRequestId.current) setIsLoadingUnreadStates(false);
     }
   }, [isLoadingUnreadStates]);
+
+  const loadChatUnreadStatesRef = useRef(loadChatUnreadStates);
+  loadChatUnreadStatesRef.current = loadChatUnreadStates;
+  const automaticUnreadLookupKey = useMemo(() => {
+    const unknownChatIds = chats.filter((chat) => chat.isUnread === null).map((chat) => chat.id);
+    return unknownChatIds.length > 0 ? JSON.stringify([currentAccountId, unknownChatIds]) : "";
+  }, [chats, currentAccountId]);
+  const automaticUnreadLookupKeyRef = useRef("");
+
+  useEffect(() => {
+    if (!mainWindowPresented || isLoadingChats || isLoadingUnreadStates
+      || !profileReady || !profileCacheSafe || authStatus !== "authenticated") {
+      if (authStatus !== "authenticated" || !profileReady || !profileCacheSafe) {
+        automaticUnreadLookupKeyRef.current = "";
+      }
+      return;
+    }
+    if (!automaticUnreadLookupKey || automaticUnreadLookupKeyRef.current === automaticUnreadLookupKey) return;
+
+    // Read state is auxiliary to the cached chat list. Resolve it after the
+    // list is visible, and only once per set of chats so unresolved Graph
+    // values cannot create a retry loop or block opening the conversation.
+    automaticUnreadLookupKeyRef.current = automaticUnreadLookupKey;
+    void loadChatUnreadStatesRef.current();
+  }, [
+    authStatus,
+    automaticUnreadLookupKey,
+    isLoadingChats,
+    isLoadingUnreadStates,
+    mainWindowPresented,
+    profileCacheSafe,
+    profileReady,
+  ]);
 
   useEffect(() => {
     if (startupChatListApplied.current) return;
@@ -2140,7 +2170,7 @@ export function ChatScreen({
       setIsLoadingChats(!profileReady);
       setIssue(profileReady ? useAuthStore.getState().profileIssue ?? {
         code: "account_cache_unavailable",
-        message: "Não foi possível confirmar a conta nem limpar o cache local. Tente entrar novamente.",
+        message: t("chat-screen.sessionCleanupFailed"),
       } : null);
       return;
     }
@@ -2456,7 +2486,7 @@ export function ChatScreen({
     if (!accountState.profileCacheSafe) {
       setIssue(accountState.profileIssue ?? {
         code: "account_cache_unavailable",
-        message: "Não foi possível confirmar a conta nem limpar o cache local. Tente entrar novamente.",
+        message: t("chat-screen.sessionCleanupFailed"),
       });
       return;
     }
@@ -2550,7 +2580,7 @@ export function ChatScreen({
               : ids.filter((id) => id !== messageId);
           });
         }
-        setPinnedMessagesIssue(readAppError(error, "Não foi possível alterar a mensagem fixada.").message);
+        setPinnedMessagesIssue(readAppError(error, t("chat-screen.pinUpdateFailed")).message);
         // A timeout can happen after Graph accepted the change. Re-read its
         // authoritative state so the rollback never leaves a false indicator.
         try {
@@ -2595,7 +2625,7 @@ export function ChatScreen({
       }
     } catch (error) {
       if (selectedChatIdRef.current === chatId) {
-        setPinnedMessagesIssue(readAppError(error, "Não foi possível consultar as mensagens fixadas.").message);
+        setPinnedMessagesIssue(readAppError(error, t("chat-screen.pinnedLoadFailed")).message);
       }
     } finally {
       if (pinnedMessagesLoadingChat.current === chatId) pinnedMessagesLoadingChat.current = "";
@@ -2621,7 +2651,7 @@ export function ChatScreen({
       return;
     }
     if (!cursors.length) {
-      setPinnedMessagesIssue("Carregue o histórico desta conversa antes de abrir a mensagem fixada.");
+      setPinnedMessagesIssue(t("chat-screen.loadHistoryBeforePinned"));
       return;
     }
     try {
@@ -2657,11 +2687,11 @@ export function ChatScreen({
         if (!page.hasMoreOlder) break;
       }
       if (request === pinnedRevealRequest.current && selectedChatIdRef.current === chatId) {
-        setPinnedMessagesIssue("A mensagem fixada não está nas páginas locais consultadas. Tente carregar mais histórico.");
+        setPinnedMessagesIssue(t("chat-screen.pinnedNotFound"));
       }
     } catch (error) {
       if (request === pinnedRevealRequest.current && selectedChatIdRef.current === chatId) {
-        setPinnedMessagesIssue(readAppError(error, "Não foi possível abrir a mensagem fixada.").message);
+        setPinnedMessagesIssue(readAppError(error, t("chat-screen.pinnedOpenFailed")).message);
       }
     }
   }, [positionMessageIndex]);
@@ -2978,7 +3008,7 @@ export function ChatScreen({
             const previousTimer = typingTimersRef.current.get(timerKey);
             if (previousTimer !== undefined) window.clearTimeout(previousTimer);
             if (payload.active) {
-              const displayName = payload.displayName.trim() || "Alguém";
+              const displayName = payload.displayName.trim() || formatMessage("chat-screen.unknownPerson");
               setTypingByConversation((current) => ({
                 ...current,
                 [conversationId]: { ...(current[conversationId] ?? {}), [userId]: displayName },
@@ -3394,17 +3424,17 @@ export function ChatScreen({
     const chatId = selectedChatId;
     if (!blocks.length || !chatId) return false;
     const body = blocks.map((block) => block.kind === "text" ? block.text
-      : block.kind === "code" ? "Bloco de código"
+      : block.kind === "code" ? t("chat-screen.codeBlockLabel")
         : block.kind === "file" ? `📎 ${block.name}`
           : block.kind === "quote" ? `${block.senderName}: ${block.preview}`
-            : "Imagem").join("\n");
+            : t("chat-screen.imageLabel")).join("\n");
     const clientMessageId = `local:${crypto.randomUUID()}`;
     messageRenderKeysRef.current.set(clientMessageId, clientMessageId);
     const optimistic: Message = {
       id: clientMessageId,
       chatId,
       senderId: null,
-      senderName: "Você",
+      senderName: t("chat-screen.currentUserName"),
       body,
       createdAt: new Date().toISOString(),
       isMine: true,
@@ -3435,9 +3465,9 @@ export function ChatScreen({
   };
 
   const forwardMessageToChat = async (targetChatId: string, message: Message): Promise<boolean> => {
-    const copy = messageActionsCopy();
+
     const messageLink = `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}`;
-    const text = copy.forwardBody(message.senderName, message.body, messageLink);
+    const text = t("message-actions.forwardBody", { arg1: message.senderName, arg2: message.body, arg3: messageLink });
     const clientMessageId = `local:${crypto.randomUUID()}`;
     try {
       const sent = await invoke<Message>("send_rich_message", {
@@ -3478,21 +3508,21 @@ export function ChatScreen({
       await navigator.clipboard.writeText(url);
       setChatActionIssue(null);
     } catch (error) {
-      setChatActionIssue({ code: "message_link_copy", message: messageActionsCopy().copyFailed });
+      setChatActionIssue({ code: "message_link_copy", message: t("message-actions.copyFailed") });
     }
   };
 
   const openMessageOutlook = (message: Message) => {
-    const copy = messageActionsCopy();
+
     const url = `https://outlook.office.com/mail/deeplink/compose?${new URLSearchParams({
-      subject: copy.forwardSubject(message.senderName),
-      body: copy.forwardBody(message.senderName, message.body, `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}`),
+      subject: t("message-actions.forwardSubject", { arg1: message.senderName }),
+      body: t("message-actions.forwardBody", { arg1: message.senderName, arg2: message.body, arg3: `https://teams.microsoft.com/l/message/${encodeURIComponent(message.chatId)}/${encodeURIComponent(message.id)}` }),
     }).toString()}`;
     void invoke<void>("open_external_url", { url }).catch((error) => setChatActionIssue(readIssue(error)));
   };
 
   const openMessageTranslation = (message: Message) => {
-    const language = (navigator.language || "en").split("-")[0];
+    const language = locale.split("-")[0];
     const url = `https://www.bing.com/translator?${new URLSearchParams({ text: message.body, from: "auto", to: language }).toString()}`;
     void invoke<void>("open_external_url", { url }).catch((error) => setChatActionIssue(readIssue(error)));
   };
@@ -3533,7 +3563,7 @@ export function ChatScreen({
         content: { blocks: [{ kind: "text", text: body }], attachments: [], mentions: [] },
         modifiedAt: optimisticAt,
       }
-      : { ...original, body: "Essa mensagem foi excluída", deliveryState: "deleted", modifiedAt: optimisticAt };
+      : { ...original, body: t("chat-screen-labels.deletedMessage"), deliveryState: "deleted", modifiedAt: optimisticAt };
     messageMutationTokensRef.current.set(message.id, mutationToken);
     messageChangeVersion.current += 1;
     if (selectedChatIdRef.current === message.chatId) {
@@ -3603,7 +3633,7 @@ export function ChatScreen({
             } else {
               setIssue({
                 code: "message_change_unconfirmed",
-                message: "Não foi possível confirmar se a alteração foi aplicada. O estado local foi restaurado; atualize a conversa antes de tentar novamente.",
+                message: t("chat-screen-labels.editUnconfirmed"),
               });
             }
             return;
@@ -3699,7 +3729,7 @@ export function ChatScreen({
             } else {
               setMessageIssue({
                 code: "message_importance_unconfirmed",
-                message: "Não foi possível confirmar se a importância foi alterada. O estado local foi restaurado; atualize a conversa antes de tentar novamente.",
+                message: t("chat-screen-labels.importanceUnconfirmed"),
               });
             }
             return;
@@ -3824,7 +3854,7 @@ export function ChatScreen({
             || ["write_interrupted", "connection_lost", "browser_protocol"].includes(readAppError(lastError).code ?? "")) {
             setMessageIssue({
               code: "message_reaction_unconfirmed",
-              message: "Não foi possível confirmar a reação. O estado confirmado foi restaurado; tente novamente quando a conexão voltar.",
+              message: t("chat-screen-labels.reactionUnconfirmed"),
             });
           } else reportError(lastError, setMessageIssue, true);
         } else {
@@ -3851,7 +3881,7 @@ export function ChatScreen({
     setMessageIssue(null);
     const optimistic: Message = {
       ...original,
-      body: original.content.blocks.length ? original.body : "Restaurando mensagem…",
+      body: original.content.blocks.length ? original.body : t("chat-screen-labels.restoring"),
       deliveryState: "sent",
       modifiedAt: new Date().toISOString(),
     };
@@ -3908,7 +3938,7 @@ export function ChatScreen({
             } else {
               setMessageIssue({
                 code: "message_restore_unconfirmed",
-                message: "Não foi possível confirmar a restauração. A mensagem voltou ao estado excluído; atualize a conversa antes de tentar novamente.",
+                message: t("chat-screen-labels.restoreUnconfirmed"),
               });
             }
             return;
@@ -3967,41 +3997,41 @@ export function ChatScreen({
       ref={chatLayoutRef}
       className={`${chatUiStyles.conversationLayout.shell}${isResizingChatList ? " cursor-col-resize select-none transition-none [&_*]:cursor-col-resize [&_*]:select-none" : ""}`}
       style={{ "--chat-list-width": `${chatListWidth}px`, "--call-pane-width": showCallPanel ? "330px" : "0px" } as CSSProperties}
-      aria-label="Chat"
+      aria-label={t("chat-list.chat")}
     >
       <aside className="flex min-h-0 min-w-0 flex-col bg-[var(--chat-list)] group-data-[native-window-material=true]/app:bg-[color-mix(in_srgb,var(--chat-list)_84%,transparent)] group-data-[native-window-material=true]/app:[-webkit-backdrop-filter:blur(22px)_saturate(125%)] group-data-[native-window-material=true]/app:[backdrop-filter:blur(22px)_saturate(125%)] max-[740px]:hidden" id="chat-list-pane">
         <div className="flex h-12 shrink-0 items-center justify-between pl-3 pr-2.5">
           <div className="min-w-0">
-            <h1 className="m-0 text-[17px] font-semibold tracking-[-0.04em]">Chat</h1>
+            <h1 className="m-0 text-[17px] font-semibold tracking-[-0.04em]">{t("chat-list.chat")}</h1>
           </div>
           <div className="flex gap-[3px]">
-            <button className="inline-flex h-8 min-w-8 items-center justify-center rounded-md px-2 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:cursor-wait disabled:opacity-60" aria-label="Atualizar conversas" title="Atualizar conversas" onClick={() => void refreshChats()} disabled={isLoadingChats}><RefreshCw size={16} className={isLoadingChats ? "animate-spin" : ""} /></button>
-            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Filtrar chats"><Filter size={18} /></button>
-            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Nova mensagem" onClick={() => { setNewChatIssue(null); setNewChatOpen(true); }}><CirclePlus size={18} /></button>
+            <button className="inline-flex h-8 min-w-8 items-center justify-center rounded-md px-2 text-muted transition-colors hover:bg-surface-2 hover:text-app-text disabled:cursor-wait disabled:opacity-60" aria-label={t("chat-list.refresh")} title={t("chat-list.refresh")} onClick={() => void refreshChats()} disabled={isLoadingChats}><RefreshCw size={16} className={isLoadingChats ? "animate-spin" : ""} /></button>
+            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("chat-list.filter")}><Filter size={18} /></button>
+            <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("chat-list.newMessage")} onClick={() => { setNewChatIssue(null); setNewChatOpen(true); }}><CirclePlus size={18} /></button>
           </div>
         </div>
-        <label className="mx-3 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-md border border-line bg-chat-search-background px-[9px] text-muted-2"><Search size={15} /><input className="w-full min-w-0 border-0 bg-transparent text-[11px] text-app-text outline-none placeholder:text-muted-2" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Localizar um chat" aria-label="Localizar um chat" /></label>
+        <label className="mx-3 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-md border border-line bg-chat-search-background px-[9px] text-muted-2"><Search size={15} /><input className="w-full min-w-0 border-0 bg-transparent text-[11px] text-app-text outline-none placeholder:text-muted-2" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("chat-list.findChat")} aria-label={t("chat-list.findChat")} /></label>
         <div className="flex gap-[7px] border-b border-line px-3 pb-2">
-          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "unread" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "unread"} onClick={() => { setChatListFilter("unread"); void loadChatUnreadStates(); }} title={hasKnownUnreadState ? "Filtrar conversas não lidas" : "Consultar o estado de leitura no Microsoft Graph."}>Não lido</button>
-          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "chats" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "chats"} onClick={() => setChatListFilter("chats")}>Chats</button>
-          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "meetings" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "meetings"} onClick={() => setChatListFilter("meetings")}>Reuniões</button>
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "unread" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "unread"} onClick={() => { setChatListFilter("unread"); void loadChatUnreadStates(); }} title={hasKnownUnreadState ? t("chat-list.unreadFilter") : t("chat-list.unreadLookup")}>{t("chat-list.unread")}</button>
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "chats" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "chats"} onClick={() => setChatListFilter("chats")}>{t("chat-list.chats")}</button>
+          <button className={`inline-flex min-h-[29px] items-center whitespace-nowrap rounded-lg border px-2.5 text-[11px] transition-colors ${chatListFilter === "meetings" ? "border-brand bg-brand text-text-on-accent" : "border-line bg-surface-1 text-muted hover:bg-surface-2"}`} type="button" aria-pressed={chatListFilter === "meetings"} onClick={() => setChatListFilter("meetings")}>{t("chat-list.meetings")}</button>
         </div>
         {chatActionIssue && <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-line bg-surface-1 px-3 py-2 text-xs text-muted" role="status" aria-live="polite">
           <span className="min-w-0 truncate">{chatActionIssue.message}</span>
-          {chatActionIssue && <button className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Fechar aviso de ação na conversa" onClick={() => setChatActionIssue(null)}><X size={13} /></button>}
+          {chatActionIssue && <button className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("chat-list.closeActionNotice")} onClick={() => setChatActionIssue(null)}><X size={13} /></button>}
         </div>}
         {chatListFilter === "unread" && (isLoadingUnreadStates || unreadStateIssue || unknownUnreadCount > 0) && <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-line bg-surface-1 px-3 py-2 text-xs text-muted" role="status" aria-live="polite">
           <span className="min-w-0">{isLoadingUnreadStates
             ? "Consultando estado de leitura…"
             : unreadStateIssue?.code === "graph_scope_unavailable" || unreadStateIssue?.code === "graph_forbidden"
-              ? "Sessão Teams conectada. O Graph não concedeu Chat.ReadBasic; entrar novamente não libera essa permissão."
-              : unreadStateIssue?.message ?? `${unknownUnreadCount} conversa(s) ainda sem estado de leitura.`}</span>
-          {!isLoadingUnreadStates && unknownUnreadCount > 0 && <button className="shrink-0 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-app-text transition-colors hover:bg-surface-3" type="button" onClick={() => void loadChatUnreadStates()}>Consultar</button>}
+              ? t("chat-screen-labels.syncReadDenied")
+              : unreadStateIssue?.message ?? t("chat-list.unreadUnknown", { arg1: unknownUnreadCount })}</span>
+          {!isLoadingUnreadStates && unknownUnreadCount > 0 && <button className="shrink-0 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-app-text transition-colors hover:bg-surface-3" type="button" onClick={() => void loadChatUnreadStates()}>{t("chat-list.lookup")}</button>}
         </div>}
         <div data-chat-list-viewport className="min-h-0 flex-1 overflow-y-auto px-[7px] pb-4 pt-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" onScroll={handleChatListScroll}>
-          <div className="flex items-center gap-1.5 px-[7px] pb-[7px] pt-3 text-[10px] font-semibold tracking-[0.07em] text-muted"><ChevronDown size={14} /> EXIBIÇÕES RÁPIDAS</div>
-          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openMentions}><AtSign size={17} /> Menções</button>
-          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openSavedMessages}><Bookmark size={17} /> Salvo</button>
+          <div className="flex items-center gap-1.5 px-[7px] pb-[7px] pt-3 text-[10px] font-semibold tracking-[0.07em] text-muted"><ChevronDown size={14} /> {t("chat-list.quickViews")}</div>
+          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openMentions}><AtSign size={17} /> {t("chat-list.mentions")}</button>
+          <button className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] border-0 bg-transparent px-3.5 text-left text-xs text-muted transition-colors hover:bg-surface-2 [&_svg]:text-brand-bright" type="button" onClick={openSavedMessages}><Bookmark size={17} /> {t("chat-list.saved")}</button>
           <ChatSectionsList
             state={chatSections}
             chats={filteredChats}
@@ -4047,7 +4077,7 @@ export function ChatScreen({
                 height: 720,
                 focus: true,
               });
-              void popout.once("tauri://error", () => setChatActionIssue({ code: "chat_window", message: "Não foi possível abrir outra janela do chat." }));
+              void popout.once("tauri://error", () => setChatActionIssue({ code: "chat_window", message: t("chat-screen.chatWindowFailed") }));
             }}
             onMarkUnread={() => void markChatUnread(chatMenu.chat.id)}
             onMarkRead={() => void markContextChatRead(chatMenu.chat)}
@@ -4080,34 +4110,34 @@ export function ChatScreen({
             }}
             onAction={setContextSectionDialog}
           />}
-          {hasMoreChats && chatListFilter !== "meetings" && <button className="my-2 inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center rounded-[7px] border border-line bg-transparent px-2 text-[11px] text-muted transition-colors hover:border-brand hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-progress disabled:opacity-65 motion-reduce:transition-none" type="button" onClick={() => void loadMoreChats()} disabled={isLoadingMoreChats}>{isLoadingMoreChats ? "Carregando conversas…" : "Carregar mais conversas"}</button>}
+          {hasMoreChats && chatListFilter !== "meetings" && <button className="my-2 inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center rounded-[7px] border border-line bg-transparent px-2 text-[11px] text-muted transition-colors hover:border-brand hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-progress disabled:opacity-65 motion-reduce:transition-none" type="button" onClick={() => void loadMoreChats()} disabled={isLoadingMoreChats}>{isLoadingMoreChats ? t("chat-screen.loadingConversations") : t("chat-screen.loadMoreConversations")}</button>}
           {!filteredChats.length && <p className="empty-search [padding:16px_10px] text-muted [font-size:12px]">{isLoadingChats
-            ? profileReady ? "Carregando conversas do Teams…" : "Confirmando a conta e protegendo o cache local…"
-            : query ? "Nenhum chat encontrado"
+            ? profileReady ? t("chat-screen.loadingConversations") : t("chat-screen.confirmingAccountCache")
+            : query ? t("chat-screen.noChatFound")
               : chatListFilter === "unread" ? unknownUnreadCount === 0
-                ? hasKnownUnreadState ? "Nenhuma conversa não lida" : "Nenhuma conversa disponível para filtrar."
-                : isLoadingUnreadStates ? "Consultando conversas não lidas…"
+                ? hasKnownUnreadState ? t("chat-screen.noUnreadConversations") : t("chat-screen.noUnreadFilter")
+                : isLoadingUnreadStates ? t("chat-screen.checkingUnread")
                   : unreadStateIssue?.code === "graph_scope_unavailable" || unreadStateIssue?.code === "graph_forbidden"
-                    ? "O Graph não concedeu Chat.ReadBasic para filtrar conversas não lidas."
-                    : unreadStateIssue?.message ?? "O estado de leitura destas conversas ainda não foi consultado."
-                : chatListFilter === "meetings" ? isLoadingMoreChats ? "Procurando conversas de reunião…" : "Nenhuma conversa de reunião"
-              : isReauthenticationIssue(authIssue) ? "A sessão precisa de atenção. Use Entrar acima."
+                    ? t("chat-screen-labels.syncReadDenied")
+                    : unreadStateIssue?.message ?? t("chat-screen.readStateNotChecked")
+                : chatListFilter === "meetings" ? isLoadingMoreChats ? t("chat-screen.searchingMeetings") : t("chat-screen.noMeetingConversations")
+              : isReauthenticationIssue(authIssue) ? t("chat-screen.sessionNeedsAttention")
                 : issue ? authStatus === "authenticated"
-                  ? "Sessão Teams confirmada. Sincronize a lista; não precisa entrar novamente."
-                  : "A sessão ainda não foi confirmada. Verifique o status acima antes de entrar novamente."
-                  : "A lista do Teams ainda não foi sincronizada."}</p>}
+                  ? t("chat-screen.authenticatedSyncHint")
+                  : t("chat-screen.unconfirmedSyncHint")
+                  : t("chat-screen.listNotSynced")}</p>}
           {!filteredChats.length && !isLoadingChats && chatListFilter === "unread" && unknownUnreadCount > 0 && <button
             className="mx-4 mt-2 inline-flex min-h-8 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
             type="button"
             onClick={() => void loadChatUnreadStates()}
             disabled={isLoadingUnreadStates}
-          ><RefreshCw size={13} className={isLoadingUnreadStates ? "animate-spin" : ""} /> {isLoadingUnreadStates ? "Consultando estado…" : "Consultar estado de leitura"}</button>}
+          ><RefreshCw size={13} className={isLoadingUnreadStates ? "animate-spin" : ""} /> {isLoadingUnreadStates ? t("chat-screen.checkingReadState") : t("chat-screen.checkReadState")}</button>}
           {!filteredChats.length && !isLoadingChats && chatListFilter !== "unread" && <button
             className="mx-4 mt-2 inline-flex min-h-8 items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
             type="button"
             onClick={() => void refreshChats()}
             disabled={isLoadingChats}
-          ><RefreshCw size={13} /> Atualizar conversas</button>}
+          ><RefreshCw size={13} /> {t("chat-screen.updateConversations")}</button>}
         </div>
       </aside>
 
@@ -4115,7 +4145,7 @@ export function ChatScreen({
         type="button"
         className="group relative z-[2] flex min-h-0 w-px min-w-0 touch-none cursor-col-resize items-stretch justify-center border-0 bg-transparent p-0 outline-none max-[740px]:hidden"
         role="separator"
-        aria-label="Redimensionar lista de chats"
+        aria-label={t("chat-list.resize")}
         aria-controls="chat-list-pane conversation-pane"
         aria-orientation="vertical"
         aria-valuemin={MIN_CHAT_LIST_WIDTH}
@@ -4123,7 +4153,7 @@ export function ChatScreen({
         aria-valuenow={Math.round(chatListWidth)}
         aria-valuetext={`${Math.round(chatListWidth)} pixels`}
         tabIndex={0}
-        title="Arraste para ajustar a largura da lista de chats"
+        title={t("chat-list.resizeHint")}
         onPointerDown={startChatListResize}
         onPointerMove={moveChatListResize}
         onPointerUp={stopChatListResize}
@@ -4154,12 +4184,12 @@ export function ChatScreen({
           /></div> : <span className="size-avatar-chat-header shrink-0 rounded-full bg-surface-3" aria-hidden="true" />}
           <div className="flex min-w-[130px] flex-col gap-0.5 max-[680px]:min-w-0 max-[680px]:flex-1">
             <div className="flex min-w-0 items-center gap-1.5">
-              <h2 className="m-0 min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-semibold">{selectedChat?.title ?? "Selecione uma conversa"}</h2>
+              <h2 className="m-0 min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-[13px] font-semibold">{selectedChat?.title ?? t("chat-screen-labels.noChatSelected")}</h2>
               {selectedChat?.chatType === "group" && <button
                 type="button"
                 className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
-                aria-label="Renomear conversa em grupo"
-                title="Renomear grupo"
+                aria-label={t("chat-list.renameGroup")}
+                title={t("chat-list.renameGroup")}
                 onClick={() => {
                   setRenameChatIssue(null);
                   setRenameChatTarget({ chatId: selectedChat.id, title: selectedChat.title });
@@ -4167,31 +4197,31 @@ export function ChatScreen({
               ><Pencil size={13} /></button>}
             </div>
             {(isLoadingMessages || historyIssue) && <span className="text-xs text-muted max-[680px]:hidden" role="status" aria-live="polite">{isLoadingMessages
-              ? "Carregando mensagens…"
-              : messageWindow.length ? "Mensagens locais · sincronização pendente" : "Mensagens não carregadas"}</span>}
+              ? t("chat-screen.loadingMessages")
+              : messageWindow.length ? t("chat-screen.localMessagesPending", { arg1: messageWindow.length }) : t("chat-screen.messagesNotLoadedRetry")}</span>}
             {typingNames.length > 0 && <span className="flex items-center gap-1.5 text-xs font-medium text-good" role="status" aria-live="polite" aria-atomic="true">
               <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-good" aria-hidden="true" />
               {formatChatTypingPreview(typingNames)}
             </span>}
             {pinnedMessagesIssue && <span className="max-w-full truncate text-[10px] text-warning" role="status" aria-live="polite" title={pinnedMessagesIssue}>{pinnedMessagesIssue}</span>}
           </div>
-          <div className="conversation-tabs ml-2 flex shrink-0 [align-self:stretch] [gap:4px] max-[1250px]:ml-1 max-[680px]:ml-0 max-[680px]:gap-0" role="group" aria-label="Conteúdo da conversa">
-            <button type="button" aria-pressed={conversationTab === "chat"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] ${conversationTab === "chat" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("chat")}>Chat</button>
-            <button type="button" aria-pressed={conversationTab === "shared"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "shared" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("shared")} disabled={!selectedChat}><span className="max-[680px]:hidden">Compartilhado</span><span className="hidden max-[680px]:inline">Arquivos</span></button>
-            <button type="button" aria-pressed={conversationTab === "apps"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "apps" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">Apps</span><span className="hidden max-[680px]:inline">Apps</span></button>
+          <div className="conversation-tabs ml-2 flex shrink-0 [align-self:stretch] [gap:4px] max-[1250px]:ml-1 max-[680px]:ml-0 max-[680px]:gap-0" role="group" aria-label={t("chat-list.conversationContent")}>
+            <button type="button" aria-pressed={conversationTab === "chat"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] ${conversationTab === "chat" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("chat")}>{t("chat-list.chat")}</button>
+            <button type="button" aria-pressed={conversationTab === "shared"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "shared" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("shared")} disabled={!selectedChat}><span className="max-[680px]:hidden">{t("chat-list.shared")}</span><span className="hidden max-[680px]:inline">{t("chat-list.files")}</span></button>
+            <button type="button" aria-pressed={conversationTab === "apps"} className={`relative inline-flex min-h-9 cursor-pointer items-center whitespace-nowrap border-0 bg-transparent px-2 text-muted after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:content-[''] hover:text-app-text max-[1250px]:px-[7px] max-[680px]:px-1 ${conversationTab === "apps" ? "text-brand-bright after:bg-brand" : "after:bg-transparent"}`} onClick={() => setConversationTab("apps")} disabled={!selectedChat}><span className="max-[680px]:hidden">{t("chat-list.apps")}</span><span className="hidden max-[680px]:inline">{t("chat-list.apps")}</span></button>
           </div>
           <div className="min-w-2 flex-1" aria-hidden="true" />
           <button
             type="button"
             className="inline-flex min-h-8 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[7px] border-0 bg-transparent px-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand"
-            aria-label={meetingCopy().openCalendar}
-            title={meetingCopy().openCalendar}
+            aria-label={t("meeting.openCalendar")}
+            title={t("meeting.openCalendar")}
             onClick={() => onNavigate("calendar")}
-          ><CalendarDays size={16} /><span className="max-[680px]:hidden">{meetingCopy().calendar}</span></button>
-          <div className="flex shrink-0 items-center gap-0.5" aria-label="Ações da conversa">
-            <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label="Participantes e adicionar pessoas" disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
-            <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label="Buscar na conversa" aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title="Buscar nesta conversa" disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
-            <button className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand max-[1250px]:hidden" type="button" aria-label={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} aria-pressed={showCallPanel} title={showCallPanel ? "Recolher painel de chamadas" : "Expandir painel de chamadas"} onClick={onToggleCallPanel}>{showCallPanel ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</button>
+          ><CalendarDays size={16} /><span className="max-[680px]:hidden">{t("meeting.calendar")}</span></button>
+          <div className="flex shrink-0 items-center gap-0.5" aria-label={t("chat-screen-labels.conversationActions")}>
+            <button className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label={t("chat-list.participants")} disabled={!selectedChat} onClick={openChatMembers}><UserRoundPlus size={18} /></button>
+            <button ref={searchTriggerRef} className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50 max-[1250px]:hidden" type="button" aria-label={t("chat-list.searchConversation")} aria-expanded={conversationSearchOpen} aria-pressed={conversationSearchOpen} title={t("chat-list.searchThisConversation")} disabled={!selectedChat} onClick={openConversationSearch}><Search size={17} /></button>
+            <button className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand max-[1250px]:hidden" type="button" aria-label={showCallPanel ? t("chat-screen-labels.collapseCallPanel") : t("chat-screen-labels.expandCallPanel")} aria-pressed={showCallPanel} title={showCallPanel ? t("chat-screen-labels.collapseCallPanel") : t("chat-screen-labels.expandCallPanel")} onClick={onToggleCallPanel}>{showCallPanel ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</button>
           </div>
         </header>
         {conversationSearchOpen && selectedChat && <ConversationSearchPanel
@@ -4202,37 +4232,37 @@ export function ChatScreen({
         />}
         {issue && <div className={`flex min-h-10 items-center justify-between gap-3 border-b px-4 py-2 text-sm ${issue.code === "teams_chat_cursor" || issue.code === "teams_chat_list_unavailable" ? "border-line bg-surface-2 text-app-text" : "border-warning/30 bg-warning/10 text-warning"}`} role="status" aria-live="polite">
           <span className="min-w-0">{graphPermissionMissing
-            ? `Sessão Teams: conectada. O Graph não autorizou carregar conversas. Mensagens: ${messageStateLabel}. Entrar novamente não concede essa permissão.`
+            ? t("chat-screen.sessionConnectedGraph", { arg1: messageStateLabel })
             : issue.code === "teams_chat_cursor" || issue.code === "teams_chat_list_unavailable"
               ? authStatus === "authenticated"
-                ? `Sessão Teams: conectada. A lista de conversas falhou. Mensagens: ${messageStateLabel}. Não precisa entrar novamente; tente carregar a lista.`
+                ? t("chat-screen.sessionConnectedList", { arg1: messageStateLabel })
                 : authStatus === "checking"
-                  ? `Sessão Teams: verificando. Mensagens: ${messageStateLabel}. Verifique a sessão; entre apenas se o app solicitar.`
-                  : `Sessão Teams: não confirmada. Mensagens: ${messageStateLabel}. Verifique a sessão; entre apenas se o app solicitar.`
+                  ? t("chat-screen.sessionChecking", { arg1: messageStateLabel })
+                  : t("chat-screen.sessionUnconfirmed", { arg1: messageStateLabel })
               : authStatus === "authenticated"
-                ? `Sessão Teams: conectada. A lista de conversas falhou. Mensagens: ${messageStateLabel}. ${issueMessage}`
-                : `Sessão Teams: não confirmada. Mensagens: ${messageStateLabel}. ${issueMessage}`}</span>
+                ? t("chat-screen.sessionConnectedList", { arg1: messageStateLabel })
+                : t("chat-screen.sessionUnconfirmed", { arg1: messageStateLabel })}</span>
           {!isReauthenticationIssue(issue) && <button
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 py-1.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3"
             type="button"
             onClick={() => void (authStatus === "authenticated" ? refreshChats() : verifySessionAndLoadChats())}
             disabled={isLoadingChats || isCheckingSession}
-          ><RefreshCw size={13} className={isCheckingSession || isLoadingChats ? "animate-spin" : ""} /> {isCheckingSession ? "Verificando sessão…" : isLoadingChats ? "Carregando conversas…" : authStatus === "authenticated" ? "Tentar carregar conversas" : "Verificar sessão e sincronizar"}</button>}
+          ><RefreshCw size={13} className={isCheckingSession || isLoadingChats ? "animate-spin" : ""} /> {isCheckingSession ? t("chat-screen-labels.checkingTeamsSession") : isLoadingChats ? t("chat-screen.loadingConversations") : t("chat-screen.updateConversations")}</button>}
         </div>}
         {selectedChat && messageIssue && <div className="flex min-h-10 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-2 text-sm text-warning" role="alert" aria-live="assertive">
           <span className="min-w-0">{messageWindow.length
-            ? `Mostrando ${messageWindow.length} mensagens locais; a sincronização com o Teams falhou. ${messageIssue.message}`
-            : `Ainda não foi possível carregar mensagens desta conversa. ${messageIssue.message}`}</span>
+            ? t("chat-screen.messageSyncFailed", { arg1: messageWindow.length, arg2: messageIssue.message })
+            : t("chat-screen.messageLoadFailed", { arg1: messageIssue.message })}</span>
           <button
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-warning/30 bg-surface-2 px-3 py-1.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
             type="button"
             disabled={isLoadingMessages}
             onClick={() => void syncChatNow(selectedChat.id)}
-          ><RefreshCw size={13} className={isLoadingMessages ? "animate-spin" : ""} /> Tentar sincronizar</button>
+          ><RefreshCw size={13} className={isLoadingMessages ? "animate-spin" : ""} /> {t("chat-list.syncMessages")}</button>
         </div>}
         {savedActionIssue && <div className="flex min-h-9 items-center justify-between gap-3 border-b border-warning/30 bg-warning/10 px-4 py-1.5 text-sm text-warning" role="status" aria-live="polite">
-          <span className="min-w-0">Não foi possível atualizar a mensagem salva. {savedActionIssue.message}</span>
-          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-surface-2" type="button" aria-label="Fechar aviso de mensagem salva" onClick={() => setSavedActionIssue(null)}><X size={14} /></button>
+          <span className="min-w-0">{t("chat-screen-labels.savedMessageUpdateFailed")} {savedActionIssue.message}</span>
+          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-surface-2" type="button" aria-label={t("chat-list.closeSavedNotice")} onClick={() => setSavedActionIssue(null)}><X size={14} /></button>
         </div>}
         <div className="flex min-h-0 flex-1 flex-col gap-4 pb-1">
         {selectedChat && conversationTab === "apps" ? (
@@ -4267,7 +4297,7 @@ export function ChatScreen({
             if (["ArrowUp", "PageUp", "Home"].includes(event.key)) noteMessageScrollInput(true);
           }}
           tabIndex={0}
-          aria-label="Histórico de mensagens"
+          aria-label={t("chat-list.chatHistory")}
         >
           <div className={chatUiStyles.conversationLayout.messageViewport}>
             {messageWindow.length > 0 && (
@@ -4298,8 +4328,8 @@ export function ChatScreen({
                   className={chatUiStyles.messageLayout.loadingVirtualRow}
                   style={{ transform: `translateY(${item.start - messageListScrollMargin}px)` }}
                   role="status"
-                  aria-label="Carregando mensagem do cache local"
-                ><span className="inline-block px-2 text-xs leading-5 text-muted">Carregando mensagem…</span></div>;
+                  aria-label={t("chat-list.loadingCachedMessage")}
+                ><span className="inline-block px-2 text-xs leading-5 text-muted">{t("chat-screen-labels.loadingCachedMessages")}</span></div>;
                 const continuesSenderGroup = continuesMessageGroup(previous, message);
                 const continuesNextGroup = continuesMessageGroup(message, nextMessage);
                 const spacingAfterMessage = messageRowSpacingClass(message, nextMessage);
@@ -4367,24 +4397,24 @@ export function ChatScreen({
             <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]">
               {authStatus === "authenticated" || graphPermissionMissing ? <Check size={27} className="text-good" /> : <Search size={27} />}
               <b>{graphPermissionMissing
-                ? "Permissão Graph indisponível"
+                ? t("chat-screen-labels.graphPermissionUnavailable")
                 : teamsPermissionMissing
-                  ? "Acesso à lista do Teams não confirmado"
+                  ? t("chat-screen-labels.teamsListUnconfirmed")
                 : authStatus === "checking"
-                  ? "Verificando a sessão Teams"
+                  ? t("chat-screen-labels.checkingTeamsSession")
                   : authStatus === "anonymous"
-                    ? "Sessão Teams desconectada"
+                    ? t("chat-screen-labels.teamsDisconnected")
                     : authStatus === "needs-attention"
-                      ? "A sessão Teams precisa de atenção"
+                      ? t("chat-screen-labels.sessionNeedsAttention")
                 : isReauthenticationIssue(authIssue)
-                  ? "É necessário entrar novamente no Teams"
+                  ? t("chat-screen-labels.signInAgain")
                   : issue?.code === "teams_chat_cursor" || issue?.code === "teams_chat_list_unavailable"
-                    ? "Lista de conversas precisa sincronizar"
+                    ? t("chat-screen-labels.syncConversationList")
                   : issue
-                    ? "Falha ao carregar conversas"
+                    ? t("chat-screen-labels.loadConversationsFailed")
                     : chats.length === 0
-                      ? "Nenhuma conversa retornada"
-                      : "Escolha uma conversa para carregar mensagens"}</b>
+                      ? t("chat-screen-labels.noConversationsReturned")
+                      : t("chat-screen-labels.chooseConversation")}</b>
               <span>{connectionHelpText}</span>
               {authStatus === "authenticated" && (issue || chats.length === 0) && (
                 <button
@@ -4394,7 +4424,7 @@ export function ChatScreen({
                   disabled={isLoadingChats}
                 >
                   <RefreshCw className={isLoadingChats ? "animate-spin" : ""} size={14} />
-                  {issue ? "Sincronizar conversas" : "Atualizar lista de conversas"}
+                  {issue ? t("chat-screen-labels.syncConversations") : t("chat-screen-labels.refreshConversationList")}
                 </button>
               )}
             </div>
@@ -4402,27 +4432,27 @@ export function ChatScreen({
           {!selectedChat && isLoadingChats && (
             <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]" role="status" aria-live="polite">
               <LoaderCircle className="animate-spin" size={22} />
-              <b>{profileReady ? "Carregando conversas do Teams" : "Confirmando a conta"}</b>
+              <b>{profileReady ? t("chat-screen.loadingChats") : t("chat-screen.checkingAccount")}</b>
               <span>{profileReady
-                ? "A sessão foi validada. Sincronizando sua lista de conversas."
-                : "Vamos associar o cache à conta ativa antes de exibir conversas salvas."}</span>
+                ? t("chat-screen.validatingSession")
+                : t("chat-screen.syncConversationList")}</span>
             </div>
           )}
           {selectedChat && isLoadingMessages && messageWindow.length === 0 && (
             <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]" role="status" aria-live="polite">
               <LoaderCircle className="animate-spin" size={22} />
-              <b>Carregando o histórico desta conversa</b>
-              <span>Lendo mensagens locais e sincronizando a página mais recente do Teams.</span>
+              <b>{t("chat-list.loadingHistory")}</b>
+              <span>{t("chat-list.loadingHistoryDetail")}</span>
             </div>
           )}
           {selectedChat && !isLoadingMessages && messageWindow.length === 0 && (
             <div className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center [&>svg]:text-brand-bright [&>b]:text-[13px] [&>b]:font-semibold [&>b]:text-app-text [&>span]:max-w-[330px] [&>span]:text-[11px] [&>span]:leading-[1.5]">
-              <b>{historyIssue ? "As mensagens ainda não foram carregadas" : isMeetingConversation(selectedChat) ? "Nenhuma atividade carregada nesta reunião" : "Nenhuma mensagem nesta conversa"}</b>
+              <b>{historyIssue ? t("chat-screen.noMessagesLoaded") : isMeetingConversation(selectedChat) ? t("chat-screen.noMeetingActivity") : t("chat-screen.noMessagesInConversation")}</b>
               <span>{historyIssue?.message ?? (isMeetingConversation(selectedChat)
-                ? "O Teams não retornou mensagens ou eventos para esta conversa. Você pode tentar sincronizar novamente."
-                : "O histórico foi consultado, mas não retornou mensagens. Você pode tentar carregar novamente.")}</span>
+                ? t("chat-screen.noMessagesMeetingHelp")
+                : t("chat-screen.noMessagesHelp"))}</span>
               <button className="my-2 inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center rounded-[7px] border border-line bg-transparent px-2 text-[11px] text-muted transition-colors hover:border-brand hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-progress disabled:opacity-65 motion-reduce:transition-none" type="button" onClick={() => void syncChatNow(selectedChat.id)} disabled={isLoadingMessages}>
-                {historyIssue ? "Carregar mensagens novamente" : "Atualizar mensagens"}
+                {historyIssue ? t("chat-screen.reloadMessages") : t("chat-screen.updateMessages")}
               </button>
             </div>
           )}
@@ -4435,7 +4465,7 @@ export function ChatScreen({
               type="button"
               onClick={() => void jumpToLatest()}
             >
-              <ChevronDown size={15} aria-hidden="true" /> Novas mensagens
+              <ChevronDown size={15} aria-hidden="true" /> {t("chat-list.newMessages")}
             </button>
           </div>
         )}
@@ -4455,7 +4485,7 @@ export function ChatScreen({
       />
       {membersDialogChatId && (
         <ChatMembersDialog
-          chatTitle={chats.find((chat) => chat.id === membersDialogChatId)?.title ?? "Conversa"}
+          chatTitle={chats.find((chat) => chat.id === membersDialogChatId)?.title ?? t("chat-list.conversation")}
           members={chatMembers}
           isLoading={isLoadingMembers}
           issue={membersIssue}
@@ -4587,6 +4617,9 @@ function ChatRow({
   onClick: () => void;
   onOpenContextMenu: (x: number, y: number, anchor: "pointer" | "end") => void;
 }) {
+  const { t } = useLocale();
+  const rowLocale = useLocale().locale;
+
   const rowRef = useRef<HTMLDivElement>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverMember = availabilityTargetForChat(chat, currentUserId);
@@ -4642,7 +4675,7 @@ function ChatRow({
           clearLongPress();
         }}
         type="button"
-        aria-label={`${chat.title}${chat.isUnread === true ? ", não lido" : ""}`}
+        aria-label={`${chat.title}${chat.isUnread === true ? `, ${t(`chat-screen-labels.unreadLabel.${rowLocale}` as MessageId)}` : ""}`}
       >
         <span
           className="inline-flex shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-brand"
@@ -4677,16 +4710,16 @@ function ChatRow({
         {chat.isActiveMeeting === true && <span
           className="inline-flex h-4 w-4 items-center justify-center text-brand-bright"
           role="img"
-          aria-label={chatContextCopy().activeMeeting}
-          title={chatContextCopy().activeMeeting}
+          aria-label={t("chat-context.activeMeeting")}
+          title={t("chat-context.activeMeeting")}
         ><TeamsFluentIcon name="videoFilled" size={14} /></span>}
-        {chat.isUnread === true && <span className="inline-flex h-2 w-2 rounded-full bg-brand-bright" role="img" aria-label="Não lido" title="Não lido" />}
+        {chat.isUnread === true && <span className="inline-flex h-2 w-2 rounded-full bg-brand-bright" role="img" aria-label={t("chat-list.unreadLabel")} title={t("chat-list.unreadTag")} />}
         </span>}
         <button
           type="button"
           className="absolute -right-1 -top-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-muted opacity-0 transition-opacity hover:bg-surface-3 hover:text-app-text focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand group-hover:opacity-100 group-focus-within:opacity-100"
-          aria-label={chatContextCopy().actionsFor(chat.title)}
-          title={chatContextCopy().actionsFor(chat.title)}
+          aria-label={t("chat-context.actionsFor", { arg1: chat.title })}
+          title={t("chat-context.actionsFor", { arg1: chat.title })}
           onClick={(event) => {
             event.stopPropagation();
             const bounds = event.currentTarget.getBoundingClientRect();
@@ -4735,6 +4768,9 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
   onRestore: () => void;
   onOpenMentionProfile: (userId: string, displayName: string) => void;
 }) {
+  const { t } = useLocale();
+
+
   useEffect(() => {
     if (!import.meta.env.DEV) return;
     console.debug("[chat-message-row]", { phase: "mount", messageId: message.id, renderKey });
@@ -4821,16 +4857,16 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
       : null;
     const eventBody = meetingEvent?.kind === "call"
       ? callDetailType.endsWith("callStartedEventMessageDetail")
-        ? `${isMeetingCall ? "Reunião" : "Chamada"} iniciada`
+        ? `${isMeetingCall ? t("chat-screen-labels.meeting") : t("chat-screen-labels.call")} ${t("chat-screen-labels.started")}`
         : callDetailType.endsWith("callEndedEventMessageDetail")
-          ? `${isMeetingCall ? "Reunião" : "Chamada"} encerrada${callDuration ? `: ${callDuration}` : ""}`
+          ? `${isMeetingCall ? t("chat-screen-labels.meeting") : t("chat-screen-labels.call")} ${t("chat-screen-labels.ended")}${callDuration ? `: ${callDuration}` : ""}`
           : message.body
       : message.body;
     const recordingStatus = typeof eventDetail.callRecordingStatus === "string" ? eventDetail.callRecordingStatus : "";
     const recordingUrl = typeof eventDetail.callRecordingUrl === "string" ? eventDetail.callRecordingUrl : "";
     const recordingName = typeof eventDetail.callRecordingDisplayName === "string" && eventDetail.callRecordingDisplayName.trim()
       ? eventDetail.callRecordingDisplayName.trim()
-      : "Gravação da reunião";
+      : t("chat-screen-labels.recording");
     const recordingDuration = typeof eventDetail.callRecordingDuration === "string"
       ? formatMeetingRecordingDuration(eventDetail.callRecordingDuration)
       : null;
@@ -4857,7 +4893,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
               type="button"
               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright"
               onClick={() => void invoke("open_external_url", { url: recordingUrl })}
-            ><Video size={14} aria-hidden="true" /> Abrir gravação</button>}
+            ><Video size={14} aria-hidden="true" /> {t("chat-screen-labels.openRecording")}</button>}
           </div>
         </div>
       </div>;
@@ -4868,7 +4904,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
       ? UserRoundPlus
       : message.body.includes(" removeu ") || message.body.includes(" saiu ")
         ? UserRoundMinus
-        : message.body.startsWith("Chamada")
+        : meetingEvent?.kind === "call"
           ? Phone
           : Users;
     return (
@@ -4882,7 +4918,7 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
     );
   }
   const avatar = initialsFor(message.senderName || "ST");
-  const actionCopy = messageActionsCopy();
+
   const canChange = message.isMine && message.deliveryState === "sent" && message.senderId !== null;
   const canReact = message.deliveryState === "sent";
   const canPin = canReact;
@@ -4916,9 +4952,9 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
                 key={reaction.type}
                 className={`${chatUiStyles.reactions.toolbarButton} ${currentReaction?.isMine ? "bg-brand-wash" : ""}`}
                 type="button"
-                aria-label={reaction.label}
+                aria-label={t(`reaction.reactions.${REACTION_OPTIONS.findIndex((option) => option.type === reaction.type)}` as MessageId) ?? reaction.label}
                 aria-pressed={currentReaction?.isMine ?? false}
-                title={reaction.label}
+                title={t(`reaction.reactions.${REACTION_OPTIONS.findIndex((option) => option.type === reaction.type)}` as MessageId) ?? reaction.label}
                 disabled={pending}
                 onClick={() => onChangeReaction(reaction.type, currentReaction?.isMine ?? false)}
               ><MessageReactionGlyph type={reaction.type} /></button>;
@@ -4933,18 +4969,18 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
             {canChange && <button
               className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
               type="button"
-              aria-label="Editar mensagem"
-              title={actionCopy.edit}
+              aria-label={t("chat-screen-labels.editMessage")}
+              title={t("message-actions.edit")}
               onClick={beginEditing}
             ><Pencil size={15} /></button>}
             <button
               type="button"
               className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"
-              aria-label={actionCopy.menu}
+              aria-label={t("message-actions.menu")}
               aria-haspopup="menu"
               aria-expanded={isActionsMenuOpen}
               aria-controls={`message-actions-${renderKey}`}
-              title={actionCopy.more}
+              title={t("message-actions.more")}
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -4960,10 +4996,10 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
           }}
         >
           <div className={chatUiStyles.messageBubble.bodyStack}>
-          {isPinned && <span className="inline-flex items-center gap-1 self-start text-[10px] font-medium text-brand-bright"><Pin size={11} aria-hidden="true" /> Fixada</span>}
-          {message.isImportant && <span className="inline-flex items-center gap-1 self-start text-[10px] font-semibold text-warning" aria-label="Mensagem importante"><Flag size={11} aria-hidden="true" />Importante</span>}
+          {isPinned && <span className="inline-flex items-center gap-1 self-start text-[10px] font-medium text-brand-bright"><Pin size={11} aria-hidden="true" /> {t("chat-screen.pinned")}</span>}
+          {message.isImportant && <span className="inline-flex items-center gap-1 self-start text-[10px] font-semibold text-warning" aria-label={t("chat-screen.importantMessage")}><Flag size={11} aria-hidden="true" />{t("chat-screen.importantMessage")}</span>}
           {isEditing && <form className="flex w-full min-w-[min(300px,75vw)] flex-col gap-2" onSubmit={submitEdit}>
-            <label className="sr-only" htmlFor={`edit-message-${renderKey}`}>Editar texto da mensagem</label>
+            <label className="sr-only" htmlFor={`edit-message-${renderKey}`}>{t("chat-screen.editMessageText")}</label>
             <textarea
               ref={editBodyRef}
               id={`edit-message-${renderKey}`}
@@ -4976,22 +5012,22 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
               }}
               aria-describedby={editIssue ? `edit-message-issue-${renderKey}` : `edit-message-help-${renderKey}`}
             />
-            <span id={`edit-message-help-${renderKey}`} className="text-chat-meta text-muted">A edição substitui a mensagem por texto simples; anexos, links e menções não podem ser editados.</span>
+            <span id={`edit-message-help-${renderKey}`} className="text-chat-meta text-muted">{t("chat-screen.editHelp")}</span>
             {editIssue && <span id={`edit-message-issue-${renderKey}`} className="text-chat-meta text-danger" role="alert">{editIssue.message}</span>}
             <div className="flex justify-end gap-2">
-              <button className="rounded-md px-2.5 py-1.5 text-xs text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" type="button" onClick={cancelEditing} disabled={isChangingMessage}>Cancelar</button>
+              <button className="rounded-md px-2.5 py-1.5 text-xs text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" type="button" onClick={cancelEditing} disabled={isChangingMessage}>{t("chat-screen.cancel")}</button>
               <button className="inline-flex items-center gap-1.5 rounded-md bg-brand px-2.5 py-1.5 text-xs font-medium text-on-brand hover:bg-brand-bright focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" type="submit" disabled={isChangingMessage || !editBody.trim() || editBody.trim() === message.body}>
-                {isChangingMessage && <LoaderCircle className="animate-spin" size={13} aria-hidden="true" />}{isChangingMessage ? "Salvando…" : "Salvar"}
+                {isChangingMessage && <LoaderCircle className="animate-spin" size={13} aria-hidden="true" />}{isChangingMessage ? t("chat-screen.saving") : t("chat-screen.save")}
               </button>
             </div>
           </form>}
           {!isEditing && isDeleted
-            ? <div><span>Essa mensagem foi excluída</span>{message.isMine && message.senderId && <button className="ml-1 text-sm font-medium text-brand-bright underline-offset-2 hover:underline disabled:cursor-wait disabled:opacity-60" type="button" onClick={onRestore} disabled={isRestoring} aria-busy={isRestoring}>{isRestoring ? "Restaurando…" : "Desfazer"}</button>}</div>
+            ? <div><span>{t("chat-screen.deletedMessage")}</span>{message.isMine && message.senderId && <button className="ml-1 text-sm font-medium text-brand-bright underline-offset-2 hover:underline disabled:cursor-wait disabled:opacity-60" type="button" onClick={onRestore} disabled={isRestoring} aria-busy={isRestoring}>{isRestoring ? t("chat-screen.restoring") : t("chat-screen.undo")}</button>}</div>
             : !isEditing && <MessageContentView chatId={message.chatId} messageId={message.id} content={message.content} fallback={message.body} isMine={message.isMine} onOpenMentionProfile={onOpenMentionProfile} />}
           </div>
           {message.isMine && message.deliveryState === "sent" && (
-            <span className={chatUiStyles.messageMetadata.sentState} title="Enviada">
-              <Check size={13} aria-label="Enviada" />
+            <span className={chatUiStyles.messageMetadata.sentState} title={t("chat-screen.sent")}>
+              <Check size={13} aria-label={t("chat-screen.sent")} />
             </span>
           )}
           </div>
@@ -5004,8 +5040,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
           </div>}
         </div>
         {message.isMine && message.deliveryState === "failed" && (canRetry
-          ? <button className="mx-0.5 mt-[3px] inline-flex items-center gap-1 text-[10px] text-danger hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" type="button" onClick={onRetry} aria-label="Mensagem não enviada. Tentar novamente"><RefreshCw size={11} aria-hidden="true" /> Tentar novamente</button>
-          : <small className="mx-0.5 mt-[3px] text-[9px] text-danger" role="status">Não enviado</small>)}
+          ? <button className="mx-0.5 mt-[3px] inline-flex items-center gap-1 text-[10px] text-danger hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright" type="button" onClick={onRetry} aria-label={t("chat-screen-labels.retryMessage")}><RefreshCw size={11} aria-hidden="true" /> {t("chat-screen-labels.retry")}</button>
+          : <small className="mx-0.5 mt-[3px] text-[9px] text-danger" role="status">{t("chat-screen-labels.notSent")}</small>)}
       </div>
     </article>
   );

@@ -1,16 +1,18 @@
+import { useLocale } from "../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   Building2, Search, Smile, SmilePlus, X,
 } from "lucide-react";
 import { channelMediaId, messageMediaUrl, subscribeToMessageMedia } from "../lib/message-media";
+import type { MessageId } from "../i18n/messages";
 
 export type ReactionPerson = { id: string; displayName: string | null; reactedAt: string | null };
 export type MessageReactionSummary = { reactionType: string; count: number; isMine: boolean; customContentId?: string | null; displayName?: string | null; people: ReactionPerson[] };
 
 export const REACTION_OPTIONS = [
-  { type: "👍", label: "Curtir" }, { type: "❤️", label: "Amor" }, { type: "😂", label: "Rir" },
-  { type: "😮", label: "Surpresa" }, { type: "😢", label: "Triste" }, { type: "😠", label: "Bravo" },
+  { type: "👍", label: "Like" }, { type: "❤️", label: "Love" }, { type: "😂", label: "Laugh" },
+  { type: "😮", label: "Surprised" }, { type: "😢", label: "Sad" }, { type: "😠", label: "Angry" },
 ];
 
 type TeamsEmojiAsset = { id: string; version: string };
@@ -53,7 +55,7 @@ type EmojiEntry = { glyph: string; label: string; teamsAsset?: TeamsEmojiAsset }
 type EmojiCategory = { id: string; label: string; icon: typeof Smile; items: EmojiEntry[] };
 
 const RECENT_STORAGE_KEY = "superior-teams:reaction-picker:recent-v1";
-const DEFAULT_RECENTS: EmojiEntry[] = REACTION_OPTIONS.map(({ type, label }) => ({ glyph: type, label }));
+const DEFAULT_RECENTS: EmojiEntry[] = REACTION_OPTIONS.map(({ type }) => ({ glyph: type, label: type }));
 
 function getRecentEmojis(): string[] {
   try {
@@ -101,23 +103,26 @@ function getPickerBounds(anchor: HTMLElement): PickerBounds {
 }
 
 function ReactionPickerPanel({ onSelect, anchorRef, panelElementRef }: { onSelect: (emoji: EmojiEntry) => void; anchorRef: RefObject<HTMLButtonElement | null>; panelElementRef: RefObject<HTMLDivElement | null> }) {
+  const { t, locale } = useLocale();
+
+
   const [category, setCategory] = useState("recent");
   const [query, setQuery] = useState("");
   const [placement, setPlacement] = useState<PickerPlacement>("above");
   const [position, setPosition] = useState<{ top: number; left: number; width: number; height: number } | null>(null);
   const [catalog, setCatalog] = useState<EmojiCategory[]>([]);
-  const [tabs, setTabs] = useState<{ id: string; label: string; icon: typeof Smile }[]>([{ id: "recent", label: "Recentes", icon: Smile }]);
+  const [tabs, setTabs] = useState<{ id: string; label: string; icon: typeof Smile }[]>([{ id: "recent", label: t("reaction.recent"), icon: Smile }]);
   const [recent] = useState<string[]>(() => getRecentEmojis());
   useEffect(() => {
     let active = true;
     void import("./reaction-emoji-catalog").then(({ categories: loadedCategories, categoryTabs, teamsEmojiAsset }) => {
       if (active) {
         setCatalog(loadedCategories.map((group) => ({ ...group, items: group.items.map((item) => ({ ...item, teamsAsset: teamsEmojiAsset(item.glyph) })) })));
-        setTabs(categoryTabs);
+        setTabs(categoryTabs.map((tab) => ({ ...tab, label: reactionCategoryLabel(tab.id, t) })));
       }
     });
     return () => { active = false; };
-  }, []);
+  }, [locale, t("reaction.recent")]);
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
     const panel = panelElementRef.current;
@@ -160,11 +165,13 @@ function ReactionPickerPanel({ onSelect, anchorRef, panelElementRef }: { onSelec
     return allItems.filter((item) => {
       if (seen.has(item.glyph)) return false;
       seen.add(item.glyph);
-      return item.glyph.includes(needle) || item.label.toLocaleLowerCase().includes(needle);
+      // Catalog annotations are currently authored in Brazilian Portuguese. Avoid
+      // exposing those untranslated search terms in other UI locales.
+      return item.glyph.includes(needle) || (locale === "pt-BR" && item.label.toLocaleLowerCase().includes(needle));
     }).slice(0, 240);
-  }, [allItems, query]);
+  }, [allItems, locale, query]);
   const recentItems = recent.map((glyph) => allItems.find((item) => item.glyph === glyph) ?? { glyph, label: glyph });
-  const source = matches ?? (category === "recent" ? recentItems.length ? recentItems : DEFAULT_RECENTS.map((item) => ({ ...item, teamsAsset: allItems.find((entry) => entry.glyph === item.glyph)?.teamsAsset })) : catalog.find((item) => item.id === category)?.items ?? []);
+  const source = matches ?? (category === "recent" ? recentItems.length ? recentItems : DEFAULT_RECENTS.map((item, index) => ({ ...item, label: t(`reaction.reactions.${index}` as MessageId) ?? t("reaction.emoji"), teamsAsset: allItems.find((entry) => entry.glyph === item.glyph)?.teamsAsset })) : catalog.find((item) => item.id === category)?.items ?? []);
   const uniqueItems = useMemo(() => {
     const seen = new Set<string>();
     return source.filter((item) => seen.has(item.glyph) ? false : (seen.add(item.glyph), true));
@@ -173,31 +180,41 @@ function ReactionPickerPanel({ onSelect, anchorRef, panelElementRef }: { onSelec
   const panelStyle: CSSProperties = position
     ? { position: "fixed", top: position.top, left: position.left, width: position.width, height: position.height }
     : { position: "fixed", top: 0, left: 0, width: 344, height: 360, visibility: "hidden" };
-  return <div ref={panelElementRef} style={panelStyle} className="z-[10000] flex max-h-[calc(100dvh-16px)] flex-col overflow-hidden rounded-lg border border-line bg-surface-1 text-app-text shadow-panel" role="dialog" aria-label="Seletor de emojis" data-placement={placement}>
+  return <div ref={panelElementRef} style={panelStyle} className="z-[10000] flex max-h-[calc(100dvh-16px)] flex-col overflow-hidden rounded-lg border border-line bg-surface-1 text-app-text shadow-panel" role="dialog" aria-label={t("reaction.picker")} data-placement={placement}>
     <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
       <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border-b-2 border-brand-bright bg-surface-2 px-2 text-muted focus-within:text-app-text">
         <Search size={15} aria-hidden="true" />
-        <input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-app-text outline-none placeholder:text-muted" placeholder="Pesquisar emojis, GIFs ou adesivos" aria-label="Pesquisar emojis, GIFs ou adesivos" />
-        {query && <button type="button" onClick={() => { setQuery(""); searchRef.current?.focus(); }} className="inline-flex size-5 items-center justify-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label="Limpar pesquisa"><X size={13} /></button>}
+        <input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} className="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-app-text outline-none placeholder:text-muted" placeholder={t("reaction.search")} aria-label={t("reaction.search")} />
+        {query && <button type="button" onClick={() => { setQuery(""); searchRef.current?.focus(); }} className="inline-flex size-5 items-center justify-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label={t("reaction.clear")}><X size={13} /></button>}
       </label>
     </div>
     <div className="flex min-h-0 flex-1 flex-col px-3 pt-2">
       <div className="mb-1 flex h-6 shrink-0 items-center justify-between text-[12px] font-medium text-app-text">
-        <span>{matches ? "Resultados" : activeCategory.label}</span>
-        {category === "organization" && <span className="text-[10px] font-normal text-muted">Não disponível nesta origem</span>}
+        <span>{matches ? t("reaction.results") : activeCategory.label}</span>
+        {category === "organization" && <span className="text-[10px] font-normal text-muted">{t("reaction.unavailable")}</span>}
       </div>
-      {category === "organization" && !matches ? <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[11px] text-muted"><Building2 size={22} /><span>Os emojis personalizados da organização são fornecidos pela sessão do Teams e não estão disponíveis na API de reações atual.</span></div> : <div className="grid min-h-0 flex-1 auto-rows-[38px] grid-cols-7 content-start justify-items-center gap-0 overflow-y-auto overscroll-contain pb-2" role="listbox" aria-label={matches ? "Resultados de emoji" : activeCategory.label}>
-        {uniqueItems.map((item, index) => <button key={`${item.glyph}-${index}`} type="button" role="option" aria-label={item.label} title={item.label} className="inline-flex size-9 items-center justify-center rounded-md transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => onSelect(item)}><TeamsReactionEmoji glyph={item.glyph} asset={item.teamsAsset} className="size-7" /></button>)}
-        {matches && uniqueItems.length === 0 && <p className="col-span-7 mt-5 text-center text-[11px] text-muted">Nenhum emoji encontrado</p>}
+      {category === "organization" && !matches ? <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[11px] text-muted"><Building2 size={22} /><span>{t("reaction.organizationUnavailable")}</span></div> : <div className="grid min-h-0 flex-1 auto-rows-[38px] grid-cols-7 content-start justify-items-center gap-0 overflow-y-auto overscroll-contain pb-2" role="listbox" aria-label={matches ? t("reaction.resultList") : activeCategory.label}>
+        {uniqueItems.map((item, index) => {
+          const accessibleLabel = category === "recent" && !recentItems.length ? item.label : `${t("reaction.emoji")} ${item.glyph}`;
+          return <button key={`${item.glyph}-${index}`} type="button" role="option" aria-label={accessibleLabel} title={accessibleLabel} className="inline-flex size-9 items-center justify-center rounded-md transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => onSelect(item)}><TeamsReactionEmoji glyph={item.glyph} asset={item.teamsAsset} className="size-7" /></button>;
+        })}
+        {matches && uniqueItems.length === 0 && <p className="col-span-7 mt-5 text-center text-[11px] text-muted">{t("reaction.empty")}</p>}
       </div>}
     </div>
-    <nav className="flex h-9 shrink-0 items-center justify-between border-t border-line bg-surface-2 px-1" aria-label="Categorias de emoji">
+    <nav className="flex h-9 shrink-0 items-center justify-between border-t border-line bg-surface-2 px-1" aria-label={t("reaction.categoryList")}>
       {tabs.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-label={label} title={label} aria-pressed={category === id && !query} onClick={() => { setCategory(id); setQuery(""); }} className={`inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors ${category === id && !query ? "bg-surface-3 text-brand-bright" : "text-muted hover:bg-surface-3 hover:text-app-text"}`}><Icon size={15} strokeWidth={1.8} /></button>)}
     </nav>
   </div>;
 }
 
+function reactionCategoryLabel(categoryId: string, t: (id: MessageId) => string) {
+  return t(`reaction.categories.${categoryId}` as MessageId);
+}
+
 export function MessageReactionPicker({ disabled, onReact, pill = false, toolbar = false }: { disabled: boolean; pendingReactionTypes?: string[]; onReact: (reactionType: string) => void; pill?: boolean; toolbar?: boolean }) {
+  const { t } = useLocale();
+
+
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -215,7 +232,7 @@ export function MessageReactionPicker({ disabled, onReact, pill = false, toolbar
   }, [open]);
   const buttonSize = toolbar ? "h-7 w-7" : pill ? "h-6 w-6" : "h-7 w-7";
   return <div className="relative" ref={rootRef}>
-    <button ref={triggerRef} className={`inline-flex ${buttonSize} cursor-pointer items-center justify-center text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-not-allowed disabled:opacity-50 ${toolbar ? "rounded-md" : pill ? "rounded-full border border-line-soft bg-surface-2" : "rounded-md"}`} type="button" aria-label="Adicionar reação" aria-expanded={open} title="Adicionar reação" disabled={disabled} onClick={() => setOpen((current) => !current)}><SmilePlus size={toolbar ? 16 : pill ? 13 : 11} /></button>
+    <button ref={triggerRef} className={`inline-flex ${buttonSize} cursor-pointer items-center justify-center text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-not-allowed disabled:opacity-50 ${toolbar ? "rounded-md" : pill ? "rounded-full border border-line-soft bg-surface-2" : "rounded-md"}`} type="button" aria-label={t("reaction.add")} aria-expanded={open} title={t("reaction.add")} disabled={disabled} onClick={() => setOpen((current) => !current)}><SmilePlus size={toolbar ? 16 : pill ? 13 : 11} /></button>
     {open && createPortal(<ReactionPickerPanel anchorRef={triggerRef} panelElementRef={panelRef} onSelect={(emoji) => {
       rememberEmoji(emoji.glyph);
       setOpen(false);
@@ -225,24 +242,27 @@ export function MessageReactionPicker({ disabled, onReact, pill = false, toolbar
 }
 
 export function MessageReactionList({ reactions, disabled, pendingReactionTypes = [], onReact, onAdd, chatId, messageId, teamId, channelId, parentMessageId, className = "inline-flex w-fit" }: { reactions: MessageReactionSummary[]; disabled: boolean; pendingReactionTypes?: string[]; onReact: (reactionType: string, remove: boolean) => void; onAdd?: (reactionType: string) => void; chatId?: string; messageId?: string; teamId?: string; channelId?: string; parentMessageId?: string; className?: string }) {
+  const { t } = useLocale();
+
+
   if (!reactions.length) return null;
   const groups = new Map<string, MessageReactionSummary[]>();
   for (const reaction of reactions) {
     const key = reactionGroupKey(reaction.reactionType);
     groups.set(key, [...(groups.get(key) ?? []), reaction]);
   }
-  return <div className={`${className} max-w-full items-center gap-1`} aria-label="Reações da mensagem">
+  return <div className={`${className} max-w-full items-center gap-1`} aria-label={t("reaction.messageReactions")}>
     {[...groups.entries()].map(([key, variants]) => {
       const reaction = variants[0];
       const ownReaction = variants.find((variant) => variant.isMine);
       const count = variants.reduce((sum, variant) => sum + variant.count, 0);
-      const names = variants.flatMap((variant) => variant.people.map((person) => person.displayName || "Participante"));
-      const title = `${ownReaction ? "Remover sua reação" : "Adicionar sua reação"}${names.length ? ` · ${names.join(", ")}` : ""}`;
+      const names = variants.flatMap((variant) => variant.people.map((person) => person.displayName || t("reaction.participant")));
+      const title = `${ownReaction ? t("reaction.removeMine") : t("reaction.addMine")}${names.length ? ` · ${names.join(", ")}` : ""}`;
       const custom = Boolean(reaction.customContentId);
-      const label = reaction.displayName || "Emoji personalizado";
+      const label = reaction.displayName || t("reaction.customEmoji");
       const canLoadCustom = messageId && ((chatId && !teamId && !channelId) || (teamId && channelId));
       const pending = variants.some((variant) => pendingReactionTypes.includes(variant.reactionType));
-      return <button className={`inline-flex h-6 min-w-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full border px-1.5 text-[10px] leading-none tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${ownReaction ? "border-brand-bright bg-brand-wash text-app-text hover:bg-brand-wash" : "border-line-soft bg-surface-2 text-muted hover:border-muted hover:bg-surface-3"}`} key={key} type="button" aria-pressed={Boolean(ownReaction)} aria-label={`${label}, ${count}${ownReaction ? ", sua reação" : ""}`} title={pending ? `${title} (sincronizando)` : title} disabled={disabled || custom} onClick={() => ownReaction ? onReact(ownReaction.reactionType, true) : onAdd?.(key)}>{custom && canLoadCustom ? <HostedReactionEmoji chatId={chatId} messageId={messageId!} teamId={teamId} channelId={channelId} parentMessageId={parentMessageId} hostedId={reaction.customContentId!} alt={label} /> : custom ? <span className="font-chat">{reaction.displayName || ":emoji:"}</span> : <MessageReactionGlyph type={key} className="size-4" />}<span aria-hidden="true">{count}</span></button>;
+      return <button className={`inline-flex h-6 min-w-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full border px-1.5 text-[10px] leading-none tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${ownReaction ? "border-brand-bright bg-brand-wash text-app-text hover:bg-brand-wash" : "border-line-soft bg-surface-2 text-muted hover:border-muted hover:bg-surface-3"}`} key={key} type="button" aria-pressed={Boolean(ownReaction)} aria-label={`${label}, ${count}${ownReaction ? `, ${t("reaction.own")}` : ""}`} title={pending ? `${title} (${t("reaction.syncing")})` : title} disabled={disabled || custom} onClick={() => ownReaction ? onReact(ownReaction.reactionType, true) : onAdd?.(key)}>{custom && canLoadCustom ? <HostedReactionEmoji chatId={chatId} messageId={messageId!} teamId={teamId} channelId={channelId} parentMessageId={parentMessageId} hostedId={reaction.customContentId!} alt={label} /> : custom ? <span className="font-chat">{reaction.displayName || ":emoji:"}</span> : <MessageReactionGlyph type={key} className="size-4" />}<span aria-hidden="true">{count}</span></button>;
     })}
     {onAdd && <MessageReactionPicker disabled={disabled} pendingReactionTypes={pendingReactionTypes} onReact={onAdd} pill />}
   </div>;

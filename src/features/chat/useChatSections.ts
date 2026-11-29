@@ -42,7 +42,7 @@ export function useChatSections(remoteEnabled: boolean, cacheEnabled = remoteEna
       const updated = await invoke<ChatSection[]>("list_chat_sections");
       if (id === requestId.current) commitSections(updated);
     } catch (error) {
-      if (id === requestId.current) setIssue(readAppError(error, "Não foi possível carregar as seções.").message);
+      if (id === requestId.current) setIssue(readAppError(error).message);
     } finally {
       if (id === requestId.current) setLoading(false);
     }
@@ -88,7 +88,7 @@ export function useChatSections(remoteEnabled: boolean, cacheEnabled = remoteEna
     } catch (error) {
       if (id === requestId.current) {
         if (optimistic && previous) commitSections(previous);
-        setIssue(readAppError(error, "Não foi possível salvar a alteração.").message);
+        setIssue(readAppError(error).message);
       }
       return false;
     } finally {

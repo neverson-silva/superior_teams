@@ -1,3 +1,5 @@
+import { useLocale } from "./i18n/LocaleProvider";
+import type { MessageId } from "./i18n/messages";
 import { lazy, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -10,7 +12,7 @@ import { AuthScreen } from "./features/auth/AuthScreen";
 import { StartupExperience } from "./features/auth/StartupExperience";
 import { startChatSyncService } from "./features/chat/chat-sync-service";
 import { availabilityFollowIds, availabilityFollowName, normalizeTeamsIdentity } from "./features/chat/presence-follow";
-import { chatContextCopy } from "./features/chat/chat-context-copy";
+
 import {
   prepareChatStartup,
   syncInitialChatData,
@@ -44,6 +46,12 @@ type ProfileHoverActionRequest = { person: GlobalSearchPerson; action: ProfileHo
 type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
 
+function LocalizedLoadingFallback() {
+  const { t } = useLocale();
+
+  return <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-app-bg text-sm text-muted" role="status" aria-live="polite"><RefreshCw size={16} className="animate-spin" aria-hidden="true" />{t("app-shell.loadingArea")}</div>;
+}
+
 type PresenceNotificationState = { availability: string; observedAt: number };
 
 function isAvailablePresence(availability: string) {
@@ -52,6 +60,8 @@ function isAvailablePresence(availability: string) {
 }
 
 export default function App() {
+  const { t, locale } = useLocale();
+
   const startupCycleInitialized = useRef(false);
   if (!startupCycleInitialized.current) {
     beginStartupCycle("app-open");
@@ -206,13 +216,13 @@ export default function App() {
         && normalizeTeamsIdentity(accountId) !== userKey
         && availabilityFollowIds(accountId).includes(userKey);
       if (isFollowed && previous && !isAvailablePresence(previous.availability) && isAvailablePresence(payload.availability)) {
-        const copy = chatContextCopy();
+
         const displayName = availabilityFollowName(accountId, payload.userId) || payload.userId;
         void isPermissionGranted()
           .then((granted) => {
             if (granted) sendNotification({
-              title: copy.notificationTitle,
-              body: copy.notificationBody(displayName),
+              title: t("chat-context.notificationTitle"),
+              body: t("chat-context.notificationBody", { arg1: displayName }),
             });
           })
           .catch(() => {});
@@ -401,11 +411,11 @@ export default function App() {
                   continue;
                 }
                 const title = decision.includePreview ? conversation.title : "SuperiorTeams";
-                let body = "Nova mensagem";
+                let body = t("app-shell.newMessage");
                 if (decision.includePreview) {
                   const text = message.body.replace(/\s+/g, " ").trim().slice(0, 180);
-                  const groupPrefix = conversation.chatType === "group" ? `${message.senderName.split(/\s+/)[0]}: ` : "";
-                  body = text ? `${groupPrefix}${text}` : "Nova mensagem";
+
+                  body = text ? t("app-shell.notificationPreview", { arg1: message.senderName.split(/\s+/)[0], arg2: text, arg3: conversation.chatType === "group" }) : t("app-shell.newMessage");
                 }
                 sendNotification({
                   title,
@@ -688,7 +698,7 @@ export default function App() {
         const snapshot = await prepareChatStartup();
         if (!active) return;
         if (snapshot.localReadFailed || !snapshot.conversations) {
-          throw new Error("A sincronização terminou, mas não foi possível hidratar as conversas salvas.");
+          throw new Error(t("app-shell.startupHydrationFailed"));
         }
         const accountId = normalizeTeamsIdentity(useAuthStore.getState().currentUserProfile?.id ?? "");
         if (accountId && availabilityNotificationState.current.accountId !== accountId) {
@@ -761,7 +771,7 @@ export default function App() {
         }
       } catch (error) {
         if (!active) return;
-        const issue = readAppError(error, "Não foi possível sincronizar suas conversas.");
+        const issue = readAppError(error, t(`chat-screen.refreshChatsError.${locale}` as MessageId));
         if (isReauthenticationIssue(issue)) {
           useAuthStore.getState().requireReauthentication(issue);
           return;
@@ -777,7 +787,7 @@ export default function App() {
       active = false;
       if (!startupFinished.current) startupWorkStarted.current = false;
     };
-  }, [applyPresenceUpdates, authStatus, chatStartupRetryVersion, finishStartup, profileCacheSafe, profileReady, publishChatStartupStatus]);
+  }, [applyPresenceUpdates, authStatus, chatStartupRetryVersion, finishStartup, locale, profileCacheSafe, profileReady, publishChatStartupStatus]);
 
   useEffect(() => {
     if (authStatus !== "anonymous") return;
@@ -944,7 +954,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
           <AppRail active={screen === "teams" ? "teams" : screen === "calendar" ? "calendar" : screen === "settings" ? "settings" : "chat"} onNavigate={navigateScreen} />
           <main className="relative min-w-0 flex-1 overflow-hidden bg-app-bg max-[680px]:pb-14">
-            <Suspense fallback={<div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-app-bg text-sm text-muted" role="status" aria-live="polite"><RefreshCw size={16} className="animate-spin" aria-hidden="true" />Carregando esta área…</div>}>
+            <Suspense fallback={<LocalizedLoadingFallback />}>
               {screen === "chat" && <div className="absolute inset-0 animate-[app-screen-enter_160ms_cubic-bezier(0.2,0.75,0.25,1)] motion-reduce:animate-none">
                 <ChatScreen
                 onNavigate={navigateScreen}

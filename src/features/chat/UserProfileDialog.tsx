@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { BriefcaseBusiness, Clock3, LoaderCircle, Mail, MessageCircle, Network, Phone, RefreshCw, Video, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -25,6 +26,8 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
   onOpenChat: (userId: string) => Promise<void>;
   onStartCall: (userId: string, withVideo: boolean) => Promise<void>;
 }) {
+  const { t, locale } = useLocale();
+
   const dialogRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const requestId = useRef(0);
@@ -51,7 +54,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
   const profile = profileState.userId === userId ? profileState.profile : null;
   const profileStateForUser = profileState.userId === userId ? profileState.state : "loading";
   const profileIssue = profileState.userId === userId ? profileState.issue : "";
-  const displayName = profile?.displayName?.trim() || mentionName.trim() || "Usuário do Teams";
+  const displayName = profile?.displayName?.trim() || mentionName.trim() || t("profile-hover.unknownUser");
   const department = profile?.department?.trim() || "";
   const title = profile?.jobTitle?.trim() || "";
   const email = profile?.mail?.trim() || profile?.userPrincipalName?.trim() || "";
@@ -60,7 +63,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
     ? toAvatarPresence(presence.availability, presence.activity, presence.outOfOffice)
     : null;
   const presenceLabel = presence
-    ? describePresence(presence.availability, presence.activity, presence.outOfOffice)
+    ? describePresence(presence.availability, presence.activity, presence.outOfOffice, locale)
     : "";
 
   const loadProfile = useCallback(async () => {
@@ -72,7 +75,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       if (currentRequest === requestId.current) setProfileState({ userId, profile: result, state: "success", issue: "" });
     } catch (error) {
       if (currentRequest !== requestId.current) return;
-      const result = readAppError(error, "Não foi possível carregar as informações deste perfil.");
+      const result = readAppError(error, t("profile-hover.profileUnavailable"));
       setProfileState({
         userId,
         profile: cached,
@@ -80,7 +83,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
         issue: result.message,
       });
     }
-  }, [userId]);
+  }, [t("profile-hover.profileUnavailable"), userId]);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -113,11 +116,11 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       if (active) usePresenceStore.getState().applyUpdates(snapshot.presence);
     }).catch((error: unknown) => {
       if (active && !usePresenceStore.getState().byUserId[presenceKey(userId)]) {
-        setPresenceIssue(readAppError(error, "Não foi possível carregar a presença.").message);
+        setPresenceIssue(readAppError(error, t("profile-hover.presenceUnavailable")).message);
       }
     }).finally(() => { if (active) setPresenceLoading(false); });
     return () => { active = false; };
-  }, [userId]);
+  }, [t("profile-hover.presenceUnavailable"), userId]);
 
   function handleDialogKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     if (event.key !== "Tab" || !dialogRef.current) return;
@@ -147,7 +150,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       const value = await invoke<OrgChart>("get_chat_user_org_chart", { userId });
       setOrgState({ status: "success", value, issue: "" });
     } catch (error) {
-      setOrgState({ status: "error", value: null, issue: readAppError(error, "Não foi possível carregar o organograma.").message });
+      setOrgState({ status: "error", value: null, issue: readAppError(error, t("profile-hover.profileUnavailable")).message });
     }
   };
 
@@ -158,7 +161,7 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
       if (action === "chat") await onOpenChat(userId);
       else await onStartCall(userId, action === "video");
     } catch (error) {
-      setActionIssue(readAppError(error, "Não foi possível concluir esta ação.").message);
+      setActionIssue(readAppError(error, t("profile-hover.profileUnavailable")).message);
     } finally {
       setActionState(null);
     }
@@ -195,17 +198,17 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
 
         <div className="min-w-0 flex-1 pt-1 max-sm:pt-0">
           <h2 id="user-profile-title" className="m-0 break-words text-[22px] font-bold leading-tight tracking-[-0.02em] max-lg:text-xl max-sm:text-lg">
-            {displayName || (loadingProfile ? <Skeleton className="mt-2 h-8 w-64 max-sm:h-6 max-sm:w-40" /> : "Usuário do Teams")}
+            {loadingProfile && !profile ? <Skeleton className="mt-2 h-8 w-64 max-sm:h-6 max-sm:w-40" /> : displayName}
           </h2>
           <div className="mt-2 min-h-5 text-[14px] leading-5 text-muted max-sm:mt-1 max-sm:text-xs">
             {department || title || (loadingProfile ? <Skeleton className="mt-1 h-4 w-56 max-sm:w-36" /> : <span>&nbsp;</span>)}
           </div>
-          <div className="mt-2 flex items-center gap-3" aria-label="Ações do perfil">
-            <ProfileActionButton label="Conversar" busy={actionState === "chat"} disabled={actionState !== null} onClick={() => void runProfileAction("chat")}><MessageCircle /></ProfileActionButton>
-            <ProfileActionButton label="Ver organograma" busy={orgState.status === "loading"} disabled={orgState.status === "loading"} onClick={() => void openOrganization()}><Network /></ProfileActionButton>
-            <ProfileActionButton label="Iniciar chamada de vídeo" busy={actionState === "video"} disabled={actionState !== null} onClick={() => void runProfileAction("video")}><Video /></ProfileActionButton>
-            <ProfileActionButton label="Iniciar chamada de áudio" busy={actionState === "audio"} disabled={actionState !== null} onClick={() => void runProfileAction("audio")}><Phone /></ProfileActionButton>
-            <span className="grid size-7 place-items-center text-microsoft-blue" aria-label="LinkedIn" title="LinkedIn"><span className="grid size-3.5 place-items-center rounded-[1px] bg-microsoft-blue text-[10px] font-bold leading-none text-surface-1">in</span></span>
+          <div className="mt-2 flex items-center gap-3" aria-label={t("profile-hover.profileActions")}>
+            <ProfileActionButton label={t("profile-hover.chat")} busy={actionState === "chat"} disabled={actionState !== null} onClick={() => void runProfileAction("chat")}><MessageCircle /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.org")} busy={orgState.status === "loading"} disabled={orgState.status === "loading"} onClick={() => void openOrganization()}><Network /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.video")} busy={actionState === "video"} disabled={actionState !== null} onClick={() => void runProfileAction("video")}><Video /></ProfileActionButton>
+            <ProfileActionButton label={t("profile-hover.audio")} busy={actionState === "audio"} disabled={actionState !== null} onClick={() => void runProfileAction("audio")}><Phone /></ProfileActionButton>
+            <span className="grid size-7 place-items-center text-microsoft-blue" aria-label={t("profile-hover.linkedin")} title={t("profile-hover.linkedin")}><span className="grid size-3.5 place-items-center rounded-[1px] bg-microsoft-blue text-[10px] font-bold leading-none text-surface-1">in</span></span>
           </div>
           {profileIssue && !profile && <p className="mb-0 mt-2 max-w-2xl text-xs text-danger" role="alert">{profileIssue}</p>}
           {actionIssue && <p className="mb-0 mt-1 text-xs text-danger" role="alert">{actionIssue}</p>}
@@ -215,12 +218,12 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
           ref={closeRef}
           type="button"
           className="absolute right-4 top-4 grid size-7 shrink-0 cursor-pointer place-items-center rounded-md text-muted transition-colors duration-100 hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright max-sm:right-3 max-sm:top-3"
-          aria-label="Fechar perfil"
+          aria-label={t("profile-hover.close")}
           onClick={onClose}
         ><X size={16} /></button>
       </header>
 
-      <nav className="flex min-h-11 shrink-0 gap-6 border-b border-line px-6 max-lg:min-h-10 max-lg:px-6 max-sm:gap-5 max-sm:px-5" role="tablist" aria-label="Seções do perfil">
+      <nav className="flex min-h-11 shrink-0 gap-6 border-b border-line px-6 max-lg:min-h-10 max-lg:px-6 max-sm:gap-5 max-sm:px-5" role="tablist" aria-label={t("profile-hover.profileSections")}>
         {(["overview", "profile"] as const).map((value) => <button
           key={value}
           type="button"
@@ -231,22 +234,22 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
           aria-selected={tab === value}
           tabIndex={tab === value ? 0 : -1}
           onClick={() => setTab(value)}
-        >{value === "overview" ? "Visão geral" : "Perfil"}</button>)}
+        >{value === "overview" ? t("profile-hover.overview") : t("profile-hover.profile")}</button>)}
       </nav>
 
       <div id="user-profile-panel" className="min-h-0 flex-1 overflow-y-auto px-6 py-4 max-sm:px-5" role="tabpanel" aria-labelledby={`user-profile-tab-${tab}`} aria-live="polite">
         {orgOpen ? <section aria-labelledby="user-profile-org-title" className="flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-3"><h3 id="user-profile-org-title" className="m-0 text-base font-semibold">Organograma</h3><button type="button" className="cursor-pointer text-sm text-brand-bright hover:underline" onClick={() => setOrgOpen(false)}>Voltar ao perfil</button></div>
-          {orgState.status === "loading" ? <div className="flex flex-col gap-3" role="status" aria-label="Carregando organograma"><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
-            : orgState.status === "error" ? <div role="alert" className="flex items-center gap-3 text-sm text-danger">{orgState.issue}<button type="button" className="cursor-pointer text-brand-bright" onClick={() => { setOrgState({ status: "idle", value: null, issue: "" }); void openOrganization(); }}>Tentar novamente</button></div>
+          <div className="flex items-center justify-between gap-3"><h3 id="user-profile-org-title" className="m-0 text-base font-semibold">{t("profile-hover.orgChart")}</h3><button type="button" className="cursor-pointer text-sm text-brand-bright hover:underline" onClick={() => setOrgOpen(false)}>{t("profile-hover.backToProfile")}</button></div>
+          {orgState.status === "loading" ? <div className="flex flex-col gap-3" role="status" aria-label={t("profile-hover.loadingOrg")}><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
+            : orgState.status === "error" ? <div role="alert" className="flex items-center gap-3 text-sm text-danger">{orgState.issue}<button type="button" className="cursor-pointer text-brand-bright" onClick={() => { setOrgState({ status: "idle", value: null, issue: "" }); void openOrganization(); }}>{t("profile-hover.retry")}</button></div>
               : <div className="flex flex-col gap-3">
-                {orgState.value?.manager && <OrgPersonRow person={orgState.value.manager} label="Gerente" />}
-                <OrgPersonRow person={{ id: userId, displayName, jobTitle: title || null }} label="Esta pessoa" />
-                {(orgState.value?.directReports ?? []).map((person) => <OrgPersonRow key={person.id} person={person} label="Relatório direto" />)}
-                {!orgState.value?.manager && !orgState.value?.directReports.length && <p className="m-0 text-sm text-muted">O Teams não disponibilizou informações de organograma para esta pessoa.</p>}
+                {orgState.value?.manager && <OrgPersonRow person={orgState.value.manager} label={t("profile-hover.manager")} unknownUser={t("profile-hover.unknownUser")} />}
+                <OrgPersonRow person={{ id: userId, displayName, jobTitle: title || null }} label={t("profile-hover.thisPerson")} unknownUser={t("profile-hover.unknownUser")} />
+                {(orgState.value?.directReports ?? []).map((person) => <OrgPersonRow key={person.id} person={person} label={t("profile-hover.directReport")} unknownUser={t("profile-hover.unknownUser")} />)}
+                {!orgState.value?.manager && !orgState.value?.directReports.length && <p className="m-0 text-sm text-muted">{t("profile-hover.noOrg")}</p>}
               </div>}
         </section> : tab === "overview" ? <div className="flex flex-col gap-5 max-sm:gap-4">
-          <section className="rounded-md border border-line bg-transparent px-3 py-4" aria-label="Disponibilidade">
+          <section className="rounded-md border border-line bg-transparent px-3 py-4" aria-label={t("profile-hover.availability")}>
             <div className="flex min-h-11 items-center gap-3">
               {availability
                 ? <PresenceIndicator presence={availability} label={presenceLabel} variant="status" />
@@ -258,44 +261,44 @@ export function UserProfileDialog({ userId, mentionName, onClose, onOpenChat, on
                   ? <p className="m-0 text-[14px] font-semibold leading-5 max-sm:text-sm">{presenceLabel}</p>
                   : presenceLoading
                     ? <Skeleton className="h-5 w-40 max-sm:w-36" />
-                    : <p className="m-0 text-[14px] font-semibold leading-5 max-sm:text-sm">{presenceIssue ? "Presença indisponível" : "Status de presença indisponível"}</p>}
+                    : <p className="m-0 text-[14px] font-semibold leading-5 max-sm:text-sm">{presenceIssue ? t("profile-hover.presenceUnavailable") : t("profile-hover.statusUnavailable")}</p>}
                 {availability
-                  ? <p className="m-0 mt-0.5 text-xs leading-4 text-muted max-sm:text-xs">Presença atual do Teams</p>
+                  ? <p className="m-0 mt-0.5 text-xs leading-4 text-muted max-sm:text-xs">{t("profile-hover.currentPresence")}</p>
                   : presenceLoading
                     ? <Skeleton className="mt-1 h-4 w-56 max-sm:w-48" />
-                    : <p className="m-0 mt-0.5 text-xs leading-4 text-muted max-sm:text-xs">{presenceIssue || "O Teams ainda não informou o status desta pessoa."}</p>}
+                    : <p className="m-0 mt-0.5 text-xs leading-4 text-muted max-sm:text-xs">{presenceIssue || t("profile-hover.teamsPresenceUnavailable")}</p>}
               </div>
             </div>
           </section>
 
           <section aria-labelledby="user-profile-contact-title">
-          <h3 id="user-profile-contact-title" className="mb-4 mt-0 text-base font-semibold max-sm:mb-3 max-sm:text-sm">Informações de contato</h3>
-            {loadingProfile ? <div className="grid grid-cols-3 gap-x-8 gap-y-7 max-lg:grid-cols-2 max-md:grid-cols-1" aria-label="Carregando informações de contato" role="status">
+          <h3 id="user-profile-contact-title" className="mb-4 mt-0 text-base font-semibold max-sm:mb-3 max-sm:text-sm">{t("profile-hover.contactTitle")}</h3>
+            {loadingProfile ? <div className="grid grid-cols-3 gap-x-8 gap-y-7 max-lg:grid-cols-2 max-md:grid-cols-1" aria-label={t("profile-hover.loadingContact")} role="status">
               <ContactSkeleton />
               <ContactSkeleton />
               <ContactSkeleton />
             </div> : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert">
               <p className="m-0 text-sm text-danger">{profileIssue}</p>
               <button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => void loadProfile()}>
-                <RefreshCw size={14} /> Tentar novamente
+                <RefreshCw size={14} /> {t("profile-hover.retry")}
               </button>
             </div> : <>
-              {profileIssue && <p className="mb-5 mt-0 rounded-md border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning" role="status">Os dados salvos continuam visíveis. A atualização falhou: {profileIssue}</p>}
-              {noContactData ? <p className="m-0 text-base text-muted">O Teams não retornou informações de contato para este usuário.</p> : <div className="grid grid-cols-3 gap-x-8 gap-y-7 max-lg:grid-cols-2 max-md:grid-cols-1">
-                <ProfileInfoItem icon={<Mail size={21} />} label="Email" value={email || "Não informado"} href={email ? `mailto:${email}` : undefined} />
-                <ProfileInfoItem icon={<MessageCircle size={21} />} label="Chat" value={principal || "Não informado"} />
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label="Departamento" value={department || "Não informado"} />
+              {profileIssue && <p className="mb-5 mt-0 rounded-md border border-warning-border bg-warning-subtle px-3 py-2 text-xs text-warning" role="status">{t("profile-hover.savedDataVisible")} {t("profile-hover.refreshFailed")} {profileIssue}</p>}
+              {noContactData ? <p className="m-0 text-base text-muted">{t("profile-hover.teamsNotReported")}</p> : <div className="grid grid-cols-3 gap-x-8 gap-y-7 max-lg:grid-cols-2 max-md:grid-cols-1">
+                <ProfileInfoItem icon={<Mail size={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} href={email ? `mailto:${email}` : undefined} />
+                <ProfileInfoItem icon={<MessageCircle size={21} />} label={t("profile-hover.chat")} value={principal || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
               </div>}
             </>}
           </section>
         </div> : <section aria-labelledby="user-profile-details-title">
-          <h3 id="user-profile-details-title" className="mb-4 mt-0 text-base font-semibold max-sm:text-sm">Perfil</h3>
-          {loadingProfile ? <div className="grid grid-cols-2 gap-x-10 gap-y-7 max-md:grid-cols-1" role="status" aria-label="Carregando perfil"><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
-            : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert"><p className="m-0 text-sm text-danger">{profileIssue}</p><button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text hover:bg-surface-3" onClick={() => void loadProfile()}><RefreshCw size={14} /> Tentar novamente</button></div>
+          <h3 id="user-profile-details-title" className="mb-4 mt-0 text-base font-semibold max-sm:text-sm">{t("profile-hover.profile")}</h3>
+          {loadingProfile ? <div className="grid grid-cols-2 gap-x-10 gap-y-7 max-md:grid-cols-1" role="status" aria-label={t("profile-hover.profileLoading")}><ContactSkeleton /><ContactSkeleton /><ContactSkeleton /></div>
+            : profileStateForUser === "error" && !profile ? <div className="flex min-h-28 flex-col items-start justify-center gap-3" role="alert"><p className="m-0 text-sm text-danger">{profileIssue}</p><button type="button" className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text hover:bg-surface-3" onClick={() => void loadProfile()}><RefreshCw size={14} /> {t("profile-hover.retry")}</button></div>
               : <div className="grid grid-cols-2 gap-x-10 gap-y-7 max-md:grid-cols-1">
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label="Cargo" value={title || "Não informado"} />
-                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label="Departamento" value={department || "Não informado"} />
-                <ProfileInfoItem icon={<Mail size={21} />} label="Email" value={email || "Não informado"} />
+                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.jobTitle")} value={title || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<BriefcaseBusiness size={21} />} label={t("profile-hover.department")} value={department || t("profile-hover.noContactData")} />
+                <ProfileInfoItem icon={<Mail size={21} />} label={t("profile-hover.email")} value={email || t("profile-hover.noContactData")} />
               </div>}
         </section>}
       </div>
@@ -320,10 +323,10 @@ function ProfileActionButton({ label, children, busy = false, disabled = false, 
   </button>;
 }
 
-function OrgPersonRow({ person, label }: { person: OrgChartPerson; label: string }) {
+function OrgPersonRow({ person, label, unknownUser }: { person: OrgChartPerson; label: string; unknownUser: string }) {
   return <div className="flex items-center gap-3 rounded-md border border-line px-3 py-2.5">
     <span className="grid size-9 shrink-0 place-items-center rounded-full bg-surface-3 text-xs font-semibold text-muted">{profileInitials(person.displayName || "?")}</span>
-    <span className="min-w-0"><span className="block text-xs text-muted">{label}</span><span className="block truncate text-sm font-medium">{person.displayName || "Usuário do Teams"}</span>{person.jobTitle && <span className="block truncate text-xs text-muted">{person.jobTitle}</span>}</span>
+    <span className="min-w-0"><span className="block text-xs text-muted">{label}</span><span className="block truncate text-sm font-medium">{person.displayName || unknownUser}</span>{person.jobTitle && <span className="block truncate text-xs text-muted">{person.jobTitle}</span>}</span>
   </div>;
 }
 

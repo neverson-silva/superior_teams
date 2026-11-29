@@ -1,8 +1,9 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Conversation } from "./chat-types";
 import type { ChatSection } from "./useChatSections";
-import { chatContextCopy } from "./chat-context-copy";
+
 import { TeamsFluentIcon } from "./TeamsFluentIcon";
 
 type Props = {
@@ -35,6 +36,7 @@ const itemClass = "flex min-h-5 w-full cursor-pointer items-center gap-1 rounded
 const divider = "my-0.5 h-px shrink-0 bg-line";
 
 export function ChatContextMenu(props: Props) {
+  const { t } = useLocale();
   const {
     chat, x, y, anchor, sections, currentSection, muted, muteReady,
     availabilityFollowSupported, availabilityFollowed, onClose, onOpenWindow,
@@ -42,7 +44,7 @@ export function ChatContextMenu(props: Props) {
     onToggleAvailabilityFollow, onManageApps, onWorkflows, onCopyLink,
     onRemoveHistory, onHide,
   } = props;
-  const copy = chatContextCopy();
+
   const menuRef = useRef<HTMLDivElement>(null);
   const moveItemRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
@@ -176,14 +178,14 @@ export function ChatContextMenu(props: Props) {
       className="fixed z-[12000] h-[373px] w-[227px] max-h-[calc(100dvh-16px)] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1 text-[8px] leading-[10px] font-normal text-app-text shadow-2xl animate-profile-menu-enter motion-reduce:animate-none"
       style={{ left: position.x, top: position.y }}
       role="menu"
-      aria-label={copy.actionsFor(chat.title)}
+      aria-label={t("chat-context.actionsFor", { arg1: chat.title })}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {action(copy.openWindow, "windowNew", onOpenWindow)}
+      {action(t("chat-context.openWindow"), "windowNew", onOpenWindow)}
       <div className={divider} />
       {chat.isUnread === true
-        ? action(copy.markRead, "mailUnread", onMarkRead)
-        : action(copy.markUnread, "mailUnread", onMarkUnread)}
+        ? action(t("chat-context.markRead"), "mailUnread", onMarkRead)
+        : action(t("chat-context.markUnread"), "mailUnread", onMarkUnread)}
       <div ref={moveItemRef} className="relative" onMouseEnter={keepSubmenuOpen} onMouseLeave={(event) => {
         if (!submenuRef.current?.contains(event.relatedTarget as Node | null)) scheduleSubmenuClose();
       }}>
@@ -203,7 +205,7 @@ export function ChatContextMenu(props: Props) {
           }}
         >
           <TeamsFluentIcon name="star" size={10} className="shrink-0 text-muted" />
-          <span className="min-w-0 flex-1 truncate">{copy.moveToSection}</span>
+          <span className="min-w-0 flex-1 truncate">{t("chat-context.moveToSection")}</span>
           <TeamsFluentIcon name="chevronRight" size={10} className="shrink-0 text-muted" />
         </button>
         {moveOpen && createPortal(<div
@@ -211,7 +213,7 @@ export function ChatContextMenu(props: Props) {
           className="fixed z-[12001] max-h-[calc(100dvh-16px)] w-[200px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[6px] border border-line bg-chat-menu-background p-1 text-[8px] leading-[10px] font-normal text-app-text shadow-2xl animate-profile-submenu-enter motion-reduce:animate-none"
           style={{ top: submenuPosition.top, left: submenuPosition.left }}
           role="menu"
-          aria-label={copy.moveToSection}
+          aria-label={t("chat-context.moveToSection")}
           onMouseEnter={keepSubmenuOpen}
           onMouseLeave={(event) => {
             if (!moveItemRef.current?.contains(event.relatedTarget as Node | null)) scheduleSubmenuClose();
@@ -226,26 +228,26 @@ export function ChatContextMenu(props: Props) {
           <div className={divider} />
           <button type="button" role="menuitem" className={itemClass} onClick={() => { onCreateSection(); onClose(); }}>
             <TeamsFluentIcon name="star" size={10} className="shrink-0 text-muted" />
-            <span className="min-w-0 flex-1 truncate">{copy.newSection}</span>
+            <span className="min-w-0 flex-1 truncate">{t("chat-context.newSection")}</span>
           </button>
         </div>, document.body)}
       </div>
       <button type="button" role="menuitem" className={itemClass} disabled={!muteReady} onClick={() => { onMute(); onClose(); }}>
         <TeamsFluentIcon name={muted ? "alert" : "alertOff"} size={10} className="shrink-0 text-muted" />
-        <span className="min-w-0 flex-1 truncate">{muteReady ? muted ? copy.unmute : copy.mute : copy.loadingMute}</span>
+        <span className="min-w-0 flex-1 truncate">{muteReady ? muted ? t("chat-context.unmute") : t("chat-context.mute") : t("chat-context.loadingMute")}</span>
       </button>
       {availabilityFollowSupported && action(
-        availabilityFollowed ? copy.stopAvailabilityNotifications : copy.notifyWhenAvailable,
+        availabilityFollowed ? t("chat-context.stopAvailabilityNotifications") : t("chat-context.notifyWhenAvailable"),
         "available",
         onToggleAvailabilityFollow,
         { accent: availabilityFollowed },
       )}
-      {action(copy.manageApps, "apps", onManageApps)}
-      {action(copy.workflows, "workflow", onWorkflows)}
-      {action(copy.copyLink, "link", onCopyLink)}
+      {action(t("chat-context.manageApps"), "apps", onManageApps)}
+      {action(t("chat-context.workflows"), "workflow", onWorkflows)}
+      {action(t("chat-context.copyLink"), "link", onCopyLink)}
       <div className={divider} />
-      {action(copy.removeHistory, "delete", onRemoveHistory, { danger: true })}
-      {action(copy.hide, "eyeOff", onHide)}
+      {action(t("chat-context.removeHistory"), "delete", onRemoveHistory, { danger: true })}
+      {action(t("chat-context.hide"), "eyeOff", onHide)}
     </div>
   );
 

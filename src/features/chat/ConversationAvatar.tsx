@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState } from "react";
 import { BellOff, CalendarDays, UserRound } from "lucide-react";
 import { Avatar } from "../../components/Avatar";
@@ -34,11 +35,12 @@ export function ConversationAvatar({
   const [customPhoto, setCustomPhoto] = useState<{ chatId: string; src: string | null }>();
   const [photoRetryState, setPhotoRetryState] = useState({ chatId, attempt: 0 });
   const currentUserId = useCurrentTeamsUserId();
+  const { t, locale } = useLocale();
   const profileDisplayName = useAuthStore((state) => state.currentUserProfile?.displayName ?? null);
   const presenceUserId = conversationPresenceUserId(group, chatId, members.map((member) => member.userId), currentUserId);
   const peerPresence = usePresenceStore((state) => presenceUserId ? state.byUserId[presenceKey(presenceUserId)] : undefined);
   const presence = conversationAvatarPresence(group, peerPresence?.availability, peerPresence?.activity, peerPresence?.outOfOffice);
-  const presenceLabel = group ? undefined : describePresence(peerPresence?.availability, peerPresence?.activity, peerPresence?.outOfOffice);
+  const presenceLabel = group ? undefined : describePresence(peerPresence?.availability, peerPresence?.activity, peerPresence?.outOfOffice, locale);
   const identityReady = Boolean(currentUserId);
   const photoRetryAttempt = photoRetryState.chatId === chatId ? photoRetryState.attempt : 0;
   const visibleMembers = meeting ? [] : group
@@ -113,7 +115,7 @@ export function ConversationAvatar({
     <span ref={root} className="inline-flex shrink-0">
       <Avatar initials={initials} color={color} size={size === "lg" ? "chat-header" : size === "list" ? "chat-list" : "chat"} presence={muted ? undefined : presence} presenceLabel={presenceLabel} presenceRingClassName={presenceRingClassName} showPresence={!muted && !group && !meeting}>
         {muted ? (
-          <span className="absolute inset-0 grid place-items-center rounded-[inherit] bg-surface-3 text-muted" aria-label="Conversa silenciada" title="Conversa silenciada">
+          <span className="absolute inset-0 grid place-items-center rounded-[inherit] bg-surface-3 text-muted" aria-label={t("chat.avatar.muted")} title={t("chat.avatar.muted")}>
             <BellOff size={size === "lg" ? 20 : 17} strokeWidth={1.65} aria-hidden="true" />
           </span>
         ) : presentation === "meeting" ? (

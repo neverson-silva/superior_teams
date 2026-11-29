@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, LoaderCircle, UserRoundMinus, Users, UserRoundPlus, X } from "lucide-react";
 import { readAppError } from "../../lib/app-error";
@@ -43,6 +44,8 @@ export function ChatMembersDialog({
   onRemove: (userId: string) => void;
   onAdd: (person: DirectoryPerson, shareHistory: boolean, addAsGuest: boolean) => Promise<boolean>;
 }) {
+  const { t } = useLocale();
+
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
@@ -78,9 +81,9 @@ export function ChatMembersDialog({
         setDidSearchPeople(true);
       }).catch((error: unknown) => {
         if (sequence !== searchSequence.current) return;
-        const searchIssue = readAppError(error, "Não foi possível pesquisar no diretório.");
+        const searchIssue = readAppError(error, t("chat-members.directoryFailed"));
         setDirectoryIssue(searchIssue.code === "graph_forbidden"
-          ? "Sua conta ou tenant não autorizou a busca no diretório."
+          ? t("chat-members.directoryForbidden")
           : searchIssue.message);
       }).finally(() => {
         if (sequence === searchSequence.current) setIsSearchingPeople(false);
@@ -136,34 +139,34 @@ export function ChatMembersDialog({
         <header className="flex min-h-[62px] shrink-0 items-center gap-3 border-b border-line px-4 py-3">
           <div className="grid size-9 shrink-0 place-items-center rounded-full bg-brand/10 text-brand-bright"><Users size={17} /></div>
           <div className="min-w-0 flex-1">
-            <h2 id="chat-members-title" className="m-0 text-sm font-semibold">Participantes</h2>
+            <h2 id="chat-members-title" className="m-0 text-sm font-semibold">{t("chat-members.participants")}</h2>
             <p className="m-0 mt-0.5 truncate text-[11px] text-muted" title={chatTitle}>{chatTitle}</p>
           </div>
-          <button ref={closeButtonRef} type="button" className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label="Fechar participantes" onClick={onClose}>
+          <button ref={closeButtonRef} type="button" className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("chat-members.close")} onClick={onClose}>
             <X size={17} />
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto p-3" aria-live="polite">
           {isLoading ? (
-            <div className="flex min-h-24 items-center justify-center gap-2 text-xs text-muted"><LoaderCircle className="animate-spin" size={19} /><span>Carregando participantes…</span></div>
+            <div className="flex min-h-24 items-center justify-center gap-2 text-xs text-muted"><LoaderCircle className="animate-spin" size={19} /><span>{t("chat-members.loading")}</span></div>
           ) : issue ? (
             <div className="flex min-h-24 flex-col items-center justify-center gap-2 text-center text-xs text-danger" role="alert">
               <AlertCircle size={17} />
               <span>{issue.message}</span>
-              <button type="button" className="min-h-8 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text hover:bg-surface-3" onClick={onRetry}>Tentar novamente</button>
+              <button type="button" className="min-h-8 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text hover:bg-surface-3" onClick={onRetry}>{t("chat-members.retry")}</button>
             </div>
           ) : members.length === 0 && !canManageMembers ? (
-            <div className="flex min-h-24 items-center justify-center text-xs text-muted">Nenhum participante foi retornado.</div>
+            <div className="flex min-h-24 items-center justify-center text-xs text-muted">{t("chat-members.none")}</div>
           ) : (
             <>
-              {canManageMembers && <section className="mb-4 rounded-md border border-line bg-surface-2 p-3" aria-label="Adicionar participante">
-                <label htmlFor="chat-member-directory-search" className="mb-1.5 block text-xs font-semibold text-app-text">Adicionar pessoa ao grupo</label>
+              {canManageMembers && <section className="mb-4 rounded-md border border-line bg-surface-2 p-3" aria-label={t("chat-members.addParticipant")}>
+                <label htmlFor="chat-member-directory-search" className="mb-1.5 block text-xs font-semibold text-app-text">{t("chat-members.addPerson")}</label>
                 <input
                   id="chat-member-directory-search"
                   type="search"
                   value={directoryQuery}
                   onChange={(event) => setDirectoryQuery(event.target.value)}
-                  placeholder="Buscar por nome ou e-mail"
+                  placeholder={t("chat-members.searchPlaceholder")}
                   autoComplete="off"
                   className="min-h-9 w-full rounded-md border border-line bg-surface-1 px-3 text-xs text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright"
                 />
@@ -174,23 +177,23 @@ export function ChatMembersDialog({
                     onChange={(event) => setShareHistory(event.target.checked)}
                     className="mt-0.5 size-3.5 accent-brand"
                   />
-                  <span>Compartilhar todo o histórico do chat com a pessoa</span>
+                  <span>{t("chat-members.shareHistory")}</span>
                 </label>
                 <p className="m-0 mt-1 text-[10px] text-muted">
                   {shareHistory
-                    ? "A pessoa poderá ver todo o histórico anterior."
-                    : "Desmarcado: a pessoa não terá acesso ao histórico anterior."}
+                    ? t("chat-members.historyShared")
+                    : t("chat-members.historyNotShared")}
                 </p>
                 <label className="mt-2 flex cursor-pointer items-start gap-2 text-[10px] text-app-text">
                   <input type="checkbox" checked={addAsGuest} onChange={(event) => setAddAsGuest(event.target.checked)} className="mt-0.5 size-3.5 accent-brand" />
-                  <span>Adicionar como convidado interno (papel guest no Graph)</span>
+                  <span>{t("chat-members.guestCheckbox")}</span>
                 </label>
-                <p className="m-0 mt-1 text-[10px] text-muted">Marque somente para uma conta já existente como Guest no seu tenant. Membros e usuários externos usam owner.</p>
+                <p className="m-0 mt-1 text-[10px] text-muted">{t("chat-members.guestHelp")}</p>
                 <div className="mt-1.5" aria-live="polite">
-                  {directoryQuery.trim().length > 0 && directoryQuery.trim().length < 2 && <p className="m-0 text-[10px] text-muted">Digite pelo menos 2 caracteres.</p>}
-                  {isSearchingPeople && <p className="m-0 inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />Buscando no diretório…</p>}
+                  {directoryQuery.trim().length > 0 && directoryQuery.trim().length < 2 && <p className="m-0 text-[10px] text-muted">{t("chat-members.minChars")}</p>}
+                  {isSearchingPeople && <p className="m-0 inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />{t("chat-members.searching")}</p>}
                   {directoryIssue && <p className="m-0 text-[10px] text-warning" role="status">{directoryIssue}</p>}
-                  {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p className="m-0 text-[10px] text-muted">Nenhuma pessoa encontrada.</p>}
+                  {didSearchPeople && directoryPeople.length === 0 && !directoryIssue && <p className="m-0 text-[10px] text-muted">{t("chat-members.noPeople")}</p>}
                 </div>
                 {directoryPeople.length > 0 && <ul className="mt-2 max-h-40 overflow-y-auto rounded-md border border-line bg-surface-1 p-1">
                   {directoryPeople.map((person) => {
@@ -199,23 +202,23 @@ export function ChatMembersDialog({
                     const alreadyMember = isCurrentUser || members.some((member) => member.userId && sameIdentity(member.userId, person.id));
                     return <li key={person.id} className="flex min-h-10 items-center gap-2 rounded px-2 py-1 hover:bg-surface-2">
                       <UserProfileHoverTarget person={{ id: person.id, displayName: person.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer">
-                        <span className="block truncate text-[11px] font-medium text-app-text">{person.displayName || address || "Pessoa"}</span>
+                        <span className="block truncate text-[11px] font-medium text-app-text">{person.displayName || address || t("chat-members.person")}</span>
                         {address && <span className="block truncate text-[10px] text-muted">{address}</span>}
                       </span>}</UserProfileHoverTarget>
                       <button type="button" className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface-2 px-2 text-[10px] font-medium text-app-text hover:border-brand hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!address || alreadyMember || Boolean(addingUserId) || Boolean(removingUserId)} onClick={() => void addPerson(person)}>
                         {addingUserId === person.id ? <LoaderCircle size={12} className="animate-spin" /> : alreadyMember ? null : <UserRoundPlus size={12} />}
-                        {isCurrentUser ? "Você já participa" : alreadyMember ? "Já participa" : addingUserId === person.id ? "Adicionando…" : addAsGuest ? "Adicionar guest" : "Adicionar"}
+                        {isCurrentUser ? t("chat-members.youAlready") : alreadyMember ? t("chat-members.already") : addingUserId === person.id ? t("chat-members.adding") : addAsGuest ? t("chat-members.addGuest") : t("chat-members.add")}
                       </button>
                     </li>;
                   })}
                 </ul>}
               </section>}
-              {members.length === 0 && <div className="flex min-h-16 items-center justify-center text-xs text-muted">Nenhum participante foi retornado.</div>}
-              <div className="mb-2 px-1 text-[10px] text-muted">{members.length} {members.length === 1 ? "participante" : "participantes"}</div>
+              {members.length === 0 && <div className="flex min-h-16 items-center justify-center text-xs text-muted">{t("chat-members.none")}</div>}
+              <div className="mb-2 px-1 text-[10px] text-muted">{members.length} {members.length === 1 ? t("chat-members.participant") : t("chat-members.participantsCount")}</div>
               <ul className="m-0 flex list-none flex-col gap-1 p-0">
                 {members.map((member, index) => {
-                  const name = member.displayName?.trim() || "Participante do Teams";
-                  const role = member.roles.includes("owner") ? "Proprietário" : member.roles.includes("guest") ? "Convidado" : "";
+                  const name = member.displayName?.trim() || t("chat-members.teamsParticipant");
+                  const role = member.roles.includes("owner") ? t("chat-members.owner") : member.roles.includes("guest") ? t("chat-members.guest") : "";
                   const isCurrentUser = member.userId ? sameIdentity(member.userId, currentUserId) : false;
                   const canRemove = canManageMembers && member.userId && !isCurrentUser;
                   return (
@@ -224,12 +227,12 @@ export function ChatMembersDialog({
                       <span className={`min-w-0 flex-1 truncate text-xs font-medium text-app-text ${member.userId ? "cursor-pointer" : ""}`}>{name}</span>
                       {role && <span className="shrink-0 rounded-full bg-surface-3 px-2 py-0.5 text-[9px] text-muted">{role}</span>}
                       {canRemove && (confirmRemoveId === member.userId ? <span className="ml-auto inline-flex shrink-0 items-center gap-1">
-                        <span className="sr-only">Confirmar remoção de {name}</span>
+                        <span className="sr-only">{t("chat-members.confirmRemove", { name: name })}</span>
                         <button type="button" className="inline-flex min-h-7 items-center rounded-md bg-danger/10 px-2 text-[10px] font-medium text-danger hover:bg-danger/20 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => onRemove(member.userId!)}>
-                          {removingUserId === member.userId ? <LoaderCircle size={12} className="animate-spin" /> : "Confirmar"}
+                          {removingUserId === member.userId ? <LoaderCircle size={12} className="animate-spin" /> : t("chat-members.confirm")}
                         </button>
-                        <button type="button" className="inline-flex min-h-7 items-center rounded-md px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(null)}>Cancelar</button>
-                      </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={`Remover ${name} do grupo`} title="Remover do grupo" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><UserRoundMinus size={14} /></button>)}
+                        <button type="button" className="inline-flex min-h-7 items-center rounded-md px-2 text-[10px] text-muted hover:bg-surface-2 disabled:opacity-50" disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(null)}>{t("chat-members.cancel")}</button>
+                      </span> : <button type="button" className="ml-auto inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-50" aria-label={t("chat-members.removeFromGroup", { name: name })} title={t("chat-members.removeTitle")} disabled={Boolean(removingUserId) || Boolean(addingUserId)} onClick={() => setConfirmRemoveId(member.userId!)}><UserRoundMinus size={14} /></button>)}
                     </li>}</UserProfileHoverTarget>
                   );
                 })}

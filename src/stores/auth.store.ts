@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { readAppError } from "../lib/app-error";
+import { formatAppError } from "../i18n/error-catalog";
+import { useLocaleStore } from "../i18n/locale";
 import { shouldRetainAccountCacheDuringSignIn } from "../lib/account-identity";
 import { usePresenceStore } from "./presence.store";
 
@@ -11,7 +13,7 @@ export type AuthStatus = {
   signInPending?: boolean;
   signInError?: AuthIssue | null;
 };
-export type AuthIssue = { code?: string; message: string };
+export type AuthIssue = { code?: string; message: string; detail?: string };
 export type CurrentUserProfile = {
   id: string;
   displayName: string | null;
@@ -28,6 +30,10 @@ const LOCAL_ACCOUNT_CLEAR_IPC_DEADLINE_MS = 22_000;
 let authInitialization: Promise<void> | null = null;
 let profileLoad: Promise<void> | null = null;
 let authGeneration = 0;
+
+function authMessage(code: string) {
+  return formatAppError(code, useLocaleStore.getState().locale);
+}
 
 async function prepareLocalAccountCache() {
   const hasKnownIdentity = await withDeadline(
@@ -56,7 +62,7 @@ function withDeadline<T>(promise: Promise<T>, timeoutMs: number, code: string): 
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => reject({
       code,
-      message: "A inicialização local demorou demais. Tente novamente.",
+      message: authMessage(code),
     }), timeoutMs);
     promise.then(
       (value) => { window.clearTimeout(timer); resolve(value); },
@@ -95,9 +101,9 @@ async function completeMicrosoftAuthorization(command: MicrosoftAuthCommand) {
       if (current.signInError) throw current.signInError;
       if (current.signInPending) continue;
       if (current.authenticated) return;
-      throw { code: "auth_cancelled", message: "A janela da Microsoft foi fechada." };
+      throw { code: "auth_cancelled", message: authMessage("auth_cancelled") };
     }
-    throw { code: "auth_timeout", message: "A confirmação da Microsoft demorou demais." };
+    throw { code: "auth_timeout", message: authMessage("auth_timeout") };
   } finally {
     unlisten?.();
   }
@@ -181,7 +187,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           try {
             await prepareLocalAccountCache();
           } catch (error) {
-            const issue = readAppError(error, "Não foi possível proteger o histórico local desta conta.");
+            const issue = readAppError(error);
             set({
               initialized: true,
               status: "authenticated",
@@ -210,7 +216,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           canSignIn: result.canSignIn,
           issue: hasLocalIdentity && !result.authenticated ? {
             code: "auth_required",
-            message: "A sessão Teams precisa ser renovada. Seu histórico local continua disponível.",
+            message: authMessage("auth_session_renewal"),
           } : null,
           currentUserProfile: cachedProfile,
           profileVerified: false,
@@ -219,7 +225,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           profileCacheSafe: result.authenticated || hasLocalIdentity,
         });
       } catch (error) {
-        const issue = readAppError(error, "Ocorreu um erro ao acessar a conta Microsoft.");
+        const issue = readAppError(error);
         if (isReauthenticationIssue(issue)) {
           try {
             await prepareLocalAccountCache();
@@ -265,7 +271,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           await prepareLocalAccountCache();
           cacheSafe = true;
         } catch (error) {
-          cacheIssue = readAppError(error, "Não foi possível proteger o histórico local desta conta.");
+          cacheIssue = readAppError(error);
         }
       }
       set({
@@ -283,7 +289,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       }
       return result;
     } catch (error) {
-      const issue = readAppError(error, "Ocorreu um erro ao verificar a sessão Microsoft.");
+      const issue = readAppError(error);
       if (isReauthenticationIssue(issue)) {
         set({ status: "needs-attention", connectionState: "unknown", canSignIn: true, issue });
       } else {
@@ -301,7 +307,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       }
       return true;
     } catch (error) {
-      const issue = readAppError(error, "Não foi possível validar a sessão Teams.");
+      const issue = readAppError(error);
       if (isReauthenticationIssue(issue)) get().requireReauthentication(issue);
       else get().setConnectionIssue(issue);
       return false;
@@ -332,7 +338,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         });
       } catch (error) {
         if (requestGeneration !== authGeneration) return;
-        const profileIssue = readAppError(error, "Não foi possível confirmar a identidade da conta Microsoft.");
+        const profileIssue = readAppError(error);
         try {
           if (!get().profileCacheSafe) await prepareLocalAccountCache();
           if (requestGeneration !== authGeneration) return;
@@ -348,7 +354,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           set({
             currentUserProfile: null,
             profileVerified: false,
-            profileIssue: readAppError(clearError, "Não foi possível proteger o cache desta conta."),
+            profileIssue: readAppError(clearError),
             profileReady: true,
             profileCacheSafe: false,
           });
@@ -394,7 +400,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         if (requestGeneration !== authGeneration) return false;
       } catch (error) {
         if (requestGeneration !== authGeneration) return false;
-        const issue = readAppError(error, "Não foi possível proteger o histórico local desta conta.");
+        const issue = readAppError(error);
         set({
           status: "authenticated", connectionState: "checking", canSignIn: true, signingIn: false,
           issue: null, profileVerified: false, profileIssue: issue, profileReady: true, profileCacheSafe: false,
@@ -415,7 +421,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       return true;
     } catch (error) {
       if (requestGeneration !== authGeneration) return false;
-      const issue = readAppError(error, "Ocorreu um erro ao conectar à conta Microsoft.");
+      const issue = readAppError(error);
       if (issue.code === "auth_cancelled") {
         set({ signingIn: false });
         return false;
@@ -466,7 +472,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       });
       return true;
     } catch (error) {
-      const issue = readAppError(error, "Não foi possível encerrar completamente a conta Microsoft.");
+      const issue = readAppError(error);
       const status = await invoke<AuthStatus>("auth_status").catch(() => null);
       if (status && !status.authenticated) {
         await invoke("set_authenticated_window", { authenticated: false }).catch(() => {});
@@ -503,7 +509,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           canSignIn: true,
           signingIn: false,
           signingOut: false,
-          issue: { code: "auth_required", message: "Não foi possível confirmar a sessão. Conecte a conta novamente para proteger os dados locais." },
+          issue: { code: "auth_required", message: authMessage("auth_session_renewal") },
           currentUserProfile: null,
           profileVerified: false,
           profileIssue: issue,
@@ -536,6 +542,6 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   }),
   expireSession: (issue) => get().requireReauthentication(issue ?? {
     code: "auth_required",
-    message: "A sessão Microsoft expirou. Entre novamente para continuar.",
+    message: authMessage("auth_session_expired"),
   }),
 }));

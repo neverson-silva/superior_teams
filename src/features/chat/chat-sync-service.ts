@@ -58,7 +58,7 @@ export function startChatSyncService(initialPriorityChatId?: string) {
           window.dispatchEvent(new Event(CHAT_CATALOG_READY_EVENT));
         }
       } catch (error) {
-        const issue = readAppError(error, "Não foi possível atualizar a lista de conversas em segundo plano.");
+        const issue = readAppError(error);
         batchSucceeded = false;
         if (isReauthenticationIssue(issue)) {
           requiresReauthentication = true;
@@ -91,10 +91,7 @@ export function startChatSyncService(initialPriorityChatId?: string) {
           for (let attempt = 0; attempt < 3 && active; attempt += 1) {
             if (!navigator.onLine) {
               batchSucceeded = false;
-              batchIssue ??= {
-                code: "connection_lost",
-                message: "O dispositivo está offline. A sincronização será retomada quando a conexão voltar.",
-              };
+              batchIssue ??= readAppError({ code: "connection_lost" });
               break;
             }
             try {
@@ -104,7 +101,7 @@ export function startChatSyncService(initialPriorityChatId?: string) {
               }
               break;
             } catch (error) {
-              const issue = readAppError(error, "Não foi possível sincronizar esta conversa.");
+              const issue = readAppError(error);
               if (isReauthenticationIssue(issue)) {
                 batchSucceeded = false;
                 requiresReauthentication = true;
@@ -152,7 +149,7 @@ export function startChatSyncService(initialPriorityChatId?: string) {
       }
     } catch (error) {
       // Cached conversations remain readable; make the remote failure visible and actionable.
-      reportBackgroundIssue(readAppError(error, "Não foi possível sincronizar as conversas em segundo plano."));
+      reportBackgroundIssue(readAppError(error));
     }
   };
 

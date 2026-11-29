@@ -1,6 +1,8 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LoaderCircle, Pin, X } from "lucide-react";
+import { formatDate } from "../../i18n/format";
 
 type PinnedMessage = {
   id: string;
@@ -28,6 +30,8 @@ export function PinnedMessagesDialog({
   onClose: () => void;
   onOpenMessage: (messageId: string) => void;
 }) {
+  const { t, locale } = useLocale();
+
   const [messages, setMessages] = useState<Record<string, PinnedMessage>>({});
   const [loadedCount, setLoadedCount] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -54,14 +58,14 @@ export function PinnedMessagesDialog({
       setMessages((current) => ({ ...current, ...Object.fromEntries(byId) }));
       setLoadedCount((current) => Math.min(messageIds.length, current + ids.length));
       if (remote.some((result) => result.status === "rejected")) {
-        setIssue("Algumas mensagens fixadas não puderam ser carregadas. Verifique a permissão Chat.Read e tente novamente.");
+        setIssue(t("message-dialog.pinsLoadError"));
       }
     } catch {
-      if (request === requestRef.current) setIssue("Não foi possível carregar as mensagens fixadas.");
+      if (request === requestRef.current) setIssue(t("message-dialog.pinsGenericError"));
     } finally {
       if (request === requestRef.current) setLoading(false);
     }
-  }, [chatId, loadedCount, loading, messageIds]);
+  }, [chatId, t("message-dialog.pinsGenericError"), t("message-dialog.pinsLoadError"), loadedCount, loading, messageIds]);
 
   useEffect(() => {
     if (isLoadingPins || messageIds.length === 0 || initialLoadStarted.current) return;
@@ -74,23 +78,23 @@ export function PinnedMessagesDialog({
     <section className="flex max-h-[min(78vh,_720px)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-line bg-surface-1 shadow-lg" role="dialog" aria-modal="true" aria-labelledby="pinned-messages-title">
       <header className="flex items-center gap-3 border-b border-line px-4 py-3">
         <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Pin size={17} /></span>
-        <div className="min-w-0 flex-1"><h2 id="pinned-messages-title" className="m-0 truncate text-sm font-semibold text-app-text">Mensagens fixadas</h2><p className="m-0 mt-0.5 truncate text-xs text-muted">{chatTitle}</p></div>
-        <button type="button" className="grid size-8 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label="Fechar mensagens fixadas" onClick={onClose}><X size={16} /></button>
+        <div className="min-w-0 flex-1"><h2 id="pinned-messages-title" className="m-0 truncate text-sm font-semibold text-app-text">{t("message-dialog.pinnedTitle")}</h2><p className="m-0 mt-0.5 truncate text-xs text-muted">{chatTitle}</p></div>
+        <button type="button" className="grid size-8 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label={t("message-dialog.closePinned")} onClick={onClose}><X size={16} /></button>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {isLoadingPins && messageIds.length === 0 && <p className="m-0 flex items-center justify-center gap-2 py-8 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />Consultando mensagens fixadas…</p>}
-        {loading && loadedCount === 0 && <p className="m-0 flex items-center justify-center gap-2 py-8 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />Carregando mensagens fixadas…</p>}
+        {isLoadingPins && messageIds.length === 0 && <p className="m-0 flex items-center justify-center gap-2 py-8 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />{t("message-dialog.checkingPins")}</p>}
+        {loading && loadedCount === 0 && <p className="m-0 flex items-center justify-center gap-2 py-8 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />{t("message-dialog.loadingPins")}</p>}
         {pinsIssue && <p className="m-0 mb-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{pinsIssue}</p>}
         {displayedIds.map((messageId) => {
           const message = messages[messageId];
           return <button key={messageId} type="button" disabled={!message} onClick={() => onOpenMessage(messageId)} className="mb-2 block w-full rounded-lg border border-line bg-surface-2 p-3 text-left transition-colors hover:border-chat-row-hover-border hover:bg-surface-3 disabled:cursor-default disabled:opacity-80">
-            {message ? <><span className="flex items-center justify-between gap-3 text-xs"><strong className="min-w-0 truncate text-app-text">{message.isMine ? "Você" : message.senderName}</strong><time className="shrink-0 text-muted">{new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(message.createdAt))}</time></span><span className="mt-1.5 line-clamp-3 block whitespace-pre-line break-words text-xs leading-5 text-muted">{message.body || "Mensagem sem texto"}</span></> : <span className="text-xs text-muted">Mensagem não disponível neste momento.</span>}
+            {message ? <><span className="flex items-center justify-between gap-3 text-xs"><strong className="min-w-0 truncate text-app-text">{message.isMine ? t("message-dialog.currentUser") : message.senderName}</strong><time className="shrink-0 text-muted">{formatDate(message.createdAt, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }, locale)}</time></span><span className="mt-1.5 line-clamp-3 block whitespace-pre-line break-words text-xs leading-5 text-muted">{message.body || t("message-dialog.messageNoText")}</span></> : <span className="text-xs text-muted">{t("message-dialog.messageUnavailable")}</span>}
           </button>;
         })}
         {issue && <p className="m-0 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{issue}</p>}
-        {!isLoadingPins && !pinsIssue && !messageIds.length && <p className="m-0 py-8 text-center text-xs text-muted">Esta conversa não tem mensagens fixadas.</p>}
+        {!isLoadingPins && !pinsIssue && !messageIds.length && <p className="m-0 py-8 text-center text-xs text-muted">{t("message-dialog.noPins")}</p>}
       </div>
-      {loadedCount < messageIds.length && <footer className="border-t border-line p-3"><button type="button" onClick={() => void loadMore()} disabled={loading} className="inline-flex min-h-9 w-full items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60">{loading && <LoaderCircle size={14} className="animate-spin" />}{loading ? "Carregando mensagens…" : loadedCount === 0 ? "Tentar carregar mensagens fixadas" : "Carregar mais fixadas"}</button></footer>}
+      {loadedCount < messageIds.length && <footer className="border-t border-line p-3"><button type="button" onClick={() => void loadMore()} disabled={loading} className="inline-flex min-h-9 w-full items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60">{loading && <LoaderCircle size={14} className="animate-spin" />}{loading ? t("message-dialog.loadingMore") : loadedCount === 0 ? t("message-dialog.retryPins") : t("message-dialog.loadMorePins")}</button></footer>}
     </section>
   </div>;
 }

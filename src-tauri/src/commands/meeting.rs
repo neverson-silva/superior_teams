@@ -167,6 +167,60 @@ pub async fn set_meeting_camera(enabled: bool, state: State<'_, AppState>) -> Re
 }
 
 #[tauri::command]
+pub async fn select_meeting_audio_device(kind: String, id: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.select_audio_device(&kind, &id).await
+}
+
+#[tauri::command]
+pub async fn select_meeting_camera(id: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.select_camera(&id).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_mic_processing(noise_suppression: String, music_mode: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_mic_processing(&noise_suppression, music_mode).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_camera_effects(effects: crate::application::meeting_call::MeetingCameraEffects, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_camera_effects(effects).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_background(background_choice: Option<String>, background_image_path: Option<String>, state: State<'_, AppState>) -> Result<(), AppError> {
+    let needs_session = background_choice
+        .as_deref()
+        .is_some_and(|choice| !matches!(choice, "none" | "blur" | "custom"));
+    let session = if needs_session { Some(state.auth.session().await?) } else { None };
+    state.meeting_call.set_background(session.as_ref(), background_choice.as_deref(), background_image_path.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_captions(enabled: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_captions(enabled).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_hand(raised: bool, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_hand(raised).await
+}
+
+#[tauri::command]
+pub async fn set_meeting_recording(enabled: bool, title: String, state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.set_recording(enabled, title).await
+}
+
+#[tauri::command]
+pub async fn consent_to_meeting_recording(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.consent_to_recording().await
+}
+
+#[tauri::command]
+pub async fn end_meeting_for_everyone(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.meeting_call.end_meeting().await
+}
+
+#[tauri::command]
 pub async fn leave_meeting(state: State<'_, AppState>) -> Result<(), AppError> {
     state.meeting_call.leave().await
 }

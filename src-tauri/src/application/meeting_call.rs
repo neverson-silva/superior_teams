@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use calling::{
     BackgroundCache, BackgroundChoice, BackgroundPicture, CallCommand, CallEngine, CallSpec,
@@ -23,6 +23,7 @@ struct ActiveCall {
     generation: String,
     engine: CallEngine,
     commands: UnboundedSender<CallCommand>,
+    organizer: Arc<AtomicBool>,
 }
 
 struct StoredFrame {
@@ -738,10 +739,12 @@ impl MeetingCallManager {
 
         let generation = uuid::Uuid::new_v4().to_string();
         let _ = handle.commands.send(CallCommand::SetIncomingVideo(true));
+        let organizer = Arc::new(AtomicBool::new(false));
         *active = Some(ActiveCall {
             generation: generation.clone(),
             engine: engine.clone(),
             commands: handle.commands.clone(),
+            organizer: organizer.clone(),
         });
         drop(active);
 
@@ -753,6 +756,10 @@ impl MeetingCallManager {
                 match &update {
                     CallUpdate::OwnIdentity { mri } => own_mri = Some(mri.clone()),
                     CallUpdate::Roster(roster) => {
+                        let is_organizer = roster.iter().any(|person| {
+                            own_mri.as_deref() == Some(person.mri.as_str()) && person.organizer
+                        });
+                        organizer.store(is_organizer, Ordering::Release);
                         let wants = roster
                             .iter()
                             .filter(|person| {
@@ -818,6 +825,75 @@ impl MeetingCallManager {
 
     pub async fn set_camera(&self, enabled: bool) -> Result<(), AppError> {
         self.send(CallCommand::SetCamera(enabled)).await
+    }
+
+    pub async fn select_audio_device(&self, kind: &str, id: &str) -> Result<(), AppError> {
+        let choice = if id == "system-default" {
+            calling::DeviceChoice::SystemDefault
+        } else {
+            calling::DeviceChoice::Device(id.to_owned())
+        };
+        match kind {
+            "input" => self.send(CallCommand::SelectInput(choice)).await,
+            "output" => self.send(CallCommand::SelectOutput(choice)).await,
+            _ => Err(AppError::new("meeting_device_kind", "Tipo de dispositivo inválido.")),
+        }
+    }
+
+    pub async fn select_camera(&self, id: &str) -> Result<(), AppError> {
+        let choice = if id == "system-default" {
+            calling::DeviceChoice::SystemDefault
+        } else {
+            calling::DeviceChoice::Device(id.to_owned())
+        };
+        self.send(CallCommand::SelectCamera(choice)).await
+    }
+
+    pub async fn set_mic_processing(&self, noise_suppression: &str, music_mode: bool) -> Result<(), AppError> {
+        let noise_suppression = calling::mic_processing::NoiseSuppression::from_key(noise_suppression)
+            .ok_or_else(|| AppError::new("meeting_mic_setting", "Configuração de áudio inválida."))?;
+        self.send(CallCommand::SetMicSettings(calling::mic_processing::MicSettings { noise_suppression, music_mode })).await
+    }
+
+    pub async fn set_camera_effects(&self, effects: MeetingCameraEffects) -> Result<(), AppError> {
+        self.send(CallCommand::SetCameraEffects(effects.to_engine())).await
+    }
+
+    pub async fn set_background(&self, session: Option<&Session>, choice: Option<&str>, image_path: Option<&str>) -> Result<(), AppError> {
+        let background = self.resolve_background(session, choice, image_path).await?;
+        self.send(CallCommand::SetBackground(background.choice)).await
+    }
+
+    pub async fn set_captions(&self, enabled: bool) -> Result<(), AppError> {
+        self.send(CallCommand::SetCaptions(enabled)).await
+    }
+
+    pub async fn set_hand(&self, raised: bool) -> Result<(), AppError> {
+        self.send(CallCommand::SetHand(raised)).await
+    }
+
+    pub async fn set_recording(&self, enabled: bool, title: String) -> Result<(), AppError> {
+        if enabled {
+            self.send(CallCommand::StartRecording { kind: calling::recording::RecordingKind::Video, title }).await
+        } else {
+            self.send(CallCommand::StopRecording { scope: calling::recording::StopScope::Both }).await
+        }
+    }
+
+    pub async fn consent_to_recording(&self) -> Result<(), AppError> {
+        self.send(CallCommand::ConsentToRecording).await
+    }
+
+    pub async fn end_meeting(&self) -> Result<(), AppError> {
+        let active = self.active.lock().await;
+        let Some(active) = active.as_ref() else {
+            return Err(AppError::new("meeting_inactive", "Não há uma reunião ativa."));
+        };
+        if !active.organizer.load(Ordering::Acquire) {
+            return Err(AppError::new("meeting_end_not_organizer", "Somente quem organiza a reunião pode encerrá-la para todos."));
+        }
+        active.commands.send(CallCommand::EndMeeting)
+            .map_err(|_| AppError::new("meeting_control", "A chamada não está mais disponível."))
     }
 
     pub async fn prepare_screen_share(&self) -> Result<bool, AppError> {
@@ -1018,9 +1094,13 @@ fn update_payload(update: &CallUpdate, own_mri: Option<&str>) -> Value {
             CallState::Ended { .. } => "ended",
         }}),
         CallUpdate::Muted(muted) => json!({"type":"microphone","enabled":!muted}),
+        CallUpdate::Levels { local, remote } => json!({"type":"levels","local":local,"remote":remote}),
+        CallUpdate::Devices(devices) => json!({"type":"devices","inputs":devices.inputs.iter().map(|device| json!({"id":device.key(),"name":device.name})).collect::<Vec<_>>(),"outputs":devices.outputs.iter().map(|device| json!({"id":device.key(),"name":device.name})).collect::<Vec<_>>()}),
+        CallUpdate::Selected { input, output } => json!({"type":"selectedDevices","input":device_choice_id(input),"output":device_choice_id(output)}),
         CallUpdate::Camera(enabled) => json!({"type":"camera","enabled":enabled}),
+        CallUpdate::Cameras(cameras) => json!({"type":"cameras","items":cameras.iter().map(|camera| json!({"id":camera.key,"name":camera.name})).collect::<Vec<_>>()}),
         CallUpdate::Roster(roster) => {
-            json!({"type":"roster","count":roster.len(),"participants":roster.iter().filter(|person| own_mri != Some(person.mri.as_str())).map(|person| json!({"id":person.mri,"name":person.display_name,"hasVideo":person.has_video,"sharing":person.sharing,"muted":person.muted,"inLobby":person.in_lobby})).collect::<Vec<_>>()})
+            json!({"type":"roster","count":roster.len(),"isOrganizer":roster.iter().any(|person| own_mri == Some(person.mri.as_str()) && person.organizer),"participants":roster.iter().filter(|person| own_mri != Some(person.mri.as_str())).map(|person| json!({"id":person.mri,"name":person.display_name,"hasVideo":person.has_video,"sharing":person.sharing,"muted":person.muted,"inLobby":person.in_lobby,"organizer":person.organizer,"handRaised":person.hand.is_some()})).collect::<Vec<_>>()})
         }
         CallUpdate::ScreenShare(source) => json!({"type":"screenShare","active":source.is_some()}),
         CallUpdate::LocalShare(source) => {
@@ -1032,6 +1112,15 @@ fn update_payload(update: &CallUpdate, own_mri: Option<&str>) -> Value {
         CallUpdate::Reaction { mri, reaction } => {
             json!({"type":"reaction","participant":mri,"value":format!("{reaction:?}")})
         }
+        CallUpdate::OwnHand(hand) => json!({"type":"ownHand","raised":hand.is_some()}),
+        CallUpdate::Captions(state) => json!({"type":"captions","state":match state { calling::CaptionState::Off => "off", calling::CaptionState::Starting => "starting", calling::CaptionState::On => "on", calling::CaptionState::Failed(_) => "failed" }}),
+        CallUpdate::Caption(entry) => json!({"type":"caption","id":entry.id,"name":entry.display_name,"text":entry.text,"final":entry.is_final}),
+        CallUpdate::Recording(active) => json!({"type":"recording","active":active}),
+        CallUpdate::RecordingPending(active) => json!({"type":"recordingPending","active":active}),
+        CallUpdate::Transcribing(active) => json!({"type":"transcribing","active":active}),
+        CallUpdate::ConsentRequired(required) => json!({"type":"recordingConsent","required":required}),
+        CallUpdate::Capability(capability) => json!({"type":"capability","locked":capability.locked,"recordingAllowed":capability.allow_cloud_recording,"transcriptionAllowed":capability.allow_transcription}),
+        CallUpdate::MeetingChat(message) => json!({"type":"meetingChat","message":message}),
         CallUpdate::VideoStopped(key) => json!({"type":"videoStopped","key":video_key_name(key)}),
         CallUpdate::Organizer { action, outcome } if action == "invite" => {
             json!({"type":"organizer","action":action,"success":outcome.is_ok()})
@@ -1041,6 +1130,13 @@ fn update_payload(update: &CallUpdate, own_mri: Option<&str>) -> Value {
         }
         CallUpdate::Notice(message) => json!({"type":"notice","message":message}),
         _ => json!({"type":"activity","detail":format!("{update:?}")}),
+    }
+}
+
+fn device_choice_id(choice: &calling::DeviceChoice) -> &str {
+    match choice {
+        calling::DeviceChoice::SystemDefault => "system-default",
+        calling::DeviceChoice::Device(id) => id,
     }
 }
 

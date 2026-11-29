@@ -15,6 +15,22 @@ const MAIN_WINDOW_MIN_SIZE: (f64, f64) = (960.0, 640.0);
 pub struct NativeWindowMaterial(pub bool);
 
 #[tauri::command]
+fn get_application_locale(
+    state: tauri::State<'_, application::locale::LocaleSettings>,
+) -> application::locale::LocalePreference {
+    state.get()
+}
+
+#[tauri::command]
+fn set_application_locale(
+    state: tauri::State<'_, application::locale::LocaleSettings>,
+    mode: String,
+    locale: String,
+) -> Result<application::locale::LocalePreference, String> {
+    state.set(&mode, &locale)
+}
+
+#[tauri::command]
 fn native_window_material_enabled(state: tauri::State<'_, NativeWindowMaterial>) -> bool {
     state.0
 }
@@ -377,6 +393,9 @@ pub fn run() {
 
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            app.manage(application::locale::LocaleSettings::open(
+                data_dir.join("locale-preference.json"),
+            ));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -425,6 +444,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_application_locale,
+            set_application_locale,
             message_media::prepare_chat_media,
             message_media::get_message_media_stats,
             finish_startup,
@@ -570,6 +591,16 @@ pub fn run() {
             meeting::join_meeting,
             meeting::set_meeting_microphone,
             meeting::set_meeting_camera,
+            meeting::select_meeting_audio_device,
+            meeting::select_meeting_camera,
+            meeting::set_meeting_mic_processing,
+            meeting::set_meeting_camera_effects,
+            meeting::set_meeting_background,
+            meeting::set_meeting_captions,
+            meeting::set_meeting_hand,
+            meeting::set_meeting_recording,
+            meeting::consent_to_meeting_recording,
+            meeting::end_meeting_for_everyone,
             meeting::leave_meeting,
             meeting::close_meeting_window,
             meeting::prepare_meeting_share,

@@ -1,6 +1,8 @@
+import { useLocale } from "../i18n/LocaleProvider";
 import type { CSSProperties, ReactNode } from "react";
 import { ArrowRight, PhoneCall } from "lucide-react";
 import busyPresence from "../assets/presence/teams-busy.png";
+import { presenceLabel as localizedPresenceLabel } from "../features/chat/presence-display";
 
 export type AvatarPresence =
   | "online"
@@ -54,13 +56,14 @@ export function Avatar({
   showPresence?: boolean;
   children?: ReactNode;
 }) {
+  const locale = useLocale().locale;
   const style = { "--avatar-color": color } as CSSProperties;
   return (
     <span className={`relative inline-grid shrink-0 place-items-center rounded-full bg-[var(--avatar-color)] font-semibold tracking-[-0.03em] text-text-on-accent ${avatarSizes[size]}`} style={style} aria-label={initials} data-avatar-size={size}>
       {children ?? initials}
       {showPresence && presence && <PresenceIndicator
         presence={presence}
-        label={presenceLabel ?? "Presença desconhecida"}
+        label={presenceLabel ?? localizedPresenceLabel(presence, locale)}
         variant="avatar"
         placement="avatar"
         ringClassName={presenceRingClassName}

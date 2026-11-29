@@ -3,6 +3,7 @@ pub mod activity_remote;
 pub mod call_history_engine;
 pub mod call_history_remote;
 pub mod chat_sections;
+pub mod locale;
 pub mod meeting_call;
 pub mod meeting_engine;
 pub mod message_cache;

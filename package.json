@@ -28,6 +28,7 @@
     "lucide-react": "^1.74.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "react-intl": "^12.2.2",
     "zustand": "^5.1.0"
   },
   "devDependencies": {

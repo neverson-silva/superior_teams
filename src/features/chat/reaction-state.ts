@@ -1,3 +1,5 @@
+import { useLocaleStore } from "../../i18n/locale";
+
 export type ReactionPerson = { id: string; displayName: string | null; reactedAt: string | null };
 export type ReactionSummary = {
   reactionType: string;
@@ -7,6 +9,11 @@ export type ReactionSummary = {
   displayName?: string | null;
   people: ReactionPerson[];
 };
+
+function currentUserDisplayName() {
+  const locale = useLocaleStore.getState().locale;
+  return ({ "pt-BR": "Você", es: "Tú", "en-US": "You", fr: "Vous" } as const)[locale];
+}
 
 /** Replace/update one reaction without changing the position of an existing group. */
 export function putReactionInOrder<T extends { reactionType: string }>(items: T[], next: T | null, type: string): T[] {
@@ -65,7 +72,7 @@ export function applyOwnReactionIntent(
   const userId = user?.id || "current-user";
   const people = existing?.people ?? [];
   const nextPeople = mine
-    ? [...people.filter((person) => person.id !== userId), { id: userId, displayName: user?.displayName ?? "Você", reactedAt: new Date().toISOString() }]
+    ? [...people.filter((person) => person.id !== userId), { id: userId, displayName: user?.displayName ?? currentUserDisplayName(), reactedAt: new Date().toISOString() }]
     : people.filter((person) => person.id !== userId);
   const next = mine
     ? { ...existing, reactionType, count: (existing?.count ?? 0) + 1, isMine: true, people: nextPeople }
@@ -89,7 +96,7 @@ export function restoreOwnReaction(
     const people = current?.people ?? previous.people;
     const restoredPeople = people.some((person) => person.id === userId)
       ? people
-      : [...people, previous.people.find((person) => person.id === userId) ?? { id: userId, displayName: user?.displayName ?? "Você", reactedAt: null }];
+      : [...people, previous.people.find((person) => person.id === userId) ?? { id: userId, displayName: user?.displayName ?? currentUserDisplayName(), reactedAt: null }];
     return putReactionInOrder(reactions, {
       ...(current ?? previous), reactionType, count: (current?.count ?? 0) + 1, isMine: true, people: restoredPeople,
     }, reactionType);

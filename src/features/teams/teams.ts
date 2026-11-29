@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { readAppError } from "../../lib/app-error";
 import { useAuthStore, type AuthIssue } from "../../stores/auth.store";
 import type { MessageReactionSummary } from "../../components/MessageReactions";
 export type { AuthIssue } from "../../stores/auth.store";
@@ -420,24 +421,9 @@ export function updateChannelReplyReaction(
   });
 }
 
-export function teamsIssue(error: unknown, fallback: string): AuthIssue {
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-    const value = error as { code?: unknown; message: string };
-    const issue = { code: typeof value.code === "string" ? value.code : undefined, message: value.message };
-    if (issue.code === "auth_required") useAuthStore.getState().expireSession(issue);
-    return issue;
-  }
-  if (typeof error === "string") {
-    try {
-      const value = JSON.parse(error) as { code?: string; message?: string };
-      if (value.message) {
-        const issue = { code: value.code, message: value.message };
-        if (issue.code === "auth_required") useAuthStore.getState().expireSession(issue);
-        return issue;
-      }
-    } catch { /* Tauri can return a plain error message. */ }
-    return { message: error };
-  }
-  return { message: fallback };
+export function teamsIssue(error: unknown, fallback?: string): AuthIssue {
+  const issue = readAppError(error, fallback);
+  if (issue.code === "auth_required") useAuthStore.getState().expireSession(issue);
+  return issue;
 }
 

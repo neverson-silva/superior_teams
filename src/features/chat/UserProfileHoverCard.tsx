@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { createPortal } from "react-dom";
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
 import { BriefcaseBusiness, ChevronRight, Clock3, Mail, MessageCircle, Network, Phone, RefreshCw, Video } from "lucide-react";
@@ -8,7 +9,7 @@ import { readAppError } from "../../lib/app-error";
 import { presenceKey, usePresenceStore } from "../../stores/presence.store";
 import { describePresence, toAvatarPresence } from "./presence-display";
 import { loadChatUserProfile, readCachedChatUserProfile, type ChatUserProfile } from "./user-profile-cache";
-import { profileHoverCopy } from "./profile-hover-copy";
+
 
 export type ProfileHoverPerson = { id: string | null | undefined; displayName: string | null | undefined };
 export type ProfileHoverAction = "chat" | "audio" | "video";
@@ -169,10 +170,11 @@ function ProfileHoverPopover({ card, onEnter, onLeave, onDismiss, onShowMore, on
   onShowMore: (person: { id: string; displayName: string }) => void;
   onAction: (person: { id: string; displayName: string }, action: ProfileHoverAction) => void;
 }) {
-  const copy = profileHoverCopy();
+  const { t, locale } = useLocale();
+
   const titleId = useId();
   const userId = card.person.id!.trim();
-  const displayNameHint = card.person.displayName?.trim() || copy.unknownUser;
+  const displayNameHint = card.person.displayName?.trim() || t("profile-hover.unknownUser");
   const cached = readCachedChatUserProfile(userId);
   const [profileResult, setProfileResult] = useState<{ id: string; profile: ChatUserProfile | null; status: "loading" | "success" | "error"; issue: string }>(() => ({
     id: userId,
@@ -196,7 +198,7 @@ function ProfileHoverPopover({ card, onEnter, onLeave, onDismiss, onShowMore, on
   const email = currentProfile?.mail?.trim() || currentProfile?.userPrincipalName?.trim() || "";
   const profilePerson = { id: userId, displayName };
   const presenceValue = presence ? toAvatarPresence(presence.availability, presence.activity, presence.outOfOffice) : null;
-  const presenceLabel = presence ? describePresence(presence.availability, presence.activity, presence.outOfOffice) : "";
+  const presenceLabel = presence ? describePresence(presence.availability, presence.activity, presence.outOfOffice, locale) : "";
   const [anchor, setAnchor] = useState(card.anchor);
   const position = positionCard(anchor);
   const style = { top: position.top, left: position.left, width: position.width, height: position.height };
@@ -209,10 +211,10 @@ function ProfileHoverPopover({ card, onEnter, onLeave, onDismiss, onShowMore, on
       if (active) setProfileResult({ id: userId, profile, status: "success", issue: "" });
     }).catch((error: unknown) => {
       if (!active) return;
-      setProfileResult({ id: userId, profile: cachedProfile, status: cachedProfile ? "success" : "error", issue: readAppError(error, copy.profileUnavailable).message });
+      setProfileResult({ id: userId, profile: cachedProfile, status: cachedProfile ? "success" : "error", issue: readAppError(error, t("profile-hover.profileUnavailable")).message });
     });
     return () => { active = false; };
-  }, [copy.profileUnavailable, retry, userId]);
+  }, [t("profile-hover.profileUnavailable"), retry, userId]);
 
   useEffect(() => {
     let active = true;
@@ -228,11 +230,11 @@ function ProfileHoverPopover({ card, onEnter, onLeave, onDismiss, onShowMore, on
       if (active) usePresenceStore.getState().applyUpdates(snapshot.presence);
     }).catch((error: unknown) => {
       if (active && !usePresenceStore.getState().byUserId[presenceKey(userId)]) {
-        setPresenceIssue(readAppError(error, copy.presenceLoading).message);
+        setPresenceIssue(readAppError(error, t("profile-hover.presenceLoading")).message);
       }
     }).finally(() => { if (active) setPresenceLoading(false); });
     return () => { active = false; };
-  }, [copy.presenceLoading, userId]);
+  }, [t("profile-hover.presenceLoading"), userId]);
 
   useEffect(() => {
     const updatePosition = () => {
@@ -290,57 +292,57 @@ function ProfileHoverPopover({ card, onEnter, onLeave, onDismiss, onShowMore, on
         <ProfilePhoto userId={userId} displayName={displayName} fallback={<span className="absolute inset-0 grid place-items-center rounded-full bg-surface-3">{initials(displayName)}</span>} />
         {presenceValue
           ? <PresenceIndicator presence={presenceValue} label={presenceLabel} variant="avatar" placement="avatar" ringClassName="border-profile-dialog-background" />
-          : presenceLoading && <span className="absolute bottom-0 right-0 z-10 size-presence-badge-avatar animate-pulse rounded-full bg-surface-3 ring-2 ring-profile-dialog-background" aria-label={copy.presenceLoading} />}
+          : presenceLoading && <span className="absolute bottom-0 right-0 z-10 size-presence-badge-avatar animate-pulse rounded-full bg-surface-3 ring-2 ring-profile-dialog-background" aria-label={t("profile-hover.presenceLoading")} />}
       </div>
       <div className="min-w-0 flex-1">
         <h2 id={titleId} className="m-0 truncate text-xs font-semibold leading-4" title={displayName}>{displayName}</h2>
-        {(department || title) ? <p className="m-0 mt-0.5 truncate text-[10px] leading-3 text-muted" title={department || title}>{department || title}</p> : loading ? <span className="mt-0.5 block h-3 w-24 animate-pulse rounded bg-surface-3" aria-label={copy.profileLoading} /> : <p className="m-0 mt-0.5 h-3 truncate text-[10px] text-muted"> </p>}
-        <div className="mt-1 flex items-center gap-0.5" aria-label={copy.profileActions}>
-          <ActionButton label={copy.chat} onClick={() => runAction("chat")} icon={<MessageCircle size={14} strokeWidth={1.7} aria-hidden="true" />} />
-          <ActionButton label={copy.org} onClick={showMore} icon={<Network size={14} strokeWidth={1.7} aria-hidden="true" />} />
-          <ActionButton label={copy.video} onClick={() => runAction("video")} icon={<Video size={14} strokeWidth={1.7} aria-hidden="true" />} />
-          <ActionButton label={copy.audio} onClick={() => runAction("audio")} icon={<Phone size={14} strokeWidth={1.7} aria-hidden="true" />} />
-          <span className="grid size-6 place-items-center text-microsoft-blue" title={copy.linkedin} aria-label={copy.linkedin}><span className="grid size-3 place-items-center rounded-[1px] bg-microsoft-blue text-[8px] font-bold leading-none text-surface-1">in</span></span>
+        {(department || title) ? <p className="m-0 mt-0.5 truncate text-[10px] leading-3 text-muted" title={department || title}>{department || title}</p> : loading ? <span className="mt-0.5 block h-3 w-24 animate-pulse rounded bg-surface-3" aria-label={t("profile-hover.profileLoading")} /> : <p className="m-0 mt-0.5 h-3 truncate text-[10px] text-muted"> </p>}
+        <div className="mt-1 flex items-center gap-0.5" aria-label={t("profile-hover.profileActions")}>
+          <ActionButton label={t("profile-hover.chat")} onClick={() => runAction("chat")} icon={<MessageCircle size={14} strokeWidth={1.7} aria-hidden="true" />} />
+          <ActionButton label={t("profile-hover.org")} onClick={showMore} icon={<Network size={14} strokeWidth={1.7} aria-hidden="true" />} />
+          <ActionButton label={t("profile-hover.video")} onClick={() => runAction("video")} icon={<Video size={14} strokeWidth={1.7} aria-hidden="true" />} />
+          <ActionButton label={t("profile-hover.audio")} onClick={() => runAction("audio")} icon={<Phone size={14} strokeWidth={1.7} aria-hidden="true" />} />
+          <span className="grid size-6 place-items-center text-microsoft-blue" title={t("profile-hover.linkedin")} aria-label={t("profile-hover.linkedin")}><span className="grid size-3 place-items-center rounded-[1px] bg-microsoft-blue text-[8px] font-bold leading-none text-surface-1">in</span></span>
         </div>
       </div>
     </header>
 
     <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
       <button type="button" className="mb-2 flex min-h-8 w-full cursor-pointer items-center gap-1.5 rounded-md bg-surface-1 px-2 text-left text-[11px] text-muted transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => runAction("chat")}>
-        <span className="min-w-0 flex-1 truncate">{copy.quickMessage}</span><ChevronRight size={14} className="shrink-0" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate">{t("profile-hover.quickMessage")}</span><ChevronRight size={14} className="shrink-0" aria-hidden="true" />
       </button>
 
-      <section className="rounded-md border border-line px-2 py-2" aria-label={copy.workHours}>
+      <section className="rounded-md border border-line px-2 py-2" aria-label={t("profile-hover.workHours")}>
         <div className="flex items-start gap-1.5">
           <span className="mt-0.5 grid size-4 shrink-0 place-items-center text-muted">
             {presenceValue ? <PresenceIndicator presence={presenceValue} label={presenceLabel} variant="compact" /> : presenceLoading ? <span className="size-3 animate-pulse rounded-full bg-surface-3" /> : <Clock3 size={14} />}
           </span>
           <div className="min-w-0 flex-1">
-            <p className="m-0 truncate text-[11px] font-medium leading-4 text-app-text">{presenceLabel || (presenceLoading ? copy.presenceLoading : presenceIssue || copy.presenceUnavailable)}</p>
+            <p className="m-0 truncate text-[11px] font-medium leading-4 text-app-text">{presenceLabel || (presenceLoading ? t("profile-hover.presenceLoading") : presenceIssue || t("profile-hover.presenceUnavailable"))}</p>
             {department && <p className="m-0 mt-0.5 truncate text-[10px] leading-3 text-muted">{department}</p>}
           </div>
         </div>
         {(email || loading) && <div className="mt-1.5 flex min-h-6 items-center gap-1.5 border-t border-line-soft pt-1.5">
           <Mail size={13} className="shrink-0 text-muted" aria-hidden="true" />
-          {email ? <a className="min-w-0 truncate text-[10px] leading-3 text-link hover:underline" href={`mailto:${encodeURIComponent(email)}`}>{email}</a> : <span className="h-3 w-28 animate-pulse rounded bg-surface-3" aria-label={copy.profileLoading} />}
+          {email ? <a className="min-w-0 truncate text-[10px] leading-3 text-link hover:underline" href={`mailto:${encodeURIComponent(email)}`}>{email}</a> : <span className="h-3 w-28 animate-pulse rounded bg-surface-3" aria-label={t("profile-hover.profileLoading")} />}
         </div>}
       </section>
 
       <div className="mt-2 flex items-center gap-1.5 px-0.5 text-[10px]">
         <BriefcaseBusiness size={13} className="shrink-0 text-muted" aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate text-muted">{title || department || copy.workHours}</span>
-        <button type="button" className="shrink-0 cursor-pointer text-link hover:underline" onClick={showMore}>{copy.profile}<ChevronRight size={12} className="ml-0.5 inline" /></button>
+        <span className="min-w-0 flex-1 truncate text-muted">{title || department || t("profile-hover.workHours")}</span>
+        <button type="button" className="shrink-0 cursor-pointer text-link hover:underline" onClick={showMore}>{t("profile-hover.profile")}<ChevronRight size={12} className="ml-0.5 inline" /></button>
       </div>
 
-      {!email && !department && !title && !loading && <p className="m-0 mt-2 px-1 text-[10px] text-muted">{copy.noContact}</p>}
+      {!email && !department && !title && !loading && <p className="m-0 mt-2 px-1 text-[10px] text-muted">{t("profile-hover.noContact")}</p>}
       {issue && !currentProfile && <div className="mt-2 flex items-center justify-between gap-1 rounded-md border border-line px-2 py-1.5 text-[10px] text-muted" role="status">
-        <span className="min-w-0 flex-1 truncate">{copy.profileUnavailable}</span>
-        <button type="button" className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-link hover:bg-surface-2" onClick={() => setRetry((value) => value + 1)}><RefreshCw size={11} />{copy.retry}</button>
+        <span className="min-w-0 flex-1 truncate">{t("profile-hover.profileUnavailable")}</span>
+        <button type="button" className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-link hover:bg-surface-2" onClick={() => setRetry((value) => value + 1)}><RefreshCw size={11} />{t("profile-hover.retry")}</button>
       </div>}
       {loading && <span className="mt-2 block h-3 w-20 animate-pulse rounded bg-surface-3" aria-hidden="true" />}
     </div>
     <footer className="flex shrink-0 justify-end border-t border-line-soft px-2 py-1.5">
-      <button type="button" className="cursor-pointer text-[11px] text-link transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={showMore}>{copy.showMore}</button>
+      <button type="button" className="cursor-pointer text-[11px] text-link transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={showMore}>{t("profile-hover.showMore")}</button>
     </footer>
   </section>;
 }

@@ -1,10 +1,10 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useLayoutEffect, useMemo, useRef } from "react";
 import { addDays, calendarEventDayRange, calendarWeekSpans, compareCalendarEventStart, eventDayBounds, type CalendarEvent } from "./calendar";
 import { CalendarEventRow } from "./CalendarEventRow";
 import { calendarEventAppearance } from "./calendarEventAppearance";
+import { dateTimeFormat, formatDate } from "../../i18n/format";
 
-const weekday = new Intl.DateTimeFormat("pt-BR", { weekday: "short" });
-const fullDate = new Intl.DateTimeFormat("pt-BR", { dateStyle: "full" });
 const FIRST_HOUR = 0;
 const LAST_HOUR = 24;
 const SLOT_MINUTES = 30;
@@ -63,6 +63,8 @@ export function WeekGrid({ days, events, onSelect, selectedEventId, selectedDay,
   onSelectDay: (date: Date) => void;
   showAllDayRow?: boolean;
 }) {
+  const { t, locale } = useLocale();
+
   const today = new Date();
   const scrollRef = useRef<HTMLDivElement>(null);
   const spans = useMemo(() => calendarWeekSpans(days, events), [days, events]);
@@ -78,7 +80,6 @@ export function WeekGrid({ days, events, onSelect, selectedEventId, selectedDay,
   const showCurrentLine = currentMinutes >= FIRST_HOUR * 60 && currentMinutes < LAST_HOUR * 60;
   const currentTop = ((currentMinutes - FIRST_HOUR * 60) / SLOT_MINUTES) * SLOT_HEIGHT;
 
-
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
@@ -87,21 +88,21 @@ export function WeekGrid({ days, events, onSelect, selectedEventId, selectedDay,
     element.scrollTop = Math.max(0, (minutesFromStart / SLOT_MINUTES) * SLOT_HEIGHT);
   }, [days.length]);
 
-  return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={days.length === 1 ? "Calendário diário" : "Calendário semanal"}>
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" aria-label={days.length === 1 ? t("calendar-screen.dailyCalendar") : t("calendar-screen.weeklyCalendar")}>
     <div className="grid shrink-0 border-b border-line bg-surface-1" style={{ gridTemplateColumns: gridColumns }}>
-      <div className="flex items-end justify-center border-r border-line px-1 pb-2 text-[10px] text-muted-2">{timeZoneLabel()}</div>
+        <div className="flex items-end justify-center border-r border-line px-1 pb-2 text-[10px] text-muted-2">{timeZoneLabel(locale)}</div>
       {days.map((day) => {
         const isToday = sameDay(day, today);
         const selected = sameDay(day, selectedDay);
-        return <button key={day.getTime()} type="button" onClick={() => onSelectDay(day)} aria-label={fullDate.format(day)} aria-pressed={selected} aria-current={isToday ? "date" : undefined} className={`flex h-[58px] min-w-0 cursor-pointer flex-col justify-center border-r border-line px-3 text-left transition-colors hover:bg-surface-2 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${isToday ? "bg-surface-2" : "bg-surface-1"}`}>
-          <span className="flex items-baseline gap-2"><strong className={`text-[19px] font-medium leading-6 ${isToday ? "text-brand-bright" : "text-app-text"}`}>{day.getDate()}</strong><span className={`truncate text-[11px] capitalize ${isToday ? "text-brand-bright" : "text-muted"}`}>{weekday.format(day).replace(".", "")}</span></span>
+        return <button key={day.getTime()} type="button" onClick={() => onSelectDay(day)} aria-label={formatDate(day, { dateStyle: "full" }, locale)} aria-pressed={selected} aria-current={isToday ? "date" : undefined} className={`flex h-[58px] min-w-0 cursor-pointer flex-col justify-center border-r border-line px-3 text-left transition-colors hover:bg-surface-2 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${isToday ? "bg-surface-2" : "bg-surface-1"}`}>
+          <span className="flex items-baseline gap-2"><strong className={`text-[19px] font-medium leading-6 ${isToday ? "text-brand-bright" : "text-app-text"}`}>{day.getDate()}</strong><span className={`truncate text-[11px] capitalize ${isToday ? "text-brand-bright" : "text-muted"}`}>{formatDate(day, { weekday: "short" }, locale).replace(/[.]$/, "")}</span></span>
         </button>;
       })}
     </div>
 
     <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto bg-surface-1">
       {spanAllDay && <div className="grid border-b border-line bg-surface-1" style={{ gridTemplateColumns: gridColumns, gridTemplateRows: `repeat(${Math.max(1, allDayLanes)}, 28px)` }}>
-        <div className="row-span-full flex items-center justify-center border-r border-line px-1 text-[10px] text-muted-2">Dia todo</div>
+        <div className="row-span-full flex items-center justify-center border-r border-line px-1 text-[10px] text-muted-2">{t("calendar-screen.allDayRow")}</div>
         {days.map((day, index) => <div key={`allday-${day.getTime()}`} className={`border-r border-line ${sameDay(day, selectedDay) ? "bg-surface-2/50" : ""}`} style={{ gridColumn: index + 2, gridRow: `1 / span ${Math.max(1, allDayLanes)}` }} />)}
         {spans.map(({ event, startColumn, endColumn, lane, startsHere, endsHere }) => <CalendarEventRow key={`${event.id}-${days[0]?.toDateString()}`} event={event} selected={selectedEventId === event.id} onSelect={onSelect} density="week" segment={{ startColumn: startColumn + 1, endColumn: endColumn + 1, lane, startsHere, endsHere }} />)}
       </div>}
@@ -119,15 +120,15 @@ export function WeekGrid({ days, events, onSelect, selectedEventId, selectedDay,
 
         {days.map((day, dayIndex) => <div key={`events-${day.getTime()}`} className="pointer-events-none relative z-[1]" style={{ gridColumn: dayIndex + 2, gridRow: `1 / span ${SLOT_COUNT}` }}>
           {placements[dayIndex].map(({ event, startMinute, endMinute, lane, laneCount }) => {
-            const appearance = calendarEventAppearance(event);
+            const appearance = calendarEventAppearance(event, locale);
             const top = ((startMinute - FIRST_HOUR * 60) / SLOT_MINUTES) * SLOT_HEIGHT + 2;
             const height = Math.max(20, ((endMinute - startMinute) / SLOT_MINUTES) * SLOT_HEIGHT - 4);
             const width = 100 / laneCount;
-            return <button key={event.id} type="button" aria-label={`${clockLabel(startMinute)} · ${event.title} · ${appearance.label}${event.isRecurring ? " · Recorrente" : ""}${event.cancelled ? " · Cancelado" : ""}`} aria-pressed={selectedEventId === event.id} title={event.title} onClick={(ev) => onSelect(event, ev.currentTarget)} className={`pointer-events-auto absolute flex min-h-0 cursor-pointer items-start gap-1.5 overflow-hidden rounded-md border border-line/70 px-2 py-1 text-left transition-[border-color,filter,box-shadow] hover:border-brand/50 hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.text} ${appearance.fill} ${event.cancelled ? "line-through opacity-60" : ""} ${selectedEventId === event.id ? "ring-2 ring-brand-bright" : ""}`} style={{ top, height, left: `calc(${width * lane}% + 3px)`, width: `calc(${width}% - 6px)` }}>
+            return <button key={event.id} type="button" aria-label={`${clockLabel(startMinute)} · ${event.title} · ${appearance.label}${event.isRecurring ? ` · ${t("calendar-screen.recurring")}` : ""}${event.cancelled ? ` · ${t("calendar-screen.cancelled")}` : ""}`} aria-pressed={selectedEventId === event.id} title={event.title} onClick={(ev) => onSelect(event, ev.currentTarget)} className={`pointer-events-auto absolute flex min-h-0 cursor-pointer items-start gap-1.5 overflow-hidden rounded-md border border-line/70 px-2 py-1 text-left transition-[border-color,filter,box-shadow] hover:border-brand/50 hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.text} ${appearance.fill} ${event.cancelled ? "line-through opacity-60" : ""} ${selectedEventId === event.id ? "ring-2 ring-brand-bright" : ""}`} style={{ top, height, left: `calc(${width * lane}% + 3px)`, width: `calc(${width}% - 6px)` }}>
               {appearance.pill && <span aria-hidden="true" className={`mt-0.5 h-full min-h-4 w-1 shrink-0 rounded-sm ${appearance.pill}`} />}
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[13px] font-semibold leading-4">{event.title}</span>
-                <span className="mt-0.5 block truncate text-[11px] text-muted">{clockLabel(startMinute)} – {clockLabel(endMinute)}{event.isRecurring ? " · Série" : ""}</span>
+                <span className="mt-0.5 block truncate text-[11px] text-muted">{clockLabel(startMinute)} – {clockLabel(endMinute)}{event.isRecurring ? ` · ${t("calendar-screen.series")}` : ""}</span>
                 {height >= 64 && event.location && <span className="mt-0.5 block truncate text-[11px] text-muted">{event.location}</span>}
               </span>
             </button>;
@@ -143,6 +144,6 @@ function clockLabel(minutes: number) {
   return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 }
 
-function timeZoneLabel() {
-  return new Intl.DateTimeFormat("pt-BR", { timeZoneName: "short" }).formatToParts(new Date()).find((part) => part.type === "timeZoneName")?.value ?? "";
+function timeZoneLabel(locale: ReturnType<typeof useLocale>["locale"]) {
+  return dateTimeFormat({ timeZoneName: "short" }, locale).formatToParts(new Date()).find((part) => part.type === "timeZoneName")?.value ?? "";
 }

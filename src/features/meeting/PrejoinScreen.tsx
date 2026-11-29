@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -19,9 +19,10 @@ import {
 } from "lucide-react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { TeamsBrandMark } from "../../components/TeamsBrandMark";
-import { meetingCopy } from "./meeting-copy";
 import { saveMeetingMediaPreferences, type MeetingMediaPreferences } from "./meeting-preferences";
 import { MeetingVideoTile } from "./MeetingVideoTile";
+import { useLocale } from "../../i18n/LocaleProvider";
+import type { MessageId } from "../../i18n/messages";
 
 export type MeetingBackgroundOption = { id: string; name: string; thumbnailUrl: string };
 export type MeetingPrejoinParticipant = { id: string; name: string };
@@ -86,10 +87,9 @@ export function PrejoinScreen({
   participantPhotos: Record<string, string>;
   onCancel: () => void;
 }) {
-  // Keep localization strings stable across renders. The camera capture effect
-  // depends on this object; recreating it on every render stopped and reopened
-  // the native capture whenever camera state changed.
-  const t = useMemo(() => meetingCopy(), []);
+  const { t } = useLocale();
+  const copyRef = useRef(t);
+  copyRef.current = t;
   const previewIdRef = useRef<number | null>(null);
   const [cameraOn, setCameraOn] = useState(initialMediaPreferences.cameraOn);
   const [micOn, setMicOn] = useState(initialMediaPreferences.microphoneOn);
@@ -167,13 +167,14 @@ export function PrejoinScreen({
     const pending = listen<{ type: string; message?: string }>("meeting-preview-update", (event) => {
       if (!active) return;
       if (event.payload.type === "background-unavailable") {
-        setDeviceIssue(t.backgroundEffectUnavailable);
+        setDeviceIssue(copyRef.current("meeting.backgroundEffectUnavailable"));
         return;
       }
       if (event.payload.type !== "error") return;
-      const message = mediaErrorMessage(event.payload.message ?? "", t.camera, t);
+      const currentCopy = copyRef.current;
+      const message = mediaErrorMessage(event.payload.message ?? "", currentCopy("meeting.camera"), currentCopy);
       setCameraReady(false);
-      setCameraState(message === t.cameraPermission ? "denied" : "unavailable");
+      setCameraState(message === currentCopy("meeting.cameraPermission") ? "denied" : "unavailable");
       setDeviceIssue(message);
     });
     void pending.then((dispose) => {
@@ -184,7 +185,7 @@ export function PrejoinScreen({
       active = false;
       unlisten?.();
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -214,8 +215,9 @@ export function PrejoinScreen({
       .catch((error: unknown) => {
         if (!active) return;
         setCameraReady(false);
-        const message = mediaErrorMessage(error, t.camera, t);
-        setCameraState(message === t.cameraPermission ? "denied" : "unavailable");
+        const currentCopy = copyRef.current;
+        const message = mediaErrorMessage(error, currentCopy("meeting.camera"), currentCopy);
+        setCameraState(message === currentCopy("meeting.cameraPermission") ? "denied" : "unavailable");
         setDeviceIssue(message);
         void refreshDevices();
       });
@@ -226,7 +228,7 @@ export function PrejoinScreen({
       previewIdRef.current = null;
       if (previewId !== null) void invoke("stop_meeting_preview", { previewId }).catch(() => {});
     };
-  }, [cameraId, cameraOn, captureAttempt, refreshDevices, t]);
+  }, [cameraId, cameraOn, captureAttempt, refreshDevices]);
 
   // The microphone is opened once by the native call engine on join. Opening a
   // second WebView getUserMedia stream here caused repeated permission prompts
@@ -286,7 +288,7 @@ export function PrejoinScreen({
       if (request === backgroundRequestRef.current) {
         setBackgroundChoice(previousChoice);
         setBackgroundImagePath(previousImagePath);
-        setDeviceIssue(t.backgroundJoinFailed);
+        setDeviceIssue(t("meeting.backgroundJoinFailed"));
       }
     } finally {
       if (request === backgroundRequestRef.current) setBackgroundApplying(false);
@@ -315,7 +317,7 @@ export function PrejoinScreen({
         const confirmed = confirmedCameraEffectsRef.current;
         cameraEffectsRef.current = confirmed;
         setCameraEffects(confirmed);
-        setDeviceIssue(t.cameraEffectsUnavailable);
+        setDeviceIssue(t("meeting.cameraEffectsUnavailable"));
       }
     }
   }
@@ -335,7 +337,7 @@ export function PrejoinScreen({
   async function testAudio() {
     if (testingAudio) return;
     if (typeof AudioContext === "undefined") {
-      setDeviceIssue(t.speakerTestUnavailable);
+      setDeviceIssue(t("meeting.speakerTestUnavailable"));
       return;
     }
     setTestingAudio(true);
@@ -343,7 +345,7 @@ export function PrejoinScreen({
     let context: AudioContext | undefined;
     let stream: MediaStream | undefined;
     try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error(t.speakerTestUnavailable);
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error(t("meeting.speakerTestUnavailable"));
       stream = await navigator.mediaDevices.getUserMedia({
         audio: microphoneId ? { deviceId: { exact: microphoneId } } : true,
       });
@@ -394,10 +396,10 @@ export function PrejoinScreen({
       return;
     } catch (error) {
       setDeviceIssue(error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "SecurityError")
-        ? t.microphonePermission
-        : error instanceof Error && error.message === t.speakerTestUnavailable
-          ? t.speakerTestUnavailable
-          : t.speakerTestFailed);
+        ? t("meeting.microphonePermission")
+        : error instanceof Error && error.message === t("meeting.speakerTestUnavailable")
+          ? t("meeting.speakerTestUnavailable")
+          : t("meeting.speakerTestFailed"));
       if (audioTestFrameRef.current !== null) cancelAnimationFrame(audioTestFrameRef.current);
       audioTestFrameRef.current = null;
       stream?.getTracks().forEach((track) => track.stop());
@@ -414,13 +416,13 @@ export function PrejoinScreen({
       const selected = await openFileDialog({
         multiple: false,
         directory: false,
-        filters: [{ name: t.backgroundImageFiles, extensions: ["png", "jpg", "jpeg"] }],
+        filters: [{ name: t("meeting.backgroundImageFiles"), extensions: ["png", "jpg", "jpeg"] }],
       });
       if (typeof selected === "string" && selected.length > 0) {
         await selectBackground("custom", selected);
       }
     } catch {
-      setDeviceIssue(t.backgroundUploadFailed);
+      setDeviceIssue(t("meeting.backgroundUploadFailed"));
     }
   }
 
@@ -442,32 +444,32 @@ export function PrejoinScreen({
   }
 
   return (
-    <main className="relative flex h-dvh min-h-[620px] flex-col overflow-y-auto bg-[#1F1F1F] text-app-text motion-safe:animate-[meeting-enter_180ms_ease-out_both]" aria-label={t.regionLabel}>
+    <main className="relative flex h-dvh min-h-[620px] flex-col overflow-y-auto bg-[#1F1F1F] text-app-text motion-safe:animate-[meeting-enter_180ms_ease-out_both]" aria-label={t("meeting.regionLabel")}>
       <header className="relative flex shrink-0 flex-col items-center px-6 pt-4 pb-4 text-center max-[900px]:px-4 max-[900px]:pt-3 max-[900px]:pb-3">
         <TeamsBrandMark className="size-9" />
-        <h1 className="mb-0 mt-2 text-[19px] font-semibold leading-6 text-app-text">{t.teamsMeetingTitle}</h1>
-        <div className="mt-1 flex h-8 w-[min(360px,80vw)] items-center justify-center overflow-hidden rounded-[4px] border border-white/20 bg-transparent px-4 text-[13px] text-app-text" aria-label={t.meetingName} title={title || t.instantTitle}>
-          <span className="truncate">{title || t.instantTitle}</span>
+        <h1 className="mb-0 mt-2 text-[19px] font-semibold leading-6 text-app-text">{t("meeting.teamsMeetingTitle")}</h1>
+        <div className="mt-1 flex h-8 w-[min(360px,80vw)] items-center justify-center overflow-hidden rounded-[4px] border border-white/20 bg-transparent px-4 text-[13px] text-app-text" aria-label={t("meeting.meetingName")} title={title || t("meeting.instantTitle")}>
+          <span className="truncate">{title || t("meeting.instantTitle")}</span>
         </div>
-        {participants.length > 0 && <div role="group" className="absolute right-[6.5%] bottom-4 flex items-center -space-x-2 max-[900px]:static max-[900px]:mt-3" aria-label={t.presentParticipants}>
+        {participants.length > 0 && <div role="group" className="absolute right-[6.5%] bottom-4 flex items-center -space-x-2 max-[900px]:static max-[900px]:mt-3" aria-label={t("meeting.presentParticipants")}>
           {participants.slice(0, 7).map((person, index) => <span key={person.id} role="img" aria-label={person.name} title={person.name} className={`grid size-7 shrink-0 place-items-center overflow-hidden rounded-full border-2 border-surface-1 text-[10px] font-semibold text-app-text ${participantAvatarTone(index)}`}>
             {participantPhotos[person.id] ? <img src={participantPhotos[person.id]} alt="" className="size-full object-cover" /> : <span>{participantInitials(person.name)}</span>}
           </span>)}
-          {participants.length > 7 && <span role="img" aria-label={t.participantsOverflow(participants.length - 7)} title={t.participantsOverflow(participants.length - 7)} className="grid size-7 shrink-0 place-items-center rounded-full border-2 border-surface-1 bg-white/10 text-[10px] font-semibold">+{participants.length - 7}</span>}
+          {participants.length > 7 && <span role="img" aria-label={t("meeting.participantsOverflow", { count: participants.length - 7 })} title={t("meeting.participantsOverflow", { count: participants.length - 7 })} className="grid size-7 shrink-0 place-items-center rounded-full border-2 border-surface-1 bg-white/10 text-[10px] font-semibold">+{participants.length - 7}</span>}
         </div>}
       </header>
 
       <div className="mx-auto mt-4 grid min-h-0 w-[87%] max-w-[1240px] grid-cols-[minmax(0,1.06fr)_minmax(0,0.94fr)] items-start gap-4 max-[900px]:w-[calc(100%-32px)] max-[900px]:grid-cols-1 max-[900px]:gap-4">
-        <section className="flex min-w-0 flex-col" aria-label={t.previewLabel}>
+        <section className="flex min-w-0 flex-col" aria-label={t("meeting.previewLabel")}>
           <div className="overflow-hidden rounded-[5px] border border-white/10 bg-[#242424]">
             <div className="relative grid aspect-video place-items-center overflow-hidden bg-[#242424]">
-              {cameraOn && cameraState !== "denied" && cameraState !== "unavailable" && <div className="absolute inset-0"><MeetingVideoTile frameKey="local-preview" label={t.previewLabel} /></div>}
-              {cameraOn && !cameraReady && cameraState === "requesting" && <span role="status" className="absolute left-1/2 top-3 z-20 inline-flex -translate-x-1/2 items-center gap-2 rounded-md border border-white/10 bg-surface-1 px-3 py-2 text-xs text-app-text"><LoaderCircle size={15} className="animate-spin text-brand-bright" />{t.connectingCamera}</span>}
-              {!cameraOn && <div className="z-10 flex flex-col items-center gap-2 text-center text-muted"><VideoOff size={24} aria-hidden="true" /><h2 className="m-0 text-sm font-semibold">{t.cameraOffTitle}</h2></div>}
+              {cameraOn && cameraState !== "denied" && cameraState !== "unavailable" && <div className="absolute inset-0"><MeetingVideoTile frameKey="local-preview" label={t("meeting.previewLabel")} /></div>}
+              {cameraOn && !cameraReady && cameraState === "requesting" && <span role="status" className="absolute left-1/2 top-3 z-20 inline-flex -translate-x-1/2 items-center gap-2 rounded-md border border-white/10 bg-surface-1 px-3 py-2 text-xs text-app-text"><LoaderCircle size={15} className="animate-spin text-brand-bright" />{t("meeting.connectingCamera")}</span>}
+              {!cameraOn && <div className="z-10 flex flex-col items-center gap-2 text-center text-muted"><VideoOff size={24} aria-hidden="true" /><h2 className="m-0 text-sm font-semibold">{t("meeting.cameraOffTitle")}</h2></div>}
               {cameraOn && cameraState !== "requesting" && !cameraReady && <div className="z-10 flex max-w-[320px] flex-col items-center gap-2 px-6 text-center">
                 <CameraOff size={24} className="text-muted" aria-hidden="true" />
-                <div><h2 className="m-0 text-sm font-semibold text-app-text">{t.previewUnavailable}</h2><p className="mb-0 mt-1 text-xs text-muted">{t.previewUnavailableBody}</p>
-                  {(cameraState === "denied" || cameraState === "unavailable") && <button type="button" onClick={() => { setCaptureAttempt((attempt) => attempt + 1); void refreshDevices(); }} className="mt-2 cursor-pointer text-xs text-brand-bright underline underline-offset-2">{t.retry}</button>}
+                <div><h2 className="m-0 text-sm font-semibold text-app-text">{t("meeting.previewUnavailable")}</h2><p className="mb-0 mt-1 text-xs text-muted">{t("meeting.previewUnavailableBody")}</p>
+                  {(cameraState === "denied" || cameraState === "unavailable") && <button type="button" onClick={() => { setCaptureAttempt((attempt) => attempt + 1); void refreshDevices(); }} className="mt-2 cursor-pointer text-xs text-brand-bright underline underline-offset-2">{t("meeting.retry")}</button>}
                 </div>
               </div>}
             </div>
@@ -476,77 +478,77 @@ export function PrejoinScreen({
                 cameraOn={cameraOn}
                 cameraId={cameraId}
                 devices={devices.cameras}
-                defaultLabel={devices.cameras.find((device) => device.isDefault)?.label || t.systemDefault}
-                emptyLabel={t.noCamera}
-                cameraLabel={t.cameraLabel}
-                cameraOnLabel={t.cameraOn}
-                cameraOffLabel={t.cameraOff}
+                defaultLabel={devices.cameras.find((device) => device.isDefault)?.label || t("meeting.systemDefault")}
+                emptyLabel={t("meeting.noCamera")}
+                cameraLabel={t("meeting.cameraLabel")}
+                cameraOnLabel={t("meeting.cameraOn")}
+                cameraOffLabel={t("meeting.cameraOff")}
                 onSelect={setCameraId}
                 onToggle={toggleCamera}
               />
               <span className="h-7 w-px shrink-0 bg-white/10" aria-hidden="true" />
               <button ref={backgroundTriggerRef} type="button" aria-haspopup="dialog" aria-expanded={backgroundPopoverOpen} onClick={() => setBackgroundPopoverOpen(true)} className="inline-flex h-9 min-w-0 cursor-pointer items-center gap-2 rounded-sm px-2 text-left text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright">
                 {backgroundApplying ? <LoaderCircle size={16} className="shrink-0 animate-spin text-brand-bright" /> : <Sparkles size={16} className="shrink-0 text-muted" />}
-                <span className="truncate">{t.effectsAndAvatars}</span>
+                <span className="truncate">{t("meeting.effectsAndAvatars")}</span>
               </button>
-              {backgroundChoice !== "none" && <span className="ml-auto max-w-[32%] truncate text-[11px] text-muted" title={backgroundChoice === "blur" ? t.backgroundSelectedBlur : backgroundChoice === "custom" ? t.backgroundCustom : backgrounds.find((item) => item.id === backgroundChoice)?.name}>{backgroundChoice === "blur" ? t.backgroundSelectedBlur : backgroundChoice === "custom" ? t.backgroundCustom : backgrounds.find((item) => item.id === backgroundChoice)?.name}</span>}
+              {backgroundChoice !== "none" && <span className="ml-auto max-w-[32%] truncate text-[11px] text-muted" title={backgroundChoice === "blur" ? t("meeting.backgroundSelectedBlur") : backgroundChoice === "custom" ? t("meeting.backgroundCustom") : backgrounds.find((item) => item.id === backgroundChoice)?.name}>{backgroundChoice === "blur" ? t("meeting.backgroundSelectedBlur") : backgroundChoice === "custom" ? t("meeting.backgroundCustom") : backgrounds.find((item) => item.id === backgroundChoice)?.name}</span>}
             </div>
           </div>
         </section>
 
-        <aside className="flex min-w-0 flex-col" aria-label={t.audioModes}>
-          <div role="radiogroup" aria-label={t.audioModes} className="overflow-hidden rounded-[4px] border border-white/10 bg-[#1A1A1A]">
-            <AudioModeOption label={t.computerAudio} checked={audioMode === "computer"} disabled={false} onSelect={() => setAudioMode("computer")}>
+        <aside className="flex min-w-0 flex-col" aria-label={t("meeting.audioModes")}>
+          <div role="radiogroup" aria-label={t("meeting.audioModes")} className="overflow-hidden rounded-[4px] border border-white/10 bg-[#1A1A1A]">
+            <AudioModeOption label={t("meeting.computerAudio")} checked={audioMode === "computer"} disabled={false} onSelect={() => setAudioMode("computer")}>
               <div className="grid gap-0 px-4 py-2">
                 <div className="flex min-h-10 items-center gap-4">
                   <Mic size={18} className="shrink-0 text-muted" aria-hidden="true" />
-                  <InlineDeviceSelect label={t.microphoneLabel} value={microphoneId} devices={devices.microphones} emptyLabel={t.noMicrophone} defaultLabel={devices.microphones.find((device) => device.isDefault)?.label || t.systemDefault} onChange={setMicrophoneId} />
-                  <ToggleSwitch label={t.microphone} enabled={micOn} onClick={toggleMicrophone} />
+                  <InlineDeviceSelect label={t("meeting.microphoneLabel")} value={microphoneId} devices={devices.microphones} emptyLabel={t("meeting.noMicrophone")} defaultLabel={devices.microphones.find((device) => device.isDefault)?.label || t("meeting.systemDefault")} onChange={setMicrophoneId} />
+                  <ToggleSwitch label={t("meeting.microphone")} enabled={micOn} onClick={toggleMicrophone} />
                 </div>
                 <div className="flex min-h-10 items-center gap-4">
                   <Volume2 size={19} className="shrink-0 text-muted" aria-hidden="true" />
-                  <InlineDeviceSelect label={t.speakerLabel} value={speakerId} devices={devices.speakers} emptyLabel={t.noSpeaker} defaultLabel={devices.speakers.find((device) => device.isDefault)?.label || t.systemDefault} onChange={setSpeakerId} />
+                  <InlineDeviceSelect label={t("meeting.speakerLabel")} value={speakerId} devices={devices.speakers} emptyLabel={t("meeting.noSpeaker")} defaultLabel={devices.speakers.find((device) => device.isDefault)?.label || t("meeting.systemDefault")} onChange={setSpeakerId} />
                 </div>
                 <div className="flex items-center justify-end gap-3 pt-1">
-                  {testingAudio && <span className="h-1 w-16 overflow-hidden rounded-full bg-white/5" role="meter" aria-label={t.microphoneTestLevel} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(microphoneTestLevel * 100)}><span className="block h-full rounded-full bg-brand-bright transition-[width] duration-75" style={{ width: `${Math.round(microphoneTestLevel * 100)}%` }} /></span>}
+                  {testingAudio && <span className="h-1 w-16 overflow-hidden rounded-full bg-white/5" role="meter" aria-label={t("meeting.microphoneTestLevel")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(microphoneTestLevel * 100)}><span className="block h-full rounded-full bg-brand-bright transition-[width] duration-75" style={{ width: `${Math.round(microphoneTestLevel * 100)}%` }} /></span>}
                   <button type="button" onClick={() => void testAudio()} disabled={testingAudio} className="inline-flex min-h-8 cursor-pointer items-center gap-2 rounded-sm px-1 text-xs text-brand-bright underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50">
-                    {testingAudio && <LoaderCircle size={13} className="animate-spin" />}{testingAudio ? t.testingAudio : t.testAudio}
+                    {testingAudio && <LoaderCircle size={13} className="animate-spin" />}{testingAudio ? t("meeting.testingAudio") : t("meeting.testAudio")}
                   </button>
                 </div>
               </div>
             </AudioModeOption>
-            <AudioModeOption label={t.phoneAudio} checked={false} disabled onSelect={() => {}} />
-            <AudioModeOption label={t.roomAudio} checked={false} disabled onSelect={() => {}} />
-            <AudioModeOption label={t.noAudio} checked={audioMode === "none"} disabled={false} onSelect={() => setAudioMode("none")} />
+            <AudioModeOption label={t("meeting.phoneAudio")} checked={false} disabled onSelect={() => {}} />
+            <AudioModeOption label={t("meeting.roomAudio")} checked={false} disabled onSelect={() => {}} />
+            <AudioModeOption label={t("meeting.noAudio")} checked={audioMode === "none"} disabled={false} onSelect={() => setAudioMode("none")} />
           </div>
 
           {(deviceIssue || joinIssue) && <div className="mt-3 flex items-start gap-2 rounded-md border border-danger-border bg-danger-subtle px-3 py-2 text-xs leading-4 text-danger" role="alert"><AlertCircle size={15} className="mt-0.5 shrink-0" /><span>{joinIssue || deviceIssue}</span></div>}
         </aside>
       </div>
       <div className="mx-auto mt-4 flex w-[87%] max-w-[1240px] shrink-0 items-center justify-end gap-2 max-[900px]:w-[calc(100%-32px)]">
-        <button type="button" className="inline-flex h-9 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border border-white/20 bg-transparent px-4 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={onCancel}>{t.cancel}</button>
+        <button type="button" className="inline-flex h-9 shrink-0 cursor-pointer items-center justify-center rounded-[4px] border border-white/20 bg-transparent px-4 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={onCancel}>{t("meeting.cancel")}</button>
         <button type="button" className="inline-flex h-9 min-w-[150px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-[4px] border border-brand bg-brand px-4 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-65" onClick={beginJoin} disabled={joining || preparingMeeting || backgroundApplying}>
-          {(joining || preparingMeeting) && <LoaderCircle size={15} className="animate-spin" />}{joining ? t.openingTeams : preparingMeeting ? t.quickMeetingPreparing : t.join}
+          {(joining || preparingMeeting) && <LoaderCircle size={15} className="animate-spin" />}{joining ? t("meeting.openingTeams") : preparingMeeting ? t("meeting.quickMeetingPreparing") : t("meeting.join")}
         </button>
       </div>
-      <div className="mt-auto flex shrink-0 items-center justify-center px-5 pb-3 pt-3 text-center text-xs text-brand-bright underline underline-offset-2"><a href={t.helpUrl} target="_blank" rel="noreferrer" className="cursor-pointer focus-visible:outline-2 focus-visible:outline-brand-bright">{t.helpLink}</a></div>
+      <div className="mt-auto flex shrink-0 items-center justify-center px-5 pb-3 pt-3 text-center text-xs text-brand-bright underline underline-offset-2"><a href={t("meeting.helpUrl")} target="_blank" rel="noreferrer" className="cursor-pointer focus-visible:outline-2 focus-visible:outline-brand-bright">{t("meeting.helpLink")}</a></div>
       {backgroundPopoverOpen && createPortal(
         <div className="fixed inset-0 z-[1000] bg-transparent" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setBackgroundPopoverOpen(false);
         }}>
-          <section ref={backgroundPopoverRef} role="dialog" aria-modal="true" aria-label={t.backgroundPickerTitle} onMouseDown={(event) => event.stopPropagation()} style={backgroundPopoverPosition} className="fixed max-h-[calc(100dvh-32px)] w-[min(360px,calc(100vw-32px))] overflow-y-auto rounded-xl border border-white/10 bg-surface-1 p-3 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[quick-meeting-enter_150ms_ease-out_both]">
+          <section ref={backgroundPopoverRef} role="dialog" aria-modal="true" aria-label={t("meeting.backgroundPickerTitle")} onMouseDown={(event) => event.stopPropagation()} style={backgroundPopoverPosition} className="fixed max-h-[calc(100dvh-32px)] w-[min(360px,calc(100vw-32px))] overflow-y-auto rounded-xl border border-white/10 bg-surface-1 p-3 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[quick-meeting-enter_150ms_ease-out_both]">
             <header className="mb-3 flex items-center justify-between gap-3">
-              <h2 className="m-0 text-sm font-semibold">{t.backgroundPickerTitle}</h2>
-              {backgroundsLoading && <span role="status" className="inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />{t.backgroundLoading}</span>}
+              <h2 className="m-0 text-sm font-semibold">{t("meeting.backgroundPickerTitle")}</h2>
+              {backgroundsLoading && <span role="status" className="inline-flex items-center gap-1.5 text-[10px] text-muted"><LoaderCircle size={12} className="animate-spin" />{t("meeting.backgroundLoading")}</span>}
             </header>
             <div className="grid grid-cols-3 gap-2">
-              <button type="button" aria-pressed={backgroundChoice === "none"} onClick={() => { void selectBackground("none"); setBackgroundPopoverOpen(false); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "none" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-muted"><UserRound size={18} /></span>{t.backgroundNone}</button>
-              <button type="button" aria-pressed={backgroundChoice === "blur"} onClick={() => { void selectBackground("blur"); setBackgroundPopoverOpen(false); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "blur" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-brand-bright"><Sparkles size={18} /></span>{t.backgroundBlur}</button>
+              <button type="button" aria-pressed={backgroundChoice === "none"} onClick={() => { void selectBackground("none"); setBackgroundPopoverOpen(false); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "none" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-muted"><UserRound size={18} /></span>{t("meeting.backgroundNone")}</button>
+              <button type="button" aria-pressed={backgroundChoice === "blur"} onClick={() => { void selectBackground("blur"); setBackgroundPopoverOpen(false); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "blur" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-brand-bright"><Sparkles size={18} /></span>{t("meeting.backgroundBlur")}</button>
               {backgrounds.slice(0, 4).map((background) => <button key={background.id} type="button" aria-label={background.name} aria-pressed={backgroundChoice === background.id} title={background.name} onClick={() => { void selectBackground(background.id); setBackgroundPopoverOpen(false); }} className={`relative flex cursor-pointer flex-col gap-1.5 overflow-hidden rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === background.id ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="relative aspect-video w-full overflow-hidden rounded-md bg-white/5"><img src={background.thumbnailUrl} alt="" loading="lazy" className="size-full object-cover" />{backgroundChoice === background.id && <span className="absolute inset-0 grid place-items-center bg-black/25"><Check size={18} className="rounded-full bg-brand p-0.5 text-white" /></span>}</span><span className="block truncate">{background.name}</span></button>)}
-              <button type="button" aria-pressed={backgroundChoice === "custom"} onClick={() => { setBackgroundPopoverOpen(false); void chooseCustomBackground(); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "custom" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-muted"><ImagePlus size={18} /></span>{t.backgroundUpload}</button>
+              <button type="button" aria-pressed={backgroundChoice === "custom"} onClick={() => { setBackgroundPopoverOpen(false); void chooseCustomBackground(); }} className={`flex cursor-pointer flex-col gap-1.5 rounded-lg border p-1.5 text-left text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "custom" ? "border-brand-bright bg-brand-wash" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><span className="grid aspect-video w-full place-items-center rounded-md bg-white/5 text-muted"><ImagePlus size={18} /></span>{t("meeting.backgroundUpload")}</button>
             </div>
-            {backgroundsUnavailable && <p className="mb-0 mt-2 text-[10px] leading-4 text-muted">{t.backgroundUnavailable}</p>}
-            <button type="button" onClick={() => { setBackgroundPopoverOpen(false); setBackgroundDrawerOpen(true); }} className="mt-3 flex h-9 w-full cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-surface-1 text-xs font-medium text-brand-bright transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright">{t.backgroundSeeMore}</button>
+            {backgroundsUnavailable && <p className="mb-0 mt-2 text-[10px] leading-4 text-muted">{t("meeting.backgroundUnavailable")}</p>}
+            <button type="button" onClick={() => { setBackgroundPopoverOpen(false); setBackgroundDrawerOpen(true); }} className="mt-3 flex h-9 w-full cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-surface-1 text-xs font-medium text-brand-bright transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright">{t("meeting.backgroundSeeMore")}</button>
           </section>
         </div>,
         document.body,
@@ -558,36 +560,36 @@ export function PrejoinScreen({
           <section role="dialog" aria-modal="true" aria-labelledby="meeting-background-drawer-title" className="absolute inset-y-0 right-0 flex w-[min(440px,100vw)] flex-col border-l border-white/10 bg-surface-1 text-app-text shadow-2xl shadow-black/45 motion-safe:animate-[meeting-enter_180ms_ease-out_both]">
             <header className="flex shrink-0 items-start gap-3 border-b border-white/10 bg-surface-1 px-5 py-4">
               <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Sparkles size={17} /></span>
-              <div className="min-w-0 flex-1"><h2 id="meeting-background-drawer-title" className="m-0 text-sm font-semibold">{t.backgroundPickerTitle}</h2><p className="mb-0 mt-1 text-[11px] leading-4 text-muted">{t.backgroundHint}</p></div>
-              <button type="button" aria-label={t.quickMeetingClose} onClick={() => setBackgroundDrawerOpen(false)} className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-white/5 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><X size={17} /></button>
+              <div className="min-w-0 flex-1"><h2 id="meeting-background-drawer-title" className="m-0 text-sm font-semibold">{t("meeting.backgroundPickerTitle")}</h2><p className="mb-0 mt-1 text-[11px] leading-4 text-muted">{t("meeting.backgroundHint")}</p></div>
+              <button type="button" aria-label={t("meeting.quickMeetingClose")} onClick={() => setBackgroundDrawerOpen(false)} className="grid size-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-white/5 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><X size={17} /></button>
             </header>
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
               <div className="mb-4 grid grid-cols-2 gap-2">
-                <button type="button" aria-pressed={backgroundChoice === "none"} onClick={() => { void selectBackground("none"); setBackgroundDrawerOpen(false); }} className={`inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "none" ? "border-brand bg-brand-wash text-brand-bright" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><UserRound size={15} />{t.backgroundNone}</button>
-                <button type="button" aria-pressed={backgroundChoice === "blur"} onClick={() => { void selectBackground("blur"); setBackgroundDrawerOpen(false); }} className={`inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "blur" ? "border-brand bg-brand-wash text-brand-bright" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><Sparkles size={15} />{t.backgroundBlur}</button>
+                <button type="button" aria-pressed={backgroundChoice === "none"} onClick={() => { void selectBackground("none"); setBackgroundDrawerOpen(false); }} className={`inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "none" ? "border-brand bg-brand-wash text-brand-bright" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><UserRound size={15} />{t("meeting.backgroundNone")}</button>
+                <button type="button" aria-pressed={backgroundChoice === "blur"} onClick={() => { void selectBackground("blur"); setBackgroundDrawerOpen(false); }} className={`inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === "blur" ? "border-brand bg-brand-wash text-brand-bright" : "border-white/10 bg-surface-1 hover:bg-white/5"}`}><Sparkles size={15} />{t("meeting.backgroundBlur")}</button>
               </div>
               <section aria-labelledby="meeting-camera-adjustments-title" className="mb-5 rounded-lg border border-white/10 bg-surface-1 p-3">
-                <h3 id="meeting-camera-adjustments-title" className="mb-2 mt-0 text-xs font-semibold">{t.cameraAdjustmentsTitle}</h3>
+                <h3 id="meeting-camera-adjustments-title" className="mb-2 mt-0 text-xs font-semibold">{t("meeting.cameraAdjustmentsTitle")}</h3>
                 <div className="divide-y divide-white/10">
-                  <CameraEffectSwitch label={t.autoFraming} enabled={cameraEffects.autoFraming} onChange={(enabled) => void updateCameraEffects({ autoFraming: enabled })} />
-                  <CameraEffectSwitch label={t.adjustBrightness} enabled={cameraEffects.adjustBrightness} onChange={(enabled) => void updateCameraEffects({ adjustBrightness: enabled })} />
-                  <CameraEffectSwitch label={t.softFocus} enabled={cameraEffects.softFocus} onChange={(enabled) => void updateCameraEffects({ softFocus: enabled })} />
+                  <CameraEffectSwitch label={t("meeting.autoFraming")} enabled={cameraEffects.autoFraming} onChange={(enabled) => void updateCameraEffects({ autoFraming: enabled })} />
+                  <CameraEffectSwitch label={t("meeting.adjustBrightness")} enabled={cameraEffects.adjustBrightness} onChange={(enabled) => void updateCameraEffects({ adjustBrightness: enabled })} />
+                  <CameraEffectSwitch label={t("meeting.softFocus")} enabled={cameraEffects.softFocus} onChange={(enabled) => void updateCameraEffects({ softFocus: enabled })} />
                 </div>
                 {cameraEffects.softFocus && <label className="mt-3 flex items-center gap-3 text-[11px] text-muted">
-                  <span className="shrink-0">{t.softFocusStrength}</span>
-                  <input type="range" min="0" max="100" value={cameraEffects.softFocusStrength} onChange={(event) => void updateCameraEffects({ softFocusStrength: Number(event.target.value) })} aria-label={t.softFocusStrength} className="min-w-0 flex-1 cursor-pointer accent-brand-bright" />
+                  <span className="shrink-0">{t("meeting.softFocusStrength")}</span>
+                  <input type="range" min="0" max="100" value={cameraEffects.softFocusStrength} onChange={(event) => void updateCameraEffects({ softFocusStrength: Number(event.target.value) })} aria-label={t("meeting.softFocusStrength")} className="min-w-0 flex-1 cursor-pointer accent-brand-bright" />
                   <span className="w-8 text-right tabular-nums">{cameraEffects.softFocusStrength}%</span>
                 </label>}
               </section>
-              <h3 className="mb-2 mt-0 text-[11px] font-semibold uppercase tracking-wide text-muted">{t.backgroundImages}</h3>
-              {backgroundsLoading && backgrounds.length === 0 && <div role="status" className="flex items-center gap-2 rounded-lg border border-white/10 bg-surface-1 p-3 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{t.backgroundLoading}</div>}
-              {backgroundsUnavailable && <p className="rounded-lg border border-white/10 bg-surface-1 p-3 text-xs leading-5 text-muted">{t.backgroundUnavailable}</p>}
+              <h3 className="mb-2 mt-0 text-[11px] font-semibold uppercase tracking-wide text-muted">{t("meeting.backgroundImages")}</h3>
+              {backgroundsLoading && backgrounds.length === 0 && <div role="status" className="flex items-center gap-2 rounded-lg border border-white/10 bg-surface-1 p-3 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{t("meeting.backgroundLoading")}</div>}
+              {backgroundsUnavailable && <p className="rounded-lg border border-white/10 bg-surface-1 p-3 text-xs leading-5 text-muted">{t("meeting.backgroundUnavailable")}</p>}
               <div className="grid grid-cols-2 gap-3">
                 {backgrounds.map((background) => <button key={background.id} type="button" aria-label={background.name} aria-pressed={backgroundChoice === background.id} title={background.name} onClick={() => { void selectBackground(background.id); setBackgroundDrawerOpen(false); }} className={`relative cursor-pointer overflow-hidden rounded-lg border bg-surface-1 text-left transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${backgroundChoice === background.id ? "border-2 border-brand-bright" : "border-white/10 hover:border-muted-2"}`}><span className="relative block aspect-video overflow-hidden"><img src={background.thumbnailUrl} alt="" loading="lazy" className="size-full object-cover" />{backgroundChoice === background.id && <span className="absolute inset-0 grid place-items-center bg-black/25"><Check size={20} className="rounded-full bg-brand p-0.5 text-white" /></span>}</span><span className="block truncate px-2.5 py-2 text-[11px]">{background.name}</span></button>)}
               </div>
-              <button type="button" onClick={() => void chooseCustomBackground()} className="mt-4 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-white/10 bg-surface-1 px-3 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright"><ImagePlus size={16} />{t.backgroundUpload}</button>
+              <button type="button" onClick={() => void chooseCustomBackground()} className="mt-4 flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-white/10 bg-surface-1 px-3 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright"><ImagePlus size={16} />{t("meeting.backgroundUpload")}</button>
             </div>
-            <footer className="shrink-0 border-t border-white/10 bg-surface-1 p-4"><button type="button" onClick={() => setBackgroundDrawerOpen(false)} className="h-10 w-full cursor-pointer rounded-lg border border-white/10 bg-surface-1 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright">{t.cancel}</button></footer>
+            <footer className="shrink-0 border-t border-white/10 bg-surface-1 p-4"><button type="button" onClick={() => setBackgroundDrawerOpen(false)} className="h-10 w-full cursor-pointer rounded-lg border border-white/10 bg-surface-1 text-xs font-medium text-app-text transition-colors hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-brand-bright">{t("meeting.cancel")}</button></footer>
           </section>
         </div>,
         document.body,
@@ -660,11 +662,13 @@ function AudioModeOption({ label, checked, disabled, onSelect, children }: { lab
   </div>;
 }
 
-function mediaErrorMessage(error: unknown, device: string, t: ReturnType<typeof meetingCopy>) {
+type Translate = (id: MessageId, values?: Record<string, string | number | Date | boolean | null | undefined>) => string;
+
+function mediaErrorMessage(error: unknown, device: string, t: Translate) {
   if (error instanceof DOMException) {
-    if (error.name === "NotAllowedError" || error.name === "SecurityError") return device === t.camera ? t.cameraPermission : t.microphonePermission;
-    if (error.name === "NotFoundError" || error.name === "DevicesNotFoundError") return t.noMatchingDevice;
-    if (error.name === "NotReadableError" || error.name === "TrackStartError") return t.deviceInUse;
+    if (error.name === "NotAllowedError" || error.name === "SecurityError") return device === t("meeting.camera") ? t("meeting.cameraPermission") : t("meeting.microphonePermission");
+    if (error.name === "NotFoundError" || error.name === "DevicesNotFoundError") return t("meeting.noMatchingDevice");
+    if (error.name === "NotReadableError" || error.name === "TrackStartError") return t("meeting.deviceInUse");
   }
   const details = typeof error === "string"
     ? error
@@ -672,12 +676,12 @@ function mediaErrorMessage(error: unknown, device: string, t: ReturnType<typeof 
       ? String((error as { message: unknown }).message)
       : "";
   if (/denied|permission|not authorized|not allowed|permiss|negad|acesso/i.test(details)) {
-    return device === t.camera ? t.cameraPermission : t.microphonePermission;
+    return device === t("meeting.camera") ? t("meeting.cameraPermission") : t("meeting.microphonePermission");
   }
-  if (/not found|no camera|no device|não encontrado|nenhuma câmera/i.test(details)) return t.noMatchingDevice;
-  if (/in use|busy|ocupad/i.test(details)) return t.deviceInUse;
-  if (device === t.camera && details) return `${t.cameraStartFailed} ${details}`;
-  return details ? `${t.deviceUnavailable} ${details}` : t.deviceUnavailable;
+  if (/not found|no camera|no device|não encontrado|nenhuma câmera/i.test(details)) return t("meeting.noMatchingDevice");
+  if (/in use|busy|ocupad/i.test(details)) return t("meeting.deviceInUse");
+  if (device === t("meeting.camera") && details) return `${t("meeting.cameraStartFailed")} ${details}`;
+  return details ? `${t("meeting.deviceUnavailable")} ${details}` : t("meeting.deviceUnavailable");
 }
 
 function participantInitials(name: string) {

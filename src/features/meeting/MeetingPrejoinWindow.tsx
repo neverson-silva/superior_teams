@@ -1,15 +1,17 @@
+import { formatMessage } from "../../i18n/format";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { emit, listen } from "@tauri-apps/api/event";
 import { PrejoinScreen, type MeetingBackgroundOption, type MeetingJoinOptions, type MeetingPrejoinParticipant } from "./PrejoinScreen";
 import { LiveMeetingScreen, type MeetingCallState } from "./LiveMeetingScreen";
-import { meetingCopy } from "./meeting-copy";
+
 import type { InstantMeeting } from "./meeting";
+import { readAppError } from "../../lib/app-error";
 
 const params = new URLSearchParams(window.location.search);
-const t = meetingCopy();
-const initialMeetingTitle = params.get("title")?.trim() || t.instantTitle;
+
+const initialMeetingTitle = params.get("title")?.trim() || formatMessage("meeting.instantTitle");
 const initialJoinUrl = params.get("joinUrl") || "";
 const pendingMeetingId = params.get("pendingMeetingId") || "";
 const inviteOnJoin = params.get("inviteOnJoin") === "true";
@@ -42,7 +44,7 @@ export function MeetingPrejoinWindow() {
   const [backgroundsUnavailable, setBackgroundsUnavailable] = useState(false);
   const [participants, setParticipants] = useState<MeetingPrejoinParticipant[]>([]);
   const [participantPhotos, setParticipantPhotos] = useState<Record<string, string>>({});
-  const [callState, setCallState] = useState<MeetingCallState>({ state: "connecting", participants: [], participantCount: 0, camera: false, microphone: false, audioDisabled: false, screenShare: false, localScreenShare: false, shareSources: [] });
+  const [callState, setCallState] = useState<MeetingCallState>({ state: "connecting", participants: [], participantCount: 0, camera: false, microphone: false, audioDisabled: false, screenShare: false, localScreenShare: false, shareSources: [], audioInputs: [], audioOutputs: [], cameras: [], captions: [], captionsState: "off", recording: false, recordingPending: false, ownHandRaised: false });
 
   useEffect(() => {
     let active = true;
@@ -134,12 +136,27 @@ export function MeetingPrejoinWindow() {
       const payload = event.payload;
       setCallState((current) => {
         if (payload.type === "state" && typeof payload.value === "string") return { ...current, state: payload.value as MeetingCallState["state"], detail: typeof payload.detail === "string" ? payload.detail : undefined };
-        if (payload.type === "roster" && Array.isArray(payload.participants)) return { ...current, participants: payload.participants.filter((person): person is MeetingCallState["participants"][number] => Boolean(person && typeof person === "object" && "id" in person && "name" in person)), participantCount: typeof payload.count === "number" ? payload.count : payload.participants.length };
+        if (payload.type === "roster" && Array.isArray(payload.participants)) return { ...current, participants: payload.participants.filter((person): person is MeetingCallState["participants"][number] => Boolean(person && typeof person === "object" && "id" in person && "name" in person)), participantCount: typeof payload.count === "number" ? payload.count : payload.participants.length, isOrganizer: typeof payload.isOrganizer === "boolean" ? payload.isOrganizer : current.isOrganizer };
         if ((payload.type === "camera" || payload.type === "microphone") && typeof payload.enabled === "boolean") return payload.type === "camera" ? { ...current, camera: payload.enabled } : { ...current, microphone: payload.enabled };
+        if (payload.type === "levels" && typeof payload.local === "number") return { ...current, localAudioLevel: payload.local <= 1 ? payload.local * 100 : payload.local };
+        if (payload.type === "devices") return { ...current, audioInputs: readMeetingDevices(payload.inputs), audioOutputs: readMeetingDevices(payload.outputs) };
+        if (payload.type === "selectedDevices") return { ...current, selectedInput: typeof payload.input === "string" ? payload.input : current.selectedInput, selectedOutput: typeof payload.output === "string" ? payload.output : current.selectedOutput };
+        if (payload.type === "cameras" && Array.isArray(payload.items)) return { ...current, cameras: readMeetingDevices(payload.items) };
         if (payload.type === "screenShare" && typeof payload.active === "boolean") return { ...current, screenShare: payload.active };
         if (payload.type === "localScreenShare" && typeof payload.active === "boolean") return { ...current, localScreenShare: payload.active };
         if (payload.type === "reaction" && typeof payload.participant === "string" && typeof payload.value === "string") return { ...current, latestReaction: { participantId: payload.participant, value: payload.value, nonce: Date.now() } };
         if (payload.type === "shareSources" && Array.isArray(payload.sources)) return { ...current, shareSources: payload.sources.filter((source): source is MeetingCallState["shareSources"][number] => Boolean(source && typeof source === "object" && "id" in source && "kind" in source && "title" in source)) };
+        if (payload.type === "ownHand" && typeof payload.raised === "boolean") return { ...current, ownHandRaised: payload.raised };
+        if (payload.type === "captions" && (payload.state === "off" || payload.state === "starting" || payload.state === "on" || payload.state === "failed")) return { ...current, captionsState: payload.state };
+        if (payload.type === "caption" && typeof payload.id === "string" && typeof payload.name === "string" && typeof payload.text === "string") {
+          const caption = { id: payload.id, name: payload.name, text: payload.text, final: payload.final === true };
+          return { ...current, captions: [...(current.captions ?? []).filter((item) => item.id !== caption.id), caption].slice(-50) };
+        }
+        if (payload.type === "recording" && typeof payload.active === "boolean") return { ...current, recording: payload.active, recordingPending: false };
+        if (payload.type === "recordingPending" && typeof payload.active === "boolean") return { ...current, recordingPending: payload.active };
+        if (payload.type === "recordingConsent" && typeof payload.required === "boolean") return { ...current, recordingConsentRequired: payload.required };
+        if (payload.type === "capability") return { ...current, recordingAllowed: typeof payload.recordingAllowed === "boolean" ? payload.recordingAllowed : current.recordingAllowed, transcriptionAllowed: typeof payload.transcriptionAllowed === "boolean" ? payload.transcriptionAllowed : current.transcriptionAllowed };
+        if (payload.type === "meetingChat" && typeof payload.message === "string") return { ...current, meetingChatThreadId: payload.message };
         if (payload.type === "notice" && typeof payload.message === "string") return { ...current, detail: payload.message };
         if (payload.type === "organizer" && payload.action === "invite" && typeof payload.success === "boolean") return { ...current, inviteOutcome: { success: payload.success, nonce: Date.now() } };
         return current;
@@ -233,16 +250,16 @@ export function MeetingPrejoinWindow() {
   />;
 }
 
+function readMeetingDevices(value: unknown): Array<{ id: string; name: string }> {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is { id: string; name: string } => Boolean(item && typeof item === "object" && "id" in item && typeof item.id === "string" && "name" in item && typeof item.name === "string"));
+}
+
 function formatJoinIssue(error: unknown): string {
   const code = typeof error === "object" && error !== null && "code" in error
     ? String((error as { code: unknown }).code)
     : "";
-  if (code.startsWith("meeting_background_")) return t.backgroundJoinFailed;
-  return error instanceof Error
-    ? error.message
-    : typeof error === "object" && error !== null && "message" in error
-      ? String((error as { message: unknown }).message)
-      : String(error);
+  return readAppError(error, code.startsWith("meeting_background_") ? formatMessage("meeting.backgroundJoinFailed") : formatMessage("meeting.openMeetingFailed")).message;
 }
 
 function parseMeetingData(value: string | null): Record<string, unknown> | undefined {

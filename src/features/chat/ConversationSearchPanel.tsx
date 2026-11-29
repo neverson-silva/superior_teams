@@ -1,6 +1,10 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import { formatMessage } from "../../i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
 import { ArrowDown, AtSign, CalendarDays, ChevronDown, LoaderCircle, Paperclip, Search, X } from "lucide-react";
+import { readAppError } from "../../lib/app-error";
+import { formatDate } from "../../i18n/format";
 
 export type ConversationSearchResult = {
   messageId: string;
@@ -47,13 +51,13 @@ type Props = {
   onSelect: (result: ConversationSearchResult, isCurrent: () => boolean) => Promise<void>;
 };
 
-function formatResultDate(value: string) {
+function formatResultDate(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
+  return formatDate(date, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }, locale);
 }
 
-function groupResultsByMonth(items: ConversationSearchResult[]) {
+function groupResultsByMonth(items: ConversationSearchResult[], locale: ReturnType<typeof useLocale>["locale"]) {
   const groups: Array<{ key: string; label: string; items: ConversationSearchResult[] }> = [];
   const byKey = new Map<string, (typeof groups)[number]>();
   for (const item of items) {
@@ -64,8 +68,8 @@ function groupResultsByMonth(items: ConversationSearchResult[]) {
       group = {
         key,
         label: key === "unknown"
-          ? "Data desconhecida"
-          : new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" }).format(date),
+          ? formatMessage("search.conversation.unknownDate")
+          : formatDate(date, { month: "long", year: "numeric" }, locale),
         items: [],
       };
       byKey.set(key, group);
@@ -87,6 +91,7 @@ function HighlightedSummary({ text, term }: { text: string; term: string }) {
 }
 
 export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
+  const { t, locale } = useLocale();
   const [term, setTerm] = useState("");
   const [items, setItems] = useState<ConversationSearchResult[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
@@ -156,7 +161,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
           if (request !== requestId.current || termRef.current.trim() !== normalized || JSON.stringify(filtersRef.current) !== JSON.stringify(activeFilters)) return;
           setItems([]);
           setNextOffset(null);
-          setError(reason instanceof Error ? reason.message : String(reason));
+          setError(readAppError(reason, t("search.conversation.searchError")).message);
           setExecutedTerm(normalized);
         })
         .finally(() => {
@@ -194,7 +199,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
       setNextOffset(page.nextOffset);
       setHasMoreHistory(page.hasMoreHistory);
     } catch (reason) {
-      if (isCurrentPage()) setError(reason instanceof Error ? reason.message : String(reason));
+      if (isCurrentPage()) setError(readAppError(reason, t("search.conversation.searchError")).message);
     } finally {
       if (pageRequest === loadMoreRequestId.current) {
         loadMoreLockRef.current = false;
@@ -225,7 +230,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
     try {
       await onSelect(result, isCurrent);
     } catch (reason) {
-      if (isCurrent()) setNavigationError(reason instanceof Error ? reason.message : String(reason));
+      if (isCurrent()) setNavigationError(readAppError(reason, t("search.conversation.openError")).message);
     } finally {
       if (isCurrent()) setOpeningMessageId(null);
     }
@@ -290,7 +295,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
 
   return <aside
     className="absolute bottom-0 right-0 top-14 z-30 flex w-[min(420px,100%)] min-w-0 flex-col border-l border-line bg-surface-1 text-app-text shadow-lg"
-    aria-label="Buscar nesta conversa"
+    aria-label={t("search.conversation.aria")}
     onKeyDown={closeOnEscape}
   >
     <div className="flex min-h-14 shrink-0 items-center gap-2 border-b border-line px-3">
@@ -300,50 +305,50 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
           ref={inputRef}
           value={term}
           onChange={(event) => changeTerm(event.target.value)}
-          placeholder="Insira uma palavra-chave de pesquisa…"
-          aria-label="Localizar neste chat"
+          placeholder={t("search.conversation.placeholder")}
+          aria-label={t("search.conversation.aria")}
           className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-app-text outline-none placeholder:text-muted"
         />
-        {term && <button type="button" className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label="Limpar pesquisa" onClick={() => { changeTerm(""); inputRef.current?.focus(); }}><X size={14} /></button>}
+        {term && <button type="button" className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-muted hover:bg-surface-3 hover:text-app-text" aria-label={t("search.conversation.clear")} onClick={() => { changeTerm(""); inputRef.current?.focus(); }}><X size={14} /></button>}
       </label>
-      <button type="button" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label="Fechar busca" title="Fechar (Esc)" onClick={onClose}><X size={17} /></button>
+      <button type="button" className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("search.conversation.close")} title={t("search.conversation.closeTitle")} onClick={onClose}><X size={17} /></button>
     </div>
     <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-3 py-2">
-      <button type="button" aria-pressed={filters.attachmentsOnly} onClick={() => changeFilters((current) => ({ ...current, attachmentsOnly: !current.attachmentsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.attachmentsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><Paperclip size={13} /> Arquivos</button>
-      <button type="button" aria-pressed={filters.mentionsOnly} onClick={() => changeFilters((current) => ({ ...current, mentionsOnly: !current.mentionsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.mentionsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><AtSign size={13} /> Menções</button>
+      <button type="button" aria-pressed={filters.attachmentsOnly} onClick={() => changeFilters((current) => ({ ...current, attachmentsOnly: !current.attachmentsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.attachmentsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><Paperclip size={13} /> {t("search.conversation.attachments")}</button>
+      <button type="button" aria-pressed={filters.mentionsOnly} onClick={() => changeFilters((current) => ({ ...current, mentionsOnly: !current.mentionsOnly }))} className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] focus-visible:outline-2 focus-visible:outline-brand-bright ${filters.mentionsOnly ? "border-brand bg-brand/15 text-app-text" : "border-line bg-transparent text-muted hover:bg-surface-2"}`}><AtSign size={13} /> {t("search.conversation.mentions")}</button>
       <details className="group relative">
-        <summary className="flex h-7 cursor-pointer list-none items-center gap-1 rounded-full border border-line px-2.5 text-[11px] text-muted hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright"><CalendarDays size={13} /> Data <ChevronDown size={12} /></summary>
+        <summary className="flex h-7 cursor-pointer list-none items-center gap-1 rounded-full border border-line px-2.5 text-[11px] text-muted hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright"><CalendarDays size={13} /> {t("search.conversation.date")} <ChevronDown size={12} /></summary>
         <div className="absolute left-0 top-full z-40 mt-1 grid w-52 gap-2 rounded-lg border border-line bg-surface-1 p-3 shadow-lg">
-          <label className="grid gap-1 text-[11px] text-muted">De<input type="date" value={filters.after} onChange={(event) => changeFilters((current) => ({ ...current, after: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
-          <label className="grid gap-1 text-[11px] text-muted">Até<input type="date" value={filters.before} onChange={(event) => changeFilters((current) => ({ ...current, before: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
+          <label className="grid gap-1 text-[11px] text-muted">{t("search.conversation.from")}<input type="date" value={filters.after} onChange={(event) => changeFilters((current) => ({ ...current, after: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
+          <label className="grid gap-1 text-[11px] text-muted">{t("search.conversation.to")}<input type="date" value={filters.before} onChange={(event) => changeFilters((current) => ({ ...current, before: event.target.value }))} className="h-8 min-w-0 rounded border border-line bg-surface-2 px-2 text-[12px] text-app-text" /></label>
         </div>
       </details>
-      <label className="ml-auto flex h-7 min-w-24 max-w-36 items-center gap-1 rounded-full border border-line px-2 text-[11px] text-muted" title="Filtrar por remetente"><span>De</span><input value={filters.sender} onChange={(event) => changeFilters((current) => ({ ...current, sender: event.target.value }))} placeholder="Pessoa" aria-label="Filtrar por remetente" className="min-w-0 flex-1 border-0 bg-transparent text-[11px] text-app-text outline-none placeholder:text-muted" /></label>
+      <label className="ml-auto flex h-7 min-w-24 max-w-36 items-center gap-1 rounded-full border border-line px-2 text-[11px] text-muted" title={t("search.conversation.senderFilter")}><span>{t("search.conversation.from")}</span><input value={filters.sender} onChange={(event) => changeFilters((current) => ({ ...current, sender: event.target.value }))} placeholder={t("search.conversation.person")} aria-label={t("search.conversation.senderFilter")} className="min-w-0 flex-1 border-0 bg-transparent text-[11px] text-app-text outline-none placeholder:text-muted" /></label>
     </div>
     <div ref={resultsScrollRef} className="min-h-0 flex-1 overflow-y-auto p-2.5" aria-live="polite" onScroll={handleResultsScroll}>
-      {navigationError && <div className="mx-2 mb-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning" role="alert">Não foi possível abrir esta mensagem. {navigationError}</div>}
-      {term.trim().length < 2 ? <div className="px-3 py-5 text-[13px] leading-5 text-muted">Digite pelo menos 2 caracteres para pesquisar mensagens neste chat. Pressione Enter para abrir o primeiro resultado.</div>
-        : loading ? <div className="flex items-center gap-2 px-3 py-5 text-[13px] text-muted"><LoaderCircle size={15} className="animate-spin" /> Pesquisando mensagens…</div>
-          : error ? <div className="px-3 py-5 text-[13px] text-warning" role="alert">Não foi possível pesquisar nesta conversa. {error}</div>
-            : items.length === 0 && executedTerm && nextOffset === null ? <div className="px-3 py-5 text-[13px] text-muted">Nenhuma mensagem encontrada para “{executedTerm}”.</div>
+      {navigationError && <div className="mx-2 mb-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[12px] text-warning" role="alert">{navigationError}</div>}
+      {term.trim().length < 2 ? <div className="px-3 py-5 text-[13px] leading-5 text-muted">{t("search.conversation.prompt")}</div>
+        : loading ? <div className="flex items-center gap-2 px-3 py-5 text-[13px] text-muted"><LoaderCircle size={15} className="animate-spin" /> {t("search.conversation.searching")}</div>
+          : error ? <div className="px-3 py-5 text-[13px] text-warning" role="alert">{error}</div>
+            : items.length === 0 && executedTerm && nextOffset === null ? <div className="px-3 py-5 text-[13px] text-muted">{t("search.conversation.noResults", { term: executedTerm })}</div>
               : items.length > 0 || nextOffset !== null ? <>
-                {items.length > 0 && <div className="flex items-center justify-between px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted"><span>Mensagens</span><span>{items.length}{hasMoreHistory ? "+" : ""}</span></div>}
+                {items.length > 0 && <div className="flex items-center justify-between px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted"><span>{t("search.conversation.messages")}</span><span>{items.length}{hasMoreHistory ? "+" : ""}</span></div>}
                 {items.length > 0 && <div className="grid gap-3">
-                  {groupResultsByMonth(items).map((group) => <section key={group.key} aria-label={group.label}>
+                  {groupResultsByMonth(items, locale).map((group) => <section key={group.key} aria-label={group.label}>
                     <h3 className="sticky top-0 z-10 mb-1 bg-surface-1 px-3 py-1 text-[11px] font-semibold capitalize text-muted">{group.label}</h3>
                     <ul className="m-0 list-none space-y-1 p-0">
                       {group.items.map((item) => <li key={item.messageId}>
                         <button ref={(element) => { if (element) resultButtonRefs.current.set(item.messageId, element); else resultButtonRefs.current.delete(item.messageId); }} type="button" className={`group w-full cursor-pointer rounded-md border px-3 py-2 text-left transition-colors hover:border-line hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-70 ${selectedResultId === item.messageId ? "border-line bg-surface-2" : "border-transparent bg-transparent"}`} disabled={openingMessageId !== null} onClick={() => void selectResult(item)}>
-                          <span className="mb-1 flex min-w-0 items-center justify-between gap-3 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{item.isMine ? "Você" : item.senderName}</span><time className="shrink-0">{formatResultDate(item.createdAt)}</time></span>
+                          <span className="mb-1 flex min-w-0 items-center justify-between gap-3 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{item.isMine ? t("search.conversation.you") : item.senderName}</span><time className="shrink-0">{formatResultDate(item.createdAt, locale)}</time></span>
                           <span className="block line-clamp-2 break-words text-[12px] leading-4 text-muted group-hover:text-app-text"><HighlightedSummary text={item.summary} term={executedTerm} /></span>
-                          {openingMessageId === item.messageId && <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted"><LoaderCircle size={12} className="animate-spin" /> Abrindo mensagem…</span>}
+                          {openingMessageId === item.messageId && <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted"><LoaderCircle size={12} className="animate-spin" /> {t("search.conversation.opening")}</span>}
                         </button>
                       </li>)}
                     </ul>
                   </section>)}
                 </div>}
-                {nextOffset !== null && <button type="button" className="mt-2 flex min-h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-[12px] text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowDown size={14} />} {items.length ? "Carregar mais resultados" : "Pesquisar mensagens mais antigas"}</button>}
-                {hasMoreHistory && <p className="px-3 pb-1 pt-2 text-[11px] leading-4 text-muted">Ainda há histórico antigo que a busca está carregando em páginas limitadas.</p>}
+                {nextOffset !== null && <button type="button" className="mt-2 flex min-h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-line bg-surface-2 px-3 text-[12px] text-app-text hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? <LoaderCircle size={14} className="animate-spin" /> : <ArrowDown size={14} />} {items.length ? t("search.conversation.loadMore") : t("search.conversation.older")}</button>}
+                {hasMoreHistory && <p className="px-3 pb-1 pt-2 text-[11px] leading-4 text-muted">{t("search.conversation.historyNote")}</p>}
               </> : null}
     </div>
   </aside>;

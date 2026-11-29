@@ -1,4 +1,5 @@
-import { resolveStartupLocale, startupCopy } from "./startup-copy";
+import { formatMessage } from "../../i18n/format";
+import { useLocaleStore } from "../../i18n/locale";
 
 const STARTUP_THEME_KEY = "superior-teams.startup-theme";
 
@@ -12,12 +13,13 @@ export function bootstrapStartupDocument() {
   } catch {
     // Storage is only a first-paint hint; the persisted app store remains authoritative.
   }
-  const locale = resolveStartupLocale();
+
+  const locale = useLocaleStore.getState().locale;
   root.dataset.theme = theme;
   root.style.colorScheme = theme;
   root.lang = locale;
   if (window.location.pathname.endsWith("/auth.html")) {
-    document.title = startupCopy(locale).authWindowTitle;
+    document.title = formatMessage("startup.authWindowTitle");
   }
   return { theme, locale } as const;
 }

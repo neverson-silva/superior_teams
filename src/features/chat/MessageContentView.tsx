@@ -1,3 +1,5 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import { formatMessage } from "../../i18n/format";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, File, Pause, Play } from "lucide-react";
@@ -6,6 +8,8 @@ import { MessageImageViewer, type MessageImageOrigin, type MessageImageViewerIte
 import { chatUiStyles } from "./chat-ui-styles";
 import { normalizeMessageTextSpacing, trimMessageBoundaryBlankLines } from "./message-text-spacing";
 import { useUserProfileHoverTarget } from "./UserProfileHoverCard";
+import type { AppLocale } from "../../i18n/locale";
+import { formatDate } from "../../i18n/format";
 
 type ImageBlock = {
   kind: "image";
@@ -43,19 +47,21 @@ export function MessageContentView({
   isMine?: boolean;
   onOpenMentionProfile?: (userId: string, displayName: string) => void;
 }) {
+  const { locale, t } = useLocale();
   const sourceBlocks = content?.blocks?.length ? content.blocks : [{ kind: "text" as const, text: fallback }];
   const normalizedBlocks = normalizeMessageBlocks(
     restorePlainTextParagraphSpacing(sourceBlocks, fallback),
     content?.attachments ?? [],
+    locale,
   );
   const blocks = hydrateCachedMentionIds(normalizedBlocks, content?.mentions ?? []);
-  const files = (content?.attachments ?? []).map(readSharedFile).filter((file): file is SharedFile => file !== null);
+  const files = (content?.attachments ?? []).map((attachment) => readSharedFile(attachment, locale)).filter((file): file is SharedFile => file !== null);
   const visibleBlocks = blocks.filter((block) => block.kind !== "text" || block.text.trim().length > 0);
   const imageCount = visibleBlocks.filter((block) => block.kind === "image" && !block.inlineEmoji).length;
   const mediaOnly = imageCount > 0 && imageCount === visibleBlocks.length && files.length === 0;
   const mediaLayoutClass = imageCount > 1 ? "w-full max-w-full" : "w-fit max-w-full";
   return <div className={mediaOnly ? mediaLayoutClass : "flex min-w-0 flex-col"}>
-    {renderMessageBlocks(mediaOnly ? visibleBlocks : blocks, { chatId, messageId, isMine, alignRightMedia: mediaOnly && isMine, onOpenMentionProfile })}
+    {renderMessageBlocks(mediaOnly ? visibleBlocks : blocks, { chatId, messageId, isMine, locale, t, alignRightMedia: mediaOnly && isMine, onOpenMentionProfile })}
     {files.map((file, index) => <SharedFileCard file={file} key={`${file.name}-${index}`} />)}
   </div>;
 }
@@ -192,7 +198,7 @@ function isInlineBlock(block: MessageBlock): block is InlineBlock {
     || (block.kind === "image" && block.inlineEmoji === true);
 }
 
-function renderMessageBlocks(blocks: MessageBlock[], context: { chatId: string; messageId: string; isMine: boolean; alignRightMedia?: boolean; onOpenMentionProfile?: (userId: string, displayName: string) => void }) {
+function renderMessageBlocks(blocks: MessageBlock[], context: { chatId: string; messageId: string; isMine: boolean; locale: AppLocale; t: (id: import("../../i18n/messages").MessageId) => string; alignRightMedia?: boolean; onOpenMentionProfile?: (userId: string, displayName: string) => void }) {
   const { chatId, messageId, isMine, onOpenMentionProfile } = context;
   const rendered: ReactNode[] = [];
   for (let index = 0; index < blocks.length;) {
@@ -239,7 +245,7 @@ function renderMessageBlocks(blocks: MessageBlock[], context: { chatId: string; 
         }
       }
       rendered.push(images.length > 1
-        ? <div key={index} className="my-1 grid w-full max-w-full grid-cols-2 gap-1 sm:grid-cols-4" role="group" aria-label="Imagens da mensagem">
+        ? <div key={index} className="my-1 grid w-full max-w-full grid-cols-2 gap-1 sm:grid-cols-4" role="group" aria-label={context.t("message-content.messageImages")}>
           {images.map((image, imageIndex) => <MessageImage key={imageIndex} chatId={chatId} messageId={messageId} block={image} gallery={images} galleryIndex={imageIndex} layout="gallery" alignRight={context.alignRightMedia ?? false} />)}
         </div>
         : <MessageImage key={index} chatId={chatId} messageId={messageId} block={block} gallery={images} galleryIndex={0} layout="single" alignRight={context.alignRightMedia ?? false} />);
@@ -269,19 +275,22 @@ function MentionProfileLink({ userId, text, className, onOpen }: {
   className: string;
   onOpen: (userId: string, displayName: string) => void;
 }) {
+  const { t } = useLocale();
   const displayName = text.replace(/^@/, "");
   const hoverProps = useUserProfileHoverTarget({ id: userId, displayName });
-  return <button {...hoverProps} type="button" className={`${className} cursor-pointer underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright`} aria-haspopup="dialog" aria-label={`Ver perfil de ${displayName}`} onClick={() => onOpen(userId, displayName)}>{text}</button>;
+  return <button {...hoverProps} type="button" className={`${className} cursor-pointer underline-offset-2 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-brand-bright`} aria-haspopup="dialog" aria-label={t("message-content.mentionProfile", { name: displayName })} onClick={() => onOpen(userId, displayName)}>{text}</button>;
 }
 
 function MessageLink({ text, url, isMine }: { text: string; url: string; isMine: boolean }) {
+  const { t } = useLocale();
   const [issue, setIssue] = useState("");
+
   const safeUrl = safeMessageUrl(url);
   const open = async () => {
     if (!safeUrl) return;
     setIssue("");
     try { await invoke("open_external_url", { url: safeUrl }); }
-    catch { setIssue("Não foi possível abrir este link."); }
+    catch { setIssue(t("message-content.openLinkFailed")); }
   };
   if (!safeUrl) return <span>{text}</span>;
   return <><a
@@ -352,32 +361,34 @@ function safeMessageUrl(value: string): string | null {
 
 export type SharedFile = { name: string; url: string };
 
-export function readSharedFile(value: unknown): SharedFile | null {
+export function readSharedFile(value: unknown, locale: AppLocale = "pt-BR"): SharedFile | null {
   if (!value || typeof value !== "object") return null;
   const attachment = value as Record<string, unknown>;
   if (String(attachment.contentType ?? attachment.contenttype ?? "").toLowerCase() !== "reference") return null;
-  const name = typeof attachment.name === "string" && attachment.name.trim() ? attachment.name.trim() : "Arquivo compartilhado";
+  const name = typeof attachment.name === "string" && attachment.name.trim() ? attachment.name.trim() : formatMessage(locale, "message-content.sharedFile");
   const url = typeof attachment.webUrl === "string" ? attachment.webUrl : typeof attachment.contentUrl === "string" ? attachment.contentUrl : "";
   return { name, url };
 }
 
 function SharedFileCard({ file }: { file: SharedFile }) {
+  const { t } = useLocale();
+
   const [issue, setIssue] = useState("");
   const openFile = async () => {
     if (!file.url) return;
     setIssue("");
     try { await invoke("open_channel_file", { webUrl: file.url }); }
-    catch { setIssue("Não foi possível abrir este arquivo."); }
+    catch { setIssue(t("message-content.openFileFailed")); }
   };
   return <div className="flex max-w-full items-center gap-2 rounded-md border border-line bg-surface-1 px-2.5 py-2">
     <File className="size-4 shrink-0 text-muted" />
     <span className="min-w-0 flex-1 truncate text-xs text-app-text" title={file.name}>{file.name}</span>
-    {file.url && <button type="button" className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label={`Abrir ${file.name}`} title="Abrir arquivo" onClick={() => void openFile()}><ExternalLink size={14} /></button>}
+    {file.url && <button type="button" className="inline-flex size-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface-3 hover:text-app-text" aria-label={`${t("message-content.openFile")}: ${file.name}`} title={t("message-content.openFile")} onClick={() => void openFile()}><ExternalLink size={14} /></button>}
     {issue && <span className="text-[10px] text-danger" role="status">{issue}</span>}
   </div>;
 }
 
-function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[]) {
+function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[], locale: AppLocale) {
   const quotes = attachments.map(readQuotedAttachment).filter((quote): quote is QuotedAttachment => quote !== null);
   const normalized = blocks.map((block) => block.kind === "quote"
     ? (() => {
@@ -385,7 +396,7 @@ function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[]) 
       return {
         ...block,
         senderName: block.senderName ?? attachment?.senderName ?? null,
-        time: block.time ?? quoteTime(block.messageId),
+        time: block.time ?? quoteTime(block.messageId, locale),
         preview: block.preview || attachment?.preview || "",
       };
     })()
@@ -445,14 +456,14 @@ function readQuotedAttachment(value: unknown): QuotedAttachment | null {
   };
 }
 
-function quoteTime(messageId: string) {
+function quoteTime(messageId: string, locale: AppLocale) {
   const timestamp = Number(messageId);
   if (!Number.isFinite(timestamp)) return null;
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return null;
-  return new Intl.DateTimeFormat("pt-BR", {
+  return formatDate(date, {
     day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
-  }).format(date);
+  }, locale);
 }
 
 function QuotedMessage({ senderName, time, preview, children }: { senderName: string | null; time: string | null; preview: string; children?: ReactNode }) {
@@ -467,6 +478,8 @@ function QuotedMessage({ senderName, time, preview, children }: { senderName: st
 }
 
 function CodeBlock({ code, language }: { code: string; language: string }) {
+  const { t } = useLocale();
+
   const [html, setHtml] = useState("");
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -484,7 +497,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
     } catch { setCopied(false); }
   };
   return <div className="my-1 min-w-0 overflow-hidden rounded-lg border border-line bg-app-bg">
-    <div className="flex items-center justify-between border-b border-line px-3 py-1.5 text-chat-meta text-muted"><span>{language}</span><button type="button" className="inline-flex items-center gap-1 rounded px-2 py-1 transition-colors hover:bg-surface-3 hover:text-app-text" onClick={() => void copy()} aria-label="Copiar código">{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? "Copiado" : "Copiar"}</button></div>
+    <div className="flex items-center justify-between border-b border-line px-3 py-1.5 text-chat-meta text-muted"><span>{language}</span><button type="button" className="inline-flex items-center gap-1 rounded px-2 py-1 transition-colors hover:bg-surface-3 hover:text-app-text" onClick={() => void copy()} aria-label={t("message-content.copyCode")}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? t("message-content.copied") : t("message-content.copy")}</button></div>
     <pre className="max-w-full overflow-x-auto p-3 text-xs leading-5"><code className="font-mono" dangerouslySetInnerHTML={{ __html: html || escapeHtml(code) }} /></pre>
   </div>;
 }
@@ -516,6 +529,8 @@ function InlineEmoji({ chatId, messageId, block }: { chatId: string; messageId: 
 }
 
 function MessageImage({ chatId, messageId, block, gallery, galleryIndex, layout, alignRight }: { chatId: string; messageId: string; block: Extract<MessageBlock, { kind: "image" }>; gallery: AttachmentImageBlock[]; galleryIndex: number; layout: "single" | "gallery"; alignRight: boolean }) {
+  const { t } = useLocale();
+
   const imageRef = useRef<HTMLImageElement>(null);
   const imageButtonRef = useRef<HTMLButtonElement>(null);
   const [gifSource, setGifSource] = useState("");
@@ -542,7 +557,7 @@ function MessageImage({ chatId, messageId, block, gallery, galleryIndex, layout,
       return [{
         id: `${position}:${item.source.kind === "hosted" ? item.source.id : item.source.kind === "unavailable" ? "unavailable" : item.source.url}`,
         src: position === galleryIndex ? source : itemUrl,
-        alt: item.alt || "Imagem da mensagem",
+        alt: item.alt || t("message-content.messageImageAlt"),
         width: item.width,
         height: item.height,
         position,
@@ -631,17 +646,17 @@ function MessageImage({ chatId, messageId, block, gallery, galleryIndex, layout,
       setPauseIssue("");
       setPausedFrame(frame);
     } catch {
-      setPauseIssue("Este GIF não permite congelar o quadro atual.");
+      setPauseIssue(t("message-content.pauseGifUnavailable"));
     }
   };
   return <div className={imageRootClass} style={isGif && layout === "single" && displayedWidth ? { width: `${displayedWidth}px` } : undefined}>
-    {failed || !source ? <div className="inline-flex items-center gap-2 px-1 py-1 text-xs text-muted" role="status"><span>{source ? "Imagem ainda indisponível neste dispositivo." : "Imagem indisponível."}</span>{source && <button type="button" className="rounded px-1.5 py-1 font-medium text-brand-bright hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={retry}>Tentar novamente</button>}</div> : isGif ? <div className={`group/gif relative block overflow-hidden rounded-lg ${layout === "gallery" ? "w-full" : "w-fit max-w-full"}`}>
+    {failed || !source ? <div className="inline-flex items-center gap-2 px-1 py-1 text-xs text-muted" role="status"><span>{source ? t("message-content.imageUnavailableDevice") : t("message-content.imageUnavailable")}</span>{source && <button type="button" className="rounded px-1.5 py-1 font-medium text-brand-bright hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={retry}>{t("message-content.retry")}</button>}</div> : isGif ? <div className={`group/gif relative block overflow-hidden rounded-lg ${layout === "gallery" ? "w-full" : "w-fit max-w-full"}`}>
       {pausedFrame
-        ? <canvas className={`${imageClass} cursor-zoom-in`} width={pausedFrame.width} height={pausedFrame.height} ref={(canvas) => { if (canvas && canvas.width !== pausedFrame.width) canvas.width = pausedFrame.width; const context = canvas?.getContext("2d"); if (context) context.drawImage(pausedFrame, 0, 0); }} role="button" tabIndex={0} aria-label={`${block.alt || "GIF da mensagem"} (pausado). Ampliar imagem`} onClick={openViewer} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openViewer(); } }} />
-         : <img key={`${sourceKey}-${attempt}`} ref={imageRef} src={source} alt={block.alt || "GIF da mensagem"} width={isGif ? undefined : block.width ?? undefined} height={isGif ? undefined : block.height ?? undefined} className={`${imageClass} cursor-zoom-in`} role="button" tabIndex={0} aria-label={`${block.alt || "GIF da mensagem"}. Ampliar imagem`} onClick={openViewer} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openViewer(); } }} onLoad={onImageLoad} onError={() => setFailed(true)} />}
-      <button className="absolute bottom-2 right-2 inline-flex size-8 items-center justify-center rounded-full border border-line bg-chat-menu-background/90 text-app-text opacity-0 shadow-sm transition-opacity group-hover/gif:opacity-100 group-focus-within/gif:opacity-100 [@media(hover:none)]:opacity-100" type="button" aria-label={pausedFrame ? "Retomar GIF" : "Pausar GIF"} aria-pressed={Boolean(pausedFrame)} title={pausedFrame ? "Retomar animação" : "Pausar animação"} onClick={toggleGifPlayback}>{pausedFrame ? <Play size={14} fill="currentColor" /> : <Pause size={14} />}</button>
+        ? <canvas className={`${imageClass} cursor-zoom-in`} width={pausedFrame.width} height={pausedFrame.height} ref={(canvas) => { if (canvas && canvas.width !== pausedFrame.width) canvas.width = pausedFrame.width; const context = canvas?.getContext("2d"); if (context) context.drawImage(pausedFrame, 0, 0); }} role="button" tabIndex={0} aria-label={`${block.alt || t("message-content.gif")} (${t("message-content.paused")}). ${t("message-content.enlargeImage")}`} onClick={openViewer} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openViewer(); } }} />
+         : <img key={`${sourceKey}-${attempt}`} ref={imageRef} src={source} alt={block.alt || t("message-content.gif")} width={isGif ? undefined : block.width ?? undefined} height={isGif ? undefined : block.height ?? undefined} className={`${imageClass} cursor-zoom-in`} role="button" tabIndex={0} aria-label={`${block.alt || t("message-content.gif")}. ${t("message-content.enlargeImage")}`} onClick={openViewer} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openViewer(); } }} onLoad={onImageLoad} onError={() => setFailed(true)} />}
+      <button className="absolute bottom-2 right-2 inline-flex size-8 items-center justify-center rounded-full border border-line bg-chat-menu-background/90 text-app-text opacity-0 shadow-sm transition-opacity group-hover/gif:opacity-100 group-focus-within/gif:opacity-100 [@media(hover:none)]:opacity-100" type="button" aria-label={pausedFrame ? t("message-content.resume") : t("message-content.pause")} aria-pressed={Boolean(pausedFrame)} title={pausedFrame ? t("message-content.resumeAnimation") : t("message-content.pauseAnimation")} onClick={toggleGifPlayback}>{pausedFrame ? <Play size={14} fill="currentColor" /> : <Pause size={14} />}</button>
       {pauseIssue && <span className="absolute bottom-2 left-2 rounded bg-chat-menu-background/90 px-2 py-1 text-[10px] text-app-text" role="status">{pauseIssue}</span>}
-    </div> : <button ref={imageButtonRef} className={`${layout === "gallery" ? "block w-full" : "block max-w-full"} cursor-zoom-in`} type="button" onClick={openViewer} aria-label="Ampliar imagem"><img key={`${sourceKey}-${attempt}`} ref={imageRef} src={source} alt={block.alt || "Imagem da mensagem"} width={block.width ?? undefined} height={block.height ?? undefined} className={imageClass} onLoad={onImageLoad} onError={() => setFailed(true)} /></button>}
+    </div> : <button ref={imageButtonRef} className={`${layout === "gallery" ? "block w-full" : "block max-w-full"} cursor-zoom-in`} type="button" onClick={openViewer} aria-label={t("message-content.enlargeImage")}><img key={`${sourceKey}-${attempt}`} ref={imageRef} src={source} alt={block.alt || t("message-content.messageImages")} width={block.width ?? undefined} height={block.height ?? undefined} className={imageClass} onLoad={onImageLoad} onError={() => setFailed(true)} /></button>}
     {viewer && <MessageImageViewer items={viewer.items} initialIndex={viewer.index} origin={viewer.origin} onDismiss={() => {
       setViewer(null);
       window.requestAnimationFrame(() => imageButtonRef.current?.focus({ preventScroll: true }));

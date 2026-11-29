@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, LoaderCircle, Plus, RefreshCw, Tag, Trash2, UserMinus, X } from "lucide-react";
 import { UserProfileHoverTarget } from "../chat/UserProfileHoverCard";
@@ -12,6 +13,8 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
   isArchived: boolean;
   onClose: () => void;
 }) {
+  const { t } = useLocale();
+
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tags, setTags] = useState<TeamTag[]>([]);
   const [selectedTagId, setSelectedTagId] = useState("");
@@ -54,13 +57,13 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       const result = await fetchTeamTags(teamId);
       setTags(result.items);
       setSelectedTagId((current) => result.items.some((tag) => tag.id === current) ? current : result.items[0]?.id ?? "");
-      if (result.truncated) setIssue("A lista foi limitada a 200 tags.");
+      if (result.truncated) setIssue(t("team-tags.limited"));
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível carregar as tags da equipe.").message);
+      setIssue(teamsIssue(error, t("team-tags.loadTagsError")).message);
     } finally {
       setLoading(false);
     }
-  }, [teamId]);
+  }, [teamId, t("team-tags.limited"), t("team-tags.loadTagsError")]);
 
   const loadTeamMembers = useCallback(async (cursor: string | null = null, append = false) => {
     setLoadingTeamMembers(true);
@@ -70,11 +73,11 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       setTeamMembers((current) => append ? [...current, ...page.items] : page.items);
       setTeamMembersCursor(page.nextCursor);
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível carregar os membros da equipe.").message);
+      setIssue(teamsIssue(error, t("team-tags.loadMembersError")).message);
     } finally {
       setLoadingTeamMembers(false);
     }
-  }, [teamId]);
+  }, [teamId, t("team-tags.loadMembersError")]);
 
   useEffect(() => {
     void loadTags();
@@ -89,11 +92,11 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       setMembers((current) => append ? [...current, ...page.items] : page.items);
       setMembersCursor(page.nextCursor);
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível carregar as pessoas desta tag.").message);
+      setIssue(teamsIssue(error, t("team-tags.loadTagPeopleError")).message);
     } finally {
       setLoadingMembers(false);
     }
-  }, [teamId]);
+  }, [teamId, t("team-tags.loadTagPeopleError")]);
 
   useEffect(() => {
     if (!selectedTagId) {
@@ -120,7 +123,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       setNewName("");
       setSelectedUserIds([]);
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível criar a tag.").message);
+      setIssue(teamsIssue(error, t("team-tags.createError")).message);
     } finally {
       setPending("");
     }
@@ -134,7 +137,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       const updated = await updateTeamTag(teamId, selectedTag.id, editedName.trim());
       setTags((current) => current.map((tag) => tag.id === updated.id ? updated : tag));
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível renomear a tag.").message);
+      setIssue(teamsIssue(error, t("team-tags.renameError")).message);
     } finally {
       setPending("");
     }
@@ -152,7 +155,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
       setMembers([]);
       setConfirmDeleteTag(false);
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível excluir a tag.").message);
+      setIssue(teamsIssue(error, t("team-tags.deleteError")).message);
     } finally {
       setPending("");
     }
@@ -170,7 +173,7 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
         ? { ...tag, memberCount: Math.max(0, tag.memberCount - 1) }
         : tag));
     } catch (error) {
-      setIssue(teamsIssue(error, "Não foi possível remover essa pessoa da tag.").message);
+      setIssue(teamsIssue(error, t("team-tags.removeMemberError")).message);
     } finally {
       setPending("");
     }
@@ -191,18 +194,18 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
     <header className="flex min-h-14 items-center gap-3 border-b border-line px-4 py-3">
       <Tag size={17} className="shrink-0 text-brand-bright" />
       <div className="min-w-0 flex-1">
-        <h2 id="team-tags-title" className="m-0 truncate text-sm font-semibold">Tags da equipe</h2>
+        <h2 id="team-tags-title" className="m-0 truncate text-sm font-semibold">{t("team-tags.title")}</h2>
         <p className="m-0 truncate text-xs text-muted">{teamName}</p>
       </div>
-      <button type="button" className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" aria-label="Fechar" disabled={Boolean(pending)} onClick={onClose}><X size={16} /></button>
+      <button type="button" className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.close")} disabled={Boolean(pending)} onClick={onClose}><X size={16} /></button>
     </header>
     <div className="grid max-h-[min(690px,calc(100vh_-_96px))] gap-4 overflow-y-auto p-4 lg:grid-cols-[0.9fr_1.1fr]">
       <section className="flex min-w-0 flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="m-0 text-xs font-semibold">Tags existentes ({tags.length})</h3>
-          <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-line px-2 text-xs text-muted hover:bg-surface-2 hover:text-app-text" aria-label="Atualizar tags" onClick={() => void loadTags()} disabled={loading || Boolean(pending)}><RefreshCw size={12} /> Atualizar</button>
+          <h3 className="m-0 text-xs font-semibold">{t("team-tags.existing", { count: String(tags.length) })}</h3>
+          <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-line px-2 text-xs text-muted hover:bg-surface-2 hover:text-app-text" aria-label={t("team-tags.refreshAria")} onClick={() => void loadTags()} disabled={loading || Boolean(pending)}><RefreshCw size={12} /> {t("team-tags.refresh")}</button>
         </div>
-        {loading ? <p className="m-0 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />Carregando tags…</p> : tags.length === 0 ? <p className="m-0 text-xs text-muted">Esta equipe ainda não tem tags.</p> : (
+        {loading ? <p className="m-0 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{t("team-tags.loadingTags")}</p> : tags.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.noTags")}</p> : (
           <ul className="m-0 flex max-h-56 flex-col gap-1 overflow-y-auto p-0">
             {tags.map((tag) => <li key={tag.id}>
               <button type="button" className={`flex min-h-10 w-full items-center gap-2 rounded-md px-2 text-left text-xs ${tag.id === selectedTagId ? "bg-surface-2 text-app-text" : "text-muted hover:bg-surface-2 hover:text-app-text"}`} aria-pressed={tag.id === selectedTagId} onClick={() => setSelectedTagId(tag.id)}>
@@ -212,58 +215,58 @@ export function TeamTagsDialog({ teamId, teamName, isArchived, onClose }: {
           </ul>
         )}
         {selectedTag && <div className="flex flex-col gap-2 rounded-md border border-line p-3">
-          <label className="grid gap-1 text-[10px] font-medium text-muted">Nome da tag
+          <label className="grid gap-1 text-[10px] font-medium text-muted">{t("team-tags.tagName")}
             <input value={editedName} onChange={(event) => setEditedName(event.target.value)} maxLength={40} disabled={Boolean(pending) || isArchived} className="min-h-8 rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-60" />
           </label>
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void saveName()} disabled={Boolean(pending) || !canManageSelectedTag || !editedName.trim() || editedName.trim() === selectedTag.displayName}>{pending === "rename" ? <LoaderCircle size={12} className="animate-spin" /> : <Check size={12} />}Salvar nome</button>
-            {!confirmDeleteTag ? <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-danger/30 px-2 text-[10px] text-danger hover:bg-danger/10 disabled:opacity-60" onClick={() => setConfirmDeleteTag(true)} disabled={Boolean(pending) || !canManageSelectedTag}><Trash2 size={12} />Excluir tag</button> : <>
-              <span className="text-[10px] text-danger">Exclusão permanente.</span>
-              <button type="button" className="min-h-7 rounded-md border border-danger/30 px-2 text-[10px] text-danger disabled:opacity-60" onClick={() => void removeTag()} disabled={Boolean(pending) || !canManageSelectedTag}>{pending === "delete-tag" ? "Excluindo…" : "Confirmar"}</button>
-              <button type="button" className="min-h-7 rounded-md px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => setConfirmDeleteTag(false)} disabled={Boolean(pending)}>Cancelar</button>
+            <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-brand bg-brand px-2 text-[10px] font-semibold text-text-on-accent disabled:opacity-60" onClick={() => void saveName()} disabled={Boolean(pending) || !canManageSelectedTag || !editedName.trim() || editedName.trim() === selectedTag.displayName}>{pending === "rename" ? <LoaderCircle size={12} className="animate-spin" /> : <Check size={12} />}{t("team-tags.saveName")}</button>
+            {!confirmDeleteTag ? <button type="button" className="inline-flex min-h-7 items-center gap-1 rounded-md border border-danger/30 px-2 text-[10px] text-danger hover:bg-danger/10 disabled:opacity-60" onClick={() => setConfirmDeleteTag(true)} disabled={Boolean(pending) || !canManageSelectedTag}><Trash2 size={12} />{t("team-tags.deleteTag")}</button> : <>
+              <span className="text-[10px] text-danger">{t("team-tags.permanentDelete")}</span>
+              <button type="button" className="min-h-7 rounded-md border border-danger/30 px-2 text-[10px] text-danger disabled:opacity-60" onClick={() => void removeTag()} disabled={Boolean(pending) || !canManageSelectedTag}>{pending === "delete-tag" ? t("team-tags.deleting") : t("team-tags.confirm")}</button>
+              <button type="button" className="min-h-7 rounded-md px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => setConfirmDeleteTag(false)} disabled={Boolean(pending)}>{t("team-tags.cancel")}</button>
             </>}
           </div>
-          <h4 className="mb-0 mt-2 text-[10px] font-semibold">Membros da tag ({selectedTag.memberCount ?? members.length})</h4>
-          {loadingMembers && members.length === 0 ? <p className="m-0 text-xs text-muted">Carregando pessoas…</p> : members.length === 0 ? <p className="m-0 text-xs text-muted">Nenhuma pessoa nesta tag.</p> : <ul className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto p-0">
+          <h4 className="mb-0 mt-2 text-[10px] font-semibold">{t("team-tags.tagMembers", { count: String(selectedTag.memberCount ?? members.length) })}</h4>
+          {loadingMembers && members.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.loadingPeople")}</p> : members.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.noPeople")}</p> : <ul className="m-0 flex max-h-36 flex-col gap-1 overflow-y-auto p-0">
             {members.map((member) => <li key={member.id} className="flex min-h-8 items-center gap-2 rounded-md bg-surface-1 px-2 text-xs">
               <UserProfileHoverTarget person={{ id: member.userId, displayName: member.displayName }}>{(hoverProps) => <span {...hoverProps} className="min-w-0 flex-1 cursor-pointer truncate">{member.displayName || member.userId}</span>}</UserProfileHoverTarget>
-              {!confirmRemoveMember && canManageSelectedTag ? <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:border-danger/30 hover:text-danger" aria-label={`Remover ${member.displayName || member.userId} da tag`} onClick={() => setConfirmRemoveMember(member.id)} disabled={Boolean(pending)}><UserMinus size={13} /></button> : confirmRemoveMember === member.id && canManageSelectedTag ? <>
-                <button type="button" className="min-h-7 rounded border border-danger/30 px-2 text-[10px] text-danger" onClick={() => void removeMember(member)} disabled={Boolean(pending)}>{pending === `member:${member.id}` ? "Removendo…" : "Confirmar"}</button>
-                <button type="button" className="min-h-7 rounded px-1 text-[10px] text-muted" onClick={() => setConfirmRemoveMember("")} disabled={Boolean(pending)}>Cancelar</button>
+              {!confirmRemoveMember && canManageSelectedTag ? <button type="button" className="grid size-7 place-items-center rounded border border-line text-muted hover:border-danger/30 hover:text-danger" aria-label={t("team-tags.removePerson", { name: member.displayName || member.userId })} onClick={() => setConfirmRemoveMember(member.id)} disabled={Boolean(pending)}><UserMinus size={13} /></button> : confirmRemoveMember === member.id && canManageSelectedTag ? <>
+                <button type="button" className="min-h-7 rounded border border-danger/30 px-2 text-[10px] text-danger" onClick={() => void removeMember(member)} disabled={Boolean(pending)}>{pending === `member:${member.id}` ? t("team-tags.removing") : t("team-tags.confirm")}</button>
+                <button type="button" className="min-h-7 rounded px-1 text-[10px] text-muted" onClick={() => setConfirmRemoveMember("")} disabled={Boolean(pending)}>{t("team-tags.cancel")}</button>
               </> : null}
             </li>)}
           </ul>}
-          {membersCursor && <button type="button" className="min-h-7 self-start rounded-md border border-line px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => void loadTagMembers(selectedTag.id, membersCursor, true)} disabled={loadingMembers}>{loadingMembers ? "Carregando…" : "Carregar mais"}</button>}
-          <p className="m-0 text-[10px] leading-4 text-muted">A inclusão de pessoas é definida ao criar a tag. Neste fluxo delegado, o Graph não documenta a inclusão em uma tag existente.</p>
+          {membersCursor && <button type="button" className="min-h-7 self-start rounded-md border border-line px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => void loadTagMembers(selectedTag.id, membersCursor, true)} disabled={loadingMembers}>{loadingMembers ? t("team-tags.loading") : t("team-tags.loadMore")}</button>}
+          <p className="m-0 text-[10px] leading-4 text-muted">{t("team-tags.addExistingUnsupported")}</p>
         </div>}
       </section>
       <form className="flex min-w-0 flex-col gap-2 rounded-md border border-line p-3" onSubmit={(event) => void submitCreate(event)}>
-        <h3 className="m-0 text-xs font-semibold">Criar tag</h3>
-        <label className="grid gap-1 text-[10px] font-medium text-muted">Nome (até 40 caracteres)
+        <h3 className="m-0 text-xs font-semibold">{t("team-tags.create")}</h3>
+        <label className="grid gap-1 text-[10px] font-medium text-muted">{t("team-tags.nameLimit")}
           <input value={newName} onChange={(event) => setNewName(event.target.value)} maxLength={40} required disabled={Boolean(pending) || isArchived} className="min-h-8 rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none focus-visible:outline-2 focus-visible:outline-brand-bright disabled:opacity-60" />
         </label>
         <div className="flex items-center gap-2">
           <label className="min-w-0 flex-1">
-            <span className="sr-only">Filtrar membros da equipe</span>
-            <input value={memberQuery} onChange={(event) => setMemberQuery(event.target.value)} placeholder="Filtrar membros da equipe" disabled={Boolean(pending)} className="min-h-8 w-full rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright" />
+            <span className="sr-only">{t("team-tags.filterMembers")}</span>
+            <input value={memberQuery} onChange={(event) => setMemberQuery(event.target.value)} placeholder={t("team-tags.filterMembers")} disabled={Boolean(pending)} className="min-h-8 w-full rounded-md border border-line bg-surface-1 px-2 text-xs text-app-text outline-none placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand-bright" />
           </label>
           <span className="shrink-0 text-[10px] text-muted">{selectedUserIds.length}/25</span>
         </div>
-        {loadingTeamMembers && teamMembers.length === 0 ? <p className="m-0 text-xs text-muted">Carregando membros…</p> : <ul className="m-0 flex max-h-52 flex-col gap-0.5 overflow-y-auto p-0">
+        {loadingTeamMembers && teamMembers.length === 0 ? <p className="m-0 text-xs text-muted">{t("team-tags.loadingMembers")}</p> : <ul className="m-0 flex max-h-52 flex-col gap-0.5 overflow-y-auto p-0">
           {visibleTeamMembers.map((member) => <li key={member.userId}>
             <label className="flex min-h-8 items-center gap-2 rounded px-1.5 text-xs hover:bg-surface-2">
               <input type="checkbox" checked={selectedUserIds.includes(member.userId!)} onChange={() => toggleMember(member.userId!)} disabled={Boolean(pending) || isArchived || (!selectedUserIds.includes(member.userId!) && selectedUserIds.length >= 25)} />
               <span className="min-w-0 flex-1 truncate">{member.displayName}</span><span className="min-w-0 max-w-32 truncate text-[10px] text-muted">{member.email}</span>
             </label>
           </li>)}
-          {visibleTeamMembers.length === 0 && <li className="px-1.5 py-2 text-xs text-muted">Nenhum membro disponível neste resultado.</li>}
+          {visibleTeamMembers.length === 0 && <li className="px-1.5 py-2 text-xs text-muted">{t("team-tags.noMembers")}</li>}
         </ul>}
-        {teamMembersCursor && <button type="button" className="min-h-7 self-start rounded-md border border-line px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => void loadTeamMembers(teamMembersCursor, true)} disabled={loadingTeamMembers || Boolean(pending)}>{loadingTeamMembers ? "Carregando…" : "Carregar mais membros"}</button>}
-        <p className="m-0 text-[10px] leading-4 text-muted">O Graph permite definir até 25 membros ao criar a tag. Pessoas indiretas e membros sem ID Graph foram omitidos.</p>
+        {teamMembersCursor && <button type="button" className="min-h-7 self-start rounded-md border border-line px-2 text-[10px] text-muted hover:bg-surface-2" onClick={() => void loadTeamMembers(teamMembersCursor, true)} disabled={loadingTeamMembers || Boolean(pending)}>{loadingTeamMembers ? t("team-tags.loading") : t("team-tags.loadMoreMembers")}</button>}
+        <p className="m-0 text-[10px] leading-4 text-muted">{t("team-tags.createLimit")}</p>
         {issue && <p className="m-0 text-xs text-danger" role="alert">{issue}</p>}
-        {isArchived && <p className="m-0 text-xs text-muted">Tags de equipes arquivadas estão em modo de leitura.</p>}
+        {isArchived && <p className="m-0 text-xs text-muted">{t("team-tags.archivedReadOnly")}</p>}
         <button type="submit" className="inline-flex min-h-8 items-center justify-center gap-1.5 self-start rounded-md border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent disabled:opacity-60" disabled={Boolean(pending) || isArchived || !newName.trim() || !selectedUserIds.length || selectedUserIds.length > 25}>
-          {pending === "create" ? <LoaderCircle size={13} className="animate-spin" /> : <Plus size={13} />}{pending === "create" ? "Criando…" : "Criar tag"}
+          {pending === "create" ? <LoaderCircle size={13} className="animate-spin" /> : <Plus size={13} />}{pending === "create" ? t("team-tags.creating") : t("team-tags.create")}
         </button>
       </form>
     </div>

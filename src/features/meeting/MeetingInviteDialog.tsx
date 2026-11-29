@@ -1,7 +1,8 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Check, Link2, LoaderCircle, Mail, Search, UserPlus, UsersRound, X } from "lucide-react";
-import { meetingCopy } from "./meeting-copy";
+
 
 type DirectoryPerson = {
   id: string;
@@ -23,7 +24,8 @@ export function MeetingInviteDialog({
   inviteOutcome?: InviteOutcome;
   onClose: () => void;
 }) {
-  const t = meetingCopy();
+  const { t } = useLocale();
+
   const [view, setView] = useState<"actions" | "people">("actions");
   const [query, setQuery] = useState("");
   const [people, setPeople] = useState<DirectoryPerson[]>([]);
@@ -112,8 +114,8 @@ export function MeetingInviteDialog({
       await invoke("open_meeting_invite_email", {
         joinUrl,
         meetingTitle: title,
-        subject: t.inviteEmailSubject(title),
-        body: t.inviteEmailBody(title, joinUrl),
+        subject: t("meeting.inviteEmailSubject", { arg1: title }),
+        body: t("meeting.inviteEmailBody", { arg1: title, arg2: joinUrl }),
       });
     } catch {
       setFeedback("emailFailed");
@@ -137,9 +139,9 @@ export function MeetingInviteDialog({
     }
   }
 
-  const feedbackText = feedback === "copied" ? t.inviteCopied
-    : feedback === "copyFailed" ? t.inviteCopyFailed
-      : feedback === "emailFailed" ? t.inviteEmailFailed : "";
+  const feedbackText = feedback === "copied" ? t("meeting.inviteCopied")
+    : feedback === "copyFailed" ? t("meeting.inviteCopyFailed")
+      : feedback === "emailFailed" ? t("meeting.inviteEmailFailed") : "";
 
   return (
     <div
@@ -148,28 +150,28 @@ export function MeetingInviteDialog({
     >
       <section role="dialog" aria-modal="true" aria-labelledby="meeting-invite-title" className="w-[min(520px,calc(100vw-32px))] overflow-hidden rounded-xl border border-line bg-[#292929] text-app-text shadow-2xl">
         <header className="flex items-start gap-4 px-6 pb-5 pt-6">
-          {view === "people" && <button type="button" aria-label={t.invitePeopleBack} onClick={() => setView("actions")} className="mt-0.5 grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><ArrowLeft size={18} /></button>}
+          {view === "people" && <button type="button" aria-label={t("meeting.invitePeopleBack")} onClick={() => setView("actions")} className="mt-0.5 grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><ArrowLeft size={18} /></button>}
           <div className="min-w-0 flex-1">
-            <h2 id="meeting-invite-title" className="m-0 text-lg font-semibold leading-6">{view === "actions" ? t.invitePeopleTitle : t.invitePeopleSearchTitle}</h2>
-            {view === "actions" && <p className="mb-0 mt-1.5 text-sm leading-5 text-muted">{t.invitePeopleDescription}</p>}
+            <h2 id="meeting-invite-title" className="m-0 text-lg font-semibold leading-6">{view === "actions" ? t("meeting.invitePeopleTitle") : t("meeting.invitePeopleSearchTitle")}</h2>
+            {view === "actions" && <p className="mb-0 mt-1.5 text-sm leading-5 text-muted">{t("meeting.invitePeopleDescription")}</p>}
           </div>
-          <button type="button" aria-label={t.inviteClose} onClick={onClose} className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><X size={19} /></button>
+          <button type="button" aria-label={t("meeting.inviteClose")} onClick={onClose} className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><X size={19} /></button>
         </header>
 
         {view === "actions" ? (
           <div className="space-y-2.5 px-6 pb-6">
-            <InviteAction icon={copying ? <LoaderCircle size={19} className="animate-spin" /> : feedback === "copied" ? <Check size={19} /> : <Link2 size={19} />} label={t.inviteCopyLink} onClick={() => void copyLink()} />
-            <InviteAction icon={<UserPlus size={19} />} label={t.inviteAddParticipants} onClick={() => setView("people")} />
-            <InviteAction icon={<Mail size={19} />} label={t.inviteShareEmail} onClick={() => void shareByEmail()} />
+            <InviteAction icon={copying ? <LoaderCircle size={19} className="animate-spin" /> : feedback === "copied" ? <Check size={19} /> : <Link2 size={19} />} label={t("meeting.inviteCopyLink")} onClick={() => void copyLink()} />
+            <InviteAction icon={<UserPlus size={19} />} label={t("meeting.inviteAddParticipants")} onClick={() => setView("people")} />
+            <InviteAction icon={<Mail size={19} />} label={t("meeting.inviteShareEmail")} onClick={() => void shareByEmail()} />
             {feedbackText && <p role={feedback === "emailFailed" || feedback === "copyFailed" ? "alert" : "status"} className={`m-0 pt-1 text-sm ${feedback === "emailFailed" || feedback === "copyFailed" ? "text-danger" : "text-emerald-400"}`}>{feedbackText}</p>}
           </div>
         ) : (
           <div className="px-6 pb-6">
             <label className="flex h-11 items-center gap-2.5 rounded-lg border border-line bg-surface-0 px-3 focus-within:border-brand-bright">
               <Search size={17} className="shrink-0 text-muted" />
-              <input ref={searchInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.invitePeopleSearchPlaceholder} className="min-w-0 flex-1 bg-transparent text-sm text-app-text outline-none placeholder:text-muted" />
+              <input ref={searchInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("meeting.invitePeopleSearchPlaceholder")} className="min-w-0 flex-1 bg-transparent text-sm text-app-text outline-none placeholder:text-muted" />
             </label>
-            <p className="mb-2 mt-2 text-xs text-muted">{query.trim().length < 2 ? t.invitePeopleSearchHint : searching ? t.invitePeopleSearching : searchFailed ? t.invitePeopleSearchFailed : ""}</p>
+            <p className="mb-2 mt-2 text-xs text-muted">{query.trim().length < 2 ? t("meeting.invitePeopleSearchHint") : searching ? t("meeting.invitePeopleSearching") : searchFailed ? t("meeting.invitePeopleSearchFailed") : ""}</p>
             <div className="max-h-52 overflow-auto rounded-lg">
               {people.map((person) => {
                 const name = person.displayName?.trim() || person.mail || person.userPrincipalName || "";
@@ -181,15 +183,15 @@ export function MeetingInviteDialog({
                   {isSelected && <Check size={17} className="shrink-0 text-brand-bright" />}
                 </button>;
               })}
-              {!searching && didSearch && !searchFailed && people.length === 0 && <p className="m-0 px-3 py-4 text-sm text-muted">{t.invitePeopleEmpty}</p>}
+              {!searching && didSearch && !searchFailed && people.length === 0 && <p className="m-0 px-3 py-4 text-sm text-muted">{t("meeting.invitePeopleEmpty")}</p>}
             </div>
-            {selected.length > 0 && <p className="mb-0 mt-3 text-xs text-muted">{t.invitePeopleSelected}: {selected.map((person) => person.displayName?.trim() || person.mail || person.userPrincipalName).join(", ")}</p>}
+            {selected.length > 0 && <p className="mb-0 mt-3 text-xs text-muted">{t("meeting.invitePeopleSelected")}: {selected.map((person) => person.displayName?.trim() || person.mail || person.userPrincipalName).join(", ")}</p>}
             {inviteStatus !== "idle" && <p role={inviteStatus === "failed" ? "alert" : "status"} className={`mb-0 mt-3 text-sm ${inviteStatus === "failed" ? "text-danger" : inviteStatus === "success" ? "text-emerald-400" : "text-muted"}`}>
-              {inviteStatus === "pending" ? t.invitePeopleAdding : inviteStatus === "success" ? t.invitePeopleSent : t.invitePeopleFailed}
+              {inviteStatus === "pending" ? t("meeting.invitePeopleAdding") : inviteStatus === "success" ? t("meeting.invitePeopleSent") : t("meeting.invitePeopleFailed")}
             </p>}
             <div className="mt-5 flex justify-end">
               <button type="button" disabled={!selected.length || inviteStatus === "pending"} onClick={() => void addPeople()} className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg bg-brand px-4 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50">
-                {inviteStatus === "pending" && <LoaderCircle size={16} className="animate-spin" />}{t.invitePeopleAddSelected}
+                {inviteStatus === "pending" && <LoaderCircle size={16} className="animate-spin" />}{t("meeting.invitePeopleAddSelected")}
               </button>
             </div>
           </div>

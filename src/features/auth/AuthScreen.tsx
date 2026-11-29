@@ -1,12 +1,14 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, type PointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import teamsIcon from "../../assets/startup/microsoft-teams-app-icon.png";
 import { StartupExperience } from "./StartupExperience";
-import { startupCopy } from "./startup-copy";
+
 import { useAuthStore } from "../../stores/auth.store";
 
 export function AuthScreen() {
+  const { t } = useLocale();
   const canSignIn = useAuthStore((state) => state.canSignIn);
   const signingIn = useAuthStore((state) => state.signingIn);
   const issue = useAuthStore((state) => state.issue);
@@ -23,7 +25,7 @@ export function AuthScreen() {
   const closeWindow = () => {
     if (isTauri()) void getCurrentWindow().close().catch(() => {});
   };
-  const copy = startupCopy();
+
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-startup-canvas text-startup-ink shadow-[0_18px_48px_rgb(0_0_0_/_24%)]">
@@ -33,13 +35,13 @@ export function AuthScreen() {
       >
         <div className="flex min-w-0 items-center gap-2 whitespace-nowrap text-xs font-medium tracking-[.01em] text-muted">
           <img className="size-[16px] shrink-0 object-contain" src={teamsIcon} alt="" aria-hidden="true" draggable={false} />
-          <span>SuperiorTeams · {copy.provider}</span>
+          <span>SuperiorTeams · {t("startup.provider")}</span>
         </div>
         <button
           className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent p-0 text-muted transition-colors duration-150 hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright motion-reduce:transition-none"
           type="button"
-          aria-label={copy.dismiss}
-          title={copy.dismiss}
+          aria-label={t("startup.dismiss")}
+          title={t("startup.dismiss")}
           onClick={closeWindow}
         >
           <svg viewBox="0 0 16 16" className="size-4" fill="none" aria-hidden="true">

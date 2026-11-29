@@ -1,9 +1,12 @@
+import { useLocale } from "../i18n/LocaleProvider";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Activity, Copy, Gauge, MemoryStick, X } from "lucide-react";
 import { readChatOpenMetrics } from "../features/chat/chat-open-metrics";
 import { readStartupTimeline } from "../features/chat/startup-metrics";
 import { readMessageImageLoadStats } from "../lib/message-media";
+import type { AppLocale } from "../i18n/locale";
+import { formatNumber } from "../i18n/format";
 
 type MessageCacheStats = {
   budgetBytes: number;
@@ -29,7 +32,7 @@ type MediaStats = {
   persistMicros: number;
 };
 
-function readWebViewCapabilities() {
+function readWebViewCapabilities(unknownRuntimeLabel: string) {
   const canvas = document.createElement("canvas");
   const gl = canvas.getContext("webgl2") ?? canvas.getContext("webgl");
   const extension = gl?.getExtension("WEBGL_debug_renderer_info") as {
@@ -47,7 +50,7 @@ function readWebViewCapabilities() {
     : /Win/.test(platform) ? "WebView2/Chromium"
       : /Linux/.test(platform) ? "WebKitGTK"
         : /Edg\//.test(userAgent) ? "WebView2/Chromium"
-          : "WebView não identificado";
+          : unknownRuntimeLabel;
   return {
     runtime,
     userAgent,
@@ -66,11 +69,14 @@ function readWebViewCapabilities() {
   };
 }
 
-function formatMiB(bytes: number) {
-  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+function formatMiB(bytes: number, locale: AppLocale) {
+  return `${formatNumber(bytes / 1024 / 1024, { minimumFractionDigits: 1, maximumFractionDigits: 1 }, locale)} MiB`;
 }
 
 export function PerformanceDiagnostics() {
+  const { t, locale } = useLocale();
+  const imageLoadStats = readMessageImageLoadStats();
+
   const [open, setOpen] = useState(false);
   const [frameSample, setFrameSample] = useState<FrameSample | null>(null);
   const [cache, setCache] = useState<MessageCacheStats | null>(null);
@@ -78,8 +84,9 @@ export function PerformanceDiagnostics() {
   const [mediaStats, setMediaStats] = useState<MediaStats | null>(null);
   const [chatOpenMetrics, setChatOpenMetrics] = useState(readChatOpenMetrics);
   const [startupTimeline, setStartupTimeline] = useState(readStartupTimeline);
-  const [copyLabel, setCopyLabel] = useState("Copiar relatório");
-  const webView = useMemo(readWebViewCapabilities, [open]);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "unavailable">("idle");
+  const copyLabel = copyStatus === "copied" ? t("performance-diagnostics.copied") : copyStatus === "unavailable" ? t("performance-diagnostics.clipboardUnavailable") : t("performance-diagnostics.copyReport");
+  const webView = useMemo(() => readWebViewCapabilities(t("performance-diagnostics.runtimeUnknown")), [open, t("performance-diagnostics.runtimeUnknown")]);
 
   useEffect(() => {
     const toggle = (event: KeyboardEvent) => {
@@ -147,70 +154,70 @@ export function PerformanceDiagnostics() {
     const report = {
       capturedAt: new Date().toISOString(),
       frameSample,
-      webView: readWebViewCapabilities(),
+      webView: readWebViewCapabilities(t("performance-diagnostics.runtimeUnknown")),
       messageCache: cache,
       chatOpen: chatOpenMetrics,
       startup: startupTimeline,
       messageSync: syncStats,
       messageMedia: mediaStats,
       messageImageLoad: readMessageImageLoadStats(),
-      note: "WebGL capability does not prove the native compositor is hardware accelerated. Use the platform profiler for GPU, process memory and video decode/encode measurements.",
+      note: t("performance-diagnostics.systemProfilerNote"),
     };
     try {
       await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
-      setCopyLabel("Relatório copiado");
-      window.setTimeout(() => setCopyLabel("Copiar relatório"), 1600);
+      setCopyStatus("copied");
+      window.setTimeout(() => setCopyStatus("idle"), 1600);
     } catch {
-      setCopyLabel("Clipboard indisponível");
+      setCopyStatus("unavailable");
     }
-  }, [cache, chatOpenMetrics, frameSample, mediaStats, startupTimeline, syncStats]);
+  }, [cache, chatOpenMetrics, frameSample, mediaStats, startupTimeline, syncStats, t("performance-diagnostics.systemProfilerNote"), webView]);
 
-  return open ? <aside className="fixed bottom-4 right-4 z-[100] w-[min(390px,calc(100vw-2rem))] rounded-xl border border-line bg-surface-1 p-4 text-app-text shadow-xl" aria-label="Diagnóstico de performance">
+  return open ? <aside className="fixed bottom-4 right-4 z-[100] w-[min(390px,calc(100vw-2rem))] rounded-xl border border-line bg-surface-1 p-4 text-app-text shadow-xl" aria-label={t("performance-diagnostics.label")}>
     <header className="mb-3 flex items-center justify-between">
-      <h2 className="m-0 flex items-center gap-2 text-sm font-semibold"><Activity size={16} /> Performance</h2>
+      <h2 className="m-0 flex items-center gap-2 text-sm font-semibold"><Activity size={16} /> {t("performance-diagnostics.performance")}</h2>
       <div className="flex items-center gap-1">
         <button className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2 text-xs hover:bg-surface-3" type="button" onClick={() => void copyReport()}><Copy size={13} /> {copyLabel}</button>
-        <button className="inline-flex size-8 items-center justify-center rounded-md text-muted hover:bg-surface-2" type="button" aria-label="Fechar diagnóstico" onClick={() => setOpen(false)}><X size={15} /></button>
+        <button className="inline-flex size-8 items-center justify-center rounded-md text-muted hover:bg-surface-2" type="button" aria-label={t("performance-diagnostics.close")} onClick={() => setOpen(false)}><X size={15} /></button>
       </div>
     </header>
     <section className="grid grid-cols-2 gap-2 text-xs">
-      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><Gauge size={13} /> FPS (janela 1s)</span><b className="mt-1 block text-base">{frameSample?.fps ?? "—"}</b><span className="text-muted">p95 {frameSample ? `${frameSample.p95FrameMs} ms` : "—"} · frames lentos {frameSample ? `${frameSample.droppedPercent}%` : "—"}</span></div>
-      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><MemoryStick size={13} /> Cache de mensagens</span><b className="mt-1 block text-base">{cache ? formatMiB(cache.usedBytes) : "—"}</b><span className="text-muted">de {cache ? formatMiB(cache.budgetBytes) : "—"} · {cache?.entries ?? 0} registros · {cache?.evictions ?? 0} evicções</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><Gauge size={13} /> {t("performance-diagnostics.fpsWindow")}</span><b className="mt-1 block text-base">{frameSample?.fps ?? "—"}</b><span className="text-muted">p95 {frameSample ? `${frameSample.p95FrameMs} ms` : "—"} · {t("performance-diagnostics.slowFrames")} {frameSample ? `${frameSample.droppedPercent}%` : "—"}</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="flex items-center gap-1 text-muted"><MemoryStick size={13} /> {t("performance-diagnostics.messageCache")}</span><b className="mt-1 block text-base">{cache ? formatMiB(cache.usedBytes, locale) : "—"}</b><span className="text-muted">{t("performance-diagnostics.of")} {cache ? formatMiB(cache.budgetBytes, locale) : "—"} · {formatNumber(cache?.entries ?? 0, undefined, locale)} {t("performance-diagnostics.records")} · {formatNumber(cache?.evictions ?? 0, undefined, locale)} {t("performance-diagnostics.evictions")}</span></div>
     </section>
     <section className="mt-2 grid grid-cols-2 gap-2 text-xs">
-      <div className="rounded-lg bg-surface-2 p-2"><span className="text-muted">Clique → render local</span><b className="mt-1 block text-base">p50 {chatOpenMetrics.p50Ms == null ? "—" : `${chatOpenMetrics.p50Ms} ms`}</b><span className="text-muted">p95 {chatOpenMetrics.p95Ms == null ? "—" : `${chatOpenMetrics.p95Ms} ms`} · {chatOpenMetrics.samples} aberturas</span></div>
-      <div className="rounded-lg bg-surface-2 p-2"><span className="text-muted">Sync de mensagens</span><b className="mt-1 block text-base">{syncStats?.remotePageRequests ?? "—"} páginas remotas</b><span className="text-muted">{syncStats?.chatCatalogPageRequests ?? 0} páginas do catálogo · {syncStats?.freshSyncSkips ?? 0} pulos por checkpoint · {syncStats?.duplicateSyncSkips ?? 0} duplicadas</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="text-muted">{t("performance-diagnostics.clickToRender")}</span><b className="mt-1 block text-base">p50 {chatOpenMetrics.p50Ms == null ? "—" : `${chatOpenMetrics.p50Ms} ms`}</b><span className="text-muted">p95 {chatOpenMetrics.p95Ms == null ? "—" : `${chatOpenMetrics.p95Ms} ms`} · {chatOpenMetrics.samples} {t("performance-diagnostics.openings")}</span></div>
+      <div className="rounded-lg bg-surface-2 p-2"><span className="text-muted">{t("performance-diagnostics.messageSync")}</span><b className="mt-1 block text-base">{syncStats?.remotePageRequests ?? "—"} {t("performance-diagnostics.remotePages")}</b><span className="text-muted">{syncStats?.chatCatalogPageRequests ?? 0} {t("performance-diagnostics.catalogPages")} · {syncStats?.freshSyncSkips ?? 0} {t("performance-diagnostics.checkpointSkips")} · {syncStats?.duplicateSyncSkips ?? 0} {t("performance-diagnostics.duplicates")}</span></div>
     </section>
     <section className="mt-2 rounded-lg bg-surface-2 p-2 text-xs">
-      <span className="text-muted">Inicialização ({startupTimeline?.reason ?? "—"})</span>
+      <span className="text-muted">{t("performance-diagnostics.startup")} ({startupTimeline?.reason ?? "—"})</span>
       <b className="mt-1 block text-base">
-        {startupTimeline?.firstVisibleFrameMs == null ? "Em andamento" : `${startupTimeline.firstVisibleFrameMs} ms até o primeiro frame`}
+        {startupTimeline?.firstVisibleFrameMs == null ? t("performance-diagnostics.inProgress") : `${startupTimeline.firstVisibleFrameMs} ms ${t("performance-diagnostics.toFirstFrame")}`}
       </b>
       <span className="text-muted">
-        sessão {startupTimeline?.sessionReadyMs ?? "—"} ms · cache {startupTimeline?.localSnapshotReadyMs ?? "—"} ms
-        {startupTimeline?.localSnapshotDegradedMs != null ? " (degradado)" : ""} ·
-        seções {startupTimeline?.sectionsCacheReadyMs ?? "—"} ms · presença local {startupTimeline?.presenceCacheAppliedMs ?? "—"} ms ·
-        presença inicial {startupTimeline?.presenceInitialReadyMs != null
+        {t("performance-diagnostics.session")} {startupTimeline?.sessionReadyMs ?? "—"} ms · {t("performance-diagnostics.cache")} {startupTimeline?.localSnapshotReadyMs ?? "—"} ms
+        {startupTimeline?.localSnapshotDegradedMs != null ? ` (${t("performance-diagnostics.degraded")})` : ""} ·
+        {t("performance-diagnostics.sections")} {startupTimeline?.sectionsCacheReadyMs ?? "—"} ms · {t("performance-diagnostics.localPresence")} {startupTimeline?.presenceCacheAppliedMs ?? "—"} ms ·
+        {t("performance-diagnostics.initialPresence")} {startupTimeline?.presenceInitialReadyMs != null
           ? `${startupTimeline.presenceInitialReadyMs} ms`
           : startupTimeline?.presenceInitialTimeoutMs != null
-            ? `limite de espera (${startupTimeline.presenceInitialTimeoutMs} ms)`
-            : startupTimeline?.presenceInitialDegradedMs != null ? "indisponível" : "—"} ·
-        sync remota iniciada {startupTimeline?.remoteSyncStartedMs ?? "—"} ms · DOM {startupTimeline?.mainDomCommittedMs ?? "—"} ms ·
-        janela {startupTimeline?.nativeWindowPresentedMs ?? "—"} ms · primeiro frame {startupTimeline?.firstVisibleFrameMs ?? "—"} ms ·
-        splash fechada {startupTimeline?.splashClosedMs ?? "—"} ms
+            ? `${t("performance-diagnostics.waitLimit")} (${startupTimeline.presenceInitialTimeoutMs} ms)`
+            : startupTimeline?.presenceInitialDegradedMs != null ? t("performance-diagnostics.unavailable") : "—"} ·
+        {t("performance-diagnostics.remoteSyncStarted")} {startupTimeline?.remoteSyncStartedMs ?? "—"} ms · {t("performance-diagnostics.dom")} {startupTimeline?.mainDomCommittedMs ?? "—"} ms ·
+        {t("performance-diagnostics.window")} {startupTimeline?.nativeWindowPresentedMs ?? "—"} ms · {t("performance-diagnostics.firstFrame")} {startupTimeline?.firstVisibleFrameMs ?? "—"} ms ·
+        {t("performance-diagnostics.splashClosed")} {startupTimeline?.splashClosedMs ?? "—"} ms
       </span>
     </section>
     <section className="mt-3 space-y-1 text-[11px] text-muted">
-      {mediaStats && <div>Mídias em disco: {mediaStats.storage.resources} · {formatMiB(mediaStats.storage.bytes)} · {mediaStats.storage.pending} pendentes · {mediaStats.persistentHits} leituras locais · {mediaStats.downloads} downloads</div>}
-      {mediaStats && <div>Montagem → imagem carregada: p95 {readMessageImageLoadStats().p95MountToLoadMs ?? "—"} ms · {readMessageImageLoadStats().samples} amostras</div>}
-      <div>WebView: <b className="text-app-text">{webView.runtime}</b></div>
-      <div>Plataforma: <b className="text-app-text">{webView.platform}</b> · WebGL {webView.webgl ? "disponível" : "indisponível"} · WebGPU {webView.webgpu ? "disponível" : "indisponível"}</div>
-      <div className="break-all">GPU via WebGL: <b className="text-app-text">{webView.webglRenderer ?? "renderer não exposto pelo WebView"}</b></div>
-      <div>Câmera/mídia: {webView.mediaDevices ? "disponível" : "indisponível"} · WebRTC: {webView.peerConnection ? "disponível" : "indisponível"}</div>
-      <div>Heap JS: {webView.jsHeap ? `${formatMiB(webView.jsHeap.usedBytes)} usados / ${formatMiB(webView.jsHeap.totalBytes)} alocados` : "não exposto por este WebView"}</div>
-      <div>Abertura mais recente: {chatOpenMetrics.last ? `${chatOpenMetrics.last.elapsedMs} ms · ${chatOpenMetrics.last.renderedMessages} mensagens locais na janela · ${chatOpenMetrics.last.remoteMessagePageRequestsDuringOpen ?? "indisponível"} páginas remotas de mensagens durante a navegação` : "abra um chat para medir"}</div>
-      <p className="mb-0 mt-2 border-t border-line pt-2">FPS mede apresentação do frame no WebView, não o FPS de vídeo. RAM/GPU nativas devem ser coletadas pelo profiler do sistema.</p>
-      <p className="m-0">Atalho: {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"}+Shift+P</p>
+      {mediaStats && <div>{t("performance-diagnostics.diskMedia")}: {formatNumber(mediaStats.storage.resources, undefined, locale)} · {formatMiB(mediaStats.storage.bytes, locale)} · {formatNumber(mediaStats.storage.pending, undefined, locale)} {t("performance-diagnostics.pending")} · {formatNumber(mediaStats.persistentHits, undefined, locale)} {t("performance-diagnostics.localReads")} · {formatNumber(mediaStats.downloads, undefined, locale)} {t("performance-diagnostics.downloads")}</div>}
+      {mediaStats && <div>{t("performance-diagnostics.imageLoad")}: p95 {imageLoadStats.p95MountToLoadMs == null ? "—" : `${formatNumber(imageLoadStats.p95MountToLoadMs, undefined, locale)} ms`} · {formatNumber(imageLoadStats.samples, undefined, locale)} {t("performance-diagnostics.samples")}</div>}
+      <div>{t("performance-diagnostics.webView")}: <b className="text-app-text">{webView.runtime}</b></div>
+      <div>{t("performance-diagnostics.platform")}: <b className="text-app-text">{webView.platform}</b> · WebGL {webView.webgl ? t("performance-diagnostics.available") : t("performance-diagnostics.notAvailable")} · WebGPU {webView.webgpu ? t("performance-diagnostics.available") : t("performance-diagnostics.notAvailable")}</div>
+      <div className="break-all">{t("performance-diagnostics.webglGpu")}: <b className="text-app-text">{webView.webglRenderer ?? t("performance-diagnostics.rendererNotExposed")}</b></div>
+      <div>{t("performance-diagnostics.cameraMedia")}: {webView.mediaDevices ? t("performance-diagnostics.available") : t("performance-diagnostics.notAvailable")} · {t("performance-diagnostics.webRtc")}: {webView.peerConnection ? t("performance-diagnostics.available") : t("performance-diagnostics.notAvailable")}</div>
+      <div>{t("performance-diagnostics.jsHeap")}: {webView.jsHeap ? `${formatMiB(webView.jsHeap.usedBytes, locale)} ${t("performance-diagnostics.used")} / ${formatMiB(webView.jsHeap.totalBytes, locale)} ${t("performance-diagnostics.allocated")}` : t("performance-diagnostics.notExposed")}</div>
+      <div>{t("performance-diagnostics.latestOpen")}: {chatOpenMetrics.last ? `${chatOpenMetrics.last.elapsedMs} ms · ${chatOpenMetrics.last.renderedMessages} ${t("performance-diagnostics.localMessagesInWindow")} · ${chatOpenMetrics.last.remoteMessagePageRequestsDuringOpen ?? "—"} ${t("performance-diagnostics.remotePagesDuringNavigation")}` : t("performance-diagnostics.openChatToMeasure")}</div>
+      <p className="mb-0 mt-2 border-t border-line pt-2">{t("performance-diagnostics.fpsNote")} {t("performance-diagnostics.systemProfilerNote")}</p>
+      <p className="m-0">{t("performance-diagnostics.shortcut")}: {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"}+Shift+P</p>
     </section>
   </aside> : null;
 }

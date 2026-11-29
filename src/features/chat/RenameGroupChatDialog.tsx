@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle, X } from "lucide-react";
 
@@ -14,6 +15,8 @@ export function RenameGroupChatDialog({
   onClose: () => void;
   onSave: (topic: string) => void;
 }) {
+  const { t } = useLocale();
+
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [topic, setTopic] = useState(currentTopic);
@@ -51,11 +54,11 @@ export function RenameGroupChatDialog({
     >
       <form className="flex flex-col gap-4 p-5" onSubmit={submit}>
         <div className="flex items-center justify-between gap-3">
-          <h2 id="rename-group-chat-title" className="m-0 text-sm font-semibold">Renomear grupo</h2>
-          <button type="button" className="inline-flex size-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Fechar" disabled={isSaving} onClick={onClose}><X size={16} /></button>
+          <h2 id="rename-group-chat-title" className="m-0 text-sm font-semibold">{t("rename-group-chat.title")}</h2>
+          <button type="button" className="inline-flex size-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("rename-group-chat.close")} disabled={isSaving} onClick={onClose}><X size={16} /></button>
         </div>
         <label className="flex flex-col gap-1.5 text-xs font-medium text-muted">
-          <span>Nome do grupo</span>
+          <span>{t("rename-group-chat.name")}</span>
           <input
             ref={inputRef}
             value={topic}
@@ -65,14 +68,14 @@ export function RenameGroupChatDialog({
             aria-invalid={invalidTopic}
             className="min-h-10 rounded-md border border-line bg-surface-2 px-3 text-sm text-app-text outline-none focus:border-brand-bright"
           />
-          <span className="font-normal">Até 250 caracteres; dois-pontos não são permitidos.</span>
+          <span className="font-normal">{t("rename-group-chat.hint")}</span>
         </label>
         {issue && <p className="m-0 text-xs text-danger" role="alert">{issue}</p>}
         <footer className="flex justify-end gap-2">
-          <button type="button" className="min-h-9 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3" onClick={onClose} disabled={isSaving}>Cancelar</button>
+          <button type="button" className="min-h-9 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3" onClick={onClose} disabled={isSaving}>{t("rename-group-chat.cancel")}</button>
           <button type="submit" className="inline-flex min-h-9 items-center justify-center gap-2 rounded-md border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50" disabled={isSaving || invalidTopic || trimmedTopic === currentTopic}>
             {isSaving && <LoaderCircle size={14} className="animate-spin" />}
-            Salvar
+            {isSaving ? t("rename-group-chat.saving") : t("rename-group-chat.save")}
           </button>
         </footer>
       </form>

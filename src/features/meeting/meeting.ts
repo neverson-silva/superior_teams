@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { emitTo, listen } from "@tauri-apps/api/event";
-import { meetingCopy } from "./meeting-copy";
+import { formatMessage } from "../../i18n/format";
 import { readMeetingMediaPreferences, readMeetingMediaPreferencesSync } from "./meeting-preferences";
 import { useAuthStore } from "../../stores/auth.store";
 
@@ -39,7 +39,7 @@ export async function openMeetingPrejoinWindow(title: string, joinUrl: string, m
   const label = `meeting-${Date.now()}`;
   const meetingWindow = new WebviewWindow(label, {
     url: url.toString(),
-    title: `${meetingCopy().windowTitle} | ${title}`,
+    title: `${formatMessage("meeting.windowTitle")} | ${title}`,
     width: 1120,
     height: 760,
     minWidth: 820,
@@ -104,7 +104,7 @@ export function openPendingInstantMeetingPrejoinWindow(title: string): PendingMe
 
       meetingWindow = new WebviewWindow(label, {
         url: url.toString(),
-        title: `${meetingCopy().windowTitle} | ${title}`,
+        title: `${formatMessage("meeting.windowTitle")} | ${title}`,
         width: 1120,
         height: 760,
         minWidth: 820,

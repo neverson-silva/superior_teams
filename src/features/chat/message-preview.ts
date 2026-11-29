@@ -1,4 +1,6 @@
 import type { MessageBlock } from "./MessageContentView";
+import { formatMessage } from "../../i18n/format";
+import type { MessageId } from "../../i18n/messages";
 
 type PreviewMessage = {
   body: string;
@@ -12,7 +14,8 @@ type AttachmentCounts = { images: number; gifs: number; videos: number; files: n
 
 /** Formats only the newest message's own content for a chat-list row. */
 export function formatMessagePreview(message: PreviewMessage, includeSenderName = false) {
-  if (message.deliveryState === "deleted") return message.body || "Essa mensagem foi excluída";
+  const copy = (id: MessageId, values?: Record<string, string | number>) => formatMessage(id, values);
+  if (message.deliveryState === "deleted") return copy("chat-preview.deleted");
   const blocks = previewBlocks(message.content.blocks ?? []);
   const hasText = blocks.some((block) => block.kind === "mention" || block.kind === "image" && block.inlineEmoji
     || block.kind === "text" && block.text.trim() && !isUrlOnlyText(block.text)
@@ -25,37 +28,44 @@ export function formatMessagePreview(message: PreviewMessage, includeSenderName 
   const totalImages = Math.max(blockImageCount, attachments.images + attachments.gifs);
   const descriptions: string[] = [];
   let imageInserted = false;
+  let hasSharedLink = false;
   for (const block of blocks) {
-    if (block.kind === "text" && block.text.trim()) descriptions.push(isUrlOnlyText(block.text) ? "Compartilhou um link" : block.text.trim());
+    if (block.kind === "text" && block.text.trim()) {
+      const sharedLink = isUrlOnlyText(block.text);
+      hasSharedLink ||= sharedLink;
+      descriptions.push(sharedLink ? copy("chat-preview.sharedLink") : block.text.trim());
+    }
     else if (block.kind === "mention") descriptions.push(block.text.trim());
     else if (block.kind === "link" && block.text.trim()) {
-      descriptions.push(isUrlOnlyText(block.text, block.url) ? "Compartilhou um link" : block.text.trim());
+      const sharedLink = isUrlOnlyText(block.text, block.url);
+      hasSharedLink ||= sharedLink;
+      descriptions.push(sharedLink ? copy("chat-preview.sharedLink") : block.text.trim());
     }
-    else if (block.kind === "code") descriptions.push("Bloco de código");
+    else if (block.kind === "code") descriptions.push(copy("chat-preview.codeBlock"));
     else if (block.kind === "image" && block.inlineEmoji) {
       const name = block.alt.trim().replace(/^:+|:+$/g, "");
-      descriptions.push(name ? `:${name}:` : "Emoji personalizado");
+      descriptions.push(name ? `:${name}:` : copy("chat-preview.customEmoji"));
     }
     else if (block.kind === "image" && !imageInserted) {
-      descriptions.push(previewMediaLabel(totalImages, totalGifs, "image"));
+      descriptions.push(previewMediaLabel(totalImages, totalGifs, "image", copy));
       imageInserted = true;
     }
   }
-  if (!imageInserted && totalImages > 0) descriptions.push(previewMediaLabel(totalImages, totalGifs, "image"));
+  if (!imageInserted && totalImages > 0) descriptions.push(previewMediaLabel(totalImages, totalGifs, "image", copy));
   const attachmentDescriptions = [
-    previewMediaLabel(attachments.videos, 0, "video"),
-    previewMediaLabel(attachments.files, 0, "file"),
-    previewMediaLabel(attachments.cards, 0, "card"),
+    previewMediaLabel(attachments.videos, 0, "video", copy),
+    previewMediaLabel(attachments.files, 0, "file", copy),
+    previewMediaLabel(attachments.cards, 0, "card", copy),
   ].filter(Boolean);
   if (attachmentDescriptions.length) descriptions.push(attachmentDescriptions.join(" · "));
   const content = descriptions.join(" ");
   const rawBody = message.body.trim();
-  const body = (content || (hasQuote ? "Resposta a uma mensagem" : "") || (isUrlOnlyText(rawBody) ? "Compartilhou um link" : rawBody))
+  const body = (content || (hasQuote ? copy("chat-preview.reply") : "") || (isUrlOnlyText(rawBody) ? copy("chat-preview.sharedLink") : rawBody))
     .split(/\s+/).filter(Boolean).join(" ");
   if (!body) return "";
   if (message.deliveryState === "system") return body;
-  if (message.isMine) return `Você: ${body}`;
-  const attachmentOnly = !hasText && (blockImageCount > 0 || attachments.images + attachments.gifs + attachments.videos + attachments.files + attachments.cards > 0 || descriptions.some((description) => description === "Compartilhou um link"));
+  if (message.isMine) return `${copy("chat-preview.you")}: ${body}`;
+  const attachmentOnly = !hasText && (blockImageCount > 0 || attachments.images + attachments.gifs + attachments.videos + attachments.files + attachments.cards > 0 || hasSharedLink || isUrlOnlyText(rawBody));
   const sender = message.senderName.trim();
   return (includeSenderName || attachmentOnly) && sender && sender.toLocaleLowerCase() !== "microsoft teams"
     ? `${sender.split(/\s+/)[0]}: ${body}`
@@ -89,20 +99,20 @@ export function countPreviewAttachments(attachments: unknown[]): AttachmentCount
   return counts;
 }
 
-function previewMediaLabel(count: number, gifs: number, kind: "image" | "video" | "file" | "card") {
+function previewMediaLabel(count: number, gifs: number, kind: "image" | "video" | "file" | "card", copy: (id: MessageId, values?: Record<string, string | number>) => string) {
   if (count === 0) return "";
-  if (kind === "image" && gifs === count) return count === 1 ? "Enviou um GIF" : `Enviou ${count} GIFs`;
+  if (kind === "image" && gifs === count) return copy(count === 1 ? "chat-preview.gifOne" : "chat-preview.gifs", { count });
   if (kind === "image") {
     const images = Math.max(0, count - gifs);
-    const parts = [images > 0 ? images === 1 ? "Enviou uma imagem" : `Enviou ${images} imagens` : "", gifs > 0 ? gifs === 1 ? "Enviou um GIF" : `Enviou ${gifs} GIFs` : ""].filter(Boolean);
+    const parts = [images > 0 ? copy(images === 1 ? "chat-preview.imageOne" : "chat-preview.images", { count: images }) : "", gifs > 0 ? copy(gifs === 1 ? "chat-preview.gifOne" : "chat-preview.gifs", { count: gifs }) : ""].filter(Boolean);
     return parts.join(" · ");
   }
   const labels = {
-    video: ["Enviou um vídeo", (total: number) => `Enviou ${total} vídeos`],
-    file: ["Enviou um arquivo", (total: number) => `Enviou ${total} arquivos`],
-    card: ["Compartilhou um cartão", (total: number) => `Compartilhou ${total} cartões`],
+    video: ["chat-preview.videoOne", "chat-preview.videos"],
+    file: ["chat-preview.fileOne", "chat-preview.files"],
+    card: ["chat-preview.cardOne", "chat-preview.cards"],
   } as const;
-  return count === 1 ? labels[kind][0] : labels[kind][1](count);
+  return copy(count === 1 ? labels[kind][0] : labels[kind][1], { count });
 }
 
 function isGifSource(source: unknown) {

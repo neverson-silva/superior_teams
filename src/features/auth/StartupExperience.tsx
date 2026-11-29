@@ -1,6 +1,10 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import type { MessageId } from "../../i18n/messages";
+import type { StartupStage } from "./startup-types";
 import { ArrowRight, LoaderCircle, RefreshCw } from "lucide-react";
 import teamsIcon from "../../assets/startup/microsoft-teams-app-icon.png";
-import { startupCopy, startupIssueCopy, startupStageCopy, type StartupStage } from "./startup-copy";
+
+export type { StartupStage };
 
 export type StartupProgress = {
   status: "started" | "progress" | "ready" | "degraded";
@@ -31,13 +35,14 @@ export function StartupExperience({
   actionDisabled = false,
   onAction,
 }: StartupExperienceProps) {
-  const copy = startupCopy();
+  const { t } = useLocale();
+
   const connecting = mode === "connect" || mode === "reauth";
   const resolvedIssueCode = issueCode ?? progress?.issueCode ?? null;
   const error = Boolean(resolvedIssueCode) || progress?.status === "degraded";
-  const title = mode === "reauth" ? copy.reauthTitle : mode === "connect" ? copy.connectTitle : "SuperiorTeams";
-  const message = error ? startupIssueCopy(resolvedIssueCode) : formatProgress(progress);
-  const buttonText = actionLabel ?? (connecting ? copy.signIn : copy.retry);
+  const title = mode === "reauth" ? t("startup.reauthTitle") : mode === "connect" ? t("startup.connectTitle") : "SuperiorTeams";
+  const message = error ? startupIssueCopy(t, resolvedIssueCode) : formatProgress(t, progress);
+  const buttonText = actionLabel ?? (connecting ? t("startup.signIn") : t("startup.retry"));
   const showAction = Boolean(onAction) && (connecting || error);
   const showProgress = !connecting && !error;
 
@@ -62,10 +67,10 @@ export function StartupExperience({
         {connecting ? (
           <div className="mt-4">
             <h1 id="startup-title" className="text-[15px] font-semibold tracking-[-0.015em] text-startup-ink">{title}</h1>
-            <p className="mx-auto mt-2 max-w-[310px] text-[12px] leading-[1.55] text-startup-muted">{mode === "reauth" ? copy.reauthBody : copy.connectBody}</p>
+            <p className="mx-auto mt-2 max-w-[310px] text-[12px] leading-[1.55] text-startup-muted">{mode === "reauth" ? t("startup.reauthBody") : t("startup.connectBody")}</p>
           </div>
         ) : (
-          <p className="mt-2 text-[12px] leading-5 text-startup-muted motion-safe:animate-startup-copy motion-reduce:animate-none">{copy.tagline}</p>
+          <p className="mt-2 text-[12px] leading-5 text-startup-muted motion-safe:animate-startup-copy motion-reduce:animate-none">{t("startup.tagline")}</p>
         )}
 
         {!connecting && <div className="mt-9 flex h-[38px] w-full max-w-[276px] items-center justify-center">
@@ -95,7 +100,7 @@ export function StartupExperience({
             ) : (
               <p className="flex items-center gap-2 text-[11px] leading-[18px] text-startup-muted">
                 <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                {copy.signingIn}
+                {t("startup.signingIn")}
               </p>
             )}
           </div>
@@ -109,34 +114,40 @@ export function StartupExperience({
             disabled={actionDisabled || busy}
           >
             {busy ? <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : error ? <RefreshCw className="size-4" aria-hidden="true" /> : null}
-            <span>{busy ? copy.signingIn : buttonText}</span>
+            <span>{busy ? t("startup.signingIn") : buttonText}</span>
             {!busy && !error && <ArrowRight className="size-4" aria-hidden="true" />}
           </button>
         )}
 
         <div className="mt-8 inline-flex items-center gap-2 text-[10px] tracking-[.01em] text-startup-footnote">
           <span className="size-1.5 rounded-full bg-startup-brand" aria-hidden="true" />
-          <span>{copy.provider}</span>
+          <span>{t("startup.provider")}</span>
         </div>
       </section>
     </main>
   );
 }
 
-function formatProgress(progress?: StartupProgress) {
-  const copy = startupCopy();
-  if (!progress) return startupStageCopy("restoring-session");
-  if (progress.status === "degraded") return startupIssueCopy(progress.issueCode);
-  if (progress.status === "ready") return startupStageCopy("preparing-window");
+function startupStageCopy(t: (id: MessageId, values?: Record<string, string | number | Date | boolean | null | undefined>) => string, stage: StartupStage) {
+  return t(`startup.statuses.${stage}` as MessageId);
+}
+function startupIssueCopy(t: (id: MessageId, values?: Record<string, string | number | Date | boolean | null | undefined>) => string, code?: string | null) {
+  return code ? t(`startup.errors.${code}` as MessageId) : t("startup.genericError");
+}
+
+function formatProgress(t: (id: MessageId, values?: Record<string, string | number | Date | boolean | null | undefined>) => string, progress?: StartupProgress) {
+  if (!progress) return startupStageCopy(t, "restoring-session");
+  if (progress.status === "degraded") return startupIssueCopy(t, progress.issueCode);
+  if (progress.status === "ready") return startupStageCopy(t, "preparing-window");
   if (progress.phase === "catalog") {
     return progress.catalogPages && progress.catalogPages > 1
-      ? copy.pages(progress.catalogPages)
-      : startupStageCopy("syncing-catalog");
+      ? t("startup.pages", { n: progress.catalogPages })
+      : startupStageCopy(t, "syncing-catalog");
   }
   if (progress.phase === "messages") {
     return progress.total
-      ? copy.messagesProgress(progress.completed ?? 0, progress.total)
-      : startupStageCopy("opening-saved-chats");
+      ? t("startup.messagesProgress", { n: progress.completed ?? 0, total: progress.total })
+      : startupStageCopy(t, "opening-saved-chats");
   }
-  return startupStageCopy(progress.stage ?? "restoring-session");
+  return startupStageCopy(t, progress.stage ?? "restoring-session");
 }

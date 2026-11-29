@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CircleX, LoaderCircle } from "lucide-react";
@@ -27,7 +28,10 @@ export function ReauthBanner({
 }: {
   onRetry: () => void;
 }) {
+  const { t } = useLocale();
   const status = useAuthStore((state) => state.status);
+
+
   const canSignIn = useAuthStore((state) => state.canSignIn);
   const issue = useAuthStore((state) => state.issue);
   const startSignIn = useAuthStore((state) => state.startSignIn);
@@ -45,7 +49,7 @@ export function ReauthBanner({
       if (authState.status !== "authenticated" || isReauthenticationIssue(authState.issue)) {
         const sessionVerified = await startSignIn();
         if (!sessionVerified) {
-          setActionError(useAuthStore.getState().issue?.message ?? "Não foi possível validar a sessão do Teams.");
+          setActionError(useAuthStore.getState().issue?.message ?? t("auth-banner.validateSession"));
           return;
         }
       }
@@ -59,11 +63,11 @@ export function ReauthBanner({
         setActionError(
           useAuthStore.getState().dataRetryMessage
             ?? useAuthStore.getState().issue?.message
-            ?? "A sessão foi confirmada, mas as conversas ainda não carregaram. Tente sincronizar novamente.",
+            ?? t("auth-banner.syncAgain"),
         );
       }
     } catch {
-      setActionError("Não foi possível iniciar a entrada Microsoft. Tente novamente.");
+      setActionError(t("auth-banner.signInError"));
     } finally {
       setActionPhase(null);
     }
@@ -84,11 +88,11 @@ export function ReauthBanner({
         <CircleX className="mt-0.5 shrink-0 text-warning" size={18} aria-hidden="true" />
         <div className="flex min-w-0 flex-col gap-0.5 text-sm leading-snug">
           <span>{needsTeamsAccess
-            ? "A conta não concedeu o acesso necessário ao Teams. Entre novamente para autorizar o acesso."
-            : "A sessão Microsoft precisa ser renovada para continuar carregando conversas. Entre novamente para autorizar o acesso."}</span>
+            ? t("auth-banner.needsTeamsAccess")
+            : t("auth-banner.sessionExpired")}</span>
           {issue?.message && <small className="text-xs opacity-80">{issue.message}</small>}
-          {actionPhase === "sign-in" && <small className="text-xs opacity-80">Aguardando a confirmação no navegador padrão…</small>}
-          {actionPhase === "sync" && <small className="text-xs opacity-80">Sessão confirmada. Carregando as conversas…</small>}
+          {actionPhase === "sign-in" && <small className="text-xs opacity-80">{t("auth-banner.waitingBrowser")}</small>}
+          {actionPhase === "sync" && <small className="text-xs opacity-80">{t("auth-banner.loadingChats")}</small>}
           {actionError && <small className="text-xs opacity-90">{actionError}</small>}
         </div>
       </div>
@@ -99,8 +103,8 @@ export function ReauthBanner({
         onClick={() => void enterAgain()}
       >
         {busy
-          ? <LoaderCircle className="mx-auto animate-spin" size={17} aria-label={actionPhase === "sync" ? "Carregando conversas" : "Verificando sessão"} />
-          : showSignIn ? "Entrar" : "Tentar sincronizar"}
+          ? <LoaderCircle className="mx-auto animate-spin" size={17} aria-label={actionPhase === "sync" ? t("auth-banner.loadingChats") : t("auth-banner.verifying")} />
+          : showSignIn ? t("auth-banner.signIn") : t("auth-banner.retry")}
       </button>
     </section>
   );

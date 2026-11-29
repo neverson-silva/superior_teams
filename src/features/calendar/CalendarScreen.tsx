@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CalendarDays, Check, ChevronLeft, ChevronRight, Clipboard, Link2, LoaderCircle, Plus, RefreshCw, Trash2, Clock3, MapPin, ArrowUpRight, Video, X } from "lucide-react";
@@ -10,20 +11,19 @@ import { CalendarEventPopover } from "./CalendarEventPopover";
 import { CalendarEventContextMenu } from "./CalendarEventContextMenu";
 import { calendarEventAppearance } from "./calendarEventAppearance";
 import { createInstantMeeting, openMeetingPrejoinWindow, openPendingInstantMeetingPrejoinWindow, prepareInstantMeeting, type InstantMeeting, type PendingMeetingPrejoin } from "../meeting/meeting";
-import { meetingCopy } from "../meeting/meeting-copy";
+
 import { WeekGrid } from "./WeekGrid";
 import { MonthGrid } from "./MonthGrid";
 import { useAppStore } from "../../stores/app.store";
 import { useAuthStore } from "../../stores/auth.store";
+import { formatDate } from "../../i18n/format";
+
 import {
   addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
   type CalendarResponse,
   type CalendarCategory, type CalendarEvent, type CalendarRange,
 } from "./calendar";
 
-const dateFormat = new Intl.DateTimeFormat("pt-BR", { day: "numeric", month: "short", year: "numeric" });
-const monthFormat = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" });
-const fullDayFormat = new Intl.DateTimeFormat("pt-BR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const noEvents: CalendarEvent[] = [];
 
 export function CalendarScreen({ onOpenChat, active = true, navigationRequest = null, onNavigationHandled }: {
@@ -32,12 +32,14 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   navigationRequest?: { eventId: string; startsAt: string; requestId: string } | null;
   onNavigationHandled?: (requestId: string) => void;
 }) {
+  const { t, locale } = useLocale();
+
   const view = useAppStore((state) => state.calendarView);
   const setView = useAppStore((state) => state.setCalendarView);
   const anchorDate = useAppStore((state) => state.calendarAnchorDate);
   const setAnchorDate = useAppStore((state) => state.setCalendarAnchorDate);
   const selectedDay = useMemo(() => parseLocalDateKey(anchorDate), [anchorDate]);
-  const week = useMemo(() => weekStart(selectedDay), [selectedDay]);
+  const week = useMemo(() => weekStart(selectedDay, locale), [selectedDay, locale]);
   const accountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
   const currentUserName = useAuthStore((state) => state.currentUserProfile?.displayName?.trim() ?? "");
   const [attempt, setAttempt] = useState(0);
@@ -74,8 +76,8 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     setForceRefreshAttempt(nextAttempt);
     setAttempt(nextAttempt);
   };
-  const monthDays = monthGridDayCount(selectedDay);
-  const rangeStart = view === "month" ? monthGridStart(selectedDay) : view === "day" ? selectedDay : week;
+  const monthDays = monthGridDayCount(selectedDay, locale);
+  const rangeStart = view === "month" ? monthGridStart(selectedDay, locale) : view === "day" ? selectedDay : week;
   const rangeEnd = addDays(rangeStart, view === "month" ? monthDays : view === "day" ? 1 : 7);
   const startsAt = rangeStart.toISOString();
   const endsAt = rangeEnd.toISOString();
@@ -88,8 +90,8 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   // starts, so the empty-state message never flashes while SQLite is queried.
   const pending = (!result && !issue) || loading?.key === requestKey;
   const days = useMemo(() => view === "month"
-    ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay), index))
-    : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays]);
+    ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay, locale), index))
+    : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays, locale]);
   const selectedEvent = selected && (result?.events.find((event) => event.id === selected.id) ?? selected);
 
   useEffect(() => {
@@ -148,7 +150,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       } catch (error: unknown) {
         if (current) {
           // Keep a valid local snapshot visible on transient provider failures.
-          setFailure({ key: requestKey, message: calendarIssue(error, "Não foi possível carregar a agenda.") });
+          setFailure({ key: requestKey, message: calendarIssue(error, t("calendar-screen.issueLoad")) });
         }
       } finally {
         if (current) setLoading((loadingState) => loadingState?.key === requestKey ? undefined : loadingState);
@@ -156,7 +158,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     })();
 
     return () => { current = false; };
-  }, [active, forceRefresh, requestKey, rangeKey, accountId, rangeStart.getTime(), rangeEnd.getTime()]);
+  }, [active, forceRefresh, requestKey, rangeKey, accountId, rangeStart.getTime(), rangeEnd.getTime(), t("calendar-screen.issueLoad")]);
 
   useEffect(() => {
     if (!active) return;
@@ -211,14 +213,14 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   }
 
   function showQuickMeetingError(error: unknown) {
-    setQuickMeetingIssue(calendarIssue(error, meetingCopy().quickMeetingFailed));
+    setQuickMeetingIssue(calendarIssue(error, t("meeting.quickMeetingFailed")));
   }
 
   function startMeetingNow() {
     if (quickMeetingPending) return;
-    const copy = meetingCopy();
+
     setQuickMeetingOpen(true);
-    setQuickMeetingTitle(currentUserName ? copy.quickMeetingDefaultName(currentUserName) : copy.instantTitle);
+    setQuickMeetingTitle(currentUserName ? t("meeting.quickMeetingDefaultName", { arg1: currentUserName }) : t("meeting.instantTitle"));
     setQuickMeeting(null);
     setQuickMeetingCopied(false);
     setQuickMeetingIssue("");
@@ -248,7 +250,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         setQuickMeetingCopied(true);
       } catch {
         // Keep the generated URL visible so it can be copied manually.
-        setQuickMeetingIssue(meetingCopy().quickMeetingCopyFailed);
+        setQuickMeetingIssue(t("meeting.quickMeetingCopyFailed"));
       }
     } catch (error) {
       if (pendingPrejoin) void pendingPrejoin.close();
@@ -264,11 +266,11 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       await navigator.clipboard.writeText(quickMeeting.joinUrl);
       setQuickMeetingCopied(true);
     } catch {
-      setQuickMeetingIssue(meetingCopy().quickMeetingCopyFailed);
+      setQuickMeetingIssue(t("meeting.quickMeetingCopyFailed"));
     }
   }
 
-  const periodTitle = titleCaseFirst(view === "month" ? monthFormat.format(selectedDay) : view === "day" ? fullDayFormat.format(selectedDay) : formatDateRange(days[0], days[days.length - 1]));
+  const periodTitle = titleCaseFirst(view === "month" ? formatDate(selectedDay, { month: "long", year: "numeric" }, locale) : view === "day" ? formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long", year: "numeric" }, locale) : formatDateRange(days[0], days[days.length - 1], locale), locale);
 
   function meetingCreated(event: CalendarEvent) {
     const start = new Date(event.startsAt);
@@ -296,7 +298,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     try {
       await openMeetingPrejoinWindow(title, url);
     } catch (error) {
-      setJoinIssue(calendarIssue(error, "Não foi possível abrir a reunião."));
+      setJoinIssue(calendarIssue(error, t("calendar-screen.issueOpenMeeting")));
     }
   }
 
@@ -321,8 +323,9 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     const popup = window.open("", "_blank", "popup,width=760,height=640");
     if (!popup) return;
     const escape = (value: string) => value.replace(/[&<>\"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character]!);
-    const time = (value: string) => new Intl.DateTimeFormat("pt-BR", { dateStyle: "full", timeStyle: event.allDay ? undefined : "short" }).format(new Date(value));
-    popup.document.write(`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>${escape(event.title)}</title><style>body{font:16px system-ui,sans-serif;max-width:720px;margin:48px auto}h1{font-size:24px}p{line-height:1.5}.meta{opacity:.7}</style><h1>${escape(event.title)}</h1><p class="meta">${escape(time(event.startsAt))}${event.allDay ? " · Dia todo" : ` – ${escape(time(event.endsAt))}`}</p>${event.location ? `<p>Local: ${escape(event.location)}</p>` : ""}${event.description ? `<p>${escape(event.description).replace(/\n/g, "<br>")}</p>` : ""}<script>window.onload=()=>window.print()</script></html>`);
+    const time = (value: string) => formatDate(value, { dateStyle: "full", timeStyle: event.allDay ? undefined : "short" }, locale);
+
+    popup.document.write(`<!doctype html><html lang="${locale}"><meta charset="utf-8"><title>${escape(event.title)}</title><style>body{font:16px system-ui,sans-serif;max-width:720px;margin:48px auto}h1{font-size:24px}p{line-height:1.5}.meta{opacity:.7}</style><h1>${escape(event.title)}</h1><p class="meta">${escape(time(event.startsAt))}${event.allDay ? ` · ${t("calendar-screen.allDay")}` : ` – ${escape(time(event.endsAt))}`}</p>${event.location ? `<p>${t("calendar-screen.location")}: ${escape(event.location)}</p>` : ""}${event.description ? `<p>${escape(event.description).replace(/\n/g, "<br>")}</p>` : ""}<script>window.onload=()=>window.print()</script></html>`);
     popup.document.close();
   }
 
@@ -332,7 +335,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     const dateStamp = (value: string) => value.slice(0, 10).replace(/-/g, "");
     const start = event.allDay ? `;VALUE=DATE:${dateStamp(event.startsAt)}` : `:${stamp(event.startsAt)}`;
     const end = event.allDay ? `;VALUE=DATE:${dateStamp(event.endsAt)}` : `:${stamp(event.endsAt)}`;
-    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SuperiorTeams//Calendar//PT-BR", "CALSCALE:GREGORIAN", "BEGIN:VEVENT", `UID:${escape(event.id)}`, `DTSTAMP:${stamp(new Date().toISOString())}`, `DTSTART${start}`, `DTEND${end}`, `SUMMARY:${escape(event.title)}`];
+    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SuperiorTeams//Calendar//", "CALSCALE:GREGORIAN", "BEGIN:VEVENT", `UID:${escape(event.id)}`, `DTSTAMP:${stamp(new Date().toISOString())}`, `DTSTART${start}`, `DTEND${end}`, `SUMMARY:${escape(event.title)}`];
     if (event.description) lines.push(`DESCRIPTION:${escape(event.description)}`);
     if (event.location) lines.push(`LOCATION:${escape(event.location)}`);
     if (event.joinUrl) lines.push(`URL:${escape(event.joinUrl)}`);
@@ -360,7 +363,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       setSelected((current) => current?.id === selectedEvent.id ? { ...current, response: responseStatus } : current);
       reload();
     } catch (error) {
-      setJoinIssue(calendarIssue(error, "Não foi possível responder ao convite."));
+      setJoinIssue(calendarIssue(error, t("calendar-screen.issueRespond")));
     } finally {
       setResponsePending(false);
     }
@@ -380,7 +383,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       setSelected((current) => current?.id === cancelTarget.id ? null : current);
       setCancelTarget(null);
     } catch (error) {
-      setCancelIssue(calendarIssue(error, "Não foi possível remover o evento do calendário."));
+      setCancelIssue(calendarIssue(error, t("calendar-screen.issueDelete")));
     } finally {
       setCancelPending(false);
     }
@@ -393,7 +396,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   }).sort(compareCalendarEventStart);
 
   return (
-    <section className="flex h-full min-h-0 w-full flex-col bg-surface-1" aria-label="Calendário" onContextMenu={(e) => {
+    <section className="flex h-full min-h-0 w-full flex-col bg-surface-1" aria-label={t("calendar-screen.calendar")} onContextMenu={(e) => {
       const target = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-calendar-event-id]") : null;
       const event = target && events.find((item) => item.id === target.dataset.calendarEventId);
       if (!event) return;
@@ -404,53 +407,53 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       <header className="z-10 flex min-h-[58px] shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface-1 px-4 py-2 shadow-sm max-[900px]:gap-1.5 max-[680px]:min-h-[88px]">
         <div className="mr-2 flex items-center gap-2 text-brand-bright">
           <CalendarDays size={21} aria-hidden="true" />
-          <h1 className="m-0 whitespace-nowrap text-[17px] font-semibold tracking-tight text-app-text">Calendário</h1>
+          <h1 className="m-0 whitespace-nowrap text-[17px] font-semibold tracking-tight text-app-text">{t("calendar-screen.calendar")}</h1>
         </div>
         <div className="flex items-center rounded-lg border border-line bg-surface-1 p-0.5">
-          <button type="button" className="h-8 cursor-pointer rounded-md px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => navigateToDate(new Date())}>Hoje</button>
+          <button type="button" className="h-8 cursor-pointer rounded-md px-3 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright" onClick={() => navigateToDate(new Date())}>{t("calendar-screen.today")}</button>
           <span className="mx-0.5 h-4 w-px bg-line" aria-hidden="true" />
-          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label="Período anterior" onClick={() => navigatePeriod(-1)}><ChevronLeft size={17} /></button>
-          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label="Próximo período" onClick={() => navigatePeriod(1)}><ChevronRight size={17} /></button>
+          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.previousPeriod")} onClick={() => navigatePeriod(-1)}><ChevronLeft size={17} /></button>
+          <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-md text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright" aria-label={t("calendar-screen.nextPeriod")} onClick={() => navigatePeriod(1)}><ChevronRight size={17} /></button>
         </div>
         <h2 className="m-0 min-w-0 truncate px-1 text-sm font-semibold text-app-text max-[680px]:order-5 max-[680px]:w-full">{periodTitle}</h2>
         <div className="flex-1" />
-        <div className="flex items-center rounded-lg border border-line bg-surface-1 p-0.5" role="group" aria-label="Visualização do calendário">
-          {([["week", "Semana"], ["month", "Mês"], ["day", "Dia"]] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)} className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${view === value ? "bg-surface-3 text-app-text" : "text-muted hover:bg-surface-3 hover:text-app-text"}`}>{label}</button>)}
+        <div className="flex items-center rounded-lg border border-line bg-surface-1 p-0.5" role="group" aria-label={t("calendar-screen.view")}>
+          {([["week", t("calendar-screen.week")], ["month", t("calendar-screen.month")], ["day", t("calendar-screen.day")]] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)} className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brand-bright ${view === value ? "bg-surface-3 text-app-text" : "text-muted hover:bg-surface-3 hover:text-app-text"}`}>{label}</button>)}
         </div>
-        <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label="Atualizar agenda" title="Atualizar agenda" disabled={pending} onClick={reload}><RefreshCw size={15} className={pending ? "animate-spin" : ""} /></button>
-        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Reunir agora" title="Reunir agora" disabled={quickMeetingPending} onClick={() => void startMeetingNow()}>
-          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">Reunir agora</span>
+        <button type="button" className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-50" aria-label={t("calendar-screen.refresh")} title={t("calendar-screen.refresh")} disabled={pending} onClick={reload}><RefreshCw size={15} className={pending ? "animate-spin" : ""} /></button>
+        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label={t("calendar-screen.startNow")} title={t("calendar-screen.startNow")} disabled={quickMeetingPending} onClick={() => void startMeetingNow()}>
+          <Video size={16} className={quickMeetingPending ? "animate-pulse" : ""} /><span className="max-[680px]:hidden">{t("calendar-screen.startNow")}</span>
         </button>
-        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label="Nova reunião" onClick={() => setScheduling(true)}>
-          <Plus size={16} /><span className="max-[680px]:hidden">Nova reunião</span>
+        <button type="button" className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-brand bg-brand px-3 text-xs font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright max-[680px]:w-8 max-[680px]:justify-center max-[680px]:px-0" aria-label={t("calendar-screen.newMeeting")} onClick={() => setScheduling(true)}>
+          <Plus size={16} /><span className="max-[680px]:hidden">{t("calendar-screen.newMeeting")}</span>
         </button>
       </header>
       {((issue && !result) || pending || result?.truncated) && (
         <div className={`flex min-h-8 shrink-0 items-center gap-2 border-b border-line px-4 text-xs ${issue ? "bg-danger-subtle text-danger" : "bg-surface-2 text-muted"}`} role={issue ? "alert" : "status"}>
           {pending && !issue && <RefreshCw size={13} className="animate-spin" aria-hidden="true" />}
-          {(issue && !result) || (pending ? (result ? "Atualizando agenda…" : "Carregando eventos do Microsoft 365…") : "Alguns eventos foram omitidos porque a agenda atingiu o limite de sincronização.")}
+          {(issue && !result) || (pending ? (result ? t("calendar-screen.updating") : t("calendar-screen.loadingEvents")) : t("calendar-screen.truncated"))}
         </div>
       )}
       <div className={`grid min-h-0 flex-1 overflow-hidden bg-surface-1 ${view === "week" ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_260px] max-[1100px]:grid-cols-[minmax(0,1fr)_240px] max-[900px]:grid-cols-1"}`}>
         {view === "month" ? <MonthGrid days={days} events={events} selectedDay={selectedDay} selectedEventId={selectedEvent?.id} onSelect={select} onSelectDay={navigateToDate} /> : <WeekGrid days={days} events={events} onSelect={select} selectedEventId={selectedEvent?.id} selectedDay={selectedDay} onSelectDay={navigateToDate} showAllDayRow={view === "day"} />}
-        {view !== "week" && <aside className="flex min-h-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-1 p-4 max-[900px]:hidden" aria-label="Agenda do dia">
+        {view !== "week" && <aside className="flex min-h-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-1 p-4 max-[900px]:hidden" aria-label={t("calendar-screen.dayAgenda")}>
           <MiniMonth days={days} selectedDay={selectedDay} onSelect={navigateToDate} highlightDays={false} />
           <section className="flex flex-col gap-2" aria-labelledby="selected-day-heading">
             <header className="flex items-end justify-between gap-2">
               <div className="min-w-0">
-                <p className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">Agenda do dia</p>
-                <h3 id="selected-day-heading" className="mt-1 truncate text-[15px] font-semibold capitalize text-app-text">{new Intl.DateTimeFormat("pt-BR", { weekday: "long", day: "numeric", month: "long" }).format(selectedDay)}</h3>
+            <p className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">{t("calendar-screen.dayAgenda")}</p>
+                <h3 id="selected-day-heading" className="mt-1 truncate text-[15px] font-semibold capitalize text-app-text">{formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long" }, locale)}</h3>
               </div>
-              <span className="shrink-0 rounded-full bg-surface-3 px-2 py-1 text-[10px] font-medium text-brand-bright">{dayEvents.length} {dayEvents.length === 1 ? "evento" : "eventos"}</span>
+              <span className="shrink-0 rounded-full bg-surface-3 px-2 py-1 text-[10px] font-medium text-brand-bright">{dayEvents.length} {dayEvents.length === 1 ? t("calendar-screen.event") : t("calendar-screen.events")}</span>
             </header>
-            {pending && dayEvents.length === 0 ? <p className="m-0 rounded-lg border border-line bg-surface-1 p-3 text-xs text-muted">{result ? "Atualizando agenda…" : "Carregando agenda do Microsoft 365…"}</p> : issue && !result ? <p className="m-0 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-danger">A agenda não pôde ser carregada. Use atualizar para tentar novamente.</p> : dayEvents.length ? (
+            {pending && dayEvents.length === 0 ? <p className="m-0 rounded-lg border border-line bg-surface-1 p-3 text-xs text-muted">{result ? t("calendar-screen.updating") : t("calendar-screen.loadingDay")}</p> : issue && !result ? <p className="m-0 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-danger">{t("calendar-screen.loadError")}</p> : dayEvents.length ? (
               <ul className="m-0 flex list-none flex-col gap-2 p-0">
-                {dayEvents.map((event) => { const appearance = calendarEventAppearance(event); return <li key={event.id}>
+                {dayEvents.map((event) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
                   <button type="button" data-calendar-event-id={event.id} aria-pressed={selectedEvent?.id === event.id} onClick={(e) => select(event, e.currentTarget)} className={`group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-line p-3 text-left transition-colors hover:border-line hover:brightness-105 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.fill} ${event.cancelled ? "opacity-60" : ""} ${selectedEvent?.id === event.id ? "ring-2 ring-brand-bright" : ""}`}>
                     {!event.allDay && appearance.pill && <span className={`mt-0.5 h-9 w-1 shrink-0 rounded-full ${appearance.pill}`} aria-hidden="true" />}
                     <span className="min-w-0 flex-1">
                       <span className={`block truncate text-[13px] font-semibold ${appearance.text} ${event.cancelled ? "line-through" : ""}`}>{event.title}</span>
-                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><Clock3 size={12} />{event.allDay ? "Dia todo" : `${clockTime.format(new Date(event.startsAt))} – ${clockTime.format(new Date(event.endsAt))}`}</span>
+                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><Clock3 size={12} />{event.allDay ? t("calendar-screen.allDay") : `${clockTime(new Date(event.startsAt))} – ${clockTime(new Date(event.endsAt))}`}</span>
                       {event.location && <span className="mt-1 flex items-center gap-1 truncate text-[10px] text-muted"><MapPin size={11} />{event.location}</span>}
                     </span>
                     <ArrowUpRight size={13} className="mt-0.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" />
@@ -459,21 +462,21 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
               </ul>
             ) : <div className="rounded-lg border border-dashed border-line bg-surface-1 p-4 text-center">
               <CalendarDays size={20} className="mx-auto mb-2 text-muted" aria-hidden="true" />
-              <p className="m-0 text-xs font-medium text-app-text">Nenhum evento neste dia</p>
-              <p className="mb-0 mt-1 text-[11px] text-muted">Os eventos do seu calendário Microsoft 365 aparecerão aqui.</p>
+              <p className="m-0 text-xs font-medium text-app-text">{t("calendar-screen.emptyDay")}</p>
+              <p className="mb-0 mt-1 text-[11px] text-muted">{t("calendar-screen.emptyDayHelp")}</p>
             </div>}
           </section>
           <section className="border-t border-line pt-3" aria-labelledby="up-next-heading">
-            <h3 id="up-next-heading" className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">Próximos eventos</h3>
+            <h3 id="up-next-heading" className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">{t("calendar-screen.upcoming")}</h3>
             {nextEvents.length ? <ul className="mt-2 flex list-none flex-col gap-1 p-0">
-              {nextEvents.map((event) => { const appearance = calendarEventAppearance(event); return <li key={event.id}>
+              {nextEvents.map((event) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
                 <button type="button" data-calendar-event-id={event.id} aria-pressed={selectedEvent?.id === event.id} className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors hover:brightness-110 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.fill} ${appearance.text} ${selectedEvent?.id === event.id ? "ring-1 ring-brand-bright" : ""}`} onClick={(e) => { navigateToDate(new Date(event.startsAt)); select(event, e.currentTarget); }}>
                   {appearance.pill && <span className={`h-4 w-1 shrink-0 rounded-full ${appearance.pill}`} aria-hidden="true" />}
                   <span className="min-w-0 flex-1 truncate">{event.title}</span>
-                  <span className="shrink-0 text-[10px] text-muted">{clockTime.format(new Date(event.startsAt))}</span>
+                  <span className="shrink-0 text-[10px] text-muted">{clockTime(new Date(event.startsAt))}</span>
                 </button>
               </li>; })}
-            </ul> : <p className="mb-0 mt-2 text-xs text-muted">Sem próximos eventos neste {view === "month" ? "mês" : view === "day" ? "dia" : "semana"}.</p>}
+            </ul> : <p className="mb-0 mt-2 text-xs text-muted">{t("calendar-screen.noUpcoming", { period: view === "month" ? t("calendar-screen.monthPeriod") : view === "day" ? t("calendar-screen.dayPeriod") : t("calendar-screen.weekPeriod") })}</p>}
           </section>
         </aside>}
       </div>
@@ -515,13 +518,13 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         onDelete={(eventId) => { const item = { ...contextEvent.event, id: eventId }; setContextEvent(null); setCancelIssue(""); setCancelTarget(item); }}
       />}
       {cancelTarget && (
-        <CalendarDialog title="Excluir evento?" busy={cancelPending} onClose={() => setCancelTarget(null)}>
+        <CalendarDialog title={t("calendar-screen.deleteTitle")} busy={cancelPending} onClose={() => setCancelTarget(null)}>
           <div className="grid gap-4 p-4">
             <p className="text-sm leading-6 text-app-text">
-              “{cancelTarget.title}” será removido do seu calendário. Se você organizou esta reunião, o Microsoft Graph enviará um aviso de cancelamento aos convidados.
+              {t("calendar-screen.deleteBody", { arg1: cancelTarget.title })}
             </p>
             <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs leading-5 text-warning">
-              Esta ação não pode ser desfeita.
+              {t("calendar-screen.irreversible")}
             </p>
             {cancelIssue && <p className="text-sm text-danger" role="alert">{cancelIssue}</p>}
             <footer className="flex flex-wrap justify-end gap-2">
@@ -530,7 +533,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
                 className="inline-flex min-h-9 items-center justify-center rounded-md border border-line bg-surface-2 px-3 text-sm font-medium text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60"
                 onClick={() => setCancelTarget(null)}
                 disabled={cancelPending}
-              >Manter evento</button>
+              >{t("calendar-screen.keepEvent")}</button>
               <button
                 type="button"
                 className="inline-flex min-h-9 items-center justify-center gap-2 rounded-md border border-danger/30 bg-danger px-3 text-sm font-semibold text-text-on-accent transition-colors hover:bg-danger/90 disabled:cursor-wait disabled:opacity-60"
@@ -538,7 +541,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
                 disabled={cancelPending}
               >
                 {cancelPending ? <RefreshCw size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                {cancelPending ? "Excluindo…" : "Excluir evento"}
+                {cancelPending ? t("calendar-screen.deleting") : t("calendar-screen.deleteEvent")}
               </button>
             </footer>
           </div>
@@ -568,16 +571,16 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   );
 }
 
-function formatDateRange(start: Date, end: Date) {
-  if (start.getTime() >= end.getTime()) return dateFormat.format(start);
+function formatDateRange(start: Date, end: Date, locale: ReturnType<typeof useLocale>["locale"]) {
+  if (start.getTime() >= end.getTime()) return formatDate(start, { day: "numeric", month: "short", year: "numeric" }, locale);
   if (start.getFullYear() === end.getFullYear() && start.getMonth() === end.getMonth()) {
-    return start.getDate() + "–" + dateFormat.format(end);
+    return start.getDate() + "–" + formatDate(end, { day: "numeric", month: "short", year: "numeric" }, locale);
   }
-  return dateFormat.format(start) + " – " + dateFormat.format(end);
+  return formatDate(start, { day: "numeric", month: "short", year: "numeric" }, locale) + " – " + formatDate(end, { day: "numeric", month: "short", year: "numeric" }, locale);
 }
 
-function titleCaseFirst(value: string) {
-  return value.charAt(0).toLocaleUpperCase("pt-BR") + value.slice(1);
+function titleCaseFirst(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
+  return value.charAt(0).toLocaleUpperCase(locale) + value.slice(1);
 }
 
 function QuickMeetingStartDialog({
@@ -603,8 +606,9 @@ function QuickMeetingStartDialog({
   onCopyLink: () => void;
   onClose: () => void;
 }) {
+  const { t } = useLocale();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const copy = meetingCopy();
+
   const pending = pendingAction !== null;
 
   useLayoutEffect(() => {
@@ -634,11 +638,11 @@ function QuickMeetingStartDialog({
       <section className="px-5 pb-6 pt-5 sm:px-[25px] sm:pb-[34px] sm:pt-[21px]">
         <header className="flex min-h-8 items-center gap-3">
           <h2 id="quick-meeting-title" className="m-0 min-w-0 flex-1 text-[20px] font-semibold leading-tight tracking-tight text-app-text">
-            {copy.quickMeetingTitle}
+            {t("meeting.quickMeetingTitle")}
           </h2>
           <button
             type="button"
-            aria-label={copy.quickMeetingClose}
+            aria-label={t("meeting.quickMeetingClose")}
             disabled={pending}
             onClick={onClose}
             className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md border border-line bg-transparent text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-text disabled:cursor-wait disabled:opacity-50"
@@ -649,7 +653,7 @@ function QuickMeetingStartDialog({
 
         <div className="mt-6 sm:mt-6">
           <label htmlFor="quick-meeting-name" className="mb-1.5 block text-sm font-normal leading-5 text-app-text">
-            {copy.quickMeetingName}
+            {t("meeting.quickMeetingName")}
           </label>
           <input
             id="quick-meeting-name"
@@ -669,7 +673,7 @@ function QuickMeetingStartDialog({
             <span className="min-w-0 flex-1 break-all text-xs text-muted">{meeting.joinUrl}</span>
             <button type="button" onClick={onCopyLink} className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded border border-line px-2 text-xs font-medium text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright">
               {copied ? <Check size={13} className="text-good" /> : <Clipboard size={13} />}
-              {copied ? copy.quickMeetingLinkCopied : copy.quickMeetingCopyLink}
+              {copied ? t("meeting.quickMeetingLinkCopied") : t("meeting.quickMeetingCopyLink")}
             </button>
           </div>
         )}
@@ -677,7 +681,7 @@ function QuickMeetingStartDialog({
         {pending && (
           <p className="mt-2 flex items-center gap-2 text-xs text-muted" role="status">
             <LoaderCircle size={14} className="animate-spin text-brand-bright" aria-hidden="true" />
-            {copy.quickMeetingPreparing}
+            {t("meeting.quickMeetingPreparing")}
           </p>
         )}
         {issue && <p role="alert" className="mb-0 mt-2 rounded border border-danger-border bg-danger-subtle px-2 py-1.5 text-xs leading-4 text-danger">{issue}</p>}
@@ -690,7 +694,7 @@ function QuickMeetingStartDialog({
             className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-brand bg-brand px-2 text-sm font-semibold text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[160px]"
           >
             {pendingAction === "start" ? <LoaderCircle size={16} className="animate-spin" /> : <Video size={16} strokeWidth={1.7} />}
-            {copy.quickMeetingStart}
+            {t("meeting.quickMeetingStart")}
           </button>
           <button
             type="button"
@@ -699,7 +703,7 @@ function QuickMeetingStartDialog({
             className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-[#686868] bg-transparent px-2 text-sm font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-60 min-[700px]:w-[min(100%,_266px)]"
           >
             {pendingAction === "link" ? <LoaderCircle size={16} className="animate-spin" /> : <Link2 size={18} strokeWidth={1.7} />}
-            {copy.quickMeetingGetLink}
+            {t("meeting.quickMeetingGetLink")}
           </button>
         </footer>
       </section>

@@ -1,11 +1,10 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import { ChatSectionDialog, type SectionDialog } from "./ChatSectionDialog";
 import { compareConversationsByActivity, type Conversation } from "./chat-types";
 import type { ChatAnchor, ChatSection, ChatSectionsState, SectionChange } from "./useChatSections";
 
-const fallbackFavorites: ChatSection = { id: "local:favorites", title: "Favoritos", kind: "favorites", expanded: true, chatIds: [] };
-const fallbackConversations: ChatSection = { id: "local:conversations", title: "Conversas", kind: "conversations", expanded: true, chatIds: [] };
 type DragItem = { kind: "chat" | "section"; id: string };
 type DropTarget = { sectionId: string; anchor?: ChatAnchor };
 
@@ -16,6 +15,8 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
   fetchingChats: boolean;
   searching: boolean;
 }) {
+  const { t } = useLocale();
+
   const { sections, loading, saving, issue, change, clearIssue } = state;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [dialog, setDialog] = useState<SectionDialog | null>(null);
@@ -32,8 +33,8 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
   }, [sections]);
 
   const ordered = [...(sections ?? [])];
-  if (!ordered.some((section) => section.kind === "favorites")) ordered.unshift(fallbackFavorites);
-  if (!ordered.some((section) => section.kind === "conversations")) ordered.push(fallbackConversations);
+  if (!ordered.some((section) => section.kind === "favorites")) ordered.unshift({ id: "local:favorites", title: t("chat-sections.favorites"), kind: "favorites", expanded: true, chatIds: [] });
+  if (!ordered.some((section) => section.kind === "conversations")) ordered.push({ id: "local:conversations", title: t("chat-sections.conversations"), kind: "conversations", expanded: true, chatIds: [] });
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
   const assigned = new Set(ordered.flatMap((section) => section.chatIds));
   const available = ordered.filter((section) => section.kind === "conversations" || !isFallback(section));
@@ -126,7 +127,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
       if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setTarget(null);
     }}>
       {issue && !dialog && <p className="mx-2 rounded-md bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{issue}</p>}
-      {saving && !dialog && <span className="sr-only" role="status">Salvando alteração…</span>}
+      {saving && !dialog && <span className="sr-only" role="status">{t("chat-sections.saving")}</span>}
       {ordered.map((section) => {
         const rows = section.kind === "conversations"
           ? chats.filter((chat) => !assigned.has(chat.id)).sort(compareConversationsByActivity)
@@ -147,7 +148,7 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
             <div className={`group flex min-h-8 items-center rounded-md px-1.5 transition-colors ${target?.sectionId === section.id && !target.anchor ? "bg-brand/20 ring-1 ring-inset ring-brand" : ""}`}>
               <div
                 className={`min-w-0 flex-1 rounded-md ${searching ? "cursor-default" : "cursor-pointer"} ${dragged?.kind === "section" && dragged.id === section.id ? "opacity-50" : ""}`}
-                title={!isFallback(section) ? "Arraste esta linha para mover a seção; clique com o botão direito para editar." : undefined}
+                title={!isFallback(section) ? t("chat-sections.sectionMoveHint") : undefined}
                 draggable={!isFallback(section) && canOrganize}
                 onDragStart={(event) => {
                   if (!isFallback(section)) startDrag(event, { kind: "section", id: section.id });
@@ -163,12 +164,12 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
                   type="button"
                   className="flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md pl-1 text-left text-[10px] font-semibold tracking-widest text-muted uppercase transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-default"
                   aria-expanded={isOpen}
-                  aria-label={`${section.title}${!isFallback(section) ? ". Arraste para mover; clique com o botão direito para organizar." : ""}`}
+                  aria-label={`${isFallback(section) ? section.kind === "favorites" ? t("chat-sections.favorites") : t("chat-sections.conversations") : section.title}${!isFallback(section) ? t("chat-sections.sectionEditHint") : ""}`}
                   disabled={searching}
                   onClick={() => setExpanded((current) => ({ ...current, [section.id]: !isOpen }))}
                 >
                   <ChevronRight size={14} className={`shrink-0 transition-transform duration-150 motion-reduce:transition-none ${isOpen ? "rotate-90" : ""}`} aria-hidden="true" />
-                  <span className="truncate" title={section.title}>{section.title}</span>
+                  <span className="truncate" title={section.title}>{isFallback(section) ? section.kind === "favorites" ? t("chat-sections.favorites") : t("chat-sections.conversations") : section.title}</span>
                 </button>
               </div>
             </div>
@@ -208,9 +209,9 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
                 })}
                 {rows.length === 0 && section.kind !== "conversations" && (
                   <p className="px-3 py-1.5 text-[11px] text-muted">
-                    {fetchingChats && section.chatIds.length ? "Carregando conversas da seção…"
-                      : loading && sections === null ? "Carregando seções…"
-                        : section.chatIds.length || !canOrganize ? "Nenhuma conversa visível" : "Arraste uma conversa para cá"}
+                    {fetchingChats && section.chatIds.length ? t("chat-sections.loadingChats")
+                      : loading && sections === null ? t("chat-sections.loadingSections")
+                        : section.chatIds.length || !canOrganize ? t("chat-sections.noVisibleChats") : t("chat-sections.dropChat")}
                   </p>
                 )}
               </div>
@@ -235,5 +236,5 @@ export function ChatSectionsList({ state, chats, renderChat, fetchingChats, sear
 }
 
 function isFallback(section: ChatSection) {
-  return section === fallbackFavorites || section === fallbackConversations;
+  return section.id === "local:favorites" || section.id === "local:conversations";
 }

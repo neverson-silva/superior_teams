@@ -1,17 +1,20 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { RefreshCw, WifiOff } from "lucide-react";
 import { useAuthStore } from "../../stores/auth.store";
 
 export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
+  const { t } = useLocale();
   const issue = useAuthStore((state) => state.connectionIssue);
   const retrying = useAuthStore((state) => state.dataRetrying);
+
 
   if (!issue) return null;
 
   const heading = issue.code === "connection_lost" || issue.code === "timeout" || issue.code === "graph_throttled"
-    ? "A sessão está ativa, mas a conexão com o serviço falhou."
+    ? t("auth-banner.connection")
     : issue.code === "graph_forbidden"
-      ? "A sessão está ativa, mas a conta não tem permissão para esta operação."
-      : "Não foi possível atualizar os dados do Teams.";
+      ? t("auth-banner.forbidden")
+      : t("auth-banner.updateFailed");
 
   return (
     <section
@@ -33,7 +36,7 @@ export function ConnectionBanner({ onRetry }: { onRetry: () => void }) {
         onClick={onRetry}
       >
         <RefreshCw className={retrying ? "animate-spin" : ""} size={15} aria-hidden="true" />
-        {retrying ? "Sincronizando…" : "Tentar sincronizar"}
+        {retrying ? t("auth-banner.syncing") : t("auth-banner.retry")}
       </button>
     </section>
   );

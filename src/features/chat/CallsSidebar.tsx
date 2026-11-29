@@ -1,3 +1,5 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import { formatMessage } from "../../i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -8,8 +10,9 @@ import { readAppError } from "../../lib/app-error";
 import { isReauthenticationIssue, useAuthStore } from "../../stores/auth.store";
 import { addDays, calendarIssue, eventDayBounds, loadCalendarRange, type CalendarEvent } from "../calendar/calendar";
 import { openMeetingPrejoinWindow } from "../meeting/meeting";
-import { meetingCopy } from "../meeting/meeting-copy";
+
 import type { Conversation } from "./chat-types";
+import { formatDate, formatNumber } from "../../i18n/format";
 
 type CallHistoryEntry = {
   id: string;
@@ -41,6 +44,8 @@ export function CallsSidebar({
   onClose: () => void;
   onNavigate: () => void;
 }) {
+  const { t, locale } = useLocale();
+
   const [tab, setTab] = useState<SidebarTab>("calls");
   const [filter, setFilter] = useState<CallFilter>("all");
   const [calls, setCalls] = useState<CallHistoryEntry[]>([]);
@@ -80,13 +85,13 @@ export function CallsSidebar({
     try {
       setCalls(await invoke<CallHistoryEntry[]>("list_call_history"));
     } catch (error) {
-      const issue = readAppError(error, "Não foi possível carregar o histórico de chamadas.");
+      const issue = readAppError(error, t("calls.callLoadError"));
       if (isReauthenticationIssue(issue)) useAuthStore.getState().requireReauthentication(issue);
       setCallsIssue(issue.message);
     } finally {
       setCallsLoading(false);
     }
-  }, []);
+  }, [t("calls.callLoadError")]);
 
   useEffect(() => {
     if (ready) void loadCalls();
@@ -107,7 +112,7 @@ export function CallsSidebar({
       }
     }, (error: unknown) => {
       if (active && agendaRequest.current === requestId) {
-        setAgendaIssue(calendarIssue(error, "Não foi possível carregar a agenda de hoje."));
+        setAgendaIssue(calendarIssue(error, t("calls.agendaLoadError")));
       }
     }).finally(() => {
       if (active && agendaRequest.current === requestId) setAgendaLoading(false);
@@ -116,7 +121,7 @@ export function CallsSidebar({
       active = false;
       if (agendaRequest.current === requestId) agendaRequest.current += 1;
     };
-  }, [agendaAttempt, dayKey, open, tab]);
+  }, [agendaAttempt, t("calls.agendaLoadError"), dayKey, open, tab]);
 
   const todaysEvents = agenda?.dayKey === dayKey ? agenda.events : [];
   const missedCount = calls.filter((call) => call.direction === "incoming" && call.outcome === "missed").length;
@@ -130,7 +135,7 @@ export function CallsSidebar({
     try {
       await openMeetingPrejoinWindow(event.title, event.joinUrl);
     } catch (error) {
-      setOpeningIssue(calendarIssue(error, "Não foi possível abrir a reunião."));
+      setOpeningIssue(calendarIssue(error, t("calls.openingMeetingError")));
     } finally {
       setOpeningEventId(null);
     }
@@ -139,69 +144,69 @@ export function CallsSidebar({
   return (
     <aside
       className={`call-history-pane flex min-w-0 [min-height:0] [flex-direction:column] overflow-hidden border-l border-line bg-surface-1 transition-[opacity,translate] duration-300 ease-in-out motion-reduce:transition-none max-[1250px]:absolute max-[1250px]:right-0 max-[1250px]:top-0 max-[1250px]:bottom-0 max-[1250px]:z-30 max-[1250px]:w-[min(360px,88vw)] max-[1250px]:shadow-xl ${open ? "translate-x-0 opacity-100" : "pointer-events-none translate-x-2 opacity-0"}`}
-      aria-label="Painel de chamadas e agenda"
+      aria-label={t("calls.pane")}
       aria-hidden={!open}
       inert={!open}
     >
       <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line px-3">
         <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Phone size={16} /></span>
-        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-app-text">Chamadas</h2>
-        <button className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label="Atualizar chamadas" title="Atualizar chamadas" disabled={callsLoading} onClick={() => setCallsAttempt((value) => value + 1)}>
+        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-app-text">{t("calls.calls")}</h2>
+        <button className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label={t("calls.refreshCalls")} title={t("calls.refreshCalls")} disabled={callsLoading} onClick={() => setCallsAttempt((value) => value + 1)}>
           <RefreshCw size={15} className={callsLoading ? "animate-spin" : ""} />
         </button>
-        <button className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label="Fechar painel" onClick={onClose}><X size={17} /></button>
+        <button className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" type="button" aria-label={t("calls.closePane")} onClick={onClose}><X size={17} /></button>
       </header>
 
-      <div className="flex h-12 shrink-0 border-b border-line" role="tablist" aria-label="Conteúdo do painel de chamadas">
-        <button type="button" role="tab" aria-selected={tab === "calls"} onClick={() => setTab("calls")} className={`relative flex flex-1 items-center justify-center gap-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-brand ${tab === "calls" ? "text-brand-bright after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-brand" : "text-muted hover:text-app-text"}`}><Phone size={15} /> Chamadas{calls.length > 0 && <span className="text-[10px] opacity-75">({calls.length})</span>}</button>
-        <button type="button" role="tab" aria-selected={tab === "agenda"} onClick={() => setTab("agenda")} className={`relative flex flex-1 items-center justify-center gap-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-brand ${tab === "agenda" ? "text-brand-bright after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-brand" : "text-muted hover:text-app-text"}`}><CalendarDays size={15} /> Agenda do dia</button>
+      <div className="flex h-12 shrink-0 border-b border-line" role="tablist" aria-label={t("calls.panelContent")}>
+        <button type="button" role="tab" aria-selected={tab === "calls"} onClick={() => setTab("calls")} className={`relative flex flex-1 items-center justify-center gap-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-brand ${tab === "calls" ? "text-brand-bright after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-brand" : "text-muted hover:text-app-text"}`}><Phone size={15} /> {t("calls.calls")}{calls.length > 0 && <span className="text-[10px] opacity-75">({calls.length})</span>}</button>
+        <button type="button" role="tab" aria-selected={tab === "agenda"} onClick={() => setTab("agenda")} className={`relative flex flex-1 items-center justify-center gap-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-brand ${tab === "agenda" ? "text-brand-bright after:absolute after:inset-x-4 after:bottom-0 after:h-0.5 after:bg-brand" : "text-muted hover:text-app-text"}`}><CalendarDays size={15} /> {t("calls.todayAgenda")}</button>
       </div>
 
       {tab === "calls" ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent]" role="tabpanel" aria-label="Chamadas">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent]" role="tabpanel" aria-label={t("calls.calls")}>
           <section className="shrink-0 rounded-xl border border-line bg-surface-2 p-3.5">
             <div className="mb-3 flex items-center gap-3">
               <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><Video size={19} /></span>
-              <div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{meetingCopy().meetingTitle}</h3><p className="mt-0.5 text-xs leading-5 text-muted">{meetingCopy().calendarOnly}</p></div>
+              <div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{t("meeting.meetingTitle")}</h3><p className="mt-0.5 text-xs leading-5 text-muted">{t("meeting.calendarOnly")}</p></div>
             </div>
-            <button className="inline-flex min-h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-brand bg-brand px-3 text-sm font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-brand" type="button" onClick={onNavigate}><CalendarDays size={16} />{meetingCopy().openCalendar}<ChevronRight size={15} /></button>
+            <button className="inline-flex min-h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-brand bg-brand px-3 text-sm font-semibold text-text-on-accent transition-colors hover:border-brand-hover hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-brand" type="button" onClick={onNavigate}><CalendarDays size={16} />{t("meeting.openCalendar")}<ChevronRight size={15} /></button>
           </section>
 
           <section className="shrink-0 rounded-xl border border-line bg-surface-2 p-3">
-            <div className="flex items-center gap-2.5"><span className="grid size-8 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Clock3 size={16} /></span><div className="min-w-0 flex-1"><p className="text-xs font-semibold text-app-text">Tempo em chamadas</p><p className="mt-0.5 text-[10px] text-muted">{calls.length} registros recentes</p></div><strong className="rounded-md border border-line bg-surface-1 px-2 py-1.5 text-xs font-medium text-brand-bright">{formatDuration(callDuration)}</strong></div>
+            <div className="flex items-center gap-2.5"><span className="grid size-8 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Clock3 size={16} /></span><div className="min-w-0 flex-1"><p className="text-xs font-semibold text-app-text">{t("calls.callTime")}</p><p className="mt-0.5 text-[10px] text-muted">{t("calls.recentRecords", { arg1: calls.length })}</p></div><strong className="rounded-md border border-line bg-surface-1 px-2 py-1.5 text-xs font-medium text-brand-bright">{formatDuration(callDuration, locale)}</strong></div>
           </section>
 
-          <div className="flex items-center justify-between gap-2 px-0.5 pt-1"><h3 className="text-xs font-semibold text-app-text">Chamadas recentes</h3><span className="text-[10px] text-muted">{callsLoading ? "Sincronizando…" : "Teams"}</span></div>
-          <div className="flex flex-wrap gap-1.5" aria-label="Filtrar chamadas">
-            <FilterButton active={filter === "all"} onClick={() => setFilter("all")}>Todas {calls.length}</FilterButton>
-            <FilterButton active={filter === "meetings"} onClick={() => setFilter("meetings")}>Reuniões {meetingCount}</FilterButton>
-            <FilterButton active={filter === "missed"} onClick={() => setFilter("missed")}>Perdidas {missedCount}</FilterButton>
+          <div className="flex items-center justify-between gap-2 px-0.5 pt-1"><h3 className="text-xs font-semibold text-app-text">{t("calls.recentCalls")}</h3><span className="text-[10px] text-muted">{callsLoading ? t("calls.syncing") : t("calls.callSource")}</span></div>
+          <div className="flex flex-wrap gap-1.5" aria-label={t("calls.filterCalls")}>
+            <FilterButton active={filter === "all"} onClick={() => setFilter("all")}>{t("calls.all")} {calls.length}</FilterButton>
+            <FilterButton active={filter === "meetings"} onClick={() => setFilter("meetings")}>{t("calls.meetings")} {meetingCount}</FilterButton>
+            <FilterButton active={filter === "missed"} onClick={() => setFilter("missed")}>{t("calls.missed")} {missedCount}</FilterButton>
           </div>
-          {callsIssue && <div className="flex items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert"><span>{callsIssue}</span><button type="button" className="shrink-0 underline underline-offset-2" onClick={() => setCallsAttempt((value) => value + 1)}>Tentar</button></div>}
-          {callsLoading && calls.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted" role="status">Carregando chamadas do Teams…</p>}
-          {!callsLoading && !callsIssue && callsFiltered.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted">{calls.length ? "Nenhuma chamada nesta categoria." : "O Teams não retornou chamadas."}</p>}
+          {callsIssue && <div className="flex items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert"><span>{callsIssue}</span><button type="button" className="shrink-0 underline underline-offset-2" onClick={() => setCallsAttempt((value) => value + 1)}>{t("calls.retry")}</button></div>}
+          {callsLoading && calls.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted" role="status">{t("calls.loadingCalls")}</p>}
+          {!callsLoading && !callsIssue && callsFiltered.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted">{calls.length ? t("calls.noCallsCategory") : t("calls.noCalls")}</p>}
           <div className="flex flex-col gap-2 pb-1">
             {callsFiltered.map((call) => {
               const canOpenChat = Boolean(call.threadId && chats.some((chat) => chat.id === call.threadId));
               const peerId = call.peerId?.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
               const peerName = call.peerName?.trim() || (peerId ? peerNames.get(peerId) : undefined) || null;
-              return <CallCard key={call.id} call={{ ...call, peerName }} canOpenChat={canOpenChat} onOpenChat={() => call.threadId && onOpenChat(call.threadId)} />;
+              return <CallCard key={call.id} call={{ ...call, peerName }} canOpenChat={canOpenChat} locale={locale} onOpenChat={() => call.threadId && onOpenChat(call.threadId)} />;
             })}
           </div>
-          <button type="button" className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarDays size={15} className="text-brand-bright" /> Programar próxima chamada</button>
+          <button type="button" className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarDays size={15} className="text-brand-bright" /> {t("calls.scheduleNext")}</button>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent]" role="tabpanel" aria-label="Agenda do dia">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent]" role="tabpanel" aria-label={t("calls.agendaLabel")}>
           <section className="rounded-xl border border-line bg-surface-2 p-3.5">
-            <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><CalendarDays size={20} /></span><div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">Agenda de hoje</h3><p className="mt-1 text-xs capitalize text-muted">{new Intl.DateTimeFormat("pt-BR", { weekday: "long", day: "numeric", month: "long" }).format(today)}</p></div><button type="button" aria-label="Atualizar agenda" title="Atualizar agenda" onClick={() => setAgendaAttempt((value) => value + 1)} disabled={agendaLoading} className="grid size-8 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:opacity-50"><RefreshCw size={14} className={agendaLoading ? "animate-spin" : ""} /></button></div>
+            <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><CalendarDays size={20} /></span><div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{t("calls.today")}</h3><p className="mt-1 text-xs capitalize text-muted">{formatDate(today, { weekday: "long", day: "numeric", month: "long" }, locale)}</p></div><button type="button" aria-label={t("calls.refreshCalls")} title={t("calls.refreshCalls")} onClick={() => setAgendaAttempt((value) => value + 1)} disabled={agendaLoading} className="grid size-8 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:opacity-50"><RefreshCw size={14} className={agendaLoading ? "animate-spin" : ""} /></button></div>
           </section>
-          {agendaIssue && <div className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert"><span>{agendaIssue}</span><button type="button" className="self-start underline underline-offset-2" onClick={() => setAgendaAttempt((value) => value + 1)}>Tentar novamente</button></div>}
-          {agendaLoading && todaysEvents.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted" role="status">Carregando agenda do Microsoft 365…</p>}
-          {!agendaLoading && !agendaIssue && todaysEvents.length === 0 && <div className="rounded-xl border border-dashed border-line bg-surface-2 px-4 py-8 text-center"><span className="mx-auto mb-3 grid size-11 place-items-center rounded-full bg-surface-3 text-muted"><CalendarDays size={20} /></span><p className="text-sm font-medium text-app-text">Nenhuma reunião hoje</p><p className="mt-1 text-xs leading-5 text-muted">Os eventos do seu calendário aparecerão aqui.</p></div>}
-          {todaysEvents.length > 0 && <div className="flex flex-col gap-2">{todaysEvents.map((event) => <AgendaCard key={event.id} event={event} opening={openingEventId === event.id} onJoin={() => void joinEvent(event)} />)}</div>}
+          {agendaIssue && <div className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert"><span>{agendaIssue}</span><button type="button" className="self-start underline underline-offset-2" onClick={() => setAgendaAttempt((value) => value + 1)}>{t("calls.agendaRetry")}</button></div>}
+          {agendaLoading && todaysEvents.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted" role="status">{t("calls.loadingAgenda")}</p>}
+          {!agendaLoading && !agendaIssue && todaysEvents.length === 0 && <div className="rounded-xl border border-dashed border-line bg-surface-2 px-4 py-8 text-center"><span className="mx-auto mb-3 grid size-11 place-items-center rounded-full bg-surface-3 text-muted"><CalendarDays size={20} /></span><p className="text-sm font-medium text-app-text">{t("calls.noMeetingToday")}</p><p className="mt-1 text-xs leading-5 text-muted">{t("calls.calendarEventsAppear")}</p></div>}
+          {todaysEvents.length > 0 && <div className="flex flex-col gap-2">{todaysEvents.map((event) => <AgendaCard key={event.id} event={event} opening={openingEventId === event.id} locale={locale} onJoin={() => void joinEvent(event)} />)}</div>}
           {openingIssue && <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert">{openingIssue}</p>}
-          {agenda?.dayKey === dayKey && agenda.events.length > 0 && agenda.events.some((event) => event.joinUrl) && <p className="text-[10px] leading-4 text-muted">Abra uma reunião pelo botão de entrada no cartão do evento.</p>}
-          <button type="button" className="mt-auto inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarDays size={15} className="text-brand-bright" /> Abrir calendário completo <ChevronRight size={14} /></button>
+          {agenda?.dayKey === dayKey && agenda.events.length > 0 && agenda.events.some((event) => event.joinUrl) && <p className="text-[10px] leading-4 text-muted">{t("calls.openEventHint")}</p>}
+          <button type="button" className="mt-auto inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarDays size={15} className="text-brand-bright" /> {t("calls.fullCalendar")} <ChevronRight size={14} /></button>
         </div>
       )}
     </aside>
@@ -212,43 +217,48 @@ function FilterButton({ active, onClick, children }: { active: boolean; onClick:
   return <button type="button" onClick={onClick} aria-pressed={active} className={`min-h-7 rounded-full border px-2.5 text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand ${active ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-muted hover:bg-surface-2 hover:text-app-text"}`}>{children}</button>;
 }
 
-function CallCard({ call, canOpenChat, onOpenChat }: { call: CallHistoryEntry; canOpenChat: boolean; onOpenChat: () => void }) {
+function CallCard({ call, canOpenChat, locale, onOpenChat }: { call: CallHistoryEntry; canOpenChat: boolean; locale: ReturnType<typeof useLocale>["locale"]; onOpenChat: () => void }) {
+  const { t } = useLocale();
+
   const missed = call.direction === "incoming" && call.outcome === "missed";
   const Icon = missed ? PhoneMissed : call.direction === "incoming" ? PhoneIncoming : PhoneOutgoing;
-  const title = call.peerName || (call.isMeeting ? "Reunião do Teams" : "Contato sem identificação");
-  const outcome = missed ? "Não atendida" : call.outcome === "missed" ? "Sem resposta" : call.outcome === "declined" ? "Recusada" : "Concluída";
+  const title = call.peerName || (call.isMeeting ? t("calls.teamsMeeting") : t("calls.contactUnknown"));
+  const outcome = missed ? t("calls.missed") : call.outcome === "missed" ? t("calls.unanswered") : call.outcome === "declined" ? t("calls.declined") : t("calls.completed");
   return <article className="flex min-w-0 items-start gap-2.5 rounded-xl border border-line bg-surface-2 p-2.5">
     <span className={`grid size-9 shrink-0 place-items-center rounded-lg ${missed ? "bg-danger-subtle text-danger" : "bg-brand-wash text-brand-bright"}`}><Icon size={16} /></span>
-    <div className="min-w-0 flex-1"><div className="flex min-w-0 items-start justify-between gap-2"><b className="truncate text-xs font-semibold text-app-text" title={title}>{title}</b><time className="shrink-0 text-[10px] text-muted">{formatCallDate(call.startedAt)}</time></div><p className="mt-1 truncate text-[10px] text-muted">{call.direction === "incoming" ? "Recebida" : "Efetuada"} · {call.durationSeconds === null ? outcome : formatDuration(call.durationSeconds)}{call.isMeeting ? " · Reunião" : ""}</p>{canOpenChat && <button type="button" onClick={onOpenChat} className="mt-2 inline-flex items-center gap-1 text-[10px] font-medium text-brand-bright hover:underline focus-visible:outline-2 focus-visible:outline-brand">Abrir conversa <ChevronRight size={12} /></button>}</div>
+    <div className="min-w-0 flex-1"><div className="flex min-w-0 items-start justify-between gap-2"><b className="truncate text-xs font-semibold text-app-text" title={title}>{title}</b><time className="shrink-0 text-[10px] text-muted">{formatCallDate(call.startedAt, locale)}</time></div><p className="mt-1 truncate text-[10px] text-muted">{call.direction === "incoming" ? t("calls.received") : t("calls.placed")} · {call.durationSeconds === null ? outcome : formatDuration(call.durationSeconds, locale)}{call.isMeeting ? ` · ${t("calls.meeting")}` : ""}</p>{canOpenChat && <button type="button" onClick={onOpenChat} className="mt-2 inline-flex items-center gap-1 text-[10px] font-medium text-brand-bright hover:underline focus-visible:outline-2 focus-visible:outline-brand">{t("calls.openConversation")} <ChevronRight size={12} /></button>}</div>
   </article>;
 }
 
-function AgendaCard({ event, opening, onJoin }: { event: CalendarEvent; opening: boolean; onJoin: () => void }) {
+function AgendaCard({ event, opening, locale, onJoin }: { event: CalendarEvent; opening: boolean; locale: ReturnType<typeof useLocale>["locale"]; onJoin: () => void }) {
+  const { t } = useLocale();
+
   const [startsAt, endsAt] = eventDayBounds(event);
-  const time = event.allDay ? "Dia todo" : `${clock(startsAt)} – ${clock(endsAt)}`;
+  const time = event.allDay ? t("calls.allDay") : `${clock(startsAt, locale)} – ${clock(endsAt, locale)}`;
   const past = endsAt.getTime() <= Date.now();
   return <article className="rounded-xl border border-line bg-surface-2 p-3">
-    <div className="flex items-start gap-2.5"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Video size={15} /></span><div className="min-w-0 flex-1"><h3 className="break-words text-xs font-semibold leading-5 text-app-text">{event.title || "Reunião sem título"}</h3><p className="mt-1 flex items-center gap-1.5 text-[10px] text-muted"><Clock3 size={12} />{time}{past ? " · Encerrada" : ""}</p>{event.location && <p className="mt-1 truncate text-[10px] text-muted">{event.location}</p>}</div></div>
-    {event.joinUrl && !past && <button type="button" onClick={onJoin} disabled={opening} className="mt-3 inline-flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-brand bg-brand px-2 text-[11px] font-semibold text-text-on-accent transition-colors hover:bg-brand-hover disabled:opacity-50">{opening ? <RefreshCw size={13} className="animate-spin" /> : <Video size={13} />}Entrar na reunião</button>}
-    {!event.joinUrl && !past && <p className="mt-2 text-[10px] text-muted">Link de reunião indisponível neste evento.</p>}
+    <div className="flex items-start gap-2.5"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><Video size={15} /></span><div className="min-w-0 flex-1"><h3 className="break-words text-xs font-semibold leading-5 text-app-text">{event.title || t("calls.meetingUntitled")}</h3><p className="mt-1 flex items-center gap-1.5 text-[10px] text-muted"><Clock3 size={12} />{time}{past ? ` · ${t("calls.ended")}` : ""}</p>{event.location && <p className="mt-1 truncate text-[10px] text-muted">{event.location}</p>}</div></div>
+    {event.joinUrl && !past && <button type="button" onClick={onJoin} disabled={opening} className="mt-3 inline-flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-brand bg-brand px-2 text-[11px] font-semibold text-text-on-accent transition-colors hover:bg-brand-hover disabled:opacity-50">{opening ? <RefreshCw size={13} className="animate-spin" /> : <Video size={13} />}{t("calls.joinMeeting")}</button>}
+    {!event.joinUrl && !past && <p className="mt-2 text-[10px] text-muted">{t("calls.joinLinkUnavailable")}</p>}
   </article>;
 }
 
-function formatCallDate(value: string) {
+function formatCallDate(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   const sameDay = date.toDateString() === new Date().toDateString();
-  return new Intl.DateTimeFormat("pt-BR", sameDay ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit" }).format(date);
+  return formatDate(date, sameDay ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit" }, locale);
 }
 
-function formatDuration(seconds: number) {
+function formatDuration(seconds: number, locale: ReturnType<typeof useLocale>["locale"]) {
+
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
-  if (hours > 0) return `${hours}h ${minutes.toString().padStart(2, "0")}m`;
-  if (minutes > 0) return `${minutes} min`;
-  return `${seconds} s`;
+  if (hours > 0) return `${hours} ${formatMessage("calls.hour")} ${formatNumber(minutes, { minimumIntegerDigits: 2 }, locale)} ${formatMessage("calls.minute")}`;
+  if (minutes > 0) return `${minutes} ${formatMessage("calls.minute")}`;
+  return `${seconds} ${formatMessage("calls.second")}`;
 }
 
-function clock(date: Date) {
-  return new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(date);
+function clock(date: Date, locale: ReturnType<typeof useLocale>["locale"]) {
+  return formatDate(date, { hour: "2-digit", minute: "2-digit" }, locale);
 }

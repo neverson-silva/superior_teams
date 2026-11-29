@@ -1,4 +1,5 @@
-import { clockTime, eventDayBounds, type CalendarEvent } from "./calendar";
+import { useLocale } from "../../i18n/LocaleProvider";
+import { eventDayBounds, type CalendarEvent } from "./calendar";
 import { calendarEventAppearance } from "./calendarEventAppearance";
 
 export type CalendarEventSegment = {
@@ -16,9 +17,13 @@ export function CalendarEventRow({ event, selected, onSelect, density = "week", 
   density?: "month" | "week";
   segment?: CalendarEventSegment;
 }) {
+  const { t, locale, formatTime } = useLocale();
   const [start] = eventDayBounds(event);
-  const appearance = calendarEventAppearance(event);
-  const label = `${event.allDay ? "Dia todo" : clockTime.format(start)} · ${event.title} · ${appearance.label}${event.isRecurring ? " · Recorrente" : ""}${event.cancelled ? " · Cancelado" : ""}`;
+  const appearance = calendarEventAppearance(event, locale);
+  const allDayLabel = t("calendar-screen.allDayRow");
+  const recurringLabel = t("calendar-screen.recurring");
+  const cancelledLabel = t("calendar-screen.cancelled");
+  const label = `${event.allDay ? allDayLabel : formatTime(start, { hour: "2-digit", minute: "2-digit" })} · ${event.title} · ${appearance.label}${event.isRecurring ? ` · ${recurringLabel}` : ""}${event.cancelled ? ` · ${cancelledLabel}` : ""}`;
   const size = segment
     ? density === "month" ? "pointer-events-auto h-7 px-1.5 text-[11px] leading-5" : "pointer-events-auto h-7 px-1.5 text-xs leading-5"
     : "h-8 px-2 text-xs leading-5";
@@ -29,8 +34,8 @@ export function CalendarEventRow({ event, selected, onSelect, density = "week", 
 
   return <button type="button" data-calendar-event-id={event.id} aria-label={label} aria-pressed={selected} title={label} onClick={ev => onSelect(event, ev.currentTarget)} style={segmentStyle} className={`flex ${size} min-w-0 shrink-0 cursor-pointer items-center gap-1 overflow-hidden text-left ${appearance.text} transition-[filter,box-shadow] hover:brightness-110 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-brand-bright ${segment ? `${segment.startsHere ? "rounded-l" : "rounded-l-none"} ${segment.endsHere ? "rounded-r" : "rounded-r-none"}` : "rounded"} ${appearance.fill} ${event.cancelled ? "line-through opacity-60" : ""} ${selected ? "ring-1 ring-brand-bright" : ""}`}>
     {!event.allDay && appearance.pill && <span aria-hidden="true" className={`h-full w-1 shrink-0 rounded-sm ${appearance.pill}`} />}
-    {!event.allDay && (!segment || segment.startsHere) && <span className="shrink-0 font-medium text-muted">{clockTime.format(start)}</span>}
-    {event.isRecurring && <span aria-label="Recorrente" className="shrink-0 text-muted">↻</span>}
+    {!event.allDay && (!segment || segment.startsHere) && <span className="shrink-0 font-medium text-muted">{formatTime(start, { hour: "2-digit", minute: "2-digit" })}</span>}
+    {event.isRecurring && <span aria-label={recurringLabel} className="shrink-0 text-muted">↻</span>}
     <span className="truncate">{event.title}</span>
   </button>;
 }

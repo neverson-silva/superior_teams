@@ -1,48 +1,56 @@
-export type AppIssue = { code?: string; message: string };
+import { formatAppError } from "../i18n/error-catalog";
+import { useLocaleStore } from "../i18n/locale";
+
+export type AppIssue = { code?: string; message: string; detail?: string };
 
 const ERROR_CODE = /^[a-z][a-z0-9_]*$/;
 
-function readMessage(message: string, fallbackMessage: string): AppIssue {
+function currentLocale() {
+  return useLocaleStore.getState().locale;
+}
+
+function localizedIssue(code: string | undefined, detail: string | undefined, fallbackMessage: string): AppIssue {
+  const locale = currentLocale();
+  const message = code ? formatAppError(code, locale) : fallbackMessage;
+  return { code, message, ...(detail ? { detail } : {}) };
+}
+
+function parseErrorMessage(message: string, fallbackMessage: string): AppIssue {
   const normalized = message.trim();
-  if (!normalized) return { message: fallbackMessage };
+  if (!normalized) return localizedIssue(undefined, undefined, fallbackMessage);
 
   try {
     const parsed: unknown = JSON.parse(normalized);
     if (parsed && typeof parsed === "object" && "message" in parsed) {
-      const value = parsed as { code?: unknown; message?: unknown };
-      if (typeof value.message === "string") {
-        return {
-          code: typeof value.code === "string" ? value.code : undefined,
-          message: value.message,
-        };
-      }
+      const value = parsed as { code?: unknown; message?: unknown; detail?: unknown };
+      const code = typeof value.code === "string" ? value.code : undefined;
+      const detail = typeof value.detail === "string" ? value.detail : typeof value.message === "string" ? value.message : undefined;
+      return localizedIssue(code, detail, fallbackMessage);
     }
   } catch { /* Tauri may return a plain message or `code: message`. */ }
 
   const separator = normalized.indexOf(": ");
   if (separator > 0) {
     const code = normalized.slice(0, separator);
-    if (ERROR_CODE.test(code)) return { code, message: normalized.slice(separator + 2) };
+    if (ERROR_CODE.test(code)) return localizedIssue(code, normalized.slice(separator + 2), fallbackMessage);
   }
 
-  return { message: normalized };
+  return { message: fallbackMessage, detail: normalized };
 }
 
+/** Keeps backend/API details available for diagnostics while returning localized UI copy. */
 export function readAppError(
   error: unknown,
-  fallbackMessage = "Ocorreu um erro ao acessar o aplicativo.",
+  fallbackMessage = formatAppError(undefined, currentLocale()),
 ): AppIssue {
   if (error && typeof error === "object") {
-    const value = error as { code?: unknown; message?: unknown };
+    const value = error as { code?: unknown; message?: unknown; detail?: unknown };
     if (typeof value.message === "string") {
-      if (typeof value.code !== "string") return readMessage(value.message, fallbackMessage);
-      return {
-        code: value.code,
-        message: value.message,
-      };
+      const code = typeof value.code === "string" ? value.code : undefined;
+      const detail = typeof value.detail === "string" ? value.detail : value.message;
+      return localizedIssue(code, detail, fallbackMessage);
     }
   }
-
-  if (typeof error !== "string") return { message: fallbackMessage };
-  return readMessage(error, fallbackMessage);
+  if (typeof error !== "string") return localizedIssue(undefined, undefined, fallbackMessage);
+  return parseErrorMessage(error, fallbackMessage);
 }

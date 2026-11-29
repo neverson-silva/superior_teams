@@ -28,6 +28,7 @@ calling = { path = "../rusty-teams-main/crates/calling" }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sys-locale = "0.3.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 turso = { version = "=0.8.4", default-features = false, features = ["fts"] }
 unicode-normalization = "0.1"

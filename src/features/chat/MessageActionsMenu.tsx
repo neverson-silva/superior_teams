@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -6,7 +7,7 @@ import {
   Link2, Mail, MailOpen, Pin, Quote, RotateCcw, Trash2,
 } from "lucide-react";
 import type { Message } from "./ChatScreen";
-import { messageActionsCopy } from "./message-actions-copy";
+
 
 export type MessageMenuAnchor =
   | { kind: "rect"; rect: { top: number; right: number; bottom: number; left: number }; trigger?: HTMLElement }
@@ -57,12 +58,12 @@ function initialPosition(anchor: MessageMenuAnchor): Position {
 }
 
 export function MessageActionsMenu(props: MessageActionsMenuProps) {
+  const { t } = useLocale();
   const { anchor, message, onClose } = props;
   const [position, setPosition] = useState<Position>(() => initialPosition(anchor));
   const [moreOpen, setMoreOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const initialFocusSet = useRef(false);
-  const t = messageActionsCopy();
 
   useLayoutEffect(() => {
     const menu = menuRef.current;
@@ -161,29 +162,29 @@ export function MessageActionsMenu(props: MessageActionsMenuProps) {
     ref={menuRef}
     id={props.menuId}
     role="menu"
-    aria-label={t.menu}
+    aria-label={t("message-actions.menu")}
     className="fixed z-[2147483000] w-[min(300px,calc(100vw-16px))] overflow-y-auto overscroll-contain rounded-md border border-line bg-chat-menu-background p-1 text-xs leading-4 font-normal text-app-text shadow-2xl animate-profile-menu-enter motion-reduce:animate-none"
     style={{ top: position.top, left: position.left, maxHeight: position.maxHeight }}
     onContextMenu={(event) => event.preventDefault()}
   >
     {!moreOpen ? <>
-      <MenuItem icon={<Quote className={iconClass} size={16} />} label={t.reply} onClick={() => run(props.onReply)} />
-      <MenuItem icon={<Forward className={iconClass} size={16} />} label={t.forward} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => run(props.onForward)} />
-      <MenuItem icon={<Link2 className={iconClass} size={16} />} label={t.copyLink} onClick={() => run(props.onCopyLink)} />
-      {props.canChange && <MenuItem icon={<Trash2 className="shrink-0 text-danger" size={16} />} label={t.delete} danger onClick={() => run(props.onDelete)} />}
-      {props.canPin && <MenuItem icon={<Pin className={iconClass} size={16} />} label={props.isPinned ? t.unpin : t.pin} disabled={props.isPinning || props.isLoadingPinned} onClick={() => run(() => props.onPin(!props.isPinned))} />}
+      <MenuItem icon={<Quote className={iconClass} size={16} />} label={t("message-actions.reply")} onClick={() => run(props.onReply)} />
+      <MenuItem icon={<Forward className={iconClass} size={16} />} label={t("message-actions.forward")} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => run(props.onForward)} />
+      <MenuItem icon={<Link2 className={iconClass} size={16} />} label={t("message-actions.copyLink")} onClick={() => run(props.onCopyLink)} />
+      {props.canChange && <MenuItem icon={<Trash2 className="shrink-0 text-danger" size={16} />} label={t("message-actions.delete")} danger onClick={() => run(props.onDelete)} />}
+      {props.canPin && <MenuItem icon={<Pin className={iconClass} size={16} />} label={props.isPinned ? t("message-actions.unpin") : t("message-actions.pin")} disabled={props.isPinning || props.isLoadingPinned} onClick={() => run(() => props.onPin(!props.isPinned))} />}
       {divider}
-      <MenuItem icon={<MailOpen className={iconClass} size={16} />} label={t.markUnread} onClick={() => run(props.onMarkUnread)} />
-      <MenuItem icon={<Mail className={iconClass} size={16} />} label={t.shareOutlook} onClick={() => run(props.onOutlook)} />
-      <MenuItem icon={<Languages className={iconClass} size={16} />} label={t.translate} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => run(props.onTranslate)} />
+      <MenuItem icon={<MailOpen className={iconClass} size={16} />} label={t("message-actions.markUnread")} onClick={() => run(props.onMarkUnread)} />
+      <MenuItem icon={<Mail className={iconClass} size={16} />} label={t("message-actions.shareOutlook")} onClick={() => run(props.onOutlook)} />
+      <MenuItem icon={<Languages className={iconClass} size={16} />} label={t("message-actions.translate")} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => run(props.onTranslate)} />
       {divider}
-      <MenuItem icon={<ArrowUpRight className={iconClass} size={16} />} label={t.more} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => setMoreOpen(true)} />
+      <MenuItem icon={<ArrowUpRight className={iconClass} size={16} />} label={t("message-actions.more")} trailing={<ChevronRight className={iconClass} size={16} />} onClick={() => setMoreOpen(true)} />
     </> : <>
-      <MenuItem icon={<ArrowLeft className={iconClass} size={16} />} label={t.back} onClick={() => setMoreOpen(false)} />
-      {props.canSave && <MenuItem icon={<Bookmark className={iconClass} size={16} />} label={props.isSaved ? t.unsave : t.save} disabled={props.isSaving} onClick={() => run(props.onSave)} />}
-      {props.canSetImportant && <MenuItem icon={<Flag className={iconClass} size={16} />} label={message.isImportant ? t.unimportant : t.important} disabled={props.isSettingImportant} onClick={() => run(props.onImportant)} />}
-      {props.canChange && <MenuItem icon={<ArrowUpRight className={iconClass} size={16} />} label={t.edit} onClick={() => run(props.onEdit)} />}
-      {message.deliveryState === "deleted" && message.isMine && <MenuItem icon={<RotateCcw className={iconClass} size={16} />} label={t.restore} onClick={() => run(props.onRestore)} />}
+      <MenuItem icon={<ArrowLeft className={iconClass} size={16} />} label={t("message-actions.back")} onClick={() => setMoreOpen(false)} />
+      {props.canSave && <MenuItem icon={<Bookmark className={iconClass} size={16} />} label={props.isSaved ? t("message-actions.unsave") : t("message-actions.save")} disabled={props.isSaving} onClick={() => run(props.onSave)} />}
+      {props.canSetImportant && <MenuItem icon={<Flag className={iconClass} size={16} />} label={message.isImportant ? t("message-actions.unimportant") : t("message-actions.important")} disabled={props.isSettingImportant} onClick={() => run(props.onImportant)} />}
+      {props.canChange && <MenuItem icon={<ArrowUpRight className={iconClass} size={16} />} label={t("message-actions.edit")} onClick={() => run(props.onEdit)} />}
+      {message.deliveryState === "deleted" && message.isMine && <MenuItem icon={<RotateCcw className={iconClass} size={16} />} label={t("message-actions.restore")} onClick={() => run(props.onRestore)} />}
     </>}
   </div>;
 

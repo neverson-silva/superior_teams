@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useAuthStore } from "../../stores/auth.store";
 import { useAppStore } from "../../stores/app.store";
+import { firstDayOfWeek, useLocaleStore, type AppLocale } from "../../i18n/locale";
+import { formatDate } from "../../i18n/format";
+import { readAppError } from "../../lib/app-error";
 
 export type CalendarEvent = {
   id: string;
@@ -187,13 +190,9 @@ export function respondToCalendarEvent(eventId: string, response: CalendarRespon
 }
 
 export function calendarIssue(error: unknown, fallback: string) {
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-    if ("code" in error && error.code === "auth_required") {
-      useAuthStore.getState().expireSession({ code: error.code, message: error.message });
-    }
-    return error.message;
-  }
-  return typeof error === "string" ? error : fallback;
+  const issue = readAppError(error, fallback);
+  if (issue.code === "auth_required") useAuthStore.getState().expireSession(issue);
+  return issue.message;
 }
 
 export function addDays(day: Date, count: number) {
@@ -215,19 +214,24 @@ export function parseLocalDateKey(key: string) {
   return parsed;
 }
 
-export function weekStart(day: Date) {
-  return addDays(day, -day.getDay());
+export function weekStart(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
+  return addDays(day, -((day.getDay() - firstDayOfWeek(locale) + 7) % 7));
 }
 
-export function monthGridStart(day: Date) {
+export function monthGridStart(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
   const first = new Date(day.getFullYear(), day.getMonth(), 1);
-  return addDays(first, -first.getDay());
+  return weekStart(first, locale);
 }
 
-export function monthGridDayCount(day: Date) {
+export function monthGridDayCount(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
   const first = new Date(day.getFullYear(), day.getMonth(), 1);
   const daysInMonth = new Date(day.getFullYear(), day.getMonth() + 1, 0).getDate();
-  return Math.ceil((first.getDay() + daysInMonth) / 7) * 7;
+  const offset = (first.getDay() - firstDayOfWeek(locale) + 7) % 7;
+  return Math.ceil((offset + daysInMonth) / 7) * 7;
+}
+
+export function calendarWeekdayDate(index: number, locale: AppLocale = useLocaleStore.getState().locale) {
+  return addDays(new Date(2024, 0, 7), firstDayOfWeek(locale) + index);
 }
 
 export function addMonths(day: Date, count: number) {
@@ -294,4 +298,6 @@ export function calendarWeekSpans(days: Date[], events: CalendarEvent[]) {
   });
 }
 
-export const clockTime = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" });
+export function clockTime(date: Date) {
+  return formatDate(date, { hour: "2-digit", minute: "2-digit" });
+}

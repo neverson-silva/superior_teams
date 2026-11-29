@@ -1,5 +1,8 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import { formatMessage } from "../../i18n/format";
 import { Bookmark, LoaderCircle, RefreshCw, X } from "lucide-react";
 import { useEffect } from "react";
+import { formatDate } from "../../i18n/format";
 
 export type SavedMessage = {
   conversationId: string;
@@ -22,13 +25,13 @@ type SavedMessagesDialogProps = {
   onRemove: (message: SavedMessage) => void;
 };
 
-function formatSavedAt(value: string) {
+function formatSavedAt(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Data indisponível";
-  return new Intl.DateTimeFormat(undefined, {
+  if (Number.isNaN(date.getTime())) return formatMessage("message-dialog.unavailableDate");
+  return formatDate(date, {
     dateStyle: "medium",
     timeStyle: "short",
-  }).format(date);
+  }, locale);
 }
 
 export function SavedMessagesDialog({
@@ -40,6 +43,8 @@ export function SavedMessagesDialog({
   onRetry,
   onRemove,
 }: SavedMessagesDialogProps) {
+  const { t, locale } = useLocale();
+
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -66,14 +71,14 @@ export function SavedMessagesDialog({
           <div className="flex min-w-0 items-center gap-3">
             <Bookmark className="shrink-0 text-brand-bright" size={19} aria-hidden="true" />
             <div className="min-w-0">
-              <h2 id="saved-messages-title" className="truncate text-base font-semibold text-app-text">Mensagens salvas</h2>
-              <p className="text-xs text-muted">Carregadas do Teams quando você abre esta lista.</p>
+              <h2 id="saved-messages-title" className="truncate text-base font-semibold text-app-text">{t("message-dialog.savedTitle")}</h2>
+              <p className="text-xs text-muted">{t("message-dialog.savedDescription")}</p>
             </div>
           </div>
           <button
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright"
             type="button"
-            aria-label="Fechar mensagens salvas"
+            aria-label={t("message-dialog.closeSaved")}
             onClick={onClose}
           ><X size={17} /></button>
         </header>
@@ -86,7 +91,7 @@ export function SavedMessagesDialog({
               type="button"
               onClick={onRetry}
               disabled={isLoading}
-            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> Tentar novamente</button>
+            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> {t("message-dialog.retry")}</button>
           </div>
         )}
 
@@ -94,14 +99,14 @@ export function SavedMessagesDialog({
           {isLoading && items.length === 0 && (
             <div className="flex min-h-40 flex-col items-center justify-center gap-3 text-sm text-muted" role="status">
               <LoaderCircle className="animate-spin text-brand-bright" size={22} />
-              <span>Carregando mensagens salvas…</span>
+              <span>{t("message-dialog.loadingSaved")}</span>
             </div>
           )}
           {!isLoading && !issue && items.length === 0 && (
             <div className="flex min-h-40 flex-col items-center justify-center gap-2 text-center">
               <Bookmark className="text-muted" size={24} aria-hidden="true" />
-              <b className="text-sm font-semibold text-app-text">Nenhuma mensagem salva</b>
-              <span className="max-w-sm text-sm text-muted">Use o marcador em uma mensagem para encontrá-la aqui depois.</span>
+              <b className="text-sm font-semibold text-app-text">{t("message-dialog.noneSaved")}</b>
+              <span className="max-w-sm text-sm text-muted">{t("message-dialog.noneSavedHint")}</span>
             </div>
           )}
           <ul className="flex flex-col gap-2">
@@ -111,12 +116,12 @@ export function SavedMessagesDialog({
                 <li key={`${item.conversationId}:${item.messageId}`} className="rounded-lg border border-line bg-surface-2 p-4">
                 <div className="mb-2 flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-semibold text-app-text">{item.authorName || "Mensagem do Teams"}</p>
+                    <p className="truncate text-sm font-semibold text-app-text">{item.authorName || t("message-dialog.teamsMessage")}</p>
                     {item.topic && <p className="mt-0.5 truncate text-xs text-muted">{item.topic}</p>}
                   </div>
-                  <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={item.savedAt}>{formatSavedAt(item.savedAt)}</time>
+                  <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={item.savedAt}>{formatSavedAt(item.savedAt, locale)}</time>
                 </div>
-                <p className="whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{item.preview || "Prévia indisponível"}</p>
+                <p className="whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{item.preview || t("message-dialog.previewUnavailable")}</p>
                 <div className="mt-3 flex justify-end">
                   <button
                     className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-medium text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-wait disabled:opacity-60"
@@ -125,13 +130,13 @@ export function SavedMessagesDialog({
                     disabled={pending}
                   >{pending
                     ? <LoaderCircle className="animate-spin" size={13} />
-                    : <Bookmark size={13} />}{pending ? "Removendo…" : "Remover dos salvos"}</button>
+                    : <Bookmark size={13} />}{pending ? t("message-dialog.removing") : t("message-dialog.removeSaved")}</button>
                 </div>
                 </li>
               );
             })}
           </ul>
-          {isLoading && items.length > 0 && <p className="py-3 text-center text-xs text-muted" role="status">Atualizando lista…</p>}
+          {isLoading && items.length > 0 && <p className="py-3 text-center text-xs text-muted" role="status">{t("message-dialog.updatingList")}</p>}
         </div>
       </section>
     </div>

@@ -41,15 +41,15 @@ export type GlobalSearchBootstrap = {
   recentConversations: GlobalSearchConversation[];
 };
 
-export const globalSearchCategories: Array<{ id: GlobalSearchCategory; label: string }> = [
-  { id: "all", label: "Todas" },
-  { id: "messages", label: "Mensagens" },
-  { id: "files", label: "Arquivos" },
-  { id: "people", label: "Pessoas" },
-  { id: "channels", label: "Canais" },
-  { id: "groups", label: "Chats em grupo" },
-  { id: "meetings", label: "Reuniões" },
-  { id: "images", label: "Imagens" },
+export const globalSearchCategories: Array<{ id: GlobalSearchCategory }> = [
+  { id: "all" },
+  { id: "messages" },
+  { id: "files" },
+  { id: "people" },
+  { id: "channels" },
+  { id: "groups" },
+  { id: "meetings" },
+  { id: "images" },
 ];
 
 export const flyoutSearchCategories = globalSearchCategories.filter(({ id }) =>

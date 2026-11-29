@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -5,7 +6,9 @@ import { ALargeSmall, AtSign, Bold, Code2, File, Flag, Highlighter, ImagePlus, I
 import { useMessagePriorityPolicy } from "../../lib/use-message-priority-policy";
 import type { ChatMember } from "./ChatMembersDialog";
 import { chatUiStyles } from "./chat-ui-styles";
-import { messageActionsCopy } from "./message-actions-copy";
+
+import { formatFileSize } from "../../i18n/format";
+import { readAppError } from "../../lib/app-error";
 
 export type OutgoingMention = { start: number; length: number; userId: string };
 export type MessageReplyQuote = { messageId: string; senderName: string; time: string; preview: string };
@@ -49,10 +52,10 @@ function moveMentionRanges(text: string, nextText: string, mentions: OutgoingMen
   });
 }
 
-function readBase64(file: File) {
+function readBase64(file: File, fileReadError: string) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Não foi possível ler ${file.name}.`));
+    reader.onerror = () => reject(new Error(fileReadError.replace("{name}", file.name)));
     reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
     reader.readAsDataURL(file);
   });
@@ -75,8 +78,11 @@ export function MessageComposer({
   replyQuote?: MessageReplyQuote | null;
   onClearReplyQuote?: () => void;
 }) {
+  const { t } = useLocale();
   const [blocks, setBlocks] = useState<OutgoingBlock[]>([{ kind: "text", text: "" }]);
-  const copy = messageActionsCopy();
+  const locale = useLocale().locale;
+
+
   const [isImportant, setIsImportant] = useState(false);
   const priorityPolicy = useMessagePriorityPolicy(enabled);
   const [issue, setIssue] = useState("");
@@ -143,13 +149,13 @@ export function MessageComposer({
         if (active && request === rosterRequest.current) setMentionRoster({ chatId: queryChatId, members });
       },
       () => {
-        if (active && request === rosterRequest.current) setMentionRosterIssue("Não foi possível carregar os participantes para sugerir menções.");
+        if (active && request === rosterRequest.current) setMentionRosterIssue(t("message-composer.loadPeopleError"));
       },
     ).finally(() => {
       if (active && request === rosterRequest.current) setLoadingMentionRoster(false);
     });
     return () => { active = false; };
-  }, [mentionQuery !== null && queryChatId !== null, queryChatId, mentionRoster?.chatId]);
+  }, [mentionQuery !== null && queryChatId !== null, queryChatId, mentionRoster?.chatId, t("message-composer.loadPeopleError")]);
 
   const mentionCandidates: MentionCandidate[] = mentionRoster?.chatId === queryChatId && mentionQuery
     ? mentionRoster.members.flatMap((member) => {
@@ -231,49 +237,49 @@ export function MessageComposer({
     if (!files?.length) return;
     setIssue("");
     if (blocks.some((block) => block.kind === "file")) {
-      setIssue("Envie imagens/GIFs em uma mensagem separada dos arquivos.");
+      setIssue(t("message-composer.separateMedia"));
       return;
     }
     const selected = Array.from(files);
     if (selected.some((file) => !file.type.startsWith("image/") || file.size > MAX_IMAGE_BYTES)) {
-      setIssue("Escolha imagens PNG, JPEG, GIF ou WebP de até 8 MB cada.");
+      setIssue(t("message-composer.imageTypes"));
       return;
     }
     const currentBytes = blocks.reduce((sum, block) => sum + (block.kind === "image" ? Math.floor(block.base64.length * 0.75) : 0), 0);
     if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > MAX_IMAGE_BYTES) {
-      setIssue("O conjunto de anexos pode ter até 8 MB.");
+      setIssue(t("message-composer.attachmentLimit"));
       return;
     }
     try {
-      const images = await Promise.all(selected.map(async (file) => ({ kind: "image" as const, name: file.name, mimeType: file.type, base64: await readBase64(file) })));
+      const images = await Promise.all(selected.map(async (file) => ({ kind: "image" as const, name: file.name, mimeType: file.type, base64: await readBase64(file, t("message-composer.fileReadError")) })));
       setBlocks((current) => [...current, ...images]);
       setFormattingOpen(true);
-    } catch (error) { setIssue(error instanceof Error ? error.message : "Falha ao ler imagem."); }
+    } catch (error) { setIssue(readAppError(error, t("message-composer.readImageError")).message); }
     if (imageInput.current) imageInput.current.value = "";
   };
 
   const addFiles = async () => {
     if (primaryText?.kind === "text" && primaryText.mentions?.length) {
-      setIssue("Envie menções e arquivos em mensagens separadas.");
+      setIssue(t("message-composer.separateMentions"));
       return;
     }
     if (blocks.some((block) => block.kind === "image")) {
-      setIssue("Envie arquivos em uma mensagem separada das imagens/GIFs.");
+      setIssue(t("message-composer.separateFiles"));
       return;
     }
     setIssue("");
     try {
-      const selection = await open({ multiple: true, directory: false, title: "Anexar arquivos à conversa" });
+      const selection = await open({ multiple: true, directory: false, title: t("message-composer.attachFiles") });
       const paths = typeof selection === "string" ? [selection] : selection ?? [];
       if (!paths.length) return;
       const files = paths.map((path) => {
         const segments = path.split(/[\\/]/).filter(Boolean);
-        return { kind: "file" as const, path, name: segments[segments.length - 1] ?? "Arquivo" };
+        return { kind: "file" as const, path, name: segments[segments.length - 1] ?? t("message-composer.file") };
       });
       setBlocks((current) => [...current, ...files]);
       setFormattingOpen(true);
     } catch (error) {
-      setIssue(error instanceof Error ? error.message : "Não foi possível abrir o seletor de arquivos.");
+      setIssue(readAppError(error, t("message-composer.openFilesError")).message);
     }
   };
 
@@ -316,31 +322,31 @@ export function MessageComposer({
 
   return (
     <form className={`${chatUiStyles.composer.form} ${formattingOpen ? "min-h-44 border-b-2 border-b-brand-bright" : "focus-within:border-b-2 focus-within:border-b-brand-bright"}`} onSubmit={submit}>
-      {replyQuote && <div className="mx-2 mt-2 flex min-w-0 items-start gap-2 rounded-md border-l-2 border-brand-bright bg-surface-2 px-2.5 py-1.5" aria-label={copy.replyTo(replyQuote.senderName)}>
+      {replyQuote && <div className="mx-2 mt-2 flex min-w-0 items-start gap-2 rounded-md border-l-2 border-brand-bright bg-surface-2 px-2.5 py-1.5" aria-label={t("message-actions.replyTo", { arg1: replyQuote.senderName })}>
         <Quote size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{replyQuote.senderName}</span><span className="shrink-0">{replyQuote.time}</span></div>
           <p className="m-0 truncate text-xs text-muted">{replyQuote.preview}</p>
         </div>
-        <button className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted hover:bg-surface-3 hover:text-app-text" type="button" aria-label={copy.cancelReply} onClick={onClearReplyQuote}><X size={13} /></button>
+        <button className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted hover:bg-surface-3 hover:text-app-text" type="button" aria-label={t("message-actions.cancelReply")} onClick={onClearReplyQuote}><X size={13} /></button>
       </div>}
       {formattingOpen && <div className="flex min-h-10 items-center gap-0.5 border-b border-line px-2">
-        <button className={formatToolButton} type="button" aria-label="Negrito" title="Negrito"><Bold size={15} strokeWidth={2.5} /></button>
-        <button className={formatToolButton} type="button" aria-label="Itálico" title="Itálico"><Italic size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Sublinhado" title="Sublinhado"><Underline size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Tachado" title="Tachado"><Strikethrough size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.bold")} title={t("message-composer.bold")}><Bold size={15} strokeWidth={2.5} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.italic")} title={t("message-composer.italic")}><Italic size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.underline")} title={t("message-composer.underline")}><Underline size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.strike")} title={t("message-composer.strike")}><Strikethrough size={15} /></button>
         <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
-        <button className={formatToolButton} type="button" aria-label="Lista com marcadores" title="Lista com marcadores"><List size={16} /></button>
-        <button className={formatToolButton} type="button" aria-label="Lista numerada" title="Lista numerada"><ListOrdered size={16} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.bulleted")} title={t("message-composer.bulleted")}><List size={16} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.numbered")} title={t("message-composer.numbered")}><ListOrdered size={16} /></button>
         <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
-        <button className={formatToolButton} type="button" aria-label="Realce" title="Realce"><Highlighter size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Cor do texto" title="Cor do texto"><Type size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Tamanho do texto" title="Tamanho do texto"><ALargeSmall size={16} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.highlight")} title={t("message-composer.highlight")}><Highlighter size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.textColor")} title={t("message-composer.textColor")}><Type size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.textSize")} title={t("message-composer.textSize")}><ALargeSmall size={16} /></button>
         <span className="mx-1 h-5 w-px bg-line" aria-hidden="true" />
-        <button className={formatToolButton} type="button" aria-label="Citação" title="Citação"><Quote size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Inserir link" title="Inserir link"><Link2 size={15} /></button>
-        <button className={formatToolButton} type="button" aria-label="Mais ferramentas de formatação" title="Mais ferramentas"><Plus size={16} /></button>
-        <button className={`${actionButton} ml-auto size-7 rounded-sm`} type="button" aria-label="Limpar mensagem" title="Limpar mensagem" onClick={() => { setBlocks([{ kind: "text", text: "" }]); setFormattingOpen(false); setIssue(""); }}><Trash2 size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.quote")} title={t("message-composer.quote")}><Quote size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.insertLink")} title={t("message-composer.insertLink")}><Link2 size={15} /></button>
+        <button className={formatToolButton} type="button" aria-label={t("message-composer.moreFormatting")} title={t("message-composer.moreTools")}><Plus size={16} /></button>
+        <button className={`${actionButton} ml-auto size-7 rounded-sm`} type="button" aria-label={t("message-composer.clear")} title={t("message-composer.clear")} onClick={() => { setBlocks([{ kind: "text", text: "" }]); setFormattingOpen(false); setIssue(""); }}><Trash2 size={15} /></button>
       </div>}
 
       {blocks.some((_, index) => index !== primaryTextIndex) && <div className="max-h-40 space-y-2 overflow-y-auto border-b border-line p-2">
@@ -348,7 +354,7 @@ export function MessageComposer({
           {block.kind === "text" ? <textarea
             className="min-h-10 max-h-28 min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm leading-5 text-app-text outline-none placeholder:text-muted"
             value={block.text} onChange={(event) => updateBlock(index, { ...block, text: event.target.value })}
-            disabled={!enabled} placeholder="Texto adicional"
+            disabled={!enabled} placeholder={t("message-composer.additionalText")}
             rows={Math.min(3, Math.max(1, block.text.split("\n").length))}
           /> : block.kind === "quote" ? <div className="min-w-0 flex-1 rounded-md border-l-2 border-brand-bright bg-surface-1 px-3 py-2 text-xs text-muted">
             <div className="truncate font-medium text-app-text">{block.senderName} · {block.time}</div>
@@ -356,15 +362,15 @@ export function MessageComposer({
           </div> : block.kind === "code" ? <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line bg-surface-1">
             <div className="flex items-center justify-between border-b border-line px-2 py-1">
               <label className="flex items-center gap-2 text-xs text-muted"><Code2 size={14} />
-                <select className="rounded bg-surface-1 text-app-text outline-none" aria-label="Linguagem do código" value={block.language} onChange={(event) => updateBlock(index, { ...block, language: event.target.value })}>
+                <select className="rounded bg-surface-1 text-app-text outline-none" aria-label={t("message-composer.codeLanguage")} value={block.language} onChange={(event) => updateBlock(index, { ...block, language: event.target.value })}>
                   {LANGUAGES.map((language) => <option key={language} value={language}>{language}</option>)}
                 </select>
               </label>
-              <span className="text-[10px] text-muted">Código</span>
+              <span className="text-[10px] text-muted">{t("message-composer.code")}</span>
             </div>
-            <textarea className="min-h-28 w-full resize-y overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-5 text-app-text outline-none placeholder:text-muted" spellCheck={false} value={block.code} onChange={(event) => updateBlock(index, { ...block, code: event.target.value })} disabled={!enabled} placeholder="Cole ou digite o código" aria-label="Conteúdo do código" />
-          </div> : block.kind === "image" ? <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><img src={`data:${block.mimeType};base64,${block.base64}`} alt={`Prévia: ${block.name}`} className="h-auto max-h-16 w-auto max-w-24 rounded object-contain" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">{(block.base64.length * 0.75 / 1024).toFixed(0)} KB</span></div> : <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><File size={18} className="shrink-0" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">Arquivo</span></div>}
-          <button className="mt-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label="Remover bloco" onClick={() => removeBlock(index)}><Trash2 size={14} /></button>
+            <textarea className="min-h-28 w-full resize-y overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-5 text-app-text outline-none placeholder:text-muted" spellCheck={false} value={block.code} onChange={(event) => updateBlock(index, { ...block, code: event.target.value })} disabled={!enabled} placeholder={t("message-composer.enterCode")} aria-label={t("message-composer.codeContent")} />
+          </div> : block.kind === "image" ? <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><img src={`data:${block.mimeType};base64,${block.base64}`} alt={`${t("message-composer.preview")}: ${block.name}`} className="h-auto max-h-16 w-auto max-w-24 rounded object-contain" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">{formatFileSize(block.base64.length * 0.75, locale)}</span></div> : <div className="flex min-w-0 flex-1 items-center gap-3 rounded-md border border-line bg-surface-1 p-2 text-xs text-muted"><File size={18} className="shrink-0" /><span className="truncate">{block.name}</span><span className="ml-auto shrink-0">{t("message-composer.file")}</span></div>}
+          <button className="mt-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-surface-3 hover:text-app-text" type="button" aria-label={t("message-composer.removeBlock")} onClick={() => removeBlock(index)}><Trash2 size={14} /></button>
         </div>)}
       </div>}
 
@@ -381,33 +387,33 @@ export function MessageComposer({
           aria-expanded={Boolean(mentionQuery && mentionQuery.chatId === chatId && !hasFiles)}
           aria-controls={mentionQuery && mentionQuery.chatId === chatId && !hasFiles ? "chat-mention-options" : undefined}
           aria-activedescendant={mentionCandidates[activeMentionIndex] ? `chat-mention-option-${activeMentionIndex}` : undefined}
-          disabled={!enabled} placeholder={placeholder} aria-label="Texto da mensagem"
+          disabled={!enabled} placeholder={placeholder} aria-label={t("message-composer.messageText")}
           rows={formattingOpen ? Math.min(6, Math.max(3, primaryText.text.split("\n").length)) : 1}
         />}
 
       </div>
 
       <div className={`flex shrink-0 items-center gap-0.5 ${formattingOpen ? "relative min-h-11 justify-end px-2 pb-1.5" : "absolute bottom-1 right-2"}`}>
-          <button className={`${actionButton} relative ${formattingOpen ? "text-brand-bright" : ""}`} type="button" aria-label={formattingOpen ? "Ocultar opções de formatação" : "Mostrar opções de formatação"} title="Mostrar opções de formatação" aria-pressed={formattingOpen} onClick={toggleFormatting}>
+          <button className={`${actionButton} relative ${formattingOpen ? "text-brand-bright" : ""}`} type="button" aria-label={formattingOpen ? t("message-composer.hideFormatting") : t("message-composer.showFormatting")} title={t("message-composer.showFormatting")} aria-pressed={formattingOpen} onClick={toggleFormatting}>
             <Type size={17} /><Pencil className="absolute bottom-1.5 right-1.5" size={11} strokeWidth={2.5} />
           </button>
-          <button className={actionButton} type="button" aria-label="Inserir emoji" title="Emoji" aria-expanded={emojiOpen} onClick={() => { setEmojiOpen((open) => !open); setMoreOpen(false); }}><Smile size={18} /></button>
-          <button className={actionButton} type="button" aria-label="Anexar arquivo" title="Anexar arquivo" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={18} /></button>
-          <button className={actionButton} type="button" aria-label="Mais opções" title="Mais opções" aria-expanded={moreOpen} onClick={() => { setMoreOpen((open) => !open); setEmojiOpen(false); }}><Plus size={19} /></button>
+          <button className={actionButton} type="button" aria-label={t("message-composer.emoji")} title={t("message-composer.emoji")} aria-expanded={emojiOpen} onClick={() => { setEmojiOpen((open) => !open); setMoreOpen(false); }}><Smile size={18} /></button>
+          <button className={actionButton} type="button" aria-label={t("message-composer.addFile")} title={t("message-composer.addFile")} disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={18} /></button>
+          <button className={actionButton} type="button" aria-label={t("message-composer.moreOptions")} title={t("message-composer.moreOptions")} aria-expanded={moreOpen} onClick={() => { setMoreOpen((open) => !open); setEmojiOpen(false); }}><Plus size={19} /></button>
           <span className="mx-1 h-6 w-px bg-line" aria-hidden="true" />
-              <button className={chatUiStyles.composer.sendButton} type="submit" aria-label="Enviar mensagem" disabled={!enabled || submitLockRef.current || (!replyQuote && !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code))))}><Send size={17} /></button>
+              <button className={chatUiStyles.composer.sendButton} type="submit" aria-label={t("message-composer.send")} disabled={!enabled || submitLockRef.current || (!replyQuote && !blocks.some((block) => block.kind === "image" || block.kind === "file" || (block.kind === "text" ? Boolean(block.text.trim()) : block.kind === "code" && Boolean(block.code))))}><Send size={17} /></button>
 
-          {emojiOpen && <div className="absolute bottom-full right-16 z-20 mb-2 flex gap-1 rounded-lg border border-line bg-surface-1 p-2 shadow-lg" aria-label="Escolher emoji">{COMMON_EMOJI.map((emoji) => <button className="inline-flex size-8 items-center justify-center rounded hover:bg-surface-3" type="button" key={emoji} aria-label={`Inserir ${emoji}`} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}</div>}
-          {moreOpen && <div className="absolute bottom-full right-12 z-20 mb-2 flex min-w-44 flex-col rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="menu" aria-label="Mais opções de mensagem">
-            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addCodeBlock}><Code2 size={15} /> Adicionar código</button>
-            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addTextBlock}><Type size={14} /> Adicionar texto</button>
-            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => imageInput.current?.click()}><ImagePlus size={15} /> Imagens/GIFs</button>
-            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={15} /> Anexar arquivo</button>
-            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" aria-pressed={isImportant} disabled={!enabled || priorityPolicy === "loading" || priorityPolicy === "denied"} onClick={() => setIsImportant((value) => !value)}><Flag size={15} /> {isImportant ? "Remover importância" : "Marcar como importante"}</button>
+          {emojiOpen && <div className="absolute bottom-full right-16 z-20 mb-2 flex gap-1 rounded-lg border border-line bg-surface-1 p-2 shadow-lg" aria-label={t("message-composer.chooseEmoji")}>{COMMON_EMOJI.map((emoji) => <button className="inline-flex size-8 items-center justify-center rounded hover:bg-surface-3" type="button" key={emoji} aria-label={t("message-composer.insertEmoji", { emoji: emoji })} onClick={() => insertEmoji(emoji)}>{emoji}</button>)}</div>}
+          {moreOpen && <div className="absolute bottom-full right-12 z-20 mb-2 flex min-w-44 flex-col rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="menu" aria-label={t("message-composer.moreMessageOptions")}>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addCodeBlock}><Code2 size={15} /> {t("message-composer.addCode")}</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={addTextBlock}><Type size={14} /> {t("message-composer.addText")}</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => imageInput.current?.click()}><ImagePlus size={15} /> {t("message-composer.images")}</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" disabled={!enabled} onClick={() => void addFiles()}><Paperclip size={15} /> {t("message-composer.addFile")}</button>
+            <button className="inline-flex h-9 items-center gap-2 rounded-md px-2 text-left text-xs text-app-text hover:bg-surface-3" role="menuitem" type="button" aria-pressed={isImportant} disabled={!enabled || priorityPolicy === "loading" || priorityPolicy === "denied"} onClick={() => setIsImportant((value) => !value)}><Flag size={15} /> {isImportant ? t("message-composer.removeImportance") : t("message-composer.markImportant")}</button>
           </div>}
       </div>
-      {mentionQuery && mentionQuery.chatId === chatId && !hasFiles && <div className="absolute bottom-full left-2 z-30 mb-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="listbox" id="chat-mention-options" aria-label="Participantes para mencionar">
-        {loadingMentionRoster ? <p className="flex items-center gap-2 px-3 py-2 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />Carregando participantes…</p>
+      {mentionQuery && mentionQuery.chatId === chatId && !hasFiles && <div className="absolute bottom-full left-2 z-30 mb-2 w-[min(20rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-line bg-surface-1 p-1 shadow-lg" role="listbox" id="chat-mention-options" aria-label={t("message-composer.mentionParticipants")}>
+        {loadingMentionRoster ? <p className="flex items-center gap-2 px-3 py-2 text-xs text-muted" role="status"><LoaderCircle size={14} className="animate-spin" />{t("message-composer.loadingParticipants")}</p>
           : mentionRosterIssue ? <p className="px-3 py-2 text-xs text-warning" role="status">{mentionRosterIssue}</p>
             : mentionCandidates.length ? mentionCandidates.map((candidate, index) => <button
               key={candidate.userId}
@@ -420,7 +426,7 @@ export function MessageComposer({
               onMouseMove={() => setActiveMentionIndex(index)}
               onClick={() => chooseMention(candidate)}
             ><AtSign size={14} className="shrink-0 text-brand-bright" /><span className="truncate">{candidate.displayName}</span></button>)
-              : <p className="px-3 py-2 text-xs text-muted" role="status">Nenhum participante corresponde à busca.</p>}
+              : <p className="px-3 py-2 text-xs text-muted" role="status">{t("message-composer.noMatchingParticipants")}</p>}
       </div>}
       {issue && <p className="px-3 pb-2 text-xs text-warning" role="alert">{issue}</p>}
       <input ref={imageInput} className="hidden" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple onChange={(event) => void addImages(event.currentTarget.files)} />

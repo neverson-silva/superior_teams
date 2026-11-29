@@ -1,3 +1,4 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowDown, ArrowUp, Folder, LoaderCircle, Pencil, Trash2, X } from "lucide-react";
 import type { ChatSection, SectionChange } from "./useChatSections";
@@ -19,9 +20,11 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
   onChange: (change: SectionChange) => void;
   onAction: (dialog: SectionDialog) => void;
 }) {
+  const { t } = useLocale();
   const element = useRef<HTMLDialogElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(dialog.kind === "rename" ? dialog.section.title : "");
+
   useEffect(() => {
     const current = element.current;
     const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -36,11 +39,11 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
   const section = dialog.kind === "create" ? null : dialog.section;
   const isNameForm = dialog.kind === "create" || dialog.kind === "rename";
   const title = {
-    create: "Nova seção",
-    rename: "Renomear seção",
-    delete: "Excluir seção",
-    section: "Organizar seção",
-    chat: "Organizar conversa",
+    create: t("chat-sections.createSection"),
+    rename: t("chat-sections.renameSection"),
+    delete: t("chat-sections.deleteSection"),
+    section: t("chat-sections.organizeSectionDialog"),
+    chat: t("chat-sections.organizeConversation"),
   }[dialog.kind];
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -59,7 +62,7 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
     >
       <div className="flex items-center justify-between gap-2 pb-3">
         <h2 id="chat-section-dialog-title" className="text-sm font-semibold">{title}</h2>
-        <button className="grid size-7 place-items-center rounded-md text-muted hover:bg-surface-3" type="button" aria-label="Fechar" disabled={saving} onClick={onClose}><X size={16} /></button>
+        <button className="grid size-7 place-items-center rounded-md text-muted hover:bg-surface-3" type="button" aria-label={t("chat-sections.close")} disabled={saving} onClick={onClose}><X size={16} /></button>
       </div>
       {issue && <p className="mb-3 rounded-md bg-warning/10 px-3 py-2 text-xs text-warning" role="alert">{issue}</p>}
       <fieldset disabled={saving}>
@@ -67,17 +70,17 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
           <form onSubmit={submit} className="flex flex-col gap-3">
             {isNameForm ? (
               <label className="flex flex-col gap-1.5 text-xs">
-                Nome da seção
+                {t("chat-sections.sectionName")}
                 <input ref={nameInput} value={name} onChange={(event) => setName(event.target.value)} maxLength={50} required className="min-h-9 rounded-md border border-line bg-surface-1 px-3 text-sm outline-none focus:border-brand-bright" />
               </label>
             ) : (
-              <p className="text-sm text-muted">As conversas de “{section?.title}” voltam para Conversas. O histórico será mantido.</p>
+              <p className="text-sm text-muted">{t("chat-sections.sectionDeleteExplanation", { arg1: section?.title ?? "" })}</p>
             )}
             <div className="flex justify-end gap-2">
-              <button className={secondaryClass} type="button" onClick={onClose}>Cancelar</button>
+              <button className={secondaryClass} type="button" onClick={onClose}>{t("chat-sections.cancel")}</button>
               <button className={`inline-flex min-h-8 items-center gap-2 rounded-md px-3 text-xs font-semibold disabled:opacity-50 ${dialog.kind === "delete" ? "bg-danger text-text-on-accent" : "bg-brand text-text-on-accent hover:bg-brand-hover"}`} type="submit" disabled={isNameForm && !name.trim()}>
                 {saving && <LoaderCircle size={13} className="animate-spin" />}
-                {dialog.kind === "delete" ? "Excluir seção" : dialog.kind === "rename" ? "Salvar nome" : "Criar seção"}
+                {dialog.kind === "delete" ? t("chat-sections.deleteSection") : dialog.kind === "rename" ? t("chat-sections.saveName") : t("chat-sections.create")}
               </button>
             </div>
           </form>
@@ -90,7 +93,7 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
                 kind: "moveChat", chatId: dialog.id, sectionId: target.kind === "conversations" ? null : target.id,
               })}>
                 <Folder size={15} className="shrink-0 text-brand-bright" />
-                <span className="min-w-0 truncate">Mover para {target.title}</span>
+                <span className="min-w-0 truncate">{t("chat-sections.moveTo", { arg1: target.title })}</span>
               </button>
             ))}
             {dialog.section.kind !== "conversations" && <OrderActions
@@ -106,22 +109,24 @@ export function ChatSectionDialog({ dialog, sections, saving, issue, onClose, on
             <OrderActions ids={sections.map((entry) => entry.id)} id={dialog.section.id}
               onMove={(targetId) => onChange({ kind: "moveSection", sectionId: dialog.section.id, targetId })} />
             {dialog.section.kind === "custom" && <>
-              <button type="button" className={actionClass} onClick={() => onAction({ kind: "rename", section: dialog.section })}><Pencil size={15} /> Renomear</button>
-              <button type="button" className={actionClass} onClick={() => onAction({ kind: "delete", section: dialog.section })}><Trash2 size={15} className="text-danger" /> Excluir seção</button>
+              <button type="button" className={actionClass} onClick={() => onAction({ kind: "rename", section: dialog.section })}><Pencil size={15} /> {t("chat-sections.rename")}</button>
+              <button type="button" className={actionClass} onClick={() => onAction({ kind: "delete", section: dialog.section })}><Trash2 size={15} className="text-danger" /> {t("chat-sections.deleteSection")}</button>
             </>}
           </div>
         )}
       </fieldset>
-      {saving && !isNameForm && dialog.kind !== "delete" && <p className="mt-2 text-xs text-muted" role="status">Salvando alteração…</p>}
+      {saving && !isNameForm && dialog.kind !== "delete" && <p className="mt-2 text-xs text-muted" role="status">{t("chat-sections.savingChange")}</p>}
     </dialog>
   );
 }
 
 function OrderActions({ ids, id, onMove }: { ids: string[]; id: string; onMove: (anchor: string, after: boolean) => void }) {
+  const { t } = useLocale();
+
   const index = ids.indexOf(id);
   if (index < 0) return null;
   return <>
-    {index > 0 && <button type="button" className={actionClass} onClick={() => onMove(ids[index - 1], false)}><ArrowUp size={15} /> Mover para cima</button>}
-    {index < ids.length - 1 && <button type="button" className={actionClass} onClick={() => onMove(ids[index + 1], true)}><ArrowDown size={15} /> Mover para baixo</button>}
+    {index > 0 && <button type="button" className={actionClass} onClick={() => onMove(ids[index - 1], false)}><ArrowUp size={15} /> {t("chat-sections.moveUp")}</button>}
+    {index < ids.length - 1 && <button type="button" className={actionClass} onClick={() => onMove(ids[index + 1], true)}><ArrowDown size={15} /> {t("chat-sections.moveDown")}</button>}
   </>;
 }

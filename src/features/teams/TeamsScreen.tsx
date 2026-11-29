@@ -1,4 +1,7 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent } from "react";
+import { compareLocaleText } from "../../i18n/format";
+
 import { MessageChangeDialog, type MessageChangeKind } from "../chat/MessageChangeDialog";
 import { ChannelConversation } from "./ChannelConversation";
 import { TeamSidebar } from "./TeamSidebar";
@@ -84,6 +87,8 @@ export function TeamsScreen({
   channelNavigationRequest?: ChannelNavigationRequest | null;
   onChannelNavigationHandled?: (requestId: string) => void;
 } = {}) {
+  const { t, locale } = useLocale();
+
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamsTruncated, setTeamsTruncated] = useState(false);
   const [channels, setChannels] = useState<TeamChannel[]>([]);
@@ -165,7 +170,7 @@ export function TeamsScreen({
       setTeamsTruncated(result.truncated);
       setSelectedTeamId((current) => result.items.some((team) => team.id === current) ? current : result.items[0]?.id ?? "");
     } catch (error) {
-      if (requestId === teamRequestId.current) setTeamsIssue(teamsIssueFromError(error, "Não foi possível carregar as equipes."));
+      if (requestId === teamRequestId.current) setTeamsIssue(teamsIssueFromError(error));
     } finally {
       if (requestId === teamRequestId.current) setIsLoadingTeams(false);
     }
@@ -182,7 +187,7 @@ export function TeamsScreen({
       if (requestId === pinnedChannelsRequestId.current) setPinnedChannelIds(ids);
     } catch (error) {
       if (requestId === pinnedChannelsRequestId.current) {
-        setPinnedChannelsIssue(teamsIssueFromError(error, "Não foi possível carregar os canais favoritos."));
+        setPinnedChannelsIssue(teamsIssueFromError(error));
       }
     } finally {
       if (requestId === pinnedChannelsRequestId.current) setIsLoadingPinnedChannels(false);
@@ -202,7 +207,7 @@ export function TeamsScreen({
       const ids = await setTeamChannelPinned(channelId, pinned);
       setPinnedChannelIds(ids);
     } catch (error) {
-      setPinnedChannelsIssue(teamsIssueFromError(error, "Não foi possível alterar os canais favoritos."));
+      setPinnedChannelsIssue(teamsIssueFromError(error));
     } finally {
       setPinningChannelId(null);
     }
@@ -214,12 +219,12 @@ export function TeamsScreen({
 
     handledChannelNavigationRef.current = request.requestId;
     let active = true;
-    setChannelNavigationFeedback({ kind: "searching", message: "Localizando o canal desta menção nas equipes acessíveis…" });
+    setChannelNavigationFeedback({ kind: "searching", message: t("teams-screen.searchingMentionChannel") });
 
     void (async () => {
       try {
         if (teams.length === 0) {
-          throw new Error(teamsIssue?.message ?? "Esta conta não retornou equipes acessíveis para localizar o canal.");
+          throw new Error(teamsIssue?.message ?? t("teams-screen.noAccessibleTeamsForMention"));
         }
 
         let nextTeamIndex = 0;
@@ -267,8 +272,8 @@ export function TeamsScreen({
           setChannelNavigationFeedback({
             kind: "error",
             message: lookupIncomplete
-              ? "Não foi possível localizar este canal dentro do limite de busca. Selecione a equipe e o canal manualmente."
-              : "O canal desta menção não está entre os canais que esta conta pode acessar. Selecione um canal manualmente.",
+              ? t("teams-screen.channelLookupLimit")
+              : t("teams-screen.channelUnavailable"),
           });
           return;
         }
@@ -301,13 +306,13 @@ export function TeamsScreen({
         setThreadDraft("");
         setChannelNavigationFeedback({
           kind: "success",
-          message: `Canal “${found.channel.displayName}” aberto em “${found.team.displayName}”.`,
+          message: t("teams-screen.channelOpened", { team: found.team.displayName }),
         });
       } catch (error) {
         if (active) {
           setChannelNavigationFeedback({
             kind: "error",
-            message: teamsIssueFromError(error, "Não foi possível localizar o canal desta menção.").message,
+            message: teamsIssueFromError(error).message,
           });
         }
       } finally {
@@ -316,7 +321,7 @@ export function TeamsScreen({
     })();
 
     return () => { active = false; };
-  }, [channelNavigationRequest, isLoadingTeams, onChannelNavigationHandled, teams, teamsIssue, teamsTruncated]);
+  }, [channelNavigationRequest, isLoadingTeams, locale, onChannelNavigationHandled, teams, teamsIssue, teamsTruncated]);
 
   const loadChannels = useCallback(async (teamId: string, cursor: string | null = null, append = false) => {
     const requestId = ++channelRequestId.current;
@@ -353,7 +358,7 @@ export function TeamsScreen({
       setChannelCursor(page.nextCursor);
       if (!append) setSelectedChannelId(page.items[0]?.id ?? "");
     } catch (error) {
-      if (requestId === channelRequestId.current) setChannelsIssue(teamsIssueFromError(error, "Não foi possível carregar os canais desta equipe."));
+      if (requestId === channelRequestId.current) setChannelsIssue(teamsIssueFromError(error));
     } finally {
       if (requestId === channelRequestId.current) {
         setIsLoadingChannels(false);
@@ -390,7 +395,7 @@ export function TeamsScreen({
         setMessages(cached.items);
         setHasOlderMessages(cached.hasMoreOlder);
       } catch (error) {
-        const cachedIssue = teamsIssueFromError(error, "Não foi possível abrir o histórico local.");
+        const cachedIssue = teamsIssueFromError(error);
         if (cachedIssue.code === "auth_required") {
           setMessagesIssue(cachedIssue);
           return;
@@ -402,7 +407,7 @@ export function TeamsScreen({
       setMessages(page.items);
       setHasOlderMessages(page.hasMoreOlder);
     } catch (error) {
-      if (requestId === messageRequestId.current) setMessagesIssue(teamsIssueFromError(error, "Não foi possível carregar as mensagens deste canal."));
+      if (requestId === messageRequestId.current) setMessagesIssue(teamsIssueFromError(error));
     } finally {
       if (requestId === messageRequestId.current) {
         isLoadingMessagesRef.current = false;
@@ -417,12 +422,12 @@ export function TeamsScreen({
       setHasOlderMessages(false);
       return;
     }
-    void loadMessages(selectedTeamId, selectedChannelId, selectedChannel?.displayName ?? "Canal");
+    void loadMessages(selectedTeamId, selectedChannelId, selectedChannel?.displayName ?? t("teams-screen.channelFallback"));
   }, [selectedTeamId, selectedChannelId, selectedChannel?.displayName, loadMessages]);
 
   const refreshMessages = useCallback(() => {
     if (selectedTeamId && selectedChannelId) {
-      void loadMessages(selectedTeamId, selectedChannelId, selectedChannel?.displayName ?? "Canal");
+      void loadMessages(selectedTeamId, selectedChannelId, selectedChannel?.displayName ?? t("teams-screen.channelFallback"));
     }
   }, [selectedTeamId, selectedChannelId, selectedChannel?.displayName, loadMessages]);
 
@@ -440,7 +445,7 @@ export function TeamsScreen({
       setMessages((current) => mergeMessages(page.items, current).slice(0, MAX_CHANNEL_MESSAGES));
       setHasOlderMessages(page.hasMoreOlder);
     } catch (error) {
-      if (requestId === messageRequestId.current) setMessagesIssue(teamsIssueFromError(error, "Não foi possível carregar mais mensagens."));
+      if (requestId === messageRequestId.current) setMessagesIssue(teamsIssueFromError(error));
     } finally {
       if (requestId === messageRequestId.current) setIsLoadingOlder(false);
     }
@@ -464,12 +469,12 @@ export function TeamsScreen({
     if (isLoadingMessages || isLoadingMessagesRef.current || isLoadingOlder) return;
     if (!messages.length) {
       setPendingSearchMessage(null);
-      setChannelNavigationFeedback({ kind: "error", message: "A mensagem foi encontrada no índice local, mas o canal não retornou mensagens para exibição." });
+      setChannelNavigationFeedback({ kind: "error", message: t("teams-screen.indexedMessageMissing") });
       return;
     }
     if (!hasOlderMessages) {
       setPendingSearchMessage(null);
-      setChannelNavigationFeedback({ kind: "error", message: "A mensagem foi encontrada no índice local, mas não está mais disponível no histórico do canal." });
+      setChannelNavigationFeedback({ kind: "error", message: t("teams-screen.channelMessageUnavailable") });
       return;
     }
     if (loadingSearchMessageRef.current === target.requestId) return;
@@ -477,7 +482,7 @@ export function TeamsScreen({
     void loadOlderMessages().finally(() => {
       if (loadingSearchMessageRef.current === target.requestId) loadingSearchMessageRef.current = null;
     });
-  }, [hasOlderMessages, isLoadingMessages, isLoadingOlder, loadOlderMessages, messages, pendingSearchMessage, selectedChannelId]);
+  }, [hasOlderMessages, isLoadingMessages, isLoadingOlder, loadOlderMessages, locale, messages, pendingSearchMessage, selectedChannelId, t("teams-screen.channelMessageUnavailable"), t("teams-screen.indexedMessageMissing")]);
 
   const loadThread = useCallback(async (teamId: string, channelId: string, parentMessageId: string) => {
     const requestId = ++threadRequestId.current;
@@ -503,7 +508,7 @@ export function TeamsScreen({
         setThreadReplies(cached.items);
         setHasOlderThreadReplies(cached.hasMoreOlder);
       } catch (error) {
-        const cachedIssue = teamsIssueFromError(error, "Não foi possível abrir as respostas locais.");
+        const cachedIssue = teamsIssueFromError(error);
         if (cachedIssue.code === "auth_required") {
           setThreadIssue(cachedIssue);
           return;
@@ -517,7 +522,7 @@ export function TeamsScreen({
       setHasOlderThreadReplies(page.hasMoreOlder);
       setThreadIssue(null);
     } catch (error) {
-      if (isCurrent()) setThreadIssue(teamsIssueFromError(error, "Não foi possível carregar as respostas desta conversa."));
+      if (isCurrent()) setThreadIssue(teamsIssueFromError(error));
     } finally {
       if (isCurrent()) setIsLoadingThread(false);
     }
@@ -557,7 +562,7 @@ export function TeamsScreen({
       setThreadReplies((current) => mergeReplies(page.items, current).slice(0, MAX_CHANNEL_REPLIES));
       setHasOlderThreadReplies(page.hasMoreOlder);
     } catch (error) {
-      if (requestId === threadRequestId.current) setThreadIssue(teamsIssueFromError(error, "Não foi possível carregar respostas anteriores."));
+      if (requestId === threadRequestId.current) setThreadIssue(teamsIssueFromError(error));
     } finally {
       if (requestId === threadRequestId.current) setIsLoadingOlderThread(false);
     }
@@ -581,7 +586,7 @@ export function TeamsScreen({
         setThreadDraft((current) => current === body ? "" : current);
       }
     } catch (error) {
-      const issue = teamsIssueFromError(error, "Não foi possível enviar a resposta.");
+      const issue = teamsIssueFromError(error);
       if (requestId === threadRequestId.current && activeThreadRef.current === parentMessageId) setThreadSendIssue(issue);
     } finally {
       setIsSendingThreadReply(false);
@@ -602,7 +607,7 @@ export function TeamsScreen({
       }
     } catch (error) {
       if (selectedTeamRef.current === teamId && selectedChannelRef.current === channelId) {
-        setChannelReactionIssue(teamsIssueFromError(error, "Não foi possível atualizar a reação."));
+        setChannelReactionIssue(teamsIssueFromError(error));
       }
     } finally {
       changingChannelReactionRef.current = false;
@@ -630,7 +635,7 @@ export function TeamsScreen({
       }
     } catch (error) {
       if (selectedTeamRef.current === teamId && selectedChannelRef.current === channelId) {
-        setChannelReactionIssue(teamsIssueFromError(error, "Não foi possível atualizar a reação."));
+        setChannelReactionIssue(teamsIssueFromError(error));
       }
     } finally {
       changingChannelReactionRef.current = false;
@@ -686,7 +691,7 @@ export function TeamsScreen({
       setChannelChangeTarget(null);
       setChannelChangeIssue(null);
     } catch (error) {
-      setChannelChangeIssue(teamsIssueFromError(error, "Não foi possível alterar a mensagem do canal."));
+      setChannelChangeIssue(teamsIssueFromError(error));
     } finally {
       changingChannelMessageRef.current = false;
       setIsChangingChannelMessage(false);
@@ -702,13 +707,13 @@ export function TeamsScreen({
     setIsSending(true);
     setSendIssue(null);
     try {
-      const created = await postChannelMessage(teamId, channelId, selectedChannel?.displayName ?? "Canal", body, mentions, importance);
+      const created = await postChannelMessage(teamId, channelId, selectedChannel?.displayName ?? t("teams-screen.channelFallback"), body, mentions, importance);
       if (selectedTeamRef.current === teamId && selectedChannelRef.current === channelId) {
         setMessages((current) => mergeMessages(current, [created]).slice(-MAX_CHANNEL_MESSAGES));
         setDraft((current) => current === body ? "" : current);
       }
     } catch (error) {
-      const issue = teamsIssueFromError(error, "Não foi possível enviar a mensagem.");
+      const issue = teamsIssueFromError(error);
       if (selectedTeamRef.current === teamId && selectedChannelRef.current === channelId) setSendIssue(issue);
     } finally {
       setIsSending(false);
@@ -726,7 +731,7 @@ export function TeamsScreen({
       const created = await postChannelFileMessage(
         teamId,
         channelId,
-        selectedChannel?.displayName ?? "Canal",
+        selectedChannel?.displayName ?? t("teams-screen.channelFallback"),
         body,
         mentions,
         path,
@@ -738,10 +743,7 @@ export function TeamsScreen({
         setDraft((current) => current === body ? "" : current);
       }
     } catch (error) {
-      const issue = teamsIssueFromError(
-        error,
-        "Não foi possível publicar o arquivo. Se o envio terminou, ele pode permanecer na pasta Arquivos do canal.",
-      );
+      const issue = teamsIssueFromError(error);
       if (selectedTeamRef.current === teamId && selectedChannelRef.current === channelId) setSendIssue(issue);
     } finally {
       setIsSending(false);
@@ -798,9 +800,9 @@ export function TeamsScreen({
   const handleUpdateTeam = useCallback(async (teamId: string, name: string, description: string) => {
     await updateTeamDetails(teamId, name, description);
     const updated = (team: Team) => team.id === teamId ? { ...team, displayName: name.trim(), description: description.trim() || null } : team;
-    setTeams((current) => current.map(updated).sort((left, right) => left.displayName.toLocaleLowerCase().localeCompare(right.displayName.toLocaleLowerCase())));
+    setTeams((current) => current.map(updated).sort((left, right) => compareLocaleText(left.displayName, right.displayName, locale)));
     setMembersTeam((current) => current ? updated(current) : current);
-  }, []);
+  }, [locale]);
 
   const handleSetTeamArchived = useCallback(async (teamId: string, archived: boolean) => {
     await setTeamArchived(teamId, archived);
@@ -816,11 +818,11 @@ export function TeamsScreen({
   const handleCreateTeam = useCallback(async (name: string, description: string, firstChannelName: string) => {
     const created = await createTeam(name, description, firstChannelName);
     setTeams((current) => [...current.filter((team) => team.id !== created.id), created]
-      .sort((left, right) => left.displayName.localeCompare(right.displayName, "pt-BR", { sensitivity: "base" })));
+      .sort((left, right) => compareLocaleText(left.displayName, right.displayName, locale)));
     setTeamsIssue(null);
     handleSelectTeam(created.id);
     return created;
-  }, [handleSelectTeam]);
+  }, [handleSelectTeam, locale]);
 
   const handleRenameChannel = useCallback(async (teamId: string, channelId: string, name: string, description: string) => {
     const renamed = await renameTeamChannel(teamId, channelId, name, description);
@@ -897,7 +899,7 @@ export function TeamsScreen({
           className="shrink-0 rounded px-2 py-1 text-xs font-semibold text-muted transition-colors hover:bg-surface-3 hover:text-app-text"
           type="button"
           onClick={() => setChannelNavigationFeedback(null)}
-        >Fechar</button>}
+        >{t("teams-screen.close")}</button>}
       </div>}
       <TeamSidebar
         teams={teams}
@@ -938,7 +940,7 @@ export function TeamsScreen({
         className="relative z-[2] h-full w-px min-h-0 min-w-0 justify-self-stretch border-0 border-l border-line bg-transparent p-0 outline-none cursor-col-resize touch-none"
         role="separator"
         aria-orientation="vertical"
-        aria-label="Redimensionar lista de equipes"
+        aria-label={t("teams-screen.resizeTeamsList")}
         aria-valuenow={teamsWidth}
         aria-valuemin={minTeamsWidth()}
         aria-valuemax={maxTeamsWidth(layoutRef.current)}
@@ -995,7 +997,7 @@ export function TeamsScreen({
         kind={channelChangeTarget.action}
         originalBody={channelChangeTarget.item.body}
         description={channelChangeTarget.action === "edit"
-          ? "A edição substitui o conteúdo por texto simples; formatação será removida. Anexos, links e menções não podem ser editados."
+          ? t("teams-screen.channelMessageEditDescription")
           : undefined}
         isSaving={isChangingChannelMessage}
         issue={channelChangeIssue?.message ?? null}

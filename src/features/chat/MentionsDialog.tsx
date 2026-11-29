@@ -1,5 +1,8 @@
+import { useLocale } from "../../i18n/LocaleProvider";
+import { formatMessage } from "../../i18n/format";
 import { AtSign, Check, CheckCheck, LoaderCircle, RefreshCw, X } from "lucide-react";
 import { useEffect } from "react";
+import { formatDate } from "../../i18n/format";
 
 export type Mention = {
   activityId: string;
@@ -28,22 +31,16 @@ type MentionsDialogProps = {
   onOpenConversation: (mention: Mention) => void;
 };
 
-function formatMentionTime(timestampMs: number) {
+function formatMentionTime(timestampMs: number, locale: ReturnType<typeof useLocale>["locale"]) {
   const date = new Date(timestampMs);
-  if (!Number.isFinite(timestampMs) || Number.isNaN(date.getTime())) return "Data indisponível";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
+  if (!Number.isFinite(timestampMs) || Number.isNaN(date.getTime())) return formatMessage("message-dialog.unavailableDate");
+  return formatDate(date, { dateStyle: "medium", timeStyle: "short" }, locale);
 }
 
 function mentionDateTime(timestampMs: number) {
   const date = new Date(timestampMs);
   return Number.isFinite(timestampMs) && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
 }
-
-const mentionKindLabels: Record<Mention["kind"], string> = {
-  personal: "Menção pessoal",
-  channel: "Menção no canal",
-  team: "Menção na equipe",
-};
 
 function canOpenChatMention(mention: Mention) {
   return mention.kind === "personal" && !mention.threadId.endsWith("@thread.tacv2");
@@ -68,6 +65,8 @@ export function MentionsDialog({
   onMarkAllRead,
   onOpenConversation,
 }: MentionsDialogProps) {
+  const { t, locale } = useLocale();
+
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -96,8 +95,8 @@ export function MentionsDialog({
           <div className="flex min-w-0 items-center gap-3">
             <AtSign className="shrink-0 text-brand-bright" size={19} aria-hidden="true" />
             <div className="min-w-0">
-              <h2 id="mentions-title" className="truncate text-base font-semibold text-app-text">Menções</h2>
-              <p className="text-xs text-muted">Notificações carregadas do Teams ao abrir esta lista.</p>
+              <h2 id="mentions-title" className="truncate text-base font-semibold text-app-text">{t("message-dialog.mentionsTitle")}</h2>
+              <p className="text-xs text-muted">{t("message-dialog.mentionsDescription")}</p>
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -108,11 +107,11 @@ export function MentionsDialog({
               disabled={unreadCount === 0 || isMarkingAllRead || isLoading}
             >{isMarkingAllRead
               ? <LoaderCircle className="animate-spin" size={13} />
-              : <CheckCheck size={13} />}{isMarkingAllRead ? "Atualizando…" : "Marcar todas como lidas"}</button>
+              : <CheckCheck size={13} />}{isMarkingAllRead ? t("message-dialog.updating") : t("message-dialog.markAllRead")}</button>
             <button
               className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright"
               type="button"
-              aria-label="Fechar menções"
+              aria-label={t("message-dialog.closeMentions")}
               onClick={onClose}
             ><X size={17} /></button>
           </div>
@@ -126,7 +125,7 @@ export function MentionsDialog({
               type="button"
               onClick={onRetry}
               disabled={isLoading}
-            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> Tentar novamente</button>
+            ><RefreshCw className={isLoading ? "animate-spin" : ""} size={13} /> {t("message-dialog.retry")}</button>
           </div>
         )}
 
@@ -134,14 +133,14 @@ export function MentionsDialog({
           {isLoading && items.length === 0 && (
             <div className="flex min-h-48 flex-col items-center justify-center gap-3 text-sm text-muted" role="status">
               <LoaderCircle className="animate-spin text-brand-bright" size={22} />
-              <span>Carregando menções do Teams…</span>
+              <span>{t("message-dialog.loadingMentions")}</span>
             </div>
           )}
           {!isLoading && !issue && items.length === 0 && (
             <div className="flex min-h-48 flex-col items-center justify-center gap-2 text-center">
               <Check className="text-good" size={24} aria-hidden="true" />
-              <b className="text-sm font-semibold text-app-text">Nenhuma menção encontrada</b>
-              <span className="max-w-sm text-sm text-muted">A lista foi consultada no Teams e não retornou menções recentes.</span>
+              <b className="text-sm font-semibold text-app-text">{t("message-dialog.noMentions")}</b>
+              <span className="max-w-sm text-sm text-muted">{t("message-dialog.noMentionsHint")}</span>
             </div>
           )}
           <ul className="flex flex-col gap-2">
@@ -156,36 +155,36 @@ export function MentionsDialog({
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <b className="truncate text-sm font-semibold text-app-text">{mention.senderName || "Notificação do Teams"}</b>
-                          <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[10px] font-medium text-muted">{mentionKindLabels[mention.kind]}</span>
-                          {!mention.isRead && <span className="size-2 rounded-full bg-brand-bright" role="img" aria-label="Não lida" />}
+                          <b className="truncate text-sm font-semibold text-app-text">{mention.senderName || t("message-dialog.notification")}</b>
+                          <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[10px] font-medium text-muted">{mention.kind === "personal" ? t("message-dialog.personalMention") : mention.kind === "channel" ? t("message-dialog.channelMention") : t("message-dialog.teamMention")}</span>
+                          {!mention.isRead && <span className="size-2 rounded-full bg-brand-bright" role="img" aria-label={t("message-dialog.unread")} />}
                         </div>
                         {mention.threadTopic && <p className="mt-1 truncate text-xs text-muted">{mention.threadTopic}</p>}
                       </div>
-                      <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={mentionDateTime(mention.timestampMs)}>{formatMentionTime(mention.timestampMs)}</time>
+                      <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={mentionDateTime(mention.timestampMs)}>{formatMentionTime(mention.timestampMs, locale)}</time>
                     </div>
-                    <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{mention.preview || "Prévia indisponível"}</p>
+                    <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{mention.preview || t("message-dialog.previewUnavailable")}</p>
                     <div className="mt-3 flex flex-wrap justify-end gap-2">
                       {!mention.isRead && <button
                         className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-medium text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:cursor-wait disabled:opacity-60"
                         type="button"
                         onClick={() => onMarkRead(mention)}
                         disabled={isMarking}
-                      >{isMarking ? <LoaderCircle className="animate-spin" size={13} /> : <Check size={13} />}{isMarking ? "Atualizando…" : "Marcar como lida"}</button>}
+                      >{isMarking ? <LoaderCircle className="animate-spin" size={13} /> : <Check size={13} />}{isMarking ? t("message-dialog.updating") : t("message-dialog.markRead")}</button>}
                       <button
                         className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line bg-surface-1 px-2.5 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 disabled:cursor-wait disabled:opacity-60"
                         type="button"
                         onClick={() => onOpenConversation(mention)}
                         disabled={isOpening || (!canOpenChat && !canOpenChannel)}
-                        title={canOpenChat ? "Abrir a conversa relacionada" : canOpenChannel ? "Abrir o canal onde ocorreu a menção" : "O Teams não forneceu um identificador navegável para esta menção."}
-                      >{isOpening && <LoaderCircle className="animate-spin" size={13} />}{isOpening ? "Abrindo…" : canOpenChat ? "Abrir conversa" : canOpenChannel ? "Abrir canal" : "Local indisponível"}</button>
+                        title={canOpenChat ? t("message-dialog.openRelatedConversation") : canOpenChannel ? t("message-dialog.openMentionChannel") : t("message-dialog.noNavigableMention")}
+                      >{isOpening && <LoaderCircle className="animate-spin" size={13} />}{isOpening ? t("message-dialog.opening") : canOpenChat ? t("message-dialog.openConversation") : canOpenChannel ? t("message-dialog.openChannel") : t("message-dialog.unavailableLocation")}</button>
                     </div>
                   </article>
                 </li>
               );
             })}
           </ul>
-          {isLoading && items.length > 0 && <p className="py-3 text-center text-xs text-muted" role="status">Atualizando menções…</p>}
+          {isLoading && items.length > 0 && <p className="py-3 text-center text-xs text-muted" role="status">{t("message-dialog.updatingList")}</p>}
         </div>
       </section>
     </div>

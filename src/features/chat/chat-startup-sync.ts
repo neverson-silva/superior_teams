@@ -14,7 +14,7 @@ export type InitialChatSyncProgress =
 
 export type ChatStartupStatus = {
   status: "started" | "progress" | "ready" | "degraded";
-  stage?: import("../auth/startup-copy").StartupStage;
+  stage?: import("../auth/startup-types").StartupStage;
   phase?: "catalog" | "messages";
   catalogPages?: number;
   completed?: number;

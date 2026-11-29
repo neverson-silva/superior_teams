@@ -1,3 +1,4 @@
+import { useLocale } from "../i18n/LocaleProvider";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
@@ -12,6 +13,9 @@ import { useCurrentTeamsUserId } from "../features/chat/useCurrentTeamsUserId";
 import { presenceKey, usePresenceStore } from "../stores/presence.store";
 import { PresenceIndicator } from "./Avatar";
 import { ProfilePhoto } from "./ProfilePhoto";
+import type { MessageId } from "../i18n/messages";
+
+import { readAppError } from "../lib/app-error";
 
 type DesktopPlatform = "macos" | "windows" | "linux";
 type CurrentUserPresence = { availability: string; activity: string | null; outOfOffice?: boolean; statusMessage: string | null };
@@ -20,14 +24,15 @@ type PresenceDuration = "oneHour" | "fourHours" | "oneDay";
 type StatusMessageDuration = "oneHour" | "fourHours" | "oneDay";
 type ProfileMenuPage = "home" | "presence" | "notifications" | "work-location" | "status-message";
 
-const presenceChoices: { value: PreferredAvailability; label: string; availability: string; activity: string }[] = [
-  { value: "available", label: "Disponível", availability: "Available", activity: "Available" },
-  { value: "busy", label: "Ocupado", availability: "Busy", activity: "Busy" },
-  { value: "doNotDisturb", label: "Não perturbe", availability: "DoNotDisturb", activity: "DoNotDisturb" },
-  { value: "beRightBack", label: "Volto logo", availability: "BeRightBack", activity: "BeRightBack" },
-  { value: "away", label: "Ausente", availability: "Away", activity: "Away" },
-  { value: "offline", label: "Aparecer offline", availability: "Offline", activity: "OffWork" },
+const presenceValues: { value: PreferredAvailability; availability: string; activity: string; labelKey: string }[] = [
+  { value: "available", labelKey: "available", availability: "Available", activity: "Available" },
+  { value: "busy", labelKey: "busy", availability: "Busy", activity: "Busy" },
+  { value: "doNotDisturb", labelKey: "dnd", availability: "DoNotDisturb", activity: "DoNotDisturb" },
+  { value: "beRightBack", labelKey: "brb", availability: "BeRightBack", activity: "BeRightBack" },
+  { value: "away", labelKey: "away", availability: "Away", activity: "Away" },
+  { value: "offline", labelKey: "offline", availability: "Offline", activity: "OffWork" },
 ];
+
 
 function profileInitials(displayName: string | null | undefined) {
   const name = displayName?.trim();
@@ -79,6 +84,10 @@ export function TopBar({
   onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
   onShowResults: (query: string, category: GlobalSearchCategory) => void;
 }) {
+  const { t, locale } = useLocale();
+
+
+  const presenceChoices = presenceValues.map((choice) => ({ ...choice, label: t(`top-bar.presence.${choice.labelKey}` as MessageId) }));
   const profile = useAuthStore((state) => state.currentUserProfile);
   const profileIssue = useAuthStore((state) => state.profileIssue);
   const profileCacheSafe = useAuthStore((state) => state.profileCacheSafe);
@@ -254,23 +263,21 @@ export function TopBar({
   };
 
   const windowControls = (
-    <div className="-mr-[10px] ml-0 flex shrink-0 items-stretch gap-0.5 max-[900px]:[&>button]:w-10" aria-label="Controles da janela">
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Minimizar janela" title="Minimizar" onClick={minimizeWindow}><Minus size={16} /></button>
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label="Maximizar ou restaurar janela" title="Maximizar ou restaurar" onClick={toggleWindowSize}><Square size={13} /></button>
-      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-window-controls-desktop-background hover:text-text-on-accent" type="button" aria-label="Fechar janela" title="Fechar" onClick={closeWindow}><X size={16} /></button>
+    <div className="-mr-[10px] ml-0 flex shrink-0 items-stretch gap-0.5 max-[900px]:[&>button]:w-10" aria-label={t("top-bar.windowControls")}>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.minimize")} title={t("top-bar.minimize")} onClick={minimizeWindow}><Minus size={16} /></button>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-surface-2 hover:text-app-text" type="button" aria-label={t("top-bar.maximize")} title={t("top-bar.maximize")} onClick={toggleWindowSize}><Square size={13} /></button>
+      <button className="inline-flex h-full w-[46px] shrink-0 cursor-pointer items-center justify-center rounded-none border-0 bg-transparent p-0 text-muted hover:bg-window-controls-desktop-background hover:text-text-on-accent" type="button" aria-label={t("top-bar.close")} title={t("top-bar.close")} onClick={closeWindow}><X size={16} /></button>
     </div>
   );
   const profileName = profile?.displayName || profile?.mail || profile?.userPrincipalName;
   const effectivePresence = livePresence ?? presence;
-  const presenceDisplay = {
-    label: describePresence(effectivePresence?.availability, effectivePresence?.activity, effectivePresence?.outOfOffice),
-  };
+  const presenceDisplay = { label: describePresence(effectivePresence?.availability, effectivePresence?.activity, effectivePresence?.outOfOffice, locale) };
   const accountPresence = toAvatarPresence(effectivePresence?.availability, effectivePresence?.activity, effectivePresence?.outOfOffice);
   const profileLabel = profileName
-    ? `${profileName} · Presença: ${presenceDisplay.label}`
+    ? `${profileName} · ${t("top-bar.presenceLabel")}: ${presenceDisplay.label}`
     : profileIssue && authStatus === "authenticated"
-      ? `Identidade da conta indisponível · Presença: ${presenceDisplay.label}`
-      : `Conta Microsoft · Presença: ${presenceDisplay.label}`;
+      ? `${t("top-bar.accountUnavailable")} · ${t("top-bar.presenceLabel")}: ${presenceDisplay.label}`
+      : `${t("top-bar.microsoftAccount")} · ${t("top-bar.presenceLabel")}: ${presenceDisplay.label}`;
 
   async function changePresence(
     choice: (typeof presenceChoices)[number],
@@ -302,11 +309,7 @@ export function TopBar({
     } catch (error) {
       // Roll back only if no newer realtime/user update replaced this choice.
       restorePresenceIfUnchanged(profileUserId, requestedAt, previous);
-      if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-        setPresenceIssue(error.message);
-      } else {
-        setPresenceIssue(typeof error === "string" ? error : "Não foi possível alterar o status.");
-      }
+      setPresenceIssue(readAppError(error, t("top-bar.changePresenceFailed")).message);
     } finally {
       setPresencePending(false);
     }
@@ -333,11 +336,7 @@ export function TopBar({
       setStatusMessageDraft("");
       setStatusMessageSaved(true);
     } catch (error) {
-      if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-        setStatusMessageIssue(error.message);
-      } else {
-        setStatusMessageIssue(typeof error === "string" ? error : "Não foi possível atualizar a mensagem de status.");
-      }
+      setStatusMessageIssue(readAppError(error, t("top-bar.updateStatusMessageFailed")).message);
     } finally {
       setPresencePending(false);
     }
@@ -352,9 +351,7 @@ export function TopBar({
       setWorkLocation(location === "clear" ? null : location);
       closeProfileMenu();
     } catch (error) {
-      setPresenceIssue(error && typeof error === "object" && "message" in error && typeof error.message === "string"
-        ? error.message
-        : typeof error === "string" ? error : "O Teams não confirmou o local de trabalho.");
+      setPresenceIssue(readAppError(error, t("top-bar.workLocationFailed")).message);
     } finally {
       setWorkLocationPending(false);
     }
@@ -364,9 +361,7 @@ export function TopBar({
     try {
       await invoke<void>("open_account_portal");
     } catch (error) {
-      setPresenceIssue(error && typeof error === "object" && "message" in error && typeof error.message === "string"
-        ? error.message
-        : "Não foi possível abrir a conta Microsoft.");
+      setPresenceIssue(readAppError(error, t("top-bar.openAccountFailed")).message);
     }
   }
 
@@ -382,9 +377,9 @@ export function TopBar({
       <div className="flex h-full min-w-0 items-center justify-self-start">
       </div>
       <div className="flex min-w-0 items-center justify-self-center gap-2 max-[900px]:gap-1">
-        <div className="flex shrink-0 items-center gap-px max-[680px]:hidden" aria-label="Navegação">
-          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Voltar"><ArrowLeft size={18} /></button>
-          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label="Avançar"><ArrowRight size={18} /></button>
+        <div className="flex shrink-0 items-center gap-px max-[680px]:hidden" aria-label={t("top-bar.navigation")}>
+          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("top-bar.back")}><ArrowLeft size={18} /></button>
+          <button className="relative inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] text-muted transition-colors hover:bg-surface-2 hover:text-app-text" aria-label={t("top-bar.forward")}><ArrowRight size={18} /></button>
         </div>
         <MessageSearch
           authStatus={authStatus}
@@ -401,7 +396,7 @@ export function TopBar({
             ref={profileTriggerRef}
             type="button"
             className="relative grid size-7 shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-[12px] font-semibold text-text-on-accent hover:cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-            aria-label={`${profileLabel}. Abrir opções de status`}
+            aria-label={`${profileLabel}. ${t("top-bar.openStatusOptions")}`}
             aria-haspopup="dialog"
             aria-expanded={profileMenuOpen}
             title={profileLabel}
@@ -420,12 +415,12 @@ export function TopBar({
             </span>
           </button>
           {profileMenuMounted && createPortal(<>
-            <section ref={profileMenuPanelRef} role="dialog" aria-label="Menu do perfil" aria-modal="false" style={{ top: profileMenuPosition.top, left: profileMenuPosition.left, width: profileMenuPosition.width }} className="animate-profile-menu-enter fixed z-[1000] max-h-[calc(100dvh-72px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
+            <section ref={profileMenuPanelRef} role="dialog" aria-label={t("top-bar.profileMenu")} aria-modal="false" style={{ top: profileMenuPosition.top, left: profileMenuPosition.left, width: profileMenuPosition.width }} className="animate-profile-menu-enter fixed z-[1000] max-h-[calc(100dvh-72px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
               <div className="flex h-9 items-center justify-between gap-3 px-3 pt-1">
-                <span className="truncate text-[13px] font-semibold text-app-text">Conta Microsoft 365</span>
-                {authStatus === "authenticated" || signingOut ? <button type="button" aria-label="Sair da conta Microsoft e apagar os dados locais" className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-wait disabled:opacity-60" onClick={() => void signOut()} disabled={signingOut || authStatus !== "authenticated"}>
-                  <LogOut size={13} aria-hidden="true" />{signingOut ? "Saindo…" : "Sair"}
-                </button> : <span className="shrink-0 text-[11px] text-muted">Desconectado</span>}
+                <span className="truncate text-[13px] font-semibold text-app-text">{t("top-bar.accountTitle")}</span>
+                {authStatus === "authenticated" || signingOut ? <button type="button" aria-label={t("top-bar.signOutAria")} className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-line px-2 text-[11px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-wait disabled:opacity-60" onClick={() => void signOut()} disabled={signingOut || authStatus !== "authenticated"}>
+                  <LogOut size={13} aria-hidden="true" />{signingOut ? t("top-bar.signingOut") : t("top-bar.signOut")}
+                </button> : <span className="shrink-0 text-[11px] text-muted">{t("top-bar.disconnected")}</span>}
               </div>
               <div className="flex min-w-0 items-center gap-3 px-3 py-2">
                 <span className="relative grid size-11 shrink-0 place-items-center rounded-full bg-top-profile-background text-sm font-semibold text-text-on-accent">
@@ -435,56 +430,56 @@ export function TopBar({
                   {authStatus === "authenticated" && <PresenceIndicator presence={accountPresence} label={presenceDisplay.label} variant="avatar" placement="avatar" ringClassName="border-chat-menu-background" />}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold leading-5">{profile?.displayName || "Conta Microsoft"}</p>
+                  <p className="truncate text-sm font-semibold leading-5">{profile?.displayName || t("top-bar.microsoftAccount")}</p>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2">
-                    <p className="min-w-0 flex-1 truncate text-[11px] leading-4 text-muted">{profile?.mail || profile?.userPrincipalName || "Identidade não carregada"}</p>
-                    <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-4 text-muted transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={() => void openAccountPortal()}>Exibir conta <ExternalLink size={12} /></button>
+                    <p className="min-w-0 flex-1 truncate text-[11px] leading-4 text-muted">{profile?.mail || profile?.userPrincipalName || t("top-bar.identityUnavailable")}</p>
+                    <button type="button" className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-4 text-muted transition-colors hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={() => void openAccountPortal()}>{t("top-bar.showAccount")} <ExternalLink size={12} /></button>
                   </div>
                 </div>
               </div>
               {profileUserId && <div className="grid gap-0 px-2 pb-2">
                 <ProfileMenuRow icon={<PresenceIndicator presence={accountPresence} label={presenceDisplay.label} variant="compact" ringClassName="border-transparent" />} label={presenceDisplay.label} onClick={(event) => openProfileSubmenu("presence", event)} submenuExpanded={profileMenuPage === "presence"} trailing="chevron" />
-                <ProfileMenuRow icon={<Bell size={16} />} label="Pausar notificações" onClick={(event) => openProfileSubmenu("notifications", event)} submenuExpanded={profileMenuPage === "notifications"} trailing="chevron" />
-                <ProfileMenuRow icon={<Home size={16} />} label={workLocation === "office" ? "No escritório" : workLocation === "remote" ? "Trabalho remoto" : "Definir local de trabalho"} onClick={(event) => openProfileSubmenu("work-location", event)} submenuExpanded={profileMenuPage === "work-location"} trailing="chevron" />
-                <ProfileMenuRow icon={<MessageSquareText size={16} />} label={presence?.statusMessage ? "Mensagem de status" : "Definir mensagem de status"} onClick={(event) => { setStatusMessageDraft(presence?.statusMessage ?? ""); openProfileSubmenu("status-message", event); }} submenuExpanded={profileMenuPage === "status-message"} trailing="chevron" />
+                <ProfileMenuRow icon={<Bell size={16} />} label={t("top-bar.pauseNotifications")} onClick={(event) => openProfileSubmenu("notifications", event)} submenuExpanded={profileMenuPage === "notifications"} trailing="chevron" />
+                <ProfileMenuRow icon={<Home size={16} />} label={workLocation === "office" ? t("top-bar.inOffice") : workLocation === "remote" ? t("top-bar.remoteWork") : t("top-bar.setWorkLocation")} onClick={(event) => openProfileSubmenu("work-location", event)} submenuExpanded={profileMenuPage === "work-location"} trailing="chevron" />
+                <ProfileMenuRow icon={<MessageSquareText size={16} />} label={presence?.statusMessage ? t("top-bar.statusMessage") : t("top-bar.setStatusMessage")} onClick={(event) => { setStatusMessageDraft(presence?.statusMessage ?? ""); openProfileSubmenu("status-message", event); }} submenuExpanded={profileMenuPage === "status-message"} trailing="chevron" />
               </div>}
               <div className="border-t border-line bg-surface-0/70 px-2 py-2">
                 <button type="button" className="flex min-h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-xs font-medium transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void useAuthStore.getState().startSignIn()} disabled={authStatus !== "authenticated"}>
-                  <span className="grid size-5 shrink-0 place-items-center text-muted"><UserRound size={16} /></span>Conectar outra conta
+                  <span className="grid size-5 shrink-0 place-items-center text-muted"><UserRound size={16} /></span>{t("top-bar.connectAnotherAccount")}
                 </button>
               </div>
             </section>
-            {profileMenuPage !== "home" && <section id="profile-menu-submenu" ref={profileMenuSubmenuRef} role="group" aria-label={profileMenuPage === "presence" ? "Status" : profileMenuPage === "notifications" ? "Pausar notificações" : profileMenuPage === "work-location" ? "Local de trabalho" : "Mensagem de status"} style={{ top: profileSubmenuPosition.top, left: profileSubmenuPosition.left, width: profileSubmenuPosition.width }} className="animate-profile-submenu-enter fixed z-[1001] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
+            {profileMenuPage !== "home" && <section id="profile-menu-submenu" ref={profileMenuSubmenuRef} role="group" aria-label={profileMenuPage === "presence" ? t("top-bar.status") : profileMenuPage === "notifications" ? t("top-bar.pauseNotifications") : profileMenuPage === "work-location" ? t("top-bar.workLocation") : t("top-bar.statusMessage")} style={{ top: profileSubmenuPosition.top, left: profileSubmenuPosition.left, width: profileSubmenuPosition.width }} className="animate-profile-submenu-enter fixed z-[1001] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-lg border border-line bg-chat-menu-background text-app-text shadow-lg motion-reduce:animate-none">
               <div className="flex h-10 items-center gap-2 border-b border-line px-2.5">
-                <button type="button" aria-label="Voltar ao perfil" className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={returnToProfileMenu}><ChevronLeft size={16} /></button>
-                <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold">{profileMenuPage === "presence" ? "Status" : profileMenuPage === "notifications" ? "Pausar notificações" : profileMenuPage === "work-location" ? "Local de trabalho" : "Mensagem de status"}</h2>
+                <button type="button" aria-label={t("top-bar.backToProfile")} className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand" onClick={returnToProfileMenu}><ChevronLeft size={16} /></button>
+                <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold">{profileMenuPage === "presence" ? t("top-bar.status") : profileMenuPage === "notifications" ? t("top-bar.pauseNotifications") : profileMenuPage === "work-location" ? t("top-bar.workLocation") : t("top-bar.statusMessage")}</h2>
               </div>
               <div className="max-h-[calc(100dvh-112px)] overflow-y-auto px-3 py-2">
                 {profileMenuPage === "presence" && <>
-                  <p className="mb-1 px-2 text-[11px] text-muted">Alterar status</p>
-                  <ul className="grid gap-0" aria-label="Escolher status">
+                  <p className="mb-1 px-2 text-[11px] text-muted">{t("top-bar.changeStatus")}</p>
+                  <ul className="grid gap-0" aria-label={t("top-bar.chooseStatus")}>
                     {presenceChoices.map((choice) => {
                       const selected = effectivePresence?.availability.toLocaleLowerCase() === choice.availability.toLocaleLowerCase();
                       return <li key={choice.value}><button type="button" aria-pressed={selected} className={`flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 px-2 text-left text-xs leading-5 transition-colors focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60 ${selected ? "bg-brand-wash text-app-text hover:bg-surface-2" : "bg-transparent hover:bg-surface-2"}`} disabled={presencePending || authStatus !== "authenticated"} onClick={() => void changePresence(choice)}><span className="grid size-5 shrink-0 place-items-center"><PresenceIndicator presence={toAvatarPresence(choice.availability, choice.activity)} label={choice.label} variant="compact" ringClassName="border-chat-menu-background" /></span><span className="min-w-0 flex-1 truncate text-xs">{choice.label}</span><span className="grid size-4 shrink-0 place-items-center">{selected && <Check size={14} className="text-brand-bright" />}</span></button></li>;
                     })}
                   </ul>
                   <div className="mt-2 border-t border-line pt-2">
-                    <label className="flex min-h-8 items-center justify-between gap-2 text-[11px] text-muted" htmlFor="presence-duration"><span className="leading-4">Redefinir status após</span><select id="presence-duration" className="min-h-8 w-28 rounded-md border border-line bg-surface-0 px-2 text-xs text-app-text focus-visible:outline-2 focus-visible:outline-brand" value={presenceDuration} onChange={(event) => setPresenceDuration(event.target.value as PresenceDuration)} disabled={presencePending}><option value="oneHour">1 hora</option><option value="fourHours">4 horas</option><option value="oneDay">1 dia</option></select></label>
+                    <label className="flex min-h-8 items-center justify-between gap-2 text-[11px] text-muted" htmlFor="presence-duration"><span className="leading-4">{t("top-bar.resetStatusAfter")}</span><select id="presence-duration" className="min-h-8 w-28 rounded-md border border-line bg-surface-0 px-2 text-xs text-app-text focus-visible:outline-2 focus-visible:outline-brand" value={presenceDuration} onChange={(event) => setPresenceDuration(event.target.value as PresenceDuration)} disabled={presencePending}><option value="oneHour">{t("top-bar.oneHour")}</option><option value="fourHours">{t("top-bar.fourHours")}</option><option value="oneDay">{t("top-bar.oneDay")}</option></select></label>
                   </div>
                 </>}
-                {profileMenuPage === "notifications" && <div className="grid gap-0"><p className="px-2 pb-1 text-[11px] leading-4 text-muted">O Teams pausa alertas quando seu status fica como Não perturbe.</p>{(["oneHour", "fourHours", "oneDay"] as const).map((duration) => <button key={duration} type="button" className="flex min-h-8 w-full cursor-pointer items-center justify-between rounded-md px-2 text-left text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending} onClick={() => void changePresence(presenceChoices.find((choice) => choice.value === "doNotDisturb")!, duration)}>{duration === "oneHour" ? "Por 1 hora" : duration === "fourHours" ? "Por 4 horas" : "Por 1 dia"}<ChevronRight size={14} className="text-muted" /></button>)}</div>}
-                {profileMenuPage === "work-location" && <div className="grid gap-0"><p className="mb-1 px-2 text-xs leading-4 text-muted">Este local fica ativo até o fim do dia.</p><ProfileMenuRow icon={<Building2 size={15} />} label="No escritório" onClick={() => void changeWorkLocation("office")} disabled={workLocationPending} selected={workLocation === "office"} trailing="none" /><ProfileMenuRow icon={<Home size={15} />} label="Trabalho remoto" onClick={() => void changeWorkLocation("remote")} disabled={workLocationPending} selected={workLocation === "remote"} trailing="none" /><ProfileMenuRow icon={<X size={15} />} label="Limpar local de trabalho" onClick={() => void changeWorkLocation("clear")} disabled={workLocationPending} trailing="none" />{workLocationPending && <p className="px-2 pt-1 text-xs text-muted" role="status">Salvando no Teams…</p>}</div>}
+                {profileMenuPage === "notifications" && <div className="grid gap-0"><p className="px-2 pb-1 text-[11px] leading-4 text-muted">{t("top-bar.notificationsPaused")}</p>{(["oneHour", "fourHours", "oneDay"] as const).map((duration) => <button key={duration} type="button" className="flex min-h-8 w-full cursor-pointer items-center justify-between rounded-md px-2 text-left text-xs transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending} onClick={() => void changePresence(presenceChoices.find((choice) => choice.value === "doNotDisturb")!, duration)}>{duration === "oneHour" ? t("top-bar.forOneHour") : duration === "fourHours" ? t("top-bar.forFourHours") : t("top-bar.forOneDay")}<ChevronRight size={14} className="text-muted" /></button>)}</div>}
+                {profileMenuPage === "work-location" && <div className="grid gap-0"><p className="mb-1 px-2 text-xs leading-4 text-muted">{t("top-bar.locationActiveToday")}</p><ProfileMenuRow icon={<Building2 size={15} />} label={t("top-bar.inOffice")} onClick={() => void changeWorkLocation("office")} disabled={workLocationPending} selected={workLocation === "office"} trailing="none" /><ProfileMenuRow icon={<Home size={15} />} label={t("top-bar.remoteWork")} onClick={() => void changeWorkLocation("remote")} disabled={workLocationPending} selected={workLocation === "remote"} trailing="none" /><ProfileMenuRow icon={<X size={15} />} label={t("top-bar.clearWorkLocation")} onClick={() => void changeWorkLocation("clear")} disabled={workLocationPending} trailing="none" />{workLocationPending && <p className="px-2 pt-1 text-xs text-muted" role="status">{t("top-bar.savingTeams")}</p>}</div>}
                 {profileMenuPage === "status-message" && <form className="grid gap-2" onSubmit={(event) => void saveStatusMessage(event)}>
-                  {presence?.statusMessage && <p className="whitespace-pre-wrap break-words rounded-md bg-surface-2 px-2 py-1.5 text-xs leading-4 text-muted">Atual: {presence.statusMessage}</p>}
-                  <label className="text-[11px] leading-4 text-muted" htmlFor="presence-status-message">Mensagem de status</label>
+                  {presence?.statusMessage && <p className="whitespace-pre-wrap break-words rounded-md bg-surface-2 px-2 py-1.5 text-xs leading-4 text-muted">{t("top-bar.current")} {presence.statusMessage}</p>}
+                  <label className="text-[11px] leading-4 text-muted" htmlFor="presence-status-message">{t("top-bar.statusMessageLabel")}</label>
                   <div className="relative">
-                    <textarea id="presence-status-message" className="min-h-[72px] w-full resize-y rounded-md border border-line bg-surface-0 px-2.5 py-2 pb-6 text-xs leading-5 text-app-text placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand" value={statusMessageDraft} maxLength={560} placeholder="Compartilhe o que as pessoas precisam saber" onChange={(event) => { setStatusMessageDraft(Array.from(event.target.value).slice(0, 280).join("")); setStatusMessageSaved(false); setStatusMessageIssue(""); }} disabled={presencePending} />
+                    <textarea id="presence-status-message" className="min-h-[72px] w-full resize-y rounded-md border border-line bg-surface-0 px-2.5 py-2 pb-6 text-xs leading-5 text-app-text placeholder:text-muted focus-visible:outline-2 focus-visible:outline-brand" value={statusMessageDraft} maxLength={560} placeholder={t("top-bar.statusMessagePlaceholder")} onChange={(event) => { setStatusMessageDraft(Array.from(event.target.value).slice(0, 280).join("")); setStatusMessageSaved(false); setStatusMessageIssue(""); }} disabled={presencePending} />
                     <span className="pointer-events-none absolute bottom-1.5 right-7 text-[11px] leading-4 text-muted" aria-live="polite">{Array.from(statusMessageDraft).length}/280</span>
                   </div>
-                  <label className="flex min-h-8 items-center justify-between gap-2 text-[11px] text-muted" htmlFor="status-message-duration"><span>Limpar mensagem após</span><select id="status-message-duration" className="min-h-8 w-28 rounded-md border border-line bg-surface-0 px-2 text-xs text-app-text focus-visible:outline-2 focus-visible:outline-brand" value={statusMessageDuration} onChange={(event) => setStatusMessageDuration(event.target.value as StatusMessageDuration)} disabled={presencePending}><option value="oneHour">1 hora</option><option value="fourHours">4 horas</option><option value="oneDay">1 dia</option></select></label>
-                  <button type="submit" className="mt-1 inline-flex min-h-8 justify-self-end items-center justify-center rounded-md border border-brand bg-brand px-3 text-xs font-medium text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending || !statusMessageDraft.trim()}>Salvar mensagem</button>{statusMessageSaved && <p className="text-[11px] text-good" role="status">Mensagem atualizada no Teams.</p>}{statusMessageIssue && <p className="text-[11px] text-danger" role="alert">{statusMessageIssue}</p>}
+                  <label className="flex min-h-8 items-center justify-between gap-2 text-[11px] text-muted" htmlFor="status-message-duration"><span>{t("top-bar.clearMessageAfter")}</span><select id="status-message-duration" className="min-h-8 w-28 rounded-md border border-line bg-surface-0 px-2 text-xs text-app-text focus-visible:outline-2 focus-visible:outline-brand" value={statusMessageDuration} onChange={(event) => setStatusMessageDuration(event.target.value as StatusMessageDuration)} disabled={presencePending}><option value="oneHour">{t("top-bar.oneHour")}</option><option value="fourHours">{t("top-bar.fourHours")}</option><option value="oneDay">{t("top-bar.oneDay")}</option></select></label>
+                  <button type="submit" className="mt-1 inline-flex min-h-8 justify-self-end items-center justify-center rounded-md border border-brand bg-brand px-3 text-xs font-medium text-text-on-accent transition-colors hover:bg-brand-hover focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60" disabled={presencePending || !statusMessageDraft.trim()}>{t("top-bar.saveMessage")}</button>{statusMessageSaved && <p className="text-[11px] text-good" role="status">{t("top-bar.messageUpdated")}</p>}{statusMessageIssue && <p className="text-[11px] text-danger" role="alert">{statusMessageIssue}</p>}
                 </form>}
-                {presencePending && profileMenuPage !== "notifications" && <p className="mt-2 text-[11px] text-muted" role="status">Salvando alteração…</p>}
+                {presencePending && profileMenuPage !== "notifications" && <p className="mt-2 text-[11px] text-muted" role="status">{t("top-bar.savingChange")}</p>}
                 {presenceIssue && <p className="mt-2 text-[11px] text-danger" role="alert">{presenceIssue}</p>}
               </div>
             </section>}

@@ -1,19 +1,21 @@
+import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { startupCopy } from "../auth/startup-copy";
+
 import { StartupExperience } from "../auth/StartupExperience";
 import type { ChatStartupStatus } from "./chat-startup-sync";
 
 const INITIAL_STATUS: ChatStartupStatus = { status: "started", stage: "restoring-session" };
 
 export function ChatStartupSplash() {
+  const { t } = useLocale();
   const [progress, setProgress] = useState<ChatStartupStatus>(INITIAL_STATUS);
   const [syncFailed, setSyncFailed] = useState(false);
   const [reloadRequired, setReloadRequired] = useState(false);
   const [issueCode, setIssueCode] = useState<string | null>(null);
   const watchdogTimer = useRef<number | undefined>(undefined);
-  const copy = startupCopy();
+
 
   function armWatchdog() {
     if (watchdogTimer.current !== undefined) window.clearTimeout(watchdogTimer.current);
@@ -95,7 +97,7 @@ export function ChatStartupSplash() {
       mode="splash"
       progress={progress}
       issueCode={syncFailed ? issueCode : null}
-      actionLabel={reloadRequired ? copy.reload : copy.retry}
+      actionLabel={reloadRequired ? t("startup.reload") : t("startup.retry")}
       onAction={retry}
     />
   );
