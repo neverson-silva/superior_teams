@@ -1,6 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { Dayjs } from "dayjs";
 import {
   AddRegular,
   ArrowClockwiseRegular,
@@ -26,16 +27,16 @@ import { ScheduleMeetingDialog } from "./ScheduleMeetingDialog";
 import { CalendarEventPopover } from "./CalendarEventPopover";
 import { CalendarEventContextMenu } from "./CalendarEventContextMenu";
 import { calendarEventAppearance } from "./calendarEventAppearance";
-import { createInstantMeeting, openMeetingPrejoinWindow, openPendingInstantMeetingPrejoinWindow, prepareInstantMeeting, type InstantMeeting, type PendingMeetingPrejoin } from "../meeting/meeting";
+import { createInstantMeeting, openMeetingPrejoinWindow, openPendingInstantMeetingPrejoinWindow, prepareInstantMeeting, resolveMeetingTitle, type InstantMeeting, type PendingMeetingPrejoin } from "../meeting/meeting";
 
 import { WeekGrid } from "./WeekGrid";
 import { MonthGrid } from "./MonthGrid";
 import { useAppStore } from "../../stores/app.store";
 import { useAuthStore } from "../../stores/auth.store";
-import { formatDate } from "../../i18n/format";
+import { accountDate, accountDayBoundary, dayjs } from "../../lib/date-time";
 
 import {
-  addDays, addMonths, calendarIssue, clockTime, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
+  addDays, addMonths, calendarEventDayRange, calendarIssue, compareCalendarEventStart, deleteCalendarEvent, duplicateCalendarEvent, eventDayBounds, forwardCalendarEvent, loadCachedCalendarRange, loadCalendarCategories, localDateKey, monthGridDayCount, monthGridStart, parseLocalDateKey, respondToCalendarEvent, syncCalendarRangeToCache, updateCalendarPersonalFields, weekStart,
   type CalendarResponse,
   type CalendarCategory, type CalendarEvent, type CalendarRange,
 } from "./calendar";
@@ -45,18 +46,19 @@ const noEvents: CalendarEvent[] = [];
 export function CalendarScreen({ onOpenChat, active = true, navigationRequest = null, onNavigationHandled }: {
   onOpenChat: (chatId: string, messageId?: string) => void;
   active?: boolean;
-  navigationRequest?: { eventId: string; startsAt: string; requestId: string } | null;
+  navigationRequest?: { eventId: string; startsAt: string; allDay?: boolean; requestId: string } | null;
   onNavigationHandled?: (requestId: string) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale, timeZone, formatDate, formatTime, formatNumber } = useLocale();
 
   const view = useAppStore((state) => state.calendarView);
   const setView = useAppStore((state) => state.setCalendarView);
-  const [todayKey, setTodayKey] = useState(() => localDateKey(new Date()));
+  const [today, setToday] = useState(() => ({ timeZone, key: localDateKey(accountDate(undefined, timeZone)) }));
+  const todayKey = today.timeZone === timeZone ? today.key : localDateKey(accountDate(undefined, timeZone));
   const [browsedDateKey, setBrowsedDateKey] = useState<string | null>(null);
   const selectedDateKey = browsedDateKey ?? todayKey;
-  const selectedDay = useMemo(() => parseLocalDateKey(selectedDateKey), [selectedDateKey]);
-  const week = useMemo(() => weekStart(selectedDay, locale), [selectedDay, locale]);
+  const selectedDay = useMemo(() => parseLocalDateKey(selectedDateKey, timeZone), [selectedDateKey, timeZone]);
+  const week = useMemo(() => weekStart(selectedDay, locale, timeZone), [selectedDay, locale, timeZone]);
   const accountId = useAuthStore((state) => state.currentUserProfile?.id ?? "");
   const currentUserName = useAuthStore((state) => state.currentUserProfile?.displayName?.trim() ?? "");
   const [attempt, setAttempt] = useState(0);
@@ -87,15 +89,15 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   const [categories, setCategories] = useState<CalendarCategory[]>([]);
   const [categoriesLoading, setCategoriesLoading] = useState(false);
   const categoriesRequested = useRef(false);
-  const pendingSearchNavigationRef = useRef<string | null>(null);
+  const pendingSearchNavigationRef = useRef<{ requestId: string; timeZone: string } | null>(null);
   const reload = () => {
     const nextAttempt = attempt + 1;
     setForceRefreshAttempt(nextAttempt);
     setAttempt(nextAttempt);
   };
-  const monthDays = monthGridDayCount(selectedDay, locale);
-  const rangeStart = view === "month" ? monthGridStart(selectedDay, locale) : view === "day" ? selectedDay : week;
-  const rangeEnd = addDays(rangeStart, view === "month" ? monthDays : view === "day" ? 1 : 7);
+  const dayCount = view === "month" ? monthGridDayCount(selectedDay, locale) : view === "day" ? 1 : 7;
+  const rangeStart = useMemo(() => view === "month" ? monthGridStart(selectedDay, locale, timeZone) : view === "day" ? selectedDay : week, [view, selectedDay, week, locale, timeZone]);
+  const rangeEnd = useMemo(() => addDays(rangeStart, dayCount, timeZone), [rangeStart, dayCount, timeZone]);
   const startsAt = rangeStart.toISOString();
   const endsAt = rangeEnd.toISOString();
   const rangeKey = `${accountId}:${startsAt}:${endsAt}`;
@@ -106,9 +108,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   // Treat an uncached range as loading on the first render, before the effect
   // starts, so the empty-state message never flashes while SQLite is queried.
   const pending = (!result && !issue) || loading?.key === requestKey;
-  const days = useMemo(() => view === "month"
-    ? Array.from({ length: monthDays }, (_, index) => addDays(monthGridStart(selectedDay, locale), index))
-    : view === "day" ? [selectedDay] : Array.from({ length: 7 }, (_, index) => addDays(week, index)), [view, selectedDay, week, monthDays, locale]);
+  const days = useMemo(() => Array.from({ length: dayCount }, (_, index) => index === 0 ? rangeStart : addDays(rangeStart, index, timeZone)), [dayCount, rangeStart, timeZone]);
   const selectedEvent = selected && (result?.events.find((event) => event.id === selected.id) ?? selected);
 
   useLayoutEffect(() => {
@@ -116,9 +116,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     let midnightTimer: number | undefined;
     const refreshToday = () => {
       window.clearTimeout(midnightTimer);
-      const now = new Date();
-      setTodayKey(localDateKey(now));
-      midnightTimer = window.setTimeout(refreshToday, addDays(now, 1).getTime() - now.getTime());
+      const now = accountDate(undefined, timeZone);
+      const key = localDateKey(now);
+      setToday((previous) => previous.timeZone === timeZone && previous.key === key ? previous : { timeZone, key });
+      midnightTimer = window.setTimeout(refreshToday, accountDayBoundary(key, true, timeZone).valueOf() - now.valueOf());
     };
     refreshToday();
     window.addEventListener("focus", refreshToday);
@@ -128,18 +129,24 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
       window.removeEventListener("focus", refreshToday);
       document.removeEventListener("visibilitychange", refreshToday);
     };
-  }, [active]);
+  }, [active, timeZone]);
 
   useEffect(() => {
     if (active) void prepareInstantMeeting().catch(() => {});
   }, [active, accountId]);
 
+  const navigationDateKey = navigationRequest ? navigationRequest.allDay
+    ? navigationRequest.startsAt.slice(0, 10)
+    : localDateKey(accountDate(navigationRequest.startsAt, timeZone)) : null;
+
   useEffect(() => {
-    if (!navigationRequest || !active || pendingSearchNavigationRef.current === navigationRequest.requestId) return;
-    pendingSearchNavigationRef.current = navigationRequest.requestId;
+    if (!navigationRequest || !navigationDateKey || !active) return;
+    const current = pendingSearchNavigationRef.current;
+    if (current?.requestId === navigationRequest.requestId && current.timeZone === timeZone) return;
+    pendingSearchNavigationRef.current = { requestId: navigationRequest.requestId, timeZone };
     setView("day");
-    navigateToDate(new Date(navigationRequest.startsAt));
-  }, [active, navigationRequest?.requestId]);
+    setBrowsedDateKey(navigationDateKey);
+  }, [active, navigationRequest?.requestId, navigationDateKey, timeZone]);
 
   useEffect(() => {
     if (!contextEvent || categoriesRequested.current) return;
@@ -194,7 +201,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     })();
 
     return () => { current = false; };
-  }, [active, forceRefresh, requestKey, rangeKey, accountId, rangeStart.getTime(), rangeEnd.getTime(), t("calendar-screen.issueLoad")]);
+  }, [active, forceRefresh, requestKey, rangeKey, accountId, startsAt, endsAt, t("calendar-screen.issueLoad")]);
 
   useEffect(() => {
     if (!active) return;
@@ -207,24 +214,27 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   const events = useMemo(() => {
     const synced = result?.events ?? noEvents;
     if (!created || synced.some((event) => event.id === created.id)) return synced;
-    const [start] = eventDayBounds(created);
-    return start >= rangeStart && start < rangeEnd ? [...synced, created] : synced;
-  }, [created, result, rangeStart, rangeEnd]);
+    const [start] = eventDayBounds(created, timeZone);
+    return start.valueOf() >= rangeStart.valueOf() && start.valueOf() < rangeEnd.valueOf() ? [...synced, created] : synced;
+  }, [created, result, rangeStart, rangeEnd, timeZone]);
+  const eventRanges = useMemo(() => events.map((event) => calendarEventDayRange(event, timeZone)), [events, timeZone]);
 
   useEffect(() => {
     const request = navigationRequest;
-    if (!request || !active || pendingSearchNavigationRef.current !== request.requestId || pending) return;
-    if (selectedDateKey !== localDateKey(new Date(request.startsAt))) return;
+    if (!request || !active || pendingSearchNavigationRef.current?.requestId !== request.requestId || pending) return;
+    if (selectedDateKey !== navigationDateKey) return;
     const event = events.find((item) => item.id === request.eventId);
     if (event) select(event);
     pendingSearchNavigationRef.current = null;
     onNavigationHandled?.(request.requestId);
-  }, [active, selectedDateKey, events, navigationRequest?.requestId, onNavigationHandled, pending]);
+  }, [active, selectedDateKey, events, navigationRequest?.requestId, navigationDateKey, onNavigationHandled, pending]);
 
-  const nextEvents = events
-    .filter((event) => !event.cancelled && new Date(event.endsAt).getTime() > Date.now())
-    .sort(compareCalendarEventStart)
+  const now = dayjs.utc().valueOf();
+  const nextEvents = eventRanges
+    .filter(({ event, end }) => !event.cancelled && end.valueOf() > now)
+    .sort((a, b) => compareCalendarEventStart(a.event, b.event))
     .slice(0, 4);
+  const clockTime = (date: Dayjs) => formatTime(date, { hour: "2-digit", minute: "2-digit" });
 
   function select(event: CalendarEvent, anchor?: HTMLElement) {
     setJoinIssue("");
@@ -238,17 +248,17 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     setSelectedAnchor(null);
   }
 
-  function navigateToDate(day: Date) {
+  function navigateToDate(day: Dayjs) {
     setBrowsedDateKey(localDateKey(day));
   }
 
   function navigateToToday() {
-    setTodayKey(localDateKey(new Date()));
+    setToday({ timeZone, key: localDateKey(accountDate(undefined, timeZone)) });
     setBrowsedDateKey(null);
   }
 
   function navigatePeriod(direction: -1 | 1) {
-    const next = view === "month" ? addMonths(selectedDay, direction) : addDays(selectedDay, direction * (view === "week" ? 7 : 1));
+    const next = view === "month" ? addMonths(selectedDay, direction, timeZone) : addDays(selectedDay, direction * (view === "week" ? 7 : 1), timeZone);
     navigateToDate(next);
   }
 
@@ -260,7 +270,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     if (quickMeetingPending) return;
 
     setQuickMeetingOpen(true);
-    setQuickMeetingTitle(currentUserName ? t("meeting.quickMeetingDefaultName", { arg1: currentUserName }) : t("meeting.instantTitle"));
+    setQuickMeetingTitle(resolveMeetingTitle(currentUserName ? t("meeting.quickMeetingDefaultName", { name: currentUserName }) : t("meeting.instantTitle"), currentUserName));
     setQuickMeeting(null);
     setQuickMeetingCopied(false);
     setQuickMeetingIssue("");
@@ -310,10 +320,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     }
   }
 
-  const periodTitle = titleCaseFirst(view === "month" ? formatDate(selectedDay, { month: "long", year: "numeric" }, locale) : view === "day" ? formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long", year: "numeric" }, locale) : formatDateRange(days[0], days[days.length - 1], locale), locale);
+  const periodTitle = titleCaseFirst(view === "month" ? formatDate(selectedDay, { month: "long", year: "numeric" }) : view === "day" ? formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long", year: "numeric" }) : formatDateRange(days[0], days[days.length - 1], formatDate, formatNumber), locale);
 
   function meetingCreated(event: CalendarEvent) {
-    const start = new Date(event.startsAt);
+    const [start] = eventDayBounds(event, timeZone);
     setCreated(event);
     navigateToDate(start);
     setScheduling(false);
@@ -328,7 +338,7 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     } : current);
     setCreated((current) => current?.id === event.id ? event : current);
     setEditingEvent(null);
-    navigateToDate(new Date(event.startsAt));
+    navigateToDate(eventDayBounds(event, timeZone)[0]);
     select(event);
     reload();
   }
@@ -363,19 +373,20 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     const popup = window.open("", "_blank", "popup,width=760,height=640");
     if (!popup) return;
     const escape = (value: string) => value.replace(/[&<>\"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[character]!);
-    const time = (value: string) => formatDate(value, { dateStyle: "full", timeStyle: event.allDay ? undefined : "short" }, locale);
+    const [start, end] = eventDayBounds(event, timeZone);
+    const time = (value: Dayjs) => formatDate(value, { dateStyle: "full", timeStyle: event.allDay ? undefined : "short" });
 
-    popup.document.write(`<!doctype html><html lang="${locale}"><meta charset="utf-8"><title>${escape(event.title)}</title><style>body{font:16px system-ui,sans-serif;max-width:720px;margin:48px auto}h1{font-size:24px}p{line-height:1.5}.meta{opacity:.7}</style><h1>${escape(event.title)}</h1><p class="meta">${escape(time(event.startsAt))}${event.allDay ? ` · ${t("calendar-screen.allDay")}` : ` – ${escape(time(event.endsAt))}`}</p>${event.location ? `<p>${t("calendar-screen.location")}: ${escape(event.location)}</p>` : ""}${event.description ? `<p>${escape(event.description).replace(/\n/g, "<br>")}</p>` : ""}<script>window.onload=()=>window.print()</script></html>`);
+    popup.document.write(`<!doctype html><html lang="${locale}"><meta charset="utf-8"><title>${escape(event.title)}</title><style>body{font:16px system-ui,sans-serif;max-width:720px;margin:48px auto}h1{font-size:24px}p{line-height:1.5}.meta{opacity:.7}</style><h1>${escape(event.title)}</h1><p class="meta">${escape(time(start))}${event.allDay ? ` · ${t("calendar-screen.allDay")}` : ` – ${escape(time(end))}`}</p>${event.location ? `<p>${t("calendar-screen.location")}: ${escape(event.location)}</p>` : ""}${event.description ? `<p>${escape(event.description).replace(/\n/g, "<br>")}</p>` : ""}<script>window.onload=()=>window.print()</script></html>`);
     popup.document.close();
   }
 
   function saveEventIcs(event: CalendarEvent) {
     const escape = (value: string) => value.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
-    const stamp = (value: string) => new Date(value).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
-    const dateStamp = (value: string) => value.slice(0, 10).replace(/-/g, "");
+    const stamp = (value?: string) => dayjs.utc(value).format("YYYYMMDD[T]HHmmss[Z]");
+    const dateStamp = (value: string) => dayjs.utc(value.slice(0, 10)).format("YYYYMMDD");
     const start = event.allDay ? `;VALUE=DATE:${dateStamp(event.startsAt)}` : `:${stamp(event.startsAt)}`;
     const end = event.allDay ? `;VALUE=DATE:${dateStamp(event.endsAt)}` : `:${stamp(event.endsAt)}`;
-    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SuperiorTeams//Calendar//", "CALSCALE:GREGORIAN", "BEGIN:VEVENT", `UID:${escape(event.id)}`, `DTSTAMP:${stamp(new Date().toISOString())}`, `DTSTART${start}`, `DTEND${end}`, `SUMMARY:${escape(event.title)}`];
+    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SuperiorTeams//Calendar//", "CALSCALE:GREGORIAN", "BEGIN:VEVENT", `UID:${escape(event.id)}`, `DTSTAMP:${stamp()}`, `DTSTART${start}`, `DTEND${end}`, `SUMMARY:${escape(event.title)}`];
     if (event.description) lines.push(`DESCRIPTION:${escape(event.description)}`);
     if (event.location) lines.push(`LOCATION:${escape(event.location)}`);
     if (event.joinUrl) lines.push(`URL:${escape(event.joinUrl)}`);
@@ -429,11 +440,10 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
     }
   }
 
-  const dayEvents = events.filter((event) => {
-    const [start, end] = eventDayBounds(event);
-    const nextDay = addDays(selectedDay, 1);
-    return start < nextDay && end > selectedDay;
-  }).sort(compareCalendarEventStart);
+  const selectedEnd = addDays(selectedDay, 1, timeZone).valueOf();
+  const dayEvents = eventRanges
+    .filter(({ start, end }) => start.valueOf() < selectedEnd && end.valueOf() > selectedDay.valueOf())
+    .sort((a, b) => compareCalendarEventStart(a.event, b.event));
 
   return (
     <section className="flex h-full min-h-0 w-full flex-col bg-surface-1" aria-label={t("calendar-screen.calendar")} onContextMenu={(e) => {
@@ -475,25 +485,25 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
         </div>
       )}
       <div className={`grid min-h-0 flex-1 overflow-hidden bg-surface-1 ${view === "week" ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_260px] max-[1100px]:grid-cols-[minmax(0,1fr)_240px] max-[900px]:grid-cols-1"}`}>
-        {view === "month" ? <MonthGrid days={days} events={events} selectedDay={selectedDay} selectedEventId={selectedEvent?.id} onSelect={select} onSelectDay={navigateToDate} /> : <WeekGrid days={days} events={events} onSelect={select} selectedEventId={selectedEvent?.id} selectedDay={selectedDay} onSelectDay={navigateToDate} showAllDayRow={view === "day"} />}
+        {view === "month" ? <MonthGrid days={days} ranges={eventRanges} selectedDay={selectedDay} selectedEventId={selectedEvent?.id} onSelect={select} onSelectDay={navigateToDate} /> : <WeekGrid days={days} ranges={eventRanges} onSelect={select} selectedEventId={selectedEvent?.id} selectedDay={selectedDay} onSelectDay={navigateToDate} showAllDayRow={view === "day"} />}
         {view !== "week" && <aside className="flex min-h-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-1 p-4 max-[900px]:hidden" aria-label={t("calendar-screen.dayAgenda")}>
           <MiniMonth days={days} selectedDay={selectedDay} onSelect={navigateToDate} highlightDays={false} />
           <section className="flex flex-col gap-2" aria-labelledby="selected-day-heading">
             <header className="flex items-end justify-between gap-2">
               <div className="min-w-0">
             <p className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">{t("calendar-screen.dayAgenda")}</p>
-                <h3 id="selected-day-heading" className="mt-1 truncate text-[15px] font-semibold capitalize text-app-text">{formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long" }, locale)}</h3>
+                <h3 id="selected-day-heading" className="mt-1 truncate text-[15px] font-semibold capitalize text-app-text">{formatDate(selectedDay, { weekday: "long", day: "numeric", month: "long" })}</h3>
               </div>
               <span className="shrink-0 rounded-full bg-surface-3 px-2 py-1 text-[10px] font-medium text-brand-bright">{dayEvents.length} {dayEvents.length === 1 ? t("calendar-screen.event") : t("calendar-screen.events")}</span>
             </header>
             {pending && dayEvents.length === 0 ? <p className="m-0 rounded-lg border border-line bg-surface-1 p-3 text-xs text-muted">{result ? t("calendar-screen.updating") : t("calendar-screen.loadingDay")}</p> : issue && !result ? <p className="m-0 rounded-lg border border-danger-border bg-danger-subtle p-3 text-xs text-danger">{t("calendar-screen.loadError")}</p> : dayEvents.length ? (
               <ul className="m-0 flex list-none flex-col gap-2 p-0">
-                {dayEvents.map((event) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
+                {dayEvents.map(({ event, start, end }) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
                   <button type="button" data-calendar-event-id={event.id} aria-pressed={selectedEvent?.id === event.id} onClick={(e) => select(event, e.currentTarget)} className={`group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border border-line p-3 text-left transition-colors hover:border-line hover:brightness-105 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.fill} ${event.cancelled ? "opacity-60" : ""} ${selectedEvent?.id === event.id ? "ring-2 ring-brand-bright" : ""}`}>
                     {!event.allDay && appearance.pill && <span className={`mt-0.5 h-9 w-1 shrink-0 rounded-full ${appearance.pill}`} aria-hidden="true" />}
                     <span className="min-w-0 flex-1">
                       <span className={`block truncate text-[13px] font-semibold ${appearance.text} ${event.cancelled ? "line-through" : ""}`}>{event.title}</span>
-                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><ClockRegular fontSize={12} />{event.allDay ? t("calendar-screen.allDay") : `${clockTime(new Date(event.startsAt))} – ${clockTime(new Date(event.endsAt))}`}</span>
+                      <span className="mt-1 flex items-center gap-1 text-[11px] text-muted"><ClockRegular fontSize={12} />{event.allDay ? t("calendar-screen.allDay") : `${clockTime(start)} – ${clockTime(end)}`}</span>
                       {event.location && <span className="mt-1 flex items-center gap-1 truncate text-[10px] text-muted"><LocationRegular fontSize={11} />{event.location}</span>}
                     </span>
                     <ArrowUpRightRegular fontSize={13} className="mt-0.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100" aria-hidden="true" />
@@ -509,11 +519,11 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
           <section className="border-t border-line pt-3" aria-labelledby="up-next-heading">
             <h3 id="up-next-heading" className="m-0 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">{t("calendar-screen.upcoming")}</h3>
             {nextEvents.length ? <ul className="mt-2 flex list-none flex-col gap-1 p-0">
-              {nextEvents.map((event) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
-                <button type="button" data-calendar-event-id={event.id} aria-pressed={selectedEvent?.id === event.id} className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors hover:brightness-110 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.fill} ${appearance.text} ${selectedEvent?.id === event.id ? "ring-1 ring-brand-bright" : ""}`} onClick={(e) => { navigateToDate(new Date(event.startsAt)); select(event, e.currentTarget); }}>
+              {nextEvents.map(({ event, start }) => { const appearance = calendarEventAppearance(event, locale); return <li key={event.id}>
+                <button type="button" data-calendar-event-id={event.id} aria-pressed={selectedEvent?.id === event.id} className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors hover:brightness-110 focus-visible:outline-2 focus-visible:outline-brand-bright ${appearance.fill} ${appearance.text} ${selectedEvent?.id === event.id ? "ring-1 ring-brand-bright" : ""}`} onClick={(e) => { navigateToDate(start); select(event, e.currentTarget); }}>
                   {appearance.pill && <span className={`h-4 w-1 shrink-0 rounded-full ${appearance.pill}`} aria-hidden="true" />}
                   <span className="min-w-0 flex-1 truncate">{event.title}</span>
-                  <span className="shrink-0 text-[10px] text-muted">{clockTime(new Date(event.startsAt))}</span>
+                  <span className="shrink-0 text-[10px] text-muted">{event.allDay ? t("calendar-screen.allDay") : clockTime(start)}</span>
                 </button>
               </li>; })}
             </ul> : <p className="mb-0 mt-2 text-xs text-muted">{t("calendar-screen.noUpcoming", { period: view === "month" ? t("calendar-screen.monthPeriod") : view === "day" ? t("calendar-screen.dayPeriod") : t("calendar-screen.weekPeriod") })}</p>}
@@ -611,12 +621,13 @@ export function CalendarScreen({ onOpenChat, active = true, navigationRequest = 
   );
 }
 
-function formatDateRange(start: Date, end: Date, locale: ReturnType<typeof useLocale>["locale"]) {
-  if (start.getTime() >= end.getTime()) return formatDate(start, { day: "numeric", month: "short", year: "numeric" }, locale);
-  if (start.getFullYear() === end.getFullYear() && start.getMonth() === end.getMonth()) {
-    return start.getDate() + "–" + formatDate(end, { day: "numeric", month: "short", year: "numeric" }, locale);
+function formatDateRange(start: Dayjs, end: Dayjs, formatDate: ReturnType<typeof useLocale>["formatDate"], formatNumber: ReturnType<typeof useLocale>["formatNumber"]) {
+  const dateOptions = { day: "numeric", month: "short", year: "numeric" } as const;
+  if (start.valueOf() >= end.valueOf()) return formatDate(start, dateOptions);
+  if (start.year() === end.year() && start.month() === end.month()) {
+    return `${formatNumber(start.date())}–${formatDate(end, dateOptions)}`;
   }
-  return formatDate(start, { day: "numeric", month: "short", year: "numeric" }, locale) + " – " + formatDate(end, { day: "numeric", month: "short", year: "numeric" }, locale);
+  return `${formatDate(start, dateOptions)} – ${formatDate(end, dateOptions)}`;
 }
 
 function titleCaseFirst(value: string, locale: ReturnType<typeof useLocale>["locale"]) {

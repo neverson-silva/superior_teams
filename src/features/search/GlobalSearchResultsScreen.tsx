@@ -23,7 +23,7 @@ import type {
 } from "./search-types";
 import { globalSearchCategories } from "./search-types";
 
-import { formatDate as formatLocalizedDate } from "../../i18n/format";
+import { accountDayBoundary, dayjs } from "../../lib/date-time";
 
 type RemoteMessagePage = {
   items: Array<{ messageId: string; chatId: string; summary: string; senderName: string; createdAt: string | null }>;
@@ -31,17 +31,12 @@ type RemoteMessagePage = {
 };
 type DirectoryPerson = { id: string; displayName: string | null; mail: string | null; userPrincipalName: string | null };
 
-function dayBoundary(value: string, inclusiveEnd = false) {
-  if (!value) return null;
-  const [year, month, day] = value.split("-").map(Number);
-  if (![year, month, day].every(Number.isFinite)) return null;
-  const localMidnight = new Date(year, month - 1, day + (inclusiveEnd ? 1 : 0));
-  return Number.isNaN(localMidnight.getTime()) ? null : localMidnight.toISOString();
-}
+const RESULT_DAY_FORMAT = { day: "2-digit", month: "short" } as const;
+const RESULT_DATE_FORMAT = { ...RESULT_DAY_FORMAT, hour: "2-digit", minute: "2-digit" } as const;
 
-function formatDate(value: string | null | undefined, locale: ReturnType<typeof useLocale>["locale"]) {
-  if (!value) return "";
-  return formatLocalizedDate(value, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }, locale);
+function dayBoundary(value: string, inclusiveEnd: boolean, timeZone: string) {
+  const boundary = accountDayBoundary(value, inclusiveEnd, timeZone);
+  return boundary.isValid() ? boundary.toISOString() : null;
 }
 
 function highlight(text: string, query: string) {
@@ -62,8 +57,8 @@ function mergeMessages(...groups: GlobalSearchMessage[][]) {
     byKey.set(key, current ? { ...item, chatTitle: item.chatTitle || current.chatTitle, chatType: item.chatType || current.chatType } : item);
   }
   return [...byKey.values()].sort((left, right) => {
-    const leftTime = left.createdAt ? new Date(left.createdAt).getTime() : 0;
-    const rightTime = right.createdAt ? new Date(right.createdAt).getTime() : 0;
+    const leftTime = left.createdAt ? dayjs.utc(left.createdAt).valueOf() : 0;
+    const rightTime = right.createdAt ? dayjs.utc(right.createdAt).valueOf() : 0;
     return rightTime - leftTime;
   });
 }
@@ -97,11 +92,13 @@ export function GlobalSearchResultsScreen({
   onOpenChannel: (channelId: string) => void;
   onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale, formatDate, timeZone } = useLocale();
   const [category, setCategory] = useState<GlobalSearchCategory>(initialCategory);
   const [senderFilter, setSenderFilter] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
+  const after = dayBoundary(fromDate, false, timeZone);
+  const before = dayBoundary(toDate, true, timeZone);
   const [localMessages, setLocalMessages] = useState<GlobalSearchMessage[]>([]);
   const [remoteMessages, setRemoteMessages] = useState<GlobalSearchMessage[]>([]);
   const [people, setPeople] = useState<GlobalSearchPerson[]>([]);
@@ -153,8 +150,8 @@ export function GlobalSearchResultsScreen({
         offset: 0,
         limit: limit + 1,
         sender: senderFilter.trim() || null,
-        after: dayBoundary(fromDate),
-        before: dayBoundary(toDate, true),
+        after,
+        before,
         chatId: null,
       }).then((items) => {
         if (active && request === localRequestId.current) {
@@ -192,7 +189,7 @@ export function GlobalSearchResultsScreen({
       setLocalLoading(false);
     });
     return () => { active = false; };
-  }, [category, t("search.global.localIssue"), fromDate, query, senderFilter, toDate]);
+  }, [after, before, category, t("search.global.localIssue"), query, senderFilter]);
 
   useEffect(() => {
     const request = ++remoteRequestId.current;
@@ -248,14 +245,14 @@ export function GlobalSearchResultsScreen({
   }, [cachedPeople, people]);
   const displayedMessages = useMemo(() => {
     const merged = mergeMessages(localMessages, remoteMessages);
-    const from = fromDate ? new Date(dayBoundary(fromDate) ?? 0).getTime() : Number.NEGATIVE_INFINITY;
-    const to = toDate ? new Date(dayBoundary(toDate, true) ?? 0).getTime() : Number.POSITIVE_INFINITY;
+    const from = after ? dayjs.utc(after).valueOf() : Number.NEGATIVE_INFINITY;
+    const to = before ? dayjs.utc(before).valueOf() : Number.POSITIVE_INFINITY;
     const sender = senderFilter.trim().toLocaleLowerCase();
     return merged.filter((item) => {
-      const time = item.createdAt ? new Date(item.createdAt).getTime() : 0;
+      const time = item.createdAt ? dayjs.utc(item.createdAt).valueOf() : 0;
       return (!sender || item.senderName.toLocaleLowerCase().includes(sender)) && time >= from && time < to;
     });
-  }, [fromDate, localMessages, remoteMessages, senderFilter, toDate]);
+  }, [after, before, localMessages, remoteMessages, senderFilter]);
 
   const displayedConversations = conversations.filter((item) => item.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const filteredMeetings = meetings.filter((item) => item.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
@@ -275,18 +272,19 @@ export function GlobalSearchResultsScreen({
     const canLoadLocal = localNextOffset !== null && ["all", "messages", "files", "images"].includes(category);
     if (canLoadLocal) {
       const offset = localNextOffset;
+      const localRequest = localRequestId.current;
       setLocalLoading(true);
       tasks.push(invoke<GlobalSearchMessage[]>("search_global_cached_messages", {
         query: query.trim(), category: category === "all" ? "all" : category,
         offset, limit: limit + 1, sender: senderFilter.trim() || null,
-        after: dayBoundary(fromDate), before: dayBoundary(toDate, true), chatId: null,
+        after, before, chatId: null,
       }).then((items) => {
-        if (request !== remoteRequestId.current) return;
+        if (request !== remoteRequestId.current || localRequest !== localRequestId.current) return;
         setLocalMessages((current) => mergeMessages(current, items.slice(0, limit)));
         setLocalNextOffset(items.length > limit ? offset + limit : null);
       }).catch(() => {
-        if (request === remoteRequestId.current) setLocalIssue(t("search.global.localMoreIssue"));
-      }).finally(() => { if (request === remoteRequestId.current) setLocalLoading(false); }));
+        if (request === remoteRequestId.current && localRequest === localRequestId.current) setLocalIssue(t("search.global.localMoreIssue"));
+      }).finally(() => { if (request === remoteRequestId.current && localRequest === localRequestId.current) setLocalLoading(false); }));
     }
     if (nextOffset !== null && (category === "all" || category === "messages")) {
       setRemoteLoading(true);
@@ -356,7 +354,7 @@ export function GlobalSearchResultsScreen({
           <h2 className="mb-2 text-sm font-semibold">{t("search.global.messages")}</h2>
           <div className="flex flex-col gap-2">
             {visibleMessages.map((item) => <button key={`${item.chatId}:${item.messageId}`} type="button" onClick={() => onOpenConversation(item.chatId, item.messageId)} className="flex cursor-pointer flex-col gap-2 rounded-lg border border-line bg-surface-1 px-4 py-3 text-left transition-colors hover:bg-surface-2">
-              <span className="flex min-w-0 items-center justify-between gap-3 border-b border-line-soft pb-2 text-xs text-muted"><span className="truncate">{item.chatTitle || t("search.global.foundConversation")}</span><time className="shrink-0">{formatDate(item.createdAt, locale)}</time></span>
+              <span className="flex min-w-0 items-center justify-between gap-3 border-b border-line-soft pb-2 text-xs text-muted"><span className="truncate">{item.chatTitle || t("search.global.foundConversation")}</span><time className="shrink-0">{item.createdAt && formatDate(item.createdAt, RESULT_DATE_FORMAT)}</time></span>
               <span className="flex gap-3"><span className="grid size-8 shrink-0 place-items-center rounded-full bg-surface-3 text-xs font-semibold text-muted">{item.senderName.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toLocaleUpperCase()}</span><span className="min-w-0"><span className="mb-1 block text-xs text-muted">{item.senderName}</span><span className="line-clamp-2 text-sm leading-5">{highlight(item.summary || t("search.global.noMessagePreview"), query)}</span></span></span>
             </button>)}
           </div>
@@ -375,7 +373,7 @@ export function GlobalSearchResultsScreen({
 
         {visibleMeetings.length > 0 && <section className="mb-6" aria-label={t("search.categories.meetings")}>
           <h2 className="mb-2 text-sm font-semibold">{t("search.categories.meetings")}</h2>
-          <div className="flex flex-col gap-2">{visibleMeetings.map((item) => <button key={item.id} type="button" onClick={() => onOpenCalendarEvent(item)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 px-4 py-3 text-left hover:bg-surface-2"><CalendarMonthRegular fontSize={18} className="shrink-0 text-muted" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{formatDate(item.startsAt, locale)}{item.location ? ` · ${item.location}` : ""}</span></span></button>)}</div>
+          <div className="flex flex-col gap-2">{visibleMeetings.map((item) => <button key={item.id} type="button" onClick={() => onOpenCalendarEvent(item)} className="flex cursor-pointer items-center gap-3 rounded-lg border border-line bg-surface-1 px-4 py-3 text-left hover:bg-surface-2"><CalendarMonthRegular fontSize={18} className="shrink-0 text-muted" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{item.title}</span><span className="block truncate text-xs text-muted">{formatDate(item.allDay ? item.startsAt.slice(0, 10) : item.startsAt, item.allDay ? RESULT_DAY_FORMAT : RESULT_DATE_FORMAT)}{item.location ? ` · ${item.location}` : ""}</span></span></button>)}</div>
         </section>}
 
         {!localLoading && !remoteLoading && !count && !localIssue && !remoteIssue && <div className="flex min-h-36 flex-col items-center justify-center text-center text-sm text-muted"><SearchRegular fontSize={24} className="mb-2 opacity-50" /><p>{t("search.global.noResults", { category: t(categoryResultLabel(category)).toLocaleLowerCase(locale) })}</p><p className="mt-1 text-xs">{t("search.global.localScope")}</p></div>}

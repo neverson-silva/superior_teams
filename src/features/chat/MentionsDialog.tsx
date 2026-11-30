@@ -1,5 +1,4 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { formatMessage } from "../../i18n/format";
 import {
   ArrowClockwiseRegular,
   CheckmarkRegular,
@@ -9,7 +8,7 @@ import {
   SpinnerIosRegular,
 } from "@fluentui/react-icons";
 import { useEffect } from "react";
-import { formatDate } from "../../i18n/format";
+import { dayjs } from "../../lib/date-time";
 
 export type Mention = {
   activityId: string;
@@ -38,15 +37,9 @@ type MentionsDialogProps = {
   onOpenConversation: (mention: Mention) => void;
 };
 
-function formatMentionTime(timestampMs: number, locale: ReturnType<typeof useLocale>["locale"]) {
-  const date = new Date(timestampMs);
-  if (!Number.isFinite(timestampMs) || Number.isNaN(date.getTime())) return formatMessage("message-dialog.unavailableDate");
-  return formatDate(date, { dateStyle: "medium", timeStyle: "short" }, locale);
-}
-
 function mentionDateTime(timestampMs: number) {
-  const date = new Date(timestampMs);
-  return Number.isFinite(timestampMs) && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
+  const date = dayjs.utc(timestampMs);
+  return date.isValid() ? date.toISOString() : undefined;
 }
 
 function canOpenChatMention(mention: Mention) {
@@ -72,7 +65,7 @@ export function MentionsDialog({
   onMarkAllRead,
   onOpenConversation,
 }: MentionsDialogProps) {
-  const { t, locale } = useLocale();
+  const { t, formatDate } = useLocale();
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -168,7 +161,7 @@ export function MentionsDialog({
                         </div>
                         {mention.threadTopic && <p className="mt-1 truncate text-xs text-muted">{mention.threadTopic}</p>}
                       </div>
-                      <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={mentionDateTime(mention.timestampMs)}>{formatMentionTime(mention.timestampMs, locale)}</time>
+                      <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={mentionDateTime(mention.timestampMs)}>{formatDate(mention.timestampMs, { dateStyle: "medium", timeStyle: "short" }) || t("message-dialog.unavailableDate")}</time>
                     </div>
                     <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{mention.preview || t("message-dialog.previewUnavailable")}</p>
                     <div className="mt-3 flex flex-wrap justify-end gap-2">

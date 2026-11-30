@@ -1,5 +1,4 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { formatMessage } from "../../i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type KeyboardEvent, type UIEvent } from "react";
 import {
@@ -13,7 +12,7 @@ import {
   SpinnerIosRegular,
 } from "@fluentui/react-icons";
 import { readAppError } from "../../lib/app-error";
-import { formatDate } from "../../i18n/format";
+import { accountDate, accountDayBoundary } from "../../lib/date-time";
 
 export type ConversationSearchResult = {
   messageId: string;
@@ -33,22 +32,16 @@ type SearchPage = {
 type SearchFilters = { sender: string; after: string; before: string; attachmentsOnly: boolean; mentionsOnly: boolean };
 const emptyFilters: SearchFilters = { sender: "", after: "", before: "", attachmentsOnly: false, mentionsOnly: false };
 
-function searchDateBoundary(value: string, endOfDay = false) {
-  if (!value) return "";
-  const [year, month, day] = value.split("-").map(Number);
-  if (![year, month, day].every(Number.isFinite)) return "";
-  // Date inputs are calendar days in the user's local timezone. Send UTC
-  // instants for local midnight, using the next midnight for an inclusive
-  // "Até" date so the entire selected day is included.
-  const boundary = new Date(year, month - 1, day + (endOfDay ? 1 : 0));
-  return Number.isNaN(boundary.getTime()) ? "" : boundary.toISOString();
+function searchDateBoundary(value: string, endOfDay: boolean, timeZone: string) {
+  const boundary = accountDayBoundary(value, endOfDay, timeZone);
+  return boundary.isValid() ? boundary.toISOString() : null;
 }
 
-function toApiFilters(filters: SearchFilters) {
+function toApiFilters(filters: SearchFilters, timeZone: string) {
   return {
     sender: filters.sender.trim() || null,
-    after: searchDateBoundary(filters.after) || null,
-    before: searchDateBoundary(filters.before, true) || null,
+    after: searchDateBoundary(filters.after, false, timeZone),
+    before: searchDateBoundary(filters.before, true, timeZone),
     attachmentsOnly: filters.attachmentsOnly,
     mentionsOnly: filters.mentionsOnly,
   };
@@ -60,25 +53,19 @@ type Props = {
   onSelect: (result: ConversationSearchResult, isCurrent: () => boolean) => Promise<void>;
 };
 
-function formatResultDate(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return formatDate(date, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }, locale);
-}
-
-function groupResultsByMonth(items: ConversationSearchResult[], locale: ReturnType<typeof useLocale>["locale"]) {
+function groupResultsByMonth(items: ConversationSearchResult[], { formatDate, t, timeZone }: ReturnType<typeof useLocale>) {
   const groups: Array<{ key: string; label: string; items: ConversationSearchResult[] }> = [];
   const byKey = new Map<string, (typeof groups)[number]>();
   for (const item of items) {
-    const date = new Date(item.createdAt);
-    const key = Number.isNaN(date.getTime()) ? "unknown" : `${date.getFullYear()}-${date.getMonth()}`;
+    const date = accountDate(item.createdAt, timeZone);
+    const key = date.isValid() ? date.format("YYYY-MM") : "unknown";
     let group = byKey.get(key);
     if (!group) {
       group = {
         key,
         label: key === "unknown"
-          ? formatMessage("search.conversation.unknownDate")
-          : formatDate(date, { month: "long", year: "numeric" }, locale),
+          ? t("search.conversation.unknownDate")
+          : formatDate(date, { month: "long", year: "numeric" }),
         items: [],
       };
       byKey.set(key, group);
@@ -100,7 +87,8 @@ function HighlightedSummary({ text, term }: { text: string; term: string }) {
 }
 
 export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
-  const { t, locale } = useLocale();
+  const formatting = useLocale();
+  const { t, timeZone, formatDate } = formatting;
   const [term, setTerm] = useState("");
   const [items, setItems] = useState<ConversationSearchResult[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
@@ -158,7 +146,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
 
     setLoading(true);
     const timer = window.setTimeout(() => {
-      void invoke<SearchPage>("search_conversation_messages", { chatId, query: normalized, offset: 0, filters: toApiFilters(activeFilters) })
+      void invoke<SearchPage>("search_conversation_messages", { chatId, query: normalized, offset: 0, filters: toApiFilters(activeFilters, timeZone) })
         .then((page) => {
           if (request !== requestId.current || termRef.current.trim() !== normalized || JSON.stringify(filtersRef.current) !== JSON.stringify(activeFilters)) return;
           setItems(page.items);
@@ -178,7 +166,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
         });
     }, 240);
     return () => window.clearTimeout(timer);
-  }, [chatId, term, filtersKey]);
+  }, [chatId, term, filtersKey, timeZone]);
 
   const loadMore = async () => {
     if (nextOffset === null || loadMoreLockRef.current || executedTerm !== term.trim()) return;
@@ -194,7 +182,7 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
     loadMoreLockRef.current = true;
     setLoadingMore(true);
     try {
-      const page = await invoke<SearchPage>("search_conversation_messages", { chatId, query: normalized, offset, filters: toApiFilters(activeFilters) });
+      const page = await invoke<SearchPage>("search_conversation_messages", { chatId, query: normalized, offset, filters: toApiFilters(activeFilters, timeZone) });
       if (!isCurrentPage()) return;
       setItems((current) => {
         const known = new Set(current.map((item) => item.messageId));
@@ -343,12 +331,12 @@ export function ConversationSearchPanel({ chatId, onClose, onSelect }: Props) {
               : items.length > 0 || nextOffset !== null ? <>
                 {items.length > 0 && <div className="flex items-center justify-between px-3 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted"><span>{t("search.conversation.messages")}</span><span>{items.length}{hasMoreHistory ? "+" : ""}</span></div>}
                 {items.length > 0 && <div className="grid gap-3">
-                  {groupResultsByMonth(items, locale).map((group) => <section key={group.key} aria-label={group.label}>
+                  {groupResultsByMonth(items, formatting).map((group) => <section key={group.key} aria-label={group.label}>
                     <h3 className="sticky top-0 z-10 mb-1 bg-surface-1 px-3 py-1 text-[11px] font-semibold capitalize text-muted">{group.label}</h3>
                     <ul className="m-0 list-none space-y-1 p-0">
                       {group.items.map((item) => <li key={item.messageId}>
                         <button ref={(element) => { if (element) resultButtonRefs.current.set(item.messageId, element); else resultButtonRefs.current.delete(item.messageId); }} type="button" className={`group w-full cursor-pointer rounded-md border px-3 py-2 text-left transition-colors hover:border-line hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-brand-bright disabled:cursor-wait disabled:opacity-70 ${selectedResultId === item.messageId ? "border-line bg-surface-2" : "border-transparent bg-transparent"}`} disabled={openingMessageId !== null} onClick={() => void selectResult(item)}>
-                          <span className="mb-1 flex min-w-0 items-center justify-between gap-3 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{item.isMine ? t("search.conversation.you") : item.senderName}</span><time className="shrink-0">{formatResultDate(item.createdAt, locale)}</time></span>
+                          <span className="mb-1 flex min-w-0 items-center justify-between gap-3 text-[11px] text-muted"><span className="truncate font-medium text-app-text">{item.isMine ? t("search.conversation.you") : item.senderName}</span><time className="shrink-0">{formatDate(item.createdAt, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) || item.createdAt}</time></span>
                           <span className="block line-clamp-2 break-words text-[12px] leading-4 text-muted group-hover:text-app-text"><HighlightedSummary text={item.summary} term={executedTerm} /></span>
                           {openingMessageId === item.messageId && <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted"><SpinnerIosRegular fontSize={12} className="animate-spin" /> {t("search.conversation.opening")}</span>}
                         </button>

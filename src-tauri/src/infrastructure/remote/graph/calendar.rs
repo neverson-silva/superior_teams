@@ -114,6 +114,27 @@ fn graph_schedule_time(value: &str) -> Result<String, AppError> {
 }
 
 impl GraphClient {
+    pub async fn mailbox_time_zone(&self, user_id: &str) -> Result<Option<String>, AppError> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum TimeZoneResponse {
+            Value { value: Option<String> },
+            Text(String),
+        }
+
+        let response = self
+            .request_json(
+                Request::get(graph_url(&["users", user_id, "mailboxSettings", "timeZone"])?),
+                "MailboxSettings.Read",
+            )
+            .await?;
+        Ok(match response {
+            TimeZoneResponse::Value { value } => value,
+            TimeZoneResponse::Text(value) => Some(value),
+        }
+        .filter(|value| !value.trim().is_empty()))
+    }
+
     pub async fn list_calendar_categories(&self) -> Result<Vec<CalendarCategory>, AppError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

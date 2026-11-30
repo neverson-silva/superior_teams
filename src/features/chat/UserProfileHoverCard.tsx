@@ -1,4 +1,5 @@
 import { useLocale } from "../../i18n/LocaleProvider";
+import { dayjs } from "../../lib/date-time";
 import { createPortal } from "react-dom";
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type FormEvent, type PointerEvent, type ReactNode, type Ref } from "react";
 import {
@@ -414,8 +415,8 @@ function readProfileSchedule(key: string, mail: string) {
   const now = Date.now();
   const cached = scheduleCache.get(key);
   if (cached && cached.expiresAt > now) return cached.request;
-  const start = new Date(now - 60_000);
-  const end = new Date(start.getTime() + 24 * 60 * 60_000);
+  const start = dayjs.utc(now).subtract(1, "minute");
+  const end = start.add(1, "day");
   const request = loadCalendarAvailability([mail], start.toISOString(), end.toISOString())
     .then(({ schedules }) => schedules.find((schedule) => schedule.email.toLowerCase() === mail) ?? null)
     .catch(() => null);
@@ -434,7 +435,7 @@ function ProfileAvailability({ mail, presence, presenceLoading, label }: {
   presenceLoading: boolean;
   label: string;
 }) {
-  const { t, formatDate, formatTime, formatNumber } = useLocale();
+  const { t, formatDate, formatTime, formatNumber, timeZone: accountTimeZone } = useLocale();
   const accountId = useAuthStore((state) => state.status === "authenticated" && state.profileVerified ? state.currentUserProfile?.id : undefined);
   const address = mail.toLowerCase();
   const key = accountId && address.includes("@") ? `${accountId}:${address}` : "";
@@ -465,7 +466,7 @@ function ProfileAvailability({ mail, presence, presenceLoading, label }: {
   const workingHours = schedule?.workingHours;
   const timeZone = profileTimeZone(workingHours?.timeZone);
   const time = formatTime(now, { hour: "numeric", minute: "2-digit", timeZone });
-  const difference = timeZone ? profileTimeZoneOffsetMinutes(timeZone, now) : null;
+  const difference = timeZone ? profileTimeZoneOffsetMinutes(timeZone, now, accountTimeZone) : null;
   const localTimeLabel = difference === null ? t("profile-hover.localTime", { time })
     : difference === 0 ? t("profile-hover.sameLocalTime", { time })
       : t(difference > 0 ? "profile-hover.timeAhead" : "profile-hover.timeBehind", {

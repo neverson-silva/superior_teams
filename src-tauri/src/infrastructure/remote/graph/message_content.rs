@@ -635,12 +635,7 @@ fn walk(
 fn quote_time_from_id(message_id: &str) -> Option<String> {
     let millis = message_id.parse::<i64>().ok()?;
     let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)?;
-    Some(
-        timestamp
-            .with_timezone(&chrono::Local)
-            .format("%d/%m/%Y %H:%M")
-            .to_string(),
-    )
+    Some(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 fn append_exact_text(node: NodeRef<'_, Node>, output: &mut String) {
@@ -1264,7 +1259,7 @@ mod tests {
         assert!(matches!(
             parsed.blocks.first(),
             Some(MessageBlock::Quote { sender_name: Some(sender), time: Some(time), .. })
-                if sender == "Vitor Hugo Arthuzo" && time.contains('/') && time.contains(':')
+                if sender == "Vitor Hugo Arthuzo" && time == "2024-04-05T19:34:38.901Z"
         ));
     }
 

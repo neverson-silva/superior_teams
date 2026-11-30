@@ -17,8 +17,8 @@ export function CalendarEventRow({ event, selected, onSelect, density = "week", 
   density?: "month" | "week";
   segment?: CalendarEventSegment;
 }) {
-  const { t, locale, formatTime } = useLocale();
-  const [start] = eventDayBounds(event);
+  const { t, locale, timeZone, formatTime } = useLocale();
+  const [start] = eventDayBounds(event, timeZone);
   const appearance = calendarEventAppearance(event, locale);
   const allDayLabel = t("calendar-screen.allDayRow");
   const recurringLabel = t("calendar-screen.recurring");

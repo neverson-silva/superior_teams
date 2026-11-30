@@ -5,6 +5,7 @@ use crate::{
         CalendarPersonalPatch, CalendarRange, CalendarResponse, EditCalendarEvent,
         ForwardCalendarEvent, ScheduleMeeting,
     },
+    domain::message::same_user,
     errors::AppError,
 };
 use std::time::Duration;
@@ -19,6 +20,42 @@ async fn ensure_calendar_account_identity(state: &AppState) -> Result<(), AppErr
         state.engine.ensure_current_user_id().await?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_account_time_zone(
+    account_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, AppError> {
+    let Some(local_id) = state.database.current_user_id().await? else {
+        return Ok(None);
+    };
+    if !same_user(&local_id, &account_id) {
+        return Ok(None);
+    }
+    let object_id = local_id.trim().to_ascii_lowercase();
+    let object_id = object_id.strip_prefix("8:orgid:").unwrap_or(&object_id);
+    let Ok(object_id) = uuid::Uuid::parse_str(object_id) else {
+        return Ok(None);
+    };
+    let time_zone = tokio::time::timeout(
+        Duration::from_secs(35),
+        state.graph.mailbox_time_zone(&object_id.to_string()),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            "calendar_time_zone_timeout",
+            "O fuso horário da conta não foi recebido a tempo.",
+        )
+    })??;
+
+    Ok(state
+        .database
+        .current_user_id()
+        .await?
+        .filter(|current_id| same_user(current_id, &local_id))
+        .and(time_zone))
 }
 
 #[tauri::command]

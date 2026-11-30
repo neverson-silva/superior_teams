@@ -15,12 +15,13 @@ import {
   VideoRegular,
 } from "@fluentui/react-icons";
 import { readAppError } from "../../lib/app-error";
+import { accountDate, accountDayBoundary, dayjs } from "../../lib/date-time";
 import { isReauthenticationIssue, useAuthStore } from "../../stores/auth.store";
-import { addDays, calendarIssue, eventDayBounds, loadCalendarRange, type CalendarEvent } from "../calendar/calendar";
+import { calendarIssue, eventDayBounds, loadCalendarRange, type CalendarEvent } from "../calendar/calendar";
 import { openMeetingPrejoinWindow } from "../meeting/meeting";
 
 import type { Conversation } from "./chat-types";
-import { formatDate, formatNumber } from "../../i18n/format";
+import { formatNumber } from "../../i18n/format";
 
 type CallHistoryEntry = {
   id: string;
@@ -52,7 +53,7 @@ export function CallsSidebar({
   onClose: () => void;
   onNavigate: () => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale, formatDate, timeZone } = useLocale();
 
   const [tab, setTab] = useState<SidebarTab>("calls");
   const [filter, setFilter] = useState<CallFilter>("all");
@@ -60,7 +61,7 @@ export function CallsSidebar({
   const [callsLoading, setCallsLoading] = useState(false);
   const [callsIssue, setCallsIssue] = useState("");
   const [callsAttempt, setCallsAttempt] = useState(0);
-  const [agenda, setAgenda] = useState<{ dayKey: string; events: CalendarEvent[] } | null>(null);
+  const [agenda, setAgenda] = useState<{ rangeKey: string; events: CalendarEvent[] } | null>(null);
   const [agendaLoading, setAgendaLoading] = useState(false);
   const [agendaIssue, setAgendaIssue] = useState("");
   const [agendaAttempt, setAgendaAttempt] = useState(0);
@@ -68,8 +69,9 @@ export function CallsSidebar({
   const [openingEventId, setOpeningEventId] = useState<string | null>(null);
   const [openingIssue, setOpeningIssue] = useState("");
 
-  const today = new Date();
-  const dayKey = `${today.getFullYear()}-${today.getMonth()}-${today.getDate()}`;
+  const today = accountDate(undefined, timeZone);
+  const dayKey = today.format("YYYY-MM-DD");
+  const rangeKey = `${timeZone}:${dayKey}`;
   const callsFiltered = useMemo(() => calls.filter((call) => {
     if (filter === "meetings") return call.isMeeting;
     if (filter === "missed") return call.direction === "incoming" && call.outcome === "missed";
@@ -109,14 +111,13 @@ export function CallsSidebar({
     if (!open || tab !== "agenda") return;
     let active = true;
     const requestId = ++agendaRequest.current;
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const end = addDays(start, 1);
+    const start = accountDayBoundary(dayKey, false, timeZone);
+    const end = accountDayBoundary(dayKey, true, timeZone);
     setAgendaLoading(true);
     setAgendaIssue("");
     void loadCalendarRange(start, end).then((result) => {
       if (active && agendaRequest.current === requestId) {
-        setAgenda({ dayKey, events: result.events.filter((event) => !event.cancelled) });
+        setAgenda({ rangeKey, events: result.events.filter((event) => !event.cancelled) });
       }
     }, (error: unknown) => {
       if (active && agendaRequest.current === requestId) {
@@ -129,9 +130,9 @@ export function CallsSidebar({
       active = false;
       if (agendaRequest.current === requestId) agendaRequest.current += 1;
     };
-  }, [agendaAttempt, t("calls.agendaLoadError"), dayKey, open, tab]);
+  }, [agendaAttempt, t("calls.agendaLoadError"), dayKey, open, rangeKey, tab, timeZone]);
 
-  const todaysEvents = agenda?.dayKey === dayKey ? agenda.events : [];
+  const todaysEvents = agenda?.rangeKey === rangeKey ? agenda.events : [];
   const missedCount = calls.filter((call) => call.direction === "incoming" && call.outcome === "missed").length;
   const meetingCount = calls.filter((call) => call.isMeeting).length;
   const callDuration = calls.reduce((total, call) => total + (call.durationSeconds ?? 0), 0);
@@ -198,7 +199,7 @@ export function CallsSidebar({
               const canOpenChat = Boolean(call.threadId && chats.some((chat) => chat.id === call.threadId));
               const peerId = call.peerId?.trim().replace(/^8:orgid:/i, "").toLocaleLowerCase();
               const peerName = call.peerName?.trim() || (peerId ? peerNames.get(peerId) : undefined) || null;
-              return <CallCard key={call.id} call={{ ...call, peerName }} canOpenChat={canOpenChat} locale={locale} onOpenChat={() => call.threadId && onOpenChat(call.threadId)} />;
+              return <CallCard key={call.id} call={{ ...call, peerName }} canOpenChat={canOpenChat} onOpenChat={() => call.threadId && onOpenChat(call.threadId)} />;
             })}
           </div>
           <button type="button" className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarMonthRegular fontSize={15} className="text-brand-bright" /> {t("calls.scheduleNext")}</button>
@@ -206,14 +207,14 @@ export function CallsSidebar({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 [scrollbar-width:thin] [scrollbar-color:var(--surface-3)_transparent]" role="tabpanel" aria-label={t("calls.agendaLabel")}>
           <section className="rounded-xl border border-line bg-surface-2 p-3.5">
-            <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><CalendarMonthRegular fontSize={20} /></span><div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{t("calls.today")}</h3><p className="mt-1 text-xs capitalize text-muted">{formatDate(today, { weekday: "long", day: "numeric", month: "long" }, locale)}</p></div><button type="button" aria-label={t("calls.refreshCalls")} title={t("calls.refreshCalls")} onClick={() => setAgendaAttempt((value) => value + 1)} disabled={agendaLoading} className="grid size-8 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:opacity-50"><ArrowClockwiseRegular fontSize={14} className={agendaLoading ? "animate-spin" : ""} /></button></div>
+            <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-brand-wash text-brand-bright"><CalendarMonthRegular fontSize={20} /></span><div className="min-w-0 flex-1"><h3 className="text-sm font-semibold text-app-text">{t("calls.today")}</h3><p className="mt-1 text-xs capitalize text-muted">{formatDate(today, { weekday: "long", day: "numeric", month: "long" })}</p></div><button type="button" aria-label={t("calls.refreshCalls")} title={t("calls.refreshCalls")} onClick={() => setAgendaAttempt((value) => value + 1)} disabled={agendaLoading} className="grid size-8 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text disabled:opacity-50"><ArrowClockwiseRegular fontSize={14} className={agendaLoading ? "animate-spin" : ""} /></button></div>
           </section>
           {agendaIssue && <div className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert"><span>{agendaIssue}</span><button type="button" className="self-start underline underline-offset-2" onClick={() => setAgendaAttempt((value) => value + 1)}>{t("calls.agendaRetry")}</button></div>}
           {agendaLoading && todaysEvents.length === 0 && <p className="rounded-lg px-1 py-3 text-xs text-muted" role="status">{t("calls.loadingAgenda")}</p>}
           {!agendaLoading && !agendaIssue && todaysEvents.length === 0 && <div className="rounded-xl border border-dashed border-line bg-surface-2 px-4 py-8 text-center"><span className="mx-auto mb-3 grid size-11 place-items-center rounded-full bg-surface-3 text-muted"><CalendarMonthRegular fontSize={20} /></span><p className="text-sm font-medium text-app-text">{t("calls.noMeetingToday")}</p><p className="mt-1 text-xs leading-5 text-muted">{t("calls.calendarEventsAppear")}</p></div>}
-          {todaysEvents.length > 0 && <div className="flex flex-col gap-2">{todaysEvents.map((event) => <AgendaCard key={event.id} event={event} opening={openingEventId === event.id} locale={locale} onJoin={() => void joinEvent(event)} />)}</div>}
+          {todaysEvents.length > 0 && <div className="flex flex-col gap-2">{todaysEvents.map((event) => <AgendaCard key={event.id} event={event} opening={openingEventId === event.id} onJoin={() => void joinEvent(event)} />)}</div>}
           {openingIssue && <p className="rounded-lg border border-warning/30 bg-warning/10 p-3 text-xs text-warning" role="alert">{openingIssue}</p>}
-          {agenda?.dayKey === dayKey && agenda.events.length > 0 && agenda.events.some((event) => event.joinUrl) && <p className="text-[10px] leading-4 text-muted">{t("calls.openEventHint")}</p>}
+          {todaysEvents.some((event) => event.joinUrl) && <p className="text-[10px] leading-4 text-muted">{t("calls.openEventHint")}</p>}
           <button type="button" className="mt-auto inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg border border-line bg-surface-2 px-3 text-xs font-semibold text-app-text transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand" onClick={onNavigate}><CalendarMonthRegular fontSize={15} className="text-brand-bright" /> {t("calls.fullCalendar")} <ChevronRightRegular fontSize={14} /></button>
         </div>
       )}
@@ -225,37 +226,34 @@ function FilterButton({ active, onClick, children }: { active: boolean; onClick:
   return <button type="button" onClick={onClick} aria-pressed={active} className={`min-h-7 rounded-full border px-2.5 text-[10px] transition-colors focus-visible:outline-2 focus-visible:outline-brand ${active ? "border-brand bg-brand-wash text-brand-bright" : "border-line bg-surface-1 text-muted hover:bg-surface-2 hover:text-app-text"}`}>{children}</button>;
 }
 
-function CallCard({ call, canOpenChat, locale, onOpenChat }: { call: CallHistoryEntry; canOpenChat: boolean; locale: ReturnType<typeof useLocale>["locale"]; onOpenChat: () => void }) {
-  const { t } = useLocale();
+function CallCard({ call, canOpenChat, onOpenChat }: { call: CallHistoryEntry; canOpenChat: boolean; onOpenChat: () => void }) {
+  const { t, locale, formatDate, timeZone } = useLocale();
 
+  const date = accountDate(call.startedAt, timeZone);
+  const sameDay = date.format("YYYY-MM-DD") === accountDate(undefined, timeZone).format("YYYY-MM-DD");
+  const timestamp = formatDate(date, sameDay ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit" });
   const missed = call.direction === "incoming" && call.outcome === "missed";
   const Icon = missed ? CallMissedRegular : call.direction === "incoming" ? CallInboundRegular : CallOutboundRegular;
   const title = call.peerName || (call.isMeeting ? t("calls.teamsMeeting") : t("calls.contactUnknown"));
   const outcome = missed ? t("calls.missed") : call.outcome === "missed" ? t("calls.unanswered") : call.outcome === "declined" ? t("calls.declined") : t("calls.completed");
   return <article className="flex min-w-0 items-start gap-2.5 rounded-xl border border-line bg-surface-2 p-2.5">
     <span className={`grid size-9 shrink-0 place-items-center rounded-lg ${missed ? "bg-danger-subtle text-danger" : "bg-brand-wash text-brand-bright"}`}><Icon fontSize={16} /></span>
-    <div className="min-w-0 flex-1"><div className="flex min-w-0 items-start justify-between gap-2"><b className="truncate text-xs font-semibold text-app-text" title={title}>{title}</b><time className="shrink-0 text-[10px] text-muted">{formatCallDate(call.startedAt, locale)}</time></div><p className="mt-1 truncate text-[10px] text-muted">{call.direction === "incoming" ? t("calls.received") : t("calls.placed")} · {call.durationSeconds === null ? outcome : formatDuration(call.durationSeconds, locale)}{call.isMeeting ? ` · ${t("calls.meeting")}` : ""}</p>{canOpenChat && <button type="button" onClick={onOpenChat} className="mt-2 inline-flex items-center gap-1 text-[10px] font-medium text-brand-bright hover:underline focus-visible:outline-2 focus-visible:outline-brand">{t("calls.openConversation")} <ChevronRightRegular fontSize={12} /></button>}</div>
+    <div className="min-w-0 flex-1"><div className="flex min-w-0 items-start justify-between gap-2"><b className="truncate text-xs font-semibold text-app-text" title={title}>{title}</b><time className="shrink-0 text-[10px] text-muted">{timestamp}</time></div><p className="mt-1 truncate text-[10px] text-muted">{call.direction === "incoming" ? t("calls.received") : t("calls.placed")} · {call.durationSeconds === null ? outcome : formatDuration(call.durationSeconds, locale)}{call.isMeeting ? ` · ${t("calls.meeting")}` : ""}</p>{canOpenChat && <button type="button" onClick={onOpenChat} className="mt-2 inline-flex items-center gap-1 text-[10px] font-medium text-brand-bright hover:underline focus-visible:outline-2 focus-visible:outline-brand">{t("calls.openConversation")} <ChevronRightRegular fontSize={12} /></button>}</div>
   </article>;
 }
 
-function AgendaCard({ event, opening, locale, onJoin }: { event: CalendarEvent; opening: boolean; locale: ReturnType<typeof useLocale>["locale"]; onJoin: () => void }) {
-  const { t } = useLocale();
+function AgendaCard({ event, opening, onJoin }: { event: CalendarEvent; opening: boolean; onJoin: () => void }) {
+  const { t, formatTime, timeZone } = useLocale();
 
-  const [startsAt, endsAt] = eventDayBounds(event);
-  const time = event.allDay ? t("calls.allDay") : `${clock(startsAt, locale)} – ${clock(endsAt, locale)}`;
-  const past = endsAt.getTime() <= Date.now();
+  const [startsAt, endsAt] = eventDayBounds(event, timeZone);
+  const clock = { hour: "2-digit", minute: "2-digit" } as const;
+  const time = event.allDay ? t("calls.allDay") : `${formatTime(startsAt, clock)} – ${formatTime(endsAt, clock)}`;
+  const past = endsAt.valueOf() <= dayjs.utc().valueOf();
   return <article className="rounded-xl border border-line bg-surface-2 p-3">
     <div className="flex items-start gap-2.5"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-wash text-brand-bright"><VideoRegular fontSize={15} /></span><div className="min-w-0 flex-1"><h3 className="break-words text-xs font-semibold leading-5 text-app-text">{event.title || t("calls.meetingUntitled")}</h3><p className="mt-1 flex items-center gap-1.5 text-[10px] text-muted"><ClockRegular fontSize={12} />{time}{past ? ` · ${t("calls.ended")}` : ""}</p>{event.location && <p className="mt-1 truncate text-[10px] text-muted">{event.location}</p>}</div></div>
     {event.joinUrl && !past && <button type="button" onClick={onJoin} disabled={opening} className="mt-3 inline-flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-brand bg-brand px-2 text-[11px] font-semibold text-text-on-accent transition-colors hover:bg-brand-hover disabled:opacity-50">{opening ? <ArrowClockwiseRegular fontSize={13} className="animate-spin" /> : <VideoRegular fontSize={13} />}{t("calls.joinMeeting")}</button>}
     {!event.joinUrl && !past && <p className="mt-2 text-[10px] text-muted">{t("calls.joinLinkUnavailable")}</p>}
   </article>;
-}
-
-function formatCallDate(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const sameDay = date.toDateString() === new Date().toDateString();
-  return formatDate(date, sameDay ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit" }, locale);
 }
 
 function formatDuration(seconds: number, locale: ReturnType<typeof useLocale>["locale"]) {
@@ -265,8 +263,4 @@ function formatDuration(seconds: number, locale: ReturnType<typeof useLocale>["l
   if (hours > 0) return `${hours} ${formatMessage("calls.hour")} ${formatNumber(minutes, { minimumIntegerDigits: 2 }, locale)} ${formatMessage("calls.minute")}`;
   if (minutes > 0) return `${minutes} ${formatMessage("calls.minute")}`;
   return `${seconds} ${formatMessage("calls.second")}`;
-}
-
-function clock(date: Date, locale: ReturnType<typeof useLocale>["locale"]) {
-  return formatDate(date, { hour: "2-digit", minute: "2-digit" }, locale);
 }

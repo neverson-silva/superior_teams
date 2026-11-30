@@ -134,6 +134,7 @@ pub struct MeetingCallManager {
     preview_effects: Arc<Mutex<MeetingCameraEffects>>,
     preview_background_revision: Arc<AtomicU64>,
     next_preview_generation: Arc<AtomicU64>,
+    preview_mask_warmup: Arc<AtomicBool>,
 }
 
 impl MeetingCallManager {
@@ -151,6 +152,7 @@ impl MeetingCallManager {
             preview_effects: Arc::new(Mutex::new(MeetingCameraEffects::default())),
             preview_background_revision: Arc::new(AtomicU64::new(0)),
             next_preview_generation: Arc::new(AtomicU64::new(0)),
+            preview_mask_warmup: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -284,6 +286,13 @@ impl MeetingCallManager {
         }
     }
 
+    pub async fn set_preview_mask_warmup(&self, enabled: bool) {
+        self.preview_mask_warmup.store(enabled, Ordering::Release);
+        if let Some(preview) = self.preview.lock().await.as_ref() {
+            preview.settings.set_mask_warmup(enabled);
+        }
+    }
+
     pub async fn start_preview(
         &self,
         window: WebviewWindow,
@@ -292,6 +301,7 @@ impl MeetingCallManager {
         let generation = self.next_preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.stop_preview().await;
         let settings = Arc::new(calling::blur::BlurSettings::default());
+        settings.set_mask_warmup(self.preview_mask_warmup.load(Ordering::Acquire));
         let effects = *self.preview_effects.lock().await;
         let effects = MeetingCameraEffects {
             soft_focus_strength: effects.soft_focus_strength.min(100),
@@ -380,6 +390,11 @@ impl MeetingCallManager {
                             pixels: StoredPixels::I420(frame),
                         },
                     );
+                    drop(stored);
+                    let _ = background_window.emit(
+                        "meeting-preview-update",
+                        json!({"type":"frame","revision":revision}),
+                    );
                     if let Ok(mut sender) = frame_ack_sender.lock()
                         && let Some(sender) = sender.take()
                     {
@@ -413,6 +428,7 @@ impl MeetingCallManager {
         // reflected in the very first active preview frames.
         let latest_effects = self.preview_effects.lock().await;
         settings.set_effects(latest_effects.to_engine());
+        settings.set_mask_warmup(self.preview_mask_warmup.load(Ordering::Acquire));
         let mut preview = self.preview.lock().await;
         *preview = Some(ActivePreview {
             generation,
@@ -669,7 +685,6 @@ impl MeetingCallManager {
             },
         };
 
-        let mut handle: CallHandle = engine.start_call(CallSpec::Meeting(target));
         let selected_camera = camera_id.filter(|id| !id.trim().is_empty()).or_else(|| {
             camera_label
                 .as_deref()
@@ -681,11 +696,16 @@ impl MeetingCallManager {
                         .map(|camera| camera.key)
                 })
         });
-        if let Some(camera_id) = selected_camera {
-            let _ = handle.commands.send(CallCommand::SelectCamera(
-                calling::devices::DeviceChoice::Device(camera_id),
-            ));
-        }
+        let camera_choice = selected_camera.map_or(
+            calling::devices::DeviceChoice::SystemDefault,
+            calling::devices::DeviceChoice::Device,
+        );
+        engine.set_default_camera(camera_choice);
+        let mut handle: CallHandle = if camera_on {
+            engine.start_video_call(CallSpec::Meeting(target))
+        } else {
+            engine.start_call(CallSpec::Meeting(target))
+        };
         let wants_native_audio_device = audio_mode == "computer"
             && (microphone_id
                 .as_deref()
@@ -735,8 +755,6 @@ impl MeetingCallManager {
                 .commands
                 .send(CallCommand::SetCameraEffects(effects.to_engine()));
         }
-        let _ = handle.commands.send(CallCommand::SetCamera(camera_on));
-
         let generation = uuid::Uuid::new_v4().to_string();
         let _ = handle.commands.send(CallCommand::SetIncomingVideo(true));
         let organizer = Arc::new(AtomicBool::new(false));
@@ -774,31 +792,44 @@ impl MeetingCallManager {
                         let _ = handle.commands.send(CallCommand::SetVideoWants(wants));
                     }
                     CallUpdate::VideoReady => {
-                        let mut frames = manager.frames.lock().expect("meeting frame lock");
-                        for (key, picture) in handle.video.drain() {
-                            let name = video_key_name(&key);
-                            if frames.len() >= 8 && !frames.contains_key(&name) {
-                                if let Some(oldest) = frames.keys().next().cloned() {
-                                    frames.remove(&oldest);
+                        let mut changed_frames = Vec::new();
+                        {
+                            let mut frames = manager.frames.lock().expect("meeting frame lock");
+                            for (key, picture) in handle.video.drain() {
+                                let name = video_key_name(&key);
+                                if frames.len() >= 8 && !frames.contains_key(&name) {
+                                    if let Some(oldest) = frames.keys().next().cloned() {
+                                        frames.remove(&oldest);
+                                    }
                                 }
+                                let revision =
+                                    manager.next_frame_revision.fetch_add(1, Ordering::Relaxed) + 1;
+                                frames.insert(
+                                    name.clone(),
+                                    StoredFrame {
+                                        revision,
+                                        pixels: StoredPixels::Bgra(picture),
+                                    },
+                                );
+                                changed_frames.push((name, revision));
                             }
-                            let revision =
-                                manager.next_frame_revision.fetch_add(1, Ordering::Relaxed) + 1;
-                            frames.insert(
-                                name,
-                                StoredFrame {
-                                    revision,
-                                    pixels: StoredPixels::Bgra(picture),
-                                },
+                        }
+                        for (name, revision) in changed_frames {
+                            let _ = window.emit(
+                                "meeting-video-update",
+                                json!({"type":"frame","key":name,"revision":revision}),
                             );
                         }
                     }
                     CallUpdate::VideoStopped(key) => {
+                        let name = video_key_name(key);
                         manager
                             .frames
                             .lock()
                             .expect("meeting frame lock")
-                            .remove(&video_key_name(key));
+                            .remove(&name);
+                        let _ = window
+                            .emit("meeting-video-update", json!({"type":"stopped","key":name}));
                     }
                     CallUpdate::ShareSources(_) => {}
                     _ => {}

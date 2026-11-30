@@ -1,4 +1,4 @@
-use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use session::{Method, Request};
@@ -45,27 +45,29 @@ impl GraphClient {
     pub async fn set_current_user_work_location(
         &self,
         location: CurrentUserWorkLocation,
+        ends_at: Option<&str>,
     ) -> Result<(), AppError> {
-        let session = self.auth.session().await?;
-        let now = chrono::Local::now();
-        let end_of_day = now
-            .timezone()
-            .from_local_datetime(
-                &now.date_naive().and_time(
-                    chrono::NaiveTime::from_hms_milli_opt(23, 59, 59, 999)
-                        .unwrap_or(chrono::NaiveTime::MIN),
-                ),
-            )
-            .latest()
-            .map(|value| value.with_timezone(&Utc))
-            .unwrap_or_else(|| (now + ChronoDuration::days(1)).with_timezone(&Utc));
         let location = match location {
             CurrentUserWorkLocation::Office => Some(chatsvc::presence::WorkLocationKind::Office),
             CurrentUserWorkLocation::Remote => Some(chatsvc::presence::WorkLocationKind::Remote),
             CurrentUserWorkLocation::Clear => None,
         };
+        let location = location
+            .map(|kind| {
+                ends_at
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| (kind, value.with_timezone(&Utc)))
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "teams_work_location",
+                            "O horário de encerramento do local de trabalho é inválido.",
+                        )
+                    })
+            })
+            .transpose()?;
+        let session = self.auth.session().await?;
         chatsvc::presence::PresenceService::new(&session)
-            .set_work_location(location.map(|kind| (kind, end_of_day)))
+            .set_work_location(location)
             .await
             .map_err(|_| {
                 AppError::new(

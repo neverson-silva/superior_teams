@@ -33,6 +33,7 @@ export type GlobalSearchCalendarEvent = {
   title: string;
   startsAt: string;
   endsAt: string;
+  allDay: boolean;
   location: string | null;
 };
 export type GlobalSearchBootstrap = {

@@ -1,3 +1,5 @@
+import { dayjs } from "../../lib/date-time";
+
 export type VideoTrackSnapshot = {
   kind: "audio" | "video";
   enabled: boolean;
@@ -109,7 +111,7 @@ export class VideoCallPerformanceSampler {
     }
 
     return {
-      capturedAt: new Date().toISOString(),
+      capturedAt: dayjs.utc().toISOString(),
       tracks: tracks.map((track) => {
         const settings = track.getSettings();
         return {

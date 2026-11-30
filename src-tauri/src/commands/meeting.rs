@@ -111,6 +111,15 @@ pub async fn set_meeting_preview_effects(
 }
 
 #[tauri::command]
+pub async fn set_meeting_preview_mask_warmup(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    state.meeting_call.set_preview_mask_warmup(enabled).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn join_meeting(
     join_url: String,
     meeting_data: Option<Value>,

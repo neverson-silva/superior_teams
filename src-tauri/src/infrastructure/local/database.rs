@@ -2221,9 +2221,22 @@ impl Database {
                 return Ok(Vec::new());
             };
             let mut statement = connection.prepare(
-                "SELECT DISTINCT event_id,title,starts_at,ends_at,location
-                 FROM calendar_search_entries WHERE account_id=?1 AND instr(search_text,?2)>0
-                 ORDER BY starts_at DESC LIMIT ?3",
+                "SELECT entry.event_id,entry.title,entry.starts_at,entry.ends_at,entry.location,
+                     COALESCE((
+                         SELECT json_extract(event.value,'$.allDay')
+                         FROM calendar_range_cache AS cache,
+                              json_each(CASE WHEN json_valid(cache.data_json) THEN cache.data_json ELSE '{}' END,'$.events') AS event
+                         WHERE cache.account_id=?1 AND cache.starts_at=entry.range_start
+                           AND cache.ends_at=entry.range_end AND json_extract(event.value,'$.id')=entry.event_id
+                         LIMIT 1
+                     ),0)
+                 FROM (
+                     SELECT event_id,title,starts_at,ends_at,location,range_start,range_end
+                     FROM calendar_search_entries WHERE account_id=?1 AND instr(search_text,?2)>0
+                     GROUP BY event_id,title,starts_at,ends_at,location
+                     ORDER BY starts_at DESC LIMIT ?3
+                 ) AS entry
+                 ORDER BY entry.starts_at DESC",
             )?;
             statement
                 .query_map(
@@ -2235,6 +2248,7 @@ impl Database {
                             starts_at: row.get(2)?,
                             ends_at: row.get(3)?,
                             location: row.get(4)?,
+                            all_day: row.get::<_, i64>(5)? != 0,
                         })
                     },
                 )?

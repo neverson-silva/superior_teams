@@ -1,4 +1,5 @@
 import type { AvatarMember } from "./chat-avatars";
+import { dayjs } from "../../lib/date-time.ts";
 
 export type Conversation = {
   id: string;
@@ -44,8 +45,8 @@ export function mergeConversationMetadata(previous: Conversation, incoming: Conv
 }
 
 export function compareConversationTimestamps(left: string, right: string) {
-  const leftTime = Date.parse(left);
-  const rightTime = Date.parse(right);
+  const leftTime = dayjs.utc(left).valueOf();
+  const rightTime = dayjs.utc(right).valueOf();
   if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) return leftTime - rightTime;
   return left.localeCompare(right);
 }

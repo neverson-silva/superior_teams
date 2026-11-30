@@ -1,8 +1,6 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { formatMessage } from "../../i18n/format";
 import { ArrowClockwiseRegular, BookmarkRegular, DismissRegular, SpinnerIosRegular } from "@fluentui/react-icons";
 import { useEffect } from "react";
-import { formatDate } from "../../i18n/format";
 
 export type SavedMessage = {
   conversationId: string;
@@ -25,15 +23,6 @@ type SavedMessagesDialogProps = {
   onRemove: (message: SavedMessage) => void;
 };
 
-function formatSavedAt(value: string, locale: ReturnType<typeof useLocale>["locale"]) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return formatMessage("message-dialog.unavailableDate");
-  return formatDate(date, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }, locale);
-}
-
 export function SavedMessagesDialog({
   items,
   isLoading,
@@ -43,7 +32,7 @@ export function SavedMessagesDialog({
   onRetry,
   onRemove,
 }: SavedMessagesDialogProps) {
-  const { t, locale } = useLocale();
+  const { t, formatDate } = useLocale();
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -119,7 +108,7 @@ export function SavedMessagesDialog({
                     <p className="truncate text-sm font-semibold text-app-text">{item.authorName || t("message-dialog.teamsMessage")}</p>
                     {item.topic && <p className="mt-0.5 truncate text-xs text-muted">{item.topic}</p>}
                   </div>
-                  <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={item.savedAt}>{formatSavedAt(item.savedAt, locale)}</time>
+                  <time className="shrink-0 pt-0.5 text-xs text-muted" dateTime={item.savedAt}>{formatDate(item.savedAt, { dateStyle: "medium", timeStyle: "short" }) || t("message-dialog.unavailableDate")}</time>
                 </div>
                 <p className="whitespace-pre-wrap break-words text-sm leading-6 text-app-text">{item.preview || t("message-dialog.previewUnavailable")}</p>
                 <div className="mt-3 flex justify-end">

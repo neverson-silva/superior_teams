@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-27T13:25:55.253Z",
+  "generatedAt": "2026-11-29T23:44:25.508Z",
   "scope": "SuperiorTeams source declarations; not runtime-computed styles and not a Microsoft Teams reference inventory.",
   "source": "src/styles.css",
   "referenceMeasurementStatus": "tracked separately; partial runtime evidence is recorded outside this source inventory",
   "referenceEvidence": "docs/design-system/teams-dark-mode-runtime-evidence.json",
   "tokenCount": {
-    "dark": 208,
-    "light": 208,
-    "theme": 247
+    "dark": 229,
+    "light": 229,
+    "theme": 268
   },
   "themes": {
     "--accent-deep": {
@@ -26,6 +26,12 @@
     "--app-bg": {
       "dark": "#131317",
       "light": "#ebebeb",
+      "tailwind": null,
+      "reference": null
+    },
+    "--app-rail-material": {
+      "dark": "#302E30",
+      "light": "#f5f5f5",
       "tailwind": null,
       "reference": null
     },
@@ -395,6 +401,18 @@
       "tailwind": null,
       "reference": null
     },
+    "--chat-list-divider-color": {
+      "dark": "#4d4d4d",
+      "light": "#d5d3d4",
+      "tailwind": null,
+      "reference": null
+    },
+    "--chat-list-divider-width": {
+      "dark": "1px",
+      "light": "1px",
+      "tailwind": null,
+      "reference": null
+    },
     "--chat-members-backdrop-background": {
       "dark": "rgba(8, 8, 10, .68)",
       "light": "var(--overlay-modal)",
@@ -419,15 +437,51 @@
       "tailwind": null,
       "reference": null
     },
+    "--chat-message-sender": {
+      "dark": "#ADADAD",
+      "light": "#5f5f5f",
+      "tailwind": null,
+      "reference": null
+    },
+    "--chat-pinned-background": {
+      "dark": "#242424",
+      "light": "#f5f5f5",
+      "tailwind": null,
+      "reference": null
+    },
+    "--chat-pinned-border": {
+      "dark": "#3d3d3d",
+      "light": "#d5d5d5",
+      "tailwind": null,
+      "reference": null
+    },
+    "--chat-pinned-text": {
+      "dark": "#d6d6d6",
+      "light": "#424242",
+      "tailwind": null,
+      "reference": null
+    },
     "--chat-row-hover-border": {
       "dark": "#39393A",
       "light": "#c8c8cc",
       "tailwind": null,
       "reference": null
     },
+    "--chat-row-read": {
+      "dark": "#ADADAD",
+      "light": "#5f5f5f",
+      "tailwind": null,
+      "reference": null
+    },
     "--chat-row-selected": {
       "dark": "#242424",
       "light": "#e8e8ec",
+      "tailwind": null,
+      "reference": null
+    },
+    "--chat-row-unread": {
+      "dark": "#FFFFFF",
+      "light": "#202020",
       "tailwind": null,
       "reference": null
     },
@@ -557,6 +611,12 @@
       "tailwind": null,
       "reference": null
     },
+    "--link-color": {
+      "dark": "#7F85F5",
+      "light": "#4246ad",
+      "tailwind": null,
+      "reference": null
+    },
     "--live-icon-toggle-muted-background": {
       "dark": "rgba(242,107,120,.1)",
       "light": "var(--danger-subtle)",
@@ -566,24 +626,6 @@
     "--live-meeting-bg": {
       "dark": "#19191d",
       "light": "var(--app-bg)",
-      "tailwind": null,
-      "reference": null
-    },
-    "--mac-traffic-green": {
-      "dark": "#28c840",
-      "light": "#28c840",
-      "tailwind": null,
-      "reference": null
-    },
-    "--mac-traffic-red": {
-      "dark": "#ff6058",
-      "light": "#ff6058",
-      "tailwind": null,
-      "reference": null
-    },
-    "--mac-traffic-yellow": {
-      "dark": "#ffbd2e",
-      "light": "#ffbd2e",
       "tailwind": null,
       "reference": null
     },
@@ -654,7 +696,7 @@
       "reference": null
     },
     "--message-outgoing-link": {
-      "dark": "#9295f4",
+      "dark": "var(--link-color)",
       "light": "#4b4eab",
       "tailwind": null,
       "reference": null
@@ -929,9 +971,27 @@
       "tailwind": null,
       "reference": null
     },
+    "--presence-badge-avatar-size": {
+      "dark": "10px",
+      "light": "10px",
+      "tailwind": null,
+      "reference": null
+    },
+    "--presence-badge-compact-size": {
+      "dark": "12px",
+      "light": "12px",
+      "tailwind": null,
+      "reference": null
+    },
+    "--presence-badge-status-size": {
+      "dark": "16px",
+      "light": "16px",
+      "tailwind": null,
+      "reference": null
+    },
     "--presence-busy-background": {
-      "dark": "#ed586b",
-      "light": "var(--danger)",
+      "dark": "#c5101f",
+      "light": "#c5101f",
       "tailwind": null,
       "reference": null
     },
@@ -995,9 +1055,9 @@
       "tailwind": null,
       "reference": null
     },
-    "--rail-items-before-background": {
-      "dark": "#232328",
-      "light": "var(--brand-wash)",
+    "--rail-icon": {
+      "dark": "#b8b8b8",
+      "light": "#616161",
       "tailwind": null,
       "reference": null
     },
@@ -1091,39 +1151,111 @@
       "tailwind": null,
       "reference": null
     },
+    "--startup-brand-hover": {
+      "dark": "#676BE0",
+      "light": "#4F52B2",
+      "tailwind": null,
+      "reference": null
+    },
     "--startup-brand-soft": {
-      "dark": "#6264A7",
-      "light": "#6264A7",
+      "dark": "#8E91FA",
+      "light": "#7377DD",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-button-shadow": {
+      "dark": "rgba(91, 95, 199, .24)",
+      "light": "rgba(91, 95, 199, .2)",
       "tailwind": null,
       "reference": null
     },
     "--startup-canvas": {
-      "dark": "#F7F7FF",
-      "light": "#F7F7FF",
+      "dark": "#17171B",
+      "light": "#F7F7FB",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-canvas-2": {
+      "dark": "#1D1C22",
+      "light": "#F0EFF8",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-danger": {
+      "dark": "#FF9CA6",
+      "light": "#A92735",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-focus": {
+      "dark": "#AEB0FF",
+      "light": "#494DB5",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-footnote": {
+      "dark": "#777784",
+      "light": "#777684",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-glow": {
+      "dark": "rgba(91, 95, 199, .17)",
+      "light": "rgba(91, 95, 199, .12)",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-header": {
+      "dark": "#252428",
+      "light": "#F0EFF5",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-icon-shadow": {
+      "dark": "rgba(91, 95, 199, .2)",
+      "light": "rgba(91, 95, 199, .15)",
       "tailwind": null,
       "reference": null
     },
     "--startup-ink": {
-      "dark": "#343273",
-      "light": "#343273",
+      "dark": "#F0EFF4",
+      "light": "#24232C",
       "tailwind": null,
       "reference": null
     },
     "--startup-lavender": {
-      "dark": "#E8E8FA",
-      "light": "#E8E8FA",
+      "dark": "#29292E",
+      "light": "#E7E7F1",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-muted": {
+      "dark": "#A4A2AE",
+      "light": "#646370",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-on-brand": {
+      "dark": "#FFFFFF",
+      "light": "#FFFFFF",
       "tailwind": null,
       "reference": null
     },
     "--startup-orb": {
-      "dark": "rgba(195, 194, 255, .44)",
-      "light": "rgba(195, 194, 255, .44)",
+      "dark": "rgba(91, 95, 199, .16)",
+      "light": "rgba(91, 95, 199, .12)",
       "tailwind": null,
       "reference": null
     },
     "--startup-orb-soft": {
-      "dark": "rgba(222, 220, 255, .72)",
-      "light": "rgba(222, 220, 255, .72)",
+      "dark": "rgba(91, 95, 199, .08)",
+      "light": "rgba(91, 95, 199, .06)",
+      "tailwind": null,
+      "reference": null
+    },
+    "--startup-track": {
+      "dark": "#303038",
+      "light": "#E0DFEC",
       "tailwind": null,
       "reference": null
     },
@@ -1247,32 +1379,26 @@
       "tailwind": null,
       "reference": null
     },
-    "--window-controls-mac-box-shadow": {
-      "dark": "rgba(0,0,0,.16)",
-      "light": "rgba(0,0,0,.16)",
-      "tailwind": null,
-      "reference": null
-    },
-    "--window-controls-mac-color": {
-      "dark": "rgba(0,0,0,.7)",
-      "light": "rgba(0,0,0,.7)",
+    "--window-titlebar-material": {
+      "dark": "#302E30",
+      "light": "#f5f5f5",
       "tailwind": null,
       "reference": null
     }
   },
   "typographyDeclarations": {
-    "--font-sans": "\"Plus Jakarta Sans\", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif",
-    "--font-chat": "-apple-system, \"system-ui\", \"Segoe UI\", system-ui, \"Apple Color Emoji\", \"Segoe UI Emoji\", sans-serif",
+    "--font-sans": "system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif",
+    "--font-chat": "-apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, \"Apple Color Emoji\", \"Segoe UI Emoji\", sans-serif",
     "--text-chat-body": "14px",
     "--text-chat-body--line-height": "20px",
     "--text-chat-body--letter-spacing": "0em",
     "--text-chat-body--font-weight": "400",
     "--text-chat-sender": "12px",
-    "--text-chat-sender--line-height": "1.25",
+    "--text-chat-sender--line-height": "16px",
     "--text-chat-sender--letter-spacing": "0em",
-    "--text-chat-sender--font-weight": "500",
+    "--text-chat-sender--font-weight": "400",
     "--text-chat-meta": "11px",
-    "--text-chat-meta--line-height": "1.3",
+    "--text-chat-meta--line-height": "16px",
     "--text-chat-meta--letter-spacing": "0em",
     "--text-chat-meta--font-weight": "400",
     "--text-chat-event": "11px",
@@ -1284,16 +1410,22 @@
     "--radius-window": "12px",
     "--radius-chat-message": "6px",
     "--spacing-avatar-chat": "30px",
+    "--spacing-avatar-chat-list": "34px",
     "--spacing-avatar-chat-header": "36px",
+    "--spacing-presence-badge-avatar": "var(--presence-badge-avatar-size)",
+    "--spacing-presence-badge-compact": "var(--presence-badge-compact-size)",
+    "--spacing-presence-badge-status": "var(--presence-badge-status-size)",
     "--spacing-chat-message-group": "2px",
-    "--spacing-chat-message-section": "16px",
+    "--spacing-chat-message-section": "12px",
+    "--spacing-chat-rail": "66rem",
+    "--spacing-chat-avatar-gutter": "9px",
     "--spacing-chat-message-inline": "15px",
     "--spacing-chat-message-top": "6px",
     "--spacing-chat-message-bottom": "8px",
     "--spacing-chat-reaction-overlap": "6px",
     "--spacing-chat-event-row": "8px",
     "--spacing-chat-event-transition": "12px",
-    "--spacing-chat-header-gap": "4px"
+    "--spacing-chat-header-gap": "2px"
   },
   "limitations": [
     "CSS declarations do not establish which font files or fallbacks the WebView actually rendered.",

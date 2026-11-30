@@ -19,7 +19,6 @@ import {
 } from "@fluentui/react-icons";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type KeyboardEvent } from "react";
-import { formatDate as formatLocalizedDate } from "../../i18n/format";
 
 import type { AuthIssue } from "../../stores/auth.store";
 import { useMessagePriorityPolicy } from "../../lib/use-message-priority-policy";
@@ -426,10 +425,9 @@ function ChannelMessageRow({
   onChange: (kind: MessageChangeKind) => void;
   children?: ReactNode;
 }) {
-  const { t, locale } = useLocale();
+  const { t, formatDate } = useLocale();
 
-  const date = new Date(message.createdAt);
-  const time = Number.isNaN(date.getTime()) ? "" : formatLocalizedDate(date, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }, locale);
+  const time = formatDate(message.createdAt, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   const initials = message.senderName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "T";
   const senderHoverProps = useUserProfileHoverTarget({ id: !message.isMine && message.deliveryState !== "system" ? message.senderId : null, displayName: message.senderName });
   const [attachmentIssue, setAttachmentIssue] = useState<string | null>(null);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 
 const VERTEX_SHADER = `#version 300 es
 out vec2 uv;
@@ -76,6 +77,10 @@ export function MeetingVideoTile({ frameKey, label }: { frameKey: string; label:
 
     let stopped = false;
     let timer = 0;
+    let unlisten: (() => void) | undefined;
+    let reading = false;
+    let readPending = false;
+    let fallbackPolling = false;
     let width = 0;
     let height = 0;
     let bgraTextureWidth = 0;
@@ -105,98 +110,143 @@ export function MeetingVideoTile({ frameKey, label }: { frameKey: string; label:
       return true;
     };
 
+    const readFrame = async () => {
+      if (stopped || document.hidden) return;
+      if (reading) {
+        readPending = true;
+        return;
+      }
+      reading = true;
+      do {
+        readPending = false;
+        try {
+          const response = await fetch(`meeting-media://localhost/?key=${encodeURIComponent(frameKey)}&since=${revision}`, { cache: "no-store" });
+          const nextRevision = Number(response.headers.get("X-Frame-Revision"));
+          if (Number.isSafeInteger(nextRevision) && nextRevision >= 0) revision = nextRevision;
+          if (response.status === 404) {
+            if (hasFrame) {
+              if (gl && gpuAvailable) gl.clear(gl.COLOR_BUFFER_BIT);
+              context2d.clearRect(0, 0, fallbackCanvas.width, fallbackCanvas.height);
+              hasFrame = false;
+            }
+          } else if (response.ok && response.status !== 204) {
+            const nextWidth = Number(response.headers.get("X-Frame-Width"));
+            const nextHeight = Number(response.headers.get("X-Frame-Height"));
+            if (nextWidth > 0 && nextHeight > 0) {
+              setCanvasSize(nextWidth, nextHeight);
+              const pixels = new Uint8Array(await response.arrayBuffer());
+              const format = response.headers.get("X-Frame-Format");
+              if (format === "i420") {
+                const nextChromaWidth = Number(response.headers.get("X-Frame-Chroma-Width")) || Math.ceil(nextWidth / 2);
+                const nextChromaHeight = Number(response.headers.get("X-Frame-Chroma-Height")) || Math.ceil(nextHeight / 2);
+                const yLength = nextWidth * nextHeight;
+                const chromaLength = nextChromaWidth * nextChromaHeight;
+                if (pixels.byteLength === yLength + chromaLength * 2) {
+                  if (gl && gpuAvailable && i420Program && yTexture && uTexture && vTexture && !gl.isContextLost()) {
+                    const texturesResized = i420TextureWidth !== nextWidth || i420TextureHeight !== nextHeight;
+                    uploadPlane(gl, yTexture, nextWidth, nextHeight, pixels.subarray(0, yLength), texturesResized);
+                    uploadPlane(gl, uTexture, nextChromaWidth, nextChromaHeight, pixels.subarray(yLength, yLength + chromaLength), texturesResized);
+                    uploadPlane(gl, vTexture, nextChromaWidth, nextChromaHeight, pixels.subarray(yLength + chromaLength), texturesResized);
+                    i420TextureWidth = nextWidth;
+                    i420TextureHeight = nextHeight;
+                    gl.useProgram(i420Program);
+                    bindTexture(gl, 0, yTexture);
+                    bindTexture(gl, 1, uTexture);
+                    bindTexture(gl, 2, vTexture);
+                    gl.drawArrays(gl.TRIANGLES, 0, 3);
+                  } else {
+                    gpuAvailable = false;
+                    setUsingFallback(true);
+                    if (fallbackImage && fallbackImage.width === nextWidth && fallbackImage.height === nextHeight) {
+                      convertI420ToRgba(pixels, nextWidth, nextHeight, nextChromaWidth, nextChromaHeight, fallbackImage.data);
+                      context2d.putImageData(fallbackImage, 0, 0);
+                    }
+                  }
+                }
+              } else if (pixels.byteLength === nextWidth * nextHeight * 4) {
+                if (gl && gpuAvailable && bgraProgram && bgraTexture && !gl.isContextLost()) {
+                  gl.useProgram(bgraProgram);
+                  bindTexture(gl, 0, bgraTexture);
+                  if (bgraTextureWidth !== nextWidth || bgraTextureHeight !== nextHeight) {
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                    bgraTextureWidth = nextWidth;
+                    bgraTextureHeight = nextHeight;
+                  } else {
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                  }
+                  gl.drawArrays(gl.TRIANGLES, 0, 3);
+                } else {
+                  gpuAvailable = false;
+                  setUsingFallback(true);
+                  if (fallbackImage && fallbackImage.width === nextWidth && fallbackImage.height === nextHeight) {
+                    const rgba = fallbackImage.data;
+                    for (let offset = 0; offset < pixels.length; offset += 4) {
+                      rgba[offset] = pixels[offset + 2];
+                      rgba[offset + 1] = pixels[offset + 1];
+                      rgba[offset + 2] = pixels[offset];
+                      rgba[offset + 3] = pixels[offset + 3];
+                    }
+                    context2d.putImageData(fallbackImage, 0, 0);
+                  }
+                }
+              }
+              hasFrame = true;
+            }
+          }
+        } catch {
+          // Camera frames are opportunistic; a missed fetch never interrupts the call.
+        }
+      } while (!stopped && readPending);
+      reading = false;
+    };
+
     const poll = async () => {
       if (stopped) return;
       if (document.hidden) {
         timer = window.setTimeout(poll, 300);
         return;
       }
-      try {
-        const response = await fetch(`meeting-media://localhost/?key=${encodeURIComponent(frameKey)}&since=${revision}`, { cache: "no-store" });
-        const nextRevision = Number(response.headers.get("X-Frame-Revision"));
-        if (Number.isSafeInteger(nextRevision) && nextRevision >= 0) revision = nextRevision;
-        if (response.status === 404) {
-          if (hasFrame) {
-            if (gl && gpuAvailable) gl.clear(gl.COLOR_BUFFER_BIT);
-            context2d.clearRect(0, 0, fallbackCanvas.width, fallbackCanvas.height);
-            hasFrame = false;
-          }
-        } else if (response.ok && response.status !== 204) {
-          const nextWidth = Number(response.headers.get("X-Frame-Width"));
-          const nextHeight = Number(response.headers.get("X-Frame-Height"));
-          if (nextWidth > 0 && nextHeight > 0) {
-            setCanvasSize(nextWidth, nextHeight);
-            const pixels = new Uint8Array(await response.arrayBuffer());
-            const format = response.headers.get("X-Frame-Format");
-            if (format === "i420") {
-              const nextChromaWidth = Number(response.headers.get("X-Frame-Chroma-Width")) || Math.ceil(nextWidth / 2);
-              const nextChromaHeight = Number(response.headers.get("X-Frame-Chroma-Height")) || Math.ceil(nextHeight / 2);
-              const yLength = nextWidth * nextHeight;
-              const chromaLength = nextChromaWidth * nextChromaHeight;
-              if (pixels.byteLength === yLength + chromaLength * 2) {
-                if (gl && gpuAvailable && i420Program && yTexture && uTexture && vTexture && !gl.isContextLost()) {
-                  const texturesResized = i420TextureWidth !== nextWidth || i420TextureHeight !== nextHeight;
-                  uploadPlane(gl, yTexture, nextWidth, nextHeight, pixels.subarray(0, yLength), texturesResized);
-                  uploadPlane(gl, uTexture, nextChromaWidth, nextChromaHeight, pixels.subarray(yLength, yLength + chromaLength), texturesResized);
-                  uploadPlane(gl, vTexture, nextChromaWidth, nextChromaHeight, pixels.subarray(yLength + chromaLength), texturesResized);
-                  i420TextureWidth = nextWidth;
-                  i420TextureHeight = nextHeight;
-                  gl.useProgram(i420Program);
-                  bindTexture(gl, 0, yTexture);
-                  bindTexture(gl, 1, uTexture);
-                  bindTexture(gl, 2, vTexture);
-                  gl.drawArrays(gl.TRIANGLES, 0, 3);
-                } else {
-                  gpuAvailable = false;
-                  setUsingFallback(true);
-                  if (fallbackImage && fallbackImage.width === nextWidth && fallbackImage.height === nextHeight) {
-                    convertI420ToRgba(pixels, nextWidth, nextHeight, nextChromaWidth, nextChromaHeight, fallbackImage.data);
-                    context2d.putImageData(fallbackImage, 0, 0);
-                  }
-                }
-              }
-            } else if (pixels.byteLength === nextWidth * nextHeight * 4) {
-              if (gl && gpuAvailable && bgraProgram && bgraTexture && !gl.isContextLost()) {
-                gl.useProgram(bgraProgram);
-                bindTexture(gl, 0, bgraTexture);
-                if (bgraTextureWidth !== nextWidth || bgraTextureHeight !== nextHeight) {
-                  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-                  bgraTextureWidth = nextWidth;
-                  bgraTextureHeight = nextHeight;
-                } else {
-                  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-                }
-                gl.drawArrays(gl.TRIANGLES, 0, 3);
-              } else {
-                gpuAvailable = false;
-                setUsingFallback(true);
-                if (fallbackImage && fallbackImage.width === nextWidth && fallbackImage.height === nextHeight) {
-                  const rgba = fallbackImage.data;
-                  for (let offset = 0; offset < pixels.length; offset += 4) {
-                    rgba[offset] = pixels[offset + 2];
-                    rgba[offset + 1] = pixels[offset + 1];
-                    rgba[offset + 2] = pixels[offset];
-                    rgba[offset + 3] = pixels[offset + 3];
-                  }
-                  context2d.putImageData(fallbackImage, 0, 0);
-                }
-              }
-            }
-            hasFrame = true;
-          }
-        }
-      } catch {
-        // Camera frames are opportunistic; a missed fetch never interrupts the call.
-      }
-      // Keep the local preview responsive to each 30fps camera frame while
-      // allowing at most one in-flight fetch and avoiding decoded-frame queues.
-      if (!stopped) timer = window.setTimeout(poll, 16);
+      await readFrame();
+      if (!stopped) timer = window.setTimeout(poll, 33);
     };
-    void poll();
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) void readFrame();
+    };
+    const startFallbackPolling = () => {
+      if (stopped || fallbackPolling) return;
+      fallbackPolling = true;
+      void poll();
+    };
+    const subscribe = async () => {
+      try {
+        const dispose = frameKey === "local-preview"
+          ? await listen<{ type: string }>("meeting-preview-update", ({ payload }) => {
+            if (payload.type === "frame") void readFrame();
+          })
+          : await listen<{ type: string; key?: string }>("meeting-video-update", ({ payload }) => {
+            if (payload.key === frameKey && (payload.type === "frame" || payload.type === "stopped")) {
+              void readFrame();
+            }
+          });
+        if (stopped) {
+          dispose();
+          return;
+        }
+        unlisten = dispose;
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        void readFrame();
+      } catch {
+        startFallbackPolling();
+      }
+    };
+    void subscribe();
 
     return () => {
       stopped = true;
       window.clearTimeout(timer);
+      unlisten?.();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       canvas.removeEventListener("webglcontextlost", onContextLost);
       if (gl) {
         if (bgraTexture) gl.deleteTexture(bgraTexture);

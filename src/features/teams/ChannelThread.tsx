@@ -14,7 +14,6 @@ import {
 } from "@fluentui/react-icons";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 
-import { formatDate as formatLocalizedDate } from "../../i18n/format";
 import type { AuthIssue } from "../../stores/auth.store";
 import type { MessagePriorityPolicy } from "../../lib/use-message-priority-policy";
 import type { MessageChangeKind } from "../chat/MessageChangeDialog";
@@ -265,10 +264,9 @@ function ChannelReplyRow({
   isChangingMessage: boolean;
   onChange: (kind: MessageChangeKind) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, formatDate } = useLocale();
 
-  const date = new Date(reply.createdAt);
-  const time = Number.isNaN(date.getTime()) ? "" : formatLocalizedDate(date, { hour: "2-digit", minute: "2-digit" }, locale);
+  const time = formatDate(reply.createdAt, { hour: "2-digit", minute: "2-digit" });
   const initials = reply.senderName.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join("").toUpperCase() || "T";
   const senderHoverProps = useUserProfileHoverTarget({ id: !reply.isMine && reply.deliveryState !== "system" ? reply.senderId : null, displayName: reply.senderName });
 

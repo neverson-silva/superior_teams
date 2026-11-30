@@ -1,5 +1,5 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   CallEndRegular,
@@ -20,10 +20,12 @@ import {
   OpenRegular,
   OptionsRegular,
   PeopleRegular,
+  PersonAddRegular,
   RecordRegular,
   RecordStopRegular,
   ShareAndroidRegular,
   ShareScreenStartRegular,
+  ShieldCheckmarkRegular,
   SpinnerIosRegular,
   TimerRegular,
   VideoRegular,
@@ -32,6 +34,8 @@ import { MeetingVideoTile } from "./MeetingVideoTile";
 import { MeetingInviteDialog } from "./MeetingInviteDialog";
 import type { MeetingBackgroundOption } from "./PrejoinScreen";
 import { readAppError } from "../../lib/app-error";
+import { ProfilePhoto } from "../../components/ProfilePhoto";
+import { useMeetingDismissableLayer } from "./useMeetingDismissableLayer";
 
 type MeetingParticipant = {
   id: string; name: string; hasVideo: boolean; sharing: boolean; muted: boolean;
@@ -48,6 +52,7 @@ export type MeetingCallState = {
   participants: MeetingParticipant[];
   participantCount: number;
   camera: boolean;
+  cameraFrameReady: boolean;
   microphone: boolean;
   audioDisabled: boolean;
   screenShare: boolean;
@@ -79,7 +84,7 @@ type Panel = "audio" | "camera" | "share" | "reactions" | "people" | "chat" | "c
 type BackgroundSelection = { choice: string | null; imagePath: string | null };
 type CameraEffects = { autoFraming: boolean; adjustBrightness: boolean; softFocus: boolean; softFocusStrength: number };
 
-export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state, onLeave }: { title: string; joinUrl: string; inviteOnJoin?: boolean; state: MeetingCallState; onLeave: () => void }) {
+export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state, currentUserProfile, onLeave }: { title: string; joinUrl: string; inviteOnJoin?: boolean; state: MeetingCallState; currentUserProfile: { id: string; displayName: string | null } | null; onLeave: () => void }) {
   const { t } = useLocale();
   const [elapsed, setElapsed] = useState(0);
   const [panel, setPanel] = useState<Panel>(null);
@@ -89,6 +94,9 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
   const [actionIssue, setActionIssue] = useState("");
   const [linkCopied, setLinkCopied] = useState(false);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(inviteOnJoin);
+  const panelContentRef = useRef<HTMLElement | null>(null);
+  const panelTriggerRef = useRef<HTMLElement | null>(null);
+  const inviteTriggerRef = useRef<HTMLElement | null>(null);
   const [backgrounds, setBackgrounds] = useState<MeetingBackgroundOption[]>([]);
   const [backgroundLoading, setBackgroundLoading] = useState(false);
   const [backgroundSelection, setBackgroundSelection] = useState<BackgroundSelection>({ choice: null, imagePath: null });
@@ -100,6 +108,23 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
   const [chatLoading, setChatLoading] = useState(false);
   const [chatSending, setChatSending] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  useMeetingDismissableLayer({
+    open: panel !== null,
+    contentRef: panelContentRef,
+    triggerRef: panelTriggerRef,
+    onDismiss: () => setPanel(null),
+  });
+
+  const togglePanel = (next: Exclude<Panel, null>, event: MouseEvent<HTMLButtonElement>) => {
+    panelTriggerRef.current = event.currentTarget;
+    setPanel((current) => current === next ? null : next);
+  };
+
+  const closePanel = () => {
+    setPanel(null);
+    requestAnimationFrame(() => panelTriggerRef.current?.focus({ preventScroll: true }));
+  };
 
   useEffect(() => {
     if (state.state !== "connected") return;
@@ -159,6 +184,7 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
   const stageParticipants = displayMode === "focus"
     ? (state.screenShare || state.localScreenShare ? [] : visibleParticipants.slice(0, 1))
     : visibleParticipants.slice(0, 8);
+  const soloStage = visibleParticipants.length === 0 && !state.screenShare && !state.localScreenShare;
 
   async function sendReaction(name: string, emoji: string) {
     setActionIssue("");
@@ -174,7 +200,15 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
   async function toggleShare() {
     setActionIssue("");
     try {
-      if (state.localScreenShare) { await invoke("stop_meeting_share"); return; }
+      if (!state.localScreenShare && panel === "share") {
+        setPanel(null);
+        return;
+      }
+      if (state.localScreenShare) {
+        await invoke("stop_meeting_share");
+        setPanel(null);
+        return;
+      }
       setPortalSharePicker(await invoke<boolean>("prepare_meeting_share"));
       setPanel("share");
     } catch (error) { setActionIssue(readAppError(error, t("meeting.callFailed")).message); }
@@ -234,15 +268,15 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
 
   return (
     <main className="flex h-dvh min-h-0 flex-col overflow-hidden bg-[#1f1f1f] text-app-text">
-      <header className="flex h-[52px] shrink-0 items-center justify-between border-b border-[#414141] bg-[#111111] px-4">
-        <div className="min-w-0"><h1 className="m-0 truncate text-sm font-medium text-white">{title}</h1></div>
-        <div className="flex items-center gap-3"><span className="text-xs text-muted">{duration}</span><span className="text-xs text-muted">{t("meeting.participantCount", { count: String(state.participantCount) })}</span><button type="button" title={t("meeting.invitePeopleTitle")} aria-label={t("meeting.invitePeopleTitle")} onClick={() => setInviteDialogOpen(true)} className="grid size-9 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-3 hover:text-app-text"><PeopleRegular fontSize={18} /></button></div>
-      </header>
-
-      <div className="relative z-10 flex h-[68px] shrink-0 items-center justify-center border-b border-[#414141] bg-[#292929] px-3">
-        <div className="flex items-center gap-1">
-          <MediaToolbarControl className="order-1" label={t("meeting.toolbarMicrophone")} active={state.microphone} activeLabel={t("meeting.microphoneOff")} inactiveLabel={t("meeting.microphoneOn")} expanded={panel === "audio"} onToggle={() => void runAction(() => invoke("set_meeting_microphone", { enabled: !state.microphone }))} onOpen={() => setPanel(panel === "audio" ? null : "audio")} icon={state.microphone ? <MicRegular fontSize={24} /> : <MicOffRegular fontSize={24} />}>
-            {panel === "audio" && <div className="absolute left-0 top-full z-30 mt-2 w-80 rounded-lg border border-[#414141] bg-[#292929] p-4 text-left shadow-2xl" onClick={(event) => event.stopPropagation()}>
+      <div className="relative z-10 grid min-h-16 shrink-0 grid-cols-[1fr_auto_1fr] items-center border-b border-[#414141] bg-[#292929] px-3">
+        <div className="flex min-w-0 items-center gap-3 text-muted">
+          <ShieldCheckmarkRegular fontSize={18} aria-hidden="true"/>
+          <span className="inline-flex items-center gap-1.5 text-xs tabular-nums"><TimerRegular fontSize={15}/>{duration}</span>
+          <span className="hidden text-xs sm:inline">{t("meeting.participantCount", { count: String(state.participantCount) })}</span>
+        </div>
+        <div className="flex items-center justify-center gap-0.5">
+          <MediaToolbarControl className="order-1" label={t("meeting.toolbarMicrophone")} active={state.microphone} activeLabel={t("meeting.microphoneOff")} inactiveLabel={t("meeting.microphoneOn")} expanded={panel === "audio"} onToggle={() => void runAction(() => invoke("set_meeting_microphone", { enabled: !state.microphone }))} onOpen={(event) => togglePanel("audio", event)} icon={state.microphone ? <MicRegular fontSize={20} /> : <MicOffRegular fontSize={20} />}>
+            {panel === "audio" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 w-80 rounded-lg border border-[#414141] bg-[#292929] p-4 text-left shadow-2xl">
               <p className="mb-2 mt-0 text-xs font-semibold">{t("meeting.audioOutput")}</p>
               <DeviceList items={state.audioOutputs ?? []} selected={state.selectedOutput} empty={t("meeting.noDevice")} onSelect={(id) => void runAction(() => invoke("select_meeting_audio_device", { kind: "output", id }))} />
               <p className="mb-2 mt-4 border-t border-[#414141] pt-4 text-xs font-semibold">{t("meeting.audioInput")}</p>
@@ -252,9 +286,9 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
               <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 text-xs"><span>{t("meeting.musicMode")}</span><input type="checkbox" checked={musicMode} onChange={(event) => { const value = event.target.checked; setMusicMode(value); void runAction(() => invoke("set_meeting_mic_processing", { noiseSuppression, musicMode: value })); }} /></label>
             </div>}
           </MediaToolbarControl>
-          <MediaToolbarControl className="order-2" label={t("meeting.toolbarCamera")} active={state.camera} activeLabel={t("meeting.cameraOff")} inactiveLabel={t("meeting.cameraOn")} expanded={panel === "camera"} onToggle={() => void runAction(() => invoke("set_meeting_camera", { enabled: !state.camera }))} onOpen={() => setPanel(panel === "camera" ? null : "camera")} icon={state.camera ? <CameraRegular fontSize={24} /> : <CameraOffRegular fontSize={24} />}>
-            {panel === "camera" && <div className="absolute left-0 top-full z-30 mt-2 max-h-[min(75vh,720px)] w-[min(400px,calc(100vw-24px))] overflow-auto rounded-lg border border-[#414141] bg-[#292929] p-4 text-left shadow-2xl" onClick={(event) => event.stopPropagation()}>
-              <div className="mb-3 flex items-center justify-between"><h2 className="m-0 text-sm font-semibold">{t("meeting.cameraSettings")}</h2><button type="button" aria-label={t("meeting.closePanel")} onClick={() => setPanel(null)} className="grid size-8 cursor-pointer place-items-center rounded-md hover:bg-surface-3"><DismissRegular fontSize={16}/></button></div>
+          <MediaToolbarControl className="order-2" label={t("meeting.toolbarCamera")} active={state.camera} activeLabel={t("meeting.cameraOff")} inactiveLabel={t("meeting.cameraOn")} expanded={panel === "camera"} onToggle={() => void runAction(() => invoke("set_meeting_camera", { enabled: !state.camera }))} onOpen={(event) => togglePanel("camera", event)} icon={state.camera ? <CameraRegular fontSize={20} /> : <CameraOffRegular fontSize={20} />}>
+            {panel === "camera" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 max-h-[min(75vh,720px)] w-[min(400px,calc(100vw-24px))] overflow-auto rounded-lg border border-[#414141] bg-[#292929] p-4 text-left shadow-2xl">
+              <div className="mb-3 flex items-center justify-between"><h2 className="m-0 text-sm font-semibold">{t("meeting.cameraSettings")}</h2><button type="button" aria-label={t("meeting.closePanel")} onClick={closePanel} className="grid size-8 cursor-pointer place-items-center rounded-md hover:bg-surface-3"><DismissRegular fontSize={16}/></button></div>
               <p className="mb-2 text-xs">{t("meeting.selectCamera")}</p><DeviceList items={state.cameras ?? []} selected={state.selectedCamera} empty={t("meeting.noDevice")} onSelect={(id) => void runAction(() => invoke("select_meeting_camera", { id }))} />
               <p className="mb-2 mt-4 border-t border-[#414141] pt-4 text-xs font-semibold">{t("meeting.backgrounds")}</p>
               <div className="grid grid-cols-3 gap-2">
@@ -272,21 +306,21 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
               </div>
             </div>}
           </MediaToolbarControl>
-          <ToolbarControl className="order-3" label={state.localScreenShare ? t("meeting.stopSharing") : t("meeting.share")} active={state.localScreenShare} expanded={panel === "share"} onClick={() => void toggleShare()} icon={<ShareAndroidRegular fontSize={24}/>}>
-            {panel === "share" && <div className="absolute left-0 top-full z-30 mt-2 w-72 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" onClick={(event) => event.stopPropagation()}><p className="m-2 text-xs font-semibold">{t("meeting.chooseShareSource")}</p>{portalSharePicker ? <><MenuAction icon={<ShareScreenStartRegular fontSize={24}/>} label={t("meeting.wholeScreen")} onClick={() => void choosePortalShare("screen")}/><MenuAction icon={<ShareScreenStartRegular fontSize={24}/>} label={t("meeting.applicationWindow")} onClick={() => void choosePortalShare("window")}/></> : state.shareSources.length === 0 ? <p className="px-2 py-3 text-xs text-muted">{t("meeting.noShareSources")}</p> : state.shareSources.map((source) => <MenuAction key={`${source.kind}-${source.id}`} icon={<ShareScreenStartRegular fontSize={24}/>} label={source.title || (source.kind === "screen" ? t("meeting.wholeScreen") : t("meeting.applicationWindow"))} onClick={() => void chooseShareSource(source)}/>)}</div>}
+          <ToolbarControl className="order-3" label={state.localScreenShare ? t("meeting.stopSharing") : t("meeting.share")} active={state.localScreenShare} expanded={panel === "share"} onClick={(event) => { panelTriggerRef.current = event.currentTarget; void toggleShare(); }} icon={<ShareAndroidRegular fontSize={20}/> }>
+            {panel === "share" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 w-72 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" ><p className="m-2 text-xs font-semibold">{t("meeting.chooseShareSource")}</p>{portalSharePicker ? <><MenuAction icon={<ShareScreenStartRegular fontSize={24}/>} label={t("meeting.wholeScreen")} onClick={() => void choosePortalShare("screen")}/><MenuAction icon={<ShareScreenStartRegular fontSize={24}/>} label={t("meeting.applicationWindow")} onClick={() => void choosePortalShare("window")}/></> : state.shareSources.length === 0 ? <p className="px-2 py-3 text-xs text-muted">{t("meeting.noShareSources")}</p> : state.shareSources.map((source) => <MenuAction key={`${source.kind}-${source.id}`} icon={<ShareScreenStartRegular fontSize={24}/>} label={source.title || (source.kind === "screen" ? t("meeting.wholeScreen") : t("meeting.applicationWindow"))} onClick={() => void chooseShareSource(source)}/>)}</div>}
           </ToolbarControl>
           <span aria-hidden="true" className="order-4 mx-2 h-10 border-l border-[#555]" />
-          <ToolbarControl className="order-5" label={t("meeting.react")} active={false} expanded={panel === "reactions"} onClick={() => setPanel(panel === "reactions" ? null : "reactions")} icon={<EmojiRegular fontSize={24}/>}>
-            {panel === "reactions" && <div className="absolute left-0 top-full z-30 mt-2 flex gap-1 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" onClick={(event) => event.stopPropagation()}>{([ ["like","👍",t("meeting.reactionLike")], ["heart","❤️",t("meeting.reactionHeart")], ["applause","👏",t("meeting.reactionApplause")], ["laugh","😂",t("meeting.reactionLaugh")], ["surprised","😮",t("meeting.reactionSurprised")] ] as const).map(([name, emoji, label]) => <button key={name} type="button" title={label} aria-label={label} onClick={() => void sendReaction(name, emoji)} className="grid size-10 cursor-pointer place-items-center rounded-md text-xl hover:bg-surface-3">{emoji}</button>)}</div>}
+          <ToolbarControl className="order-5" label={t("meeting.react")} active={false} expanded={panel === "reactions"} onClick={(event) => togglePanel("reactions", event)} icon={<EmojiRegular fontSize={24}/>}>
+            {panel === "reactions" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 flex gap-1 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" >{([ ["like","👍",t("meeting.reactionLike")], ["heart","❤️",t("meeting.reactionHeart")], ["applause","👏",t("meeting.reactionApplause")], ["laugh","😂",t("meeting.reactionLaugh")], ["surprised","😮",t("meeting.reactionSurprised")] ] as const).map(([name, emoji, label]) => <button key={name} type="button" title={label} aria-label={label} onClick={() => void sendReaction(name, emoji)} className="grid size-10 cursor-pointer place-items-center rounded-md text-xl hover:bg-surface-3">{emoji}</button>)}</div>}
           </ToolbarControl>
-          <ToolbarControl className="order-7" label={t("meeting.people")} active={false} expanded={panel === "people"} onClick={() => setPanel(panel === "people" ? null : "people")} icon={<PeopleRegular fontSize={24}/>}>
-            {panel === "people" && <div className="absolute left-0 top-full z-30 mt-2 max-h-[70vh] w-80 overflow-auto rounded-lg border border-[#414141] bg-[#292929] p-3 shadow-2xl" onClick={(event) => event.stopPropagation()}><h2 className="mb-2 mt-1 text-sm font-semibold">{t("meeting.people")} · {state.participantCount}</h2>{state.participants.length === 0 ? <p className="p-3 text-xs text-muted">{t("meeting.noParticipants")}</p> : state.participants.map((person) => <div key={person.id} className="flex items-center gap-3 rounded-md px-2 py-2 hover:bg-surface-3"><span className="grid size-9 shrink-0 place-items-center rounded-full bg-surface-3 text-xs font-semibold">{person.name.split(/\s+/).map((part) => part[0]).slice(0,2).join("").toUpperCase()}</span><span className="min-w-0 flex-1 truncate text-xs">{person.name}{person.organizer && <span className="ml-2 text-muted">· {t("meeting.organizer")}</span>}</span>{person.handRaised && <HandRightRegular fontSize={15} className="text-brand-bright"/>}{person.muted && <MicOffRegular fontSize={15} className="text-muted"/>}</div>)}</div>}
+          <ToolbarControl className="order-7" label={t("meeting.people")} active={false} expanded={panel === "people"} onClick={(event) => togglePanel("people", event)} icon={<PeopleRegular fontSize={24}/>}>
+            {panel === "people" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 max-h-[70vh] w-80 overflow-auto rounded-lg border border-[#414141] bg-[#292929] p-3 shadow-2xl" ><div className="mb-2 flex items-center justify-between gap-3"><h2 className="m-0 text-sm font-semibold">{t("meeting.people")} · {state.participantCount}</h2><button type="button" title={t("meeting.invitePeopleTitle")} aria-label={t("meeting.invitePeopleTitle")} onClick={() => { inviteTriggerRef.current = panelTriggerRef.current; setPanel(null); setInviteDialogOpen(true); }} className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><PersonAddRegular fontSize={18}/></button></div>{state.participants.length === 0 ? <p className="p-3 text-xs text-muted">{t("meeting.noParticipants")}</p> : state.participants.map((person) => <div key={person.id} className="flex items-center gap-3 rounded-md px-2 py-2 hover:bg-surface-3"><span className="grid size-9 shrink-0 place-items-center rounded-full bg-surface-3 text-xs font-semibold">{person.name.split(/\s+/).map((part) => part[0]).slice(0,2).join("").toUpperCase()}</span><span className="min-w-0 flex-1 truncate text-xs">{person.name}{person.organizer && <span className="ml-2 text-muted">· {t("meeting.organizer")}</span>}</span>{person.handRaised && <HandRightRegular fontSize={15} className="text-brand-bright"/>}{person.muted && <MicOffRegular fontSize={15} className="text-muted"/>}</div>)}</div>}
           </ToolbarControl>
-          <ToolbarControl className="order-6" label={t("meeting.chat")} active={false} expanded={panel === "chat"} onClick={() => setPanel(panel === "chat" ? null : "chat")} icon={<ChatRegular fontSize={24}/>}>
-            {panel === "chat" && <section className="absolute right-0 top-full z-30 mt-2 flex h-[min(70vh,560px)] w-[min(360px,calc(100vw-24px))] flex-col rounded-lg border border-[#414141] bg-[#292929] shadow-2xl" onClick={(event) => event.stopPropagation()}><header className="flex items-center justify-between border-b border-line px-3 py-3"><h2 className="m-0 text-sm font-semibold">{t("meeting.chat")}</h2><button type="button" aria-label={t("meeting.closePanel")} onClick={() => setPanel(null)} className="grid size-7 cursor-pointer place-items-center rounded hover:bg-surface-3"><DismissRegular fontSize={15}/></button></header><div className="min-h-0 flex-1 overflow-auto p-3">{chatLoading && meetingMessages.length === 0 && <p className="text-xs text-muted">{t("meeting.loadingChat")}</p>}{meetingMessages.map((message) => <article key={message.id} className={`mb-3 max-w-[90%] rounded-lg px-3 py-2 text-xs ${message.isMine ? "ml-auto bg-brand-wash" : "bg-surface-2"}`}><p className="mb-1 mt-0 font-semibold">{message.isMine ? t("meeting.you") : message.senderName}</p><p className="m-0 whitespace-pre-wrap break-words">{message.body}</p></article>)}{!chatLoading && meetingMessages.length === 0 && <p className="text-xs text-muted">{t("meeting.chatEmpty")}</p>}<div ref={chatEndRef}/></div>{state.meetingChatThreadId ? <form onSubmit={(event) => void sendMeetingMessage(event)} className="flex gap-2 border-t border-line p-2"><input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} placeholder={t("meeting.writeMessage")} className="min-w-0 flex-1 rounded-md border border-line bg-[#1a1a1a] px-2 py-2 text-xs outline-none focus:border-brand-bright"/><button type="submit" disabled={chatSending || !chatDraft.trim()} className="cursor-pointer rounded-md bg-brand px-3 text-xs text-white disabled:cursor-not-allowed disabled:opacity-50">{t("meeting.sendMessage")}</button></form> : <p className="m-0 border-t border-line p-3 text-xs text-muted">{t("meeting.chatUnavailable")}</p>}</section>}
+          <ToolbarControl className="order-6" label={t("meeting.chat")} active={false} expanded={panel === "chat"} onClick={(event) => togglePanel("chat", event)} icon={<ChatRegular fontSize={24}/>}>
+            {panel === "chat" && <section ref={(element) => { panelContentRef.current = element; }} className="absolute right-0 top-full z-30 mt-2 flex h-[min(70vh,560px)] w-[min(360px,calc(100vw-24px))] flex-col rounded-lg border border-[#414141] bg-[#292929] shadow-2xl" ><header className="flex items-center justify-between border-b border-line px-3 py-3"><h2 className="m-0 text-sm font-semibold">{t("meeting.chat")}</h2><button type="button" aria-label={t("meeting.closePanel")} onClick={closePanel} className="grid size-7 cursor-pointer place-items-center rounded hover:bg-surface-3"><DismissRegular fontSize={15}/></button></header><div className="min-h-0 flex-1 overflow-auto p-3">{chatLoading && meetingMessages.length === 0 && <p className="text-xs text-muted">{t("meeting.loadingChat")}</p>}{meetingMessages.map((message) => <article key={message.id} className={`mb-3 max-w-[90%] rounded-lg px-3 py-2 text-xs ${message.isMine ? "ml-auto bg-brand-wash" : "bg-surface-2"}`}><p className="mb-1 mt-0 font-semibold">{message.isMine ? t("meeting.you") : message.senderName}</p><p className="m-0 whitespace-pre-wrap break-words">{message.body}</p></article>)}{!chatLoading && meetingMessages.length === 0 && <p className="text-xs text-muted">{t("meeting.chatEmpty")}</p>}<div ref={chatEndRef}/></div>{state.meetingChatThreadId ? <form onSubmit={(event) => void sendMeetingMessage(event)} className="flex gap-2 border-t border-line p-2"><input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} placeholder={t("meeting.writeMessage")} className="min-w-0 flex-1 rounded-md border border-line bg-[#1a1a1a] px-2 py-2 text-xs outline-none focus:border-brand-bright"/><button type="submit" disabled={chatSending || !chatDraft.trim()} className="cursor-pointer rounded-md bg-brand px-3 text-xs text-white disabled:cursor-not-allowed disabled:opacity-50">{t("meeting.sendMessage")}</button></form> : <p className="m-0 border-t border-line p-3 text-xs text-muted">{t("meeting.chatUnavailable")}</p>}</section>}
           </ToolbarControl>
-          <ToolbarControl className="order-8" label={t("meeting.controlsTitle")} active={false} expanded={panel === "controls"} onClick={() => setPanel(panel === "controls" ? null : "controls")} icon={<OptionsRegular fontSize={24}/>}>
-            {panel === "controls" && <div className="absolute left-0 top-full z-30 mt-2 w-72 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+          <ToolbarControl className="order-8" label={t("meeting.controlsTitle")} active={false} expanded={panel === "controls"} onClick={(event) => togglePanel("controls", event)} icon={<OptionsRegular fontSize={24}/>}>
+            {panel === "controls" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute left-0 top-full z-30 mt-2 w-72 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" >
               <p className="m-2 text-xs font-semibold">{t("meeting.controlsTitle")}</p>
               <MenuAction icon={state.microphone ? <MicRegular fontSize={24}/> : <MicOffRegular fontSize={24}/>} label={state.microphone ? t("meeting.microphoneOff") : t("meeting.microphoneOn")} onClick={() => void runAction(() => invoke("set_meeting_microphone", { enabled: !state.microphone }))}/>
               <MenuAction icon={state.camera ? <CameraRegular fontSize={24}/> : <CameraOffRegular fontSize={24}/>} label={state.camera ? t("meeting.cameraOff") : t("meeting.cameraOn")} onClick={() => void runAction(() => invoke("set_meeting_camera", { enabled: !state.camera }))}/>
@@ -295,8 +329,8 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
               <label className="flex items-center justify-between gap-3 border-t border-line px-3 py-3 text-xs"><span>{t("meeting.noiseSuppression")}</span><select value={noiseSuppression} onChange={(event) => { const value = event.target.value; setNoiseSuppression(value); void runAction(() => invoke("set_meeting_mic_processing", { noiseSuppression: value, musicMode })); }} className="max-w-36 cursor-pointer rounded-md border border-line bg-[#1a1a1a] px-2 py-1 text-app-text"><option value="auto">{t("meeting.noiseAuto")}</option><option value="low">{t("meeting.noiseLow")}</option><option value="off">{t("meeting.noiseOff")}</option></select></label>
             </div>}
           </ToolbarControl>
-          <ToolbarControl className="order-9" label={t("meeting.more")} active={false} expanded={panel === "more" || panel === "display" || panel === "joinInfo"} onClick={() => setPanel(panel === "more" ? null : "more")} icon={<MoreHorizontalRegular fontSize={24}/>}>
-            {(panel === "more" || panel === "display" || panel === "joinInfo") && <div className="absolute right-0 top-full z-30 mt-2 max-h-[min(75vh,640px)] w-72 overflow-y-auto rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+          <ToolbarControl className="order-9" label={t("meeting.more")} active={false} expanded={panel === "more" || panel === "display" || panel === "joinInfo"} onClick={(event) => togglePanel("more", event)} icon={<MoreHorizontalRegular fontSize={24}/>}>
+            {(panel === "more" || panel === "display" || panel === "joinInfo") && <div ref={(element) => { panelContentRef.current = element; }} className="absolute right-0 top-full z-30 mt-2 max-h-[min(75vh,640px)] w-72 overflow-y-auto rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl" >
               {panel === "display" ? <>
                 <MenuAction icon={<GridRegular fontSize={24}/>} label={t("meeting.galleryView")} onClick={() => { setDisplayMode("gallery"); setPanel(null); }}/>
                 <MenuAction icon={<VideoRegular fontSize={24}/>} label={t("meeting.focusView")} onClick={() => { setDisplayMode("focus"); setPanel(null); }}/>
@@ -330,22 +364,38 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
               </>}
             </div>}
           </ToolbarControl>
-          <div className="relative order-10 ml-5 flex items-center border-l border-[#555] pl-5"><button type="button" aria-label={t("meeting.leaveMeeting")} onClick={() => { setPanel(null); onLeave(); }} className="flex h-12 cursor-pointer items-center gap-2 rounded-md px-3 text-xs text-danger hover:bg-danger/10"><CallEndRegular fontSize={18}/><span>{t("meeting.leaveMeeting")}</span></button><button type="button" aria-label={t("meeting.leaveMeeting")} aria-expanded={panel === "leave"} onClick={() => setPanel(panel === "leave" ? null : "leave")} className="grid h-12 w-8 cursor-pointer place-items-center rounded-md text-app-text hover:bg-surface-3"><ChevronDownRegular fontSize={14}/></button>{panel === "leave" && <div className="absolute right-0 top-full z-30 mt-2 w-64 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl"><MenuAction icon={<CallEndRegular fontSize={24}/>} label={t("meeting.leaveMeeting")} onClick={() => { setPanel(null); onLeave(); }}/>{state.isOrganizer && <MenuAction icon={<RecordStopRegular fontSize={24}/>} label={t("meeting.endMeeting")} danger onClick={() => { setPanel(null); if (window.confirm(t("meeting.endMeetingConfirm"))) void runAction(() => invoke("end_meeting_for_everyone")); }}/>}</div>}</div>
+        </div>
+        <div className="relative flex items-center justify-self-end border-l border-[#555] pl-2">
+          <button type="button" aria-label={t("meeting.leaveMeeting")} onClick={() => { setPanel(null); onLeave(); }} className="flex h-14 min-w-14 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-md px-2 text-[10px] text-danger hover:bg-danger/10"><CallEndRegular fontSize={20}/><span>{t("meeting.leaveShort")}</span></button>
+          <button type="button" aria-label={t("meeting.leaveMeeting")} aria-expanded={panel === "leave"} onClick={(event) => togglePanel("leave", event)} className="grid h-14 w-6 cursor-pointer place-items-center rounded-md text-app-text hover:bg-surface-3"><ChevronDownRegular fontSize={14}/></button>
+          {panel === "leave" && <div ref={(element) => { panelContentRef.current = element; }} className="absolute right-0 top-full z-30 mt-2 w-64 rounded-lg border border-[#414141] bg-[#292929] p-2 shadow-2xl"><MenuAction icon={<CallEndRegular fontSize={24}/>} label={t("meeting.leaveMeeting")} onClick={() => { setPanel(null); onLeave(); }}/>{state.isOrganizer && <MenuAction icon={<RecordStopRegular fontSize={24}/>} label={t("meeting.endMeeting")} danger onClick={() => { setPanel(null); if (window.confirm(t("meeting.endMeetingConfirm"))) void runAction(() => invoke("end_meeting_for_everyone")); }}/>}</div>}
         </div>
       </div>
 
-      <section className={`relative grid min-h-0 flex-1 content-center gap-3 overflow-auto bg-[#1f1f1f] p-5 ${displayMode === "focus" ? "grid-cols-1" : "grid-cols-[repeat(auto-fit,minmax(min(100%,420px),1fr))]"}`} aria-live="polite">
-        {state.camera && (displayMode === "gallery" || (visibleParticipants.length === 0 && !state.screenShare && !state.localScreenShare)) && <article className={`relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 ${displayMode === "focus" ? "h-full min-h-[min(70vh,560px)]" : "aspect-video"}`}><MeetingVideoTile frameKey="local-camera" label={t("meeting.camera")}/><span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-xs">{t("meeting.you")}</span></article>}
-        {stageParticipants.map((person) => <article key={person.id} className={`relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 ${displayMode === "focus" ? "h-full min-h-[min(70vh,560px)]" : "aspect-video"}`}>{person.hasVideo ? <MeetingVideoTile frameKey={`person:${person.id}`} label={person.name}/> : <div className="grid h-full place-items-center text-muted"><span className="grid size-20 place-items-center rounded-full bg-surface-3 text-xl font-semibold">{person.name.split(/\s+/).map((part) => part[0]).slice(0,2).join("").toUpperCase()}</span></div>}<span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-xs">{person.name}{person.muted ? ` · ${t("meeting.microphoneMuted")}` : ""}</span>{person.handRaised && <HandRightRegular fontSize={24} className="absolute right-3 top-3 text-brand-bright"/>}</article>)}
-        {state.screenShare && <article className={`relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 ${displayMode === "focus" ? "col-span-full h-full" : "col-span-full aspect-video"}`}><MeetingVideoTile frameKey="screen" label={t("meeting.sharedScreen")}/></article>}
-        {state.localScreenShare && <article className={`relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 ${displayMode === "focus" ? "col-span-full h-full" : "col-span-full aspect-video"}`}><MeetingVideoTile frameKey="local-screen" label={t("meeting.yourSharedScreen")}/></article>}
+      <section className={"relative flex min-h-0 flex-1 overflow-auto bg-[#1f1f1f] p-4 " + (soloStage ? "items-center justify-center" : "content-center gap-3 " + (displayMode === "focus" ? "grid grid-cols-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,420px),1fr))]"))} aria-live="polite">
+        {soloStage ? state.camera ? (
+          state.cameraFrameReady
+            ? <div className="relative aspect-video max-h-full w-full max-w-[min(100%,1280px)] overflow-hidden rounded-md"><MeetingVideoTile frameKey="local-camera" label={t("meeting.camera")}/></div>
+            : <div className="flex flex-col items-center gap-3 text-center text-muted"><SpinnerIosRegular fontSize={24} className="animate-spin text-brand-bright"/><span className="text-sm">{t("meeting.connectingCamera")}</span></div>
+        ) : (
+          <div className="flex flex-col items-center gap-5 text-center">
+            <div className="relative size-24 overflow-hidden rounded-full bg-surface-3">
+              <ProfilePhoto userId={currentUserProfile?.id ?? null} displayName={currentUserProfile?.displayName ?? t("meeting.you")} currentUser className="absolute inset-0 size-full rounded-full object-cover" />
+            </div>
+            <button type="button" onClick={(event) => { inviteTriggerRef.current = event.currentTarget; setPanel(null); setInviteDialogOpen(true); }} className="cursor-pointer text-base font-semibold text-app-text hover:underline focus-visible:outline-2 focus-visible:outline-brand-bright">{t("meeting.invitePeopleTitle")}</button>
+          </div>
+        ) : <>
+          {state.camera && (displayMode === "gallery" || visibleParticipants.length === 0) && <article className={"relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 " + (displayMode === "focus" ? "h-full min-h-[min(70vh,560px)]" : "aspect-video")}><MeetingVideoTile frameKey="local-camera" label={t("meeting.camera")}/><span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-xs">{t("meeting.you")}</span></article>}
+          {stageParticipants.map((person) => <article key={person.id} className={"relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 " + (displayMode === "focus" ? "h-full min-h-[min(70vh,560px)]" : "aspect-video")}>{person.hasVideo ? <MeetingVideoTile frameKey={"person:" + person.id} label={person.name}/> : <div className="grid h-full place-items-center text-muted"><span className="grid size-20 place-items-center rounded-full bg-surface-3 text-xl font-semibold">{person.name.split(/\s+/).map((part) => part[0]).slice(0,2).join("").toUpperCase()}</span></div>}<span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-xs">{person.name}{person.muted ? " · " + t("meeting.microphoneMuted") : ""}</span>{person.handRaised && <HandRightRegular fontSize={24} className="absolute right-3 top-3 text-brand-bright"/>}</article>)}
+          {state.screenShare && <article className={"relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 " + (displayMode === "focus" ? "col-span-full h-full" : "col-span-full aspect-video")}><MeetingVideoTile frameKey="screen" label={t("meeting.sharedScreen")}/></article>}
+          {state.localScreenShare && <article className={"relative min-h-0 overflow-hidden rounded-lg border border-line bg-surface-2 " + (displayMode === "focus" ? "col-span-full h-full" : "col-span-full aspect-video")}><MeetingVideoTile frameKey="local-screen" label={t("meeting.yourSharedScreen")}/></article>}
+        </>}
         {(localReaction || state.latestReaction) && <div key={localReaction?.nonce ?? state.latestReaction?.nonce} className="fixed left-1/2 top-1/3 z-20 -translate-x-1/2 rounded-full border border-line bg-surface-2 px-6 py-4 text-5xl shadow-2xl">{localReaction?.emoji ?? reactionGlyph(state.latestReaction?.value)}</div>}
         {state.state === "connecting" || state.state === "reconnecting" ? <div className="absolute left-1/2 top-5 inline-flex -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface-2 px-3 py-2 text-xs shadow-lg"><SpinnerIosRegular fontSize={14} className="animate-spin text-brand-bright"/>{status}</div> : null}
-        {!state.camera && visibleParticipants.length === 0 && !state.screenShare && !state.localScreenShare && <div className="col-span-full flex min-h-56 flex-col items-center justify-center gap-3 text-center text-muted"><VideoRegular fontSize={30}/><p className="m-0 text-sm">{state.state === "connected" ? t("meeting.noParticipants") : status}</p><span className="text-xs">{t("meeting.nativeCallNotice")}</span></div>}
       </section>
       {actionIssue && <p role="alert" className="absolute bottom-20 left-1/2 z-40 m-0 max-w-[min(600px,90vw)] -translate-x-1/2 rounded-lg border border-danger-border bg-danger-subtle px-3 py-2 text-xs text-danger shadow-xl">{actionIssue}</p>}
       {linkCopied && <p role="status" className="absolute bottom-20 left-1/2 z-40 m-0 -translate-x-1/2 rounded-lg border border-line bg-[#292929] px-3 py-2 text-xs text-app-text shadow-xl">{t("meeting.meetingLinkCopied")}</p>}
-      {inviteDialogOpen && <MeetingInviteDialog title={title} joinUrl={joinUrl} inviteOutcome={state.inviteOutcome} onClose={() => setInviteDialogOpen(false)}/>}
+      {inviteDialogOpen && <MeetingInviteDialog title={title} joinUrl={joinUrl} inviteOutcome={state.inviteOutcome} triggerRef={inviteTriggerRef} onClose={() => setInviteDialogOpen(false)}/>}
     </main>
   );
 
@@ -355,16 +405,16 @@ export function LiveMeetingScreen({ title, joinUrl, inviteOnJoin = false, state,
   }
 }
 
-function ToolbarControl({ label, active, expanded, onClick, icon, children, className = "" }: { label: string; active: boolean; expanded: boolean; onClick: () => void; icon: ReactNode; children?: ReactNode; className?: string }) {
-  return <div className={`relative ${className}`}><button type="button" title={label} aria-label={label} aria-expanded={expanded} onClick={onClick} className={`flex h-[60px] min-w-[70px] cursor-pointer flex-col items-center justify-center gap-1 rounded-sm px-3 text-xs transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright ${active ? "text-brand-bright" : "text-app-text"}`}><span className="[&>svg]:size-6">{icon}</span><span className="max-w-24 truncate">{label}</span></button>{children}</div>;
+function ToolbarControl({ label, active, expanded, onClick, icon, children, className = "" }: { label: string; active: boolean; expanded: boolean; onClick: (event: MouseEvent<HTMLButtonElement>) => void; icon: ReactNode; children?: ReactNode; className?: string }) {
+  return <div className={`relative ${className}`}><button type="button" title={label} aria-label={label} aria-expanded={expanded} onClick={onClick} className={`flex h-14 min-w-[56px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-sm px-1 text-[10px] transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright ${active ? "text-brand-bright" : "text-app-text"}`}><span className="[&>svg]:size-5">{icon}</span><span className="max-w-[62px] truncate">{label}</span></button>{children}</div>;
 }
 
-function MediaToolbarControl({ label, active, activeLabel, inactiveLabel, expanded, onToggle, onOpen, icon, children, className = "" }: { label: string; active: boolean; activeLabel: string; inactiveLabel: string; expanded: boolean; onToggle: () => void; onOpen: () => void; icon: ReactNode; children?: ReactNode; className?: string }) {
-  return <div className={`relative flex h-[60px] items-stretch rounded-sm text-xs hover:bg-surface-3 ${className}`}>
-    <button type="button" title={active ? activeLabel : inactiveLabel} aria-label={active ? activeLabel : inactiveLabel} onClick={onToggle} className={`flex min-w-[68px] cursor-pointer flex-col items-center justify-center gap-1 rounded-sm px-2 focus-visible:outline-2 focus-visible:outline-brand-bright ${active ? "text-brand-bright" : "text-app-text"}`}>
-      <span className="[&>svg]:size-6">{icon}</span><span className="max-w-20 truncate">{label}</span>
+function MediaToolbarControl({ label, active, activeLabel, inactiveLabel, expanded, onToggle, onOpen, icon, children, className = "" }: { label: string; active: boolean; activeLabel: string; inactiveLabel: string; expanded: boolean; onToggle: () => void; onOpen: (event: MouseEvent<HTMLButtonElement>) => void; icon: ReactNode; children?: ReactNode; className?: string }) {
+  return <div className={`relative flex h-14 items-stretch rounded-sm text-[10px] hover:bg-surface-3 ${className}`}>
+    <button type="button" title={active ? activeLabel : inactiveLabel} aria-label={active ? activeLabel : inactiveLabel} onClick={onToggle} className={`flex min-w-[56px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-sm px-1 focus-visible:outline-2 focus-visible:outline-brand-bright ${active ? "text-brand-bright" : "text-app-text"}`}>
+      <span className="[&>svg]:size-5">{icon}</span><span className="max-w-[62px] truncate">{label}</span>
     </button>
-    <button type="button" title={label} aria-label={label} aria-expanded={expanded} onClick={onOpen} className={`grid w-7 cursor-pointer place-items-center rounded-sm text-muted hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright ${expanded ? "text-brand-bright" : ""}`}><ChevronDownRegular fontSize={15}/></button>
+    <button type="button" title={label} aria-label={label} aria-expanded={expanded} onClick={onOpen} className={`grid w-5 cursor-pointer place-items-center rounded-sm text-muted hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-brand-bright ${expanded ? "text-brand-bright" : ""}`}><ChevronDownRegular fontSize={13}/></button>
     {children}
   </div>;
 }

@@ -1,6 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useMeetingDismissableLayer } from "./useMeetingDismissableLayer";
 import {
   ArrowLeftRegular,
   CheckmarkRegular,
@@ -27,11 +28,13 @@ export function MeetingInviteDialog({
   title,
   joinUrl,
   inviteOutcome,
+  triggerRef,
   onClose,
 }: {
   title: string;
   joinUrl: string;
   inviteOutcome?: InviteOutcome;
+  triggerRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
   const { t } = useLocale();
@@ -48,18 +51,18 @@ export function MeetingInviteDialog({
   const [copying, setCopying] = useState(false);
   const sequence = useRef(0);
   const searchInput = useRef<HTMLInputElement>(null);
+  const contentRef = useRef<HTMLElement | null>(null);
+  const fallbackTriggerRef = useRef<HTMLElement | null>(null);
+  const returnFocusRef = triggerRef ?? fallbackTriggerRef;
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        if (view === "people") setView("actions");
-        else onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, view]);
+  useMeetingDismissableLayer({
+    open: true,
+    contentRef,
+    triggerRef: returnFocusRef,
+    onDismiss: () => onClose(),
+    modal: true,
+    autoFocus: true,
+  });
 
   useEffect(() => {
     if (view !== "people") return;
@@ -156,21 +159,20 @@ export function MeetingInviteDialog({
   return (
     <div
       className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4 motion-safe:animate-[meeting-enter_180ms_ease-out_both]"
-      onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}
     >
-      <section role="dialog" aria-modal="true" aria-labelledby="meeting-invite-title" className="w-[min(520px,calc(100vw-32px))] overflow-hidden rounded-xl border border-line bg-[#292929] text-app-text shadow-2xl">
-        <header className="flex items-start gap-4 px-6 pb-5 pt-6">
+      <section ref={contentRef} role="dialog" aria-modal="true" aria-labelledby="meeting-invite-title" tabIndex={-1} className="w-[min(420px,calc(100vw-32px))] overflow-hidden rounded-lg border border-line bg-[#292929] text-app-text shadow-2xl">
+        <header className="flex items-start gap-4 px-5 pb-4 pt-5">
           {view === "people" && <button type="button" aria-label={t("meeting.invitePeopleBack")} onClick={() => setView("actions")} className="mt-0.5 grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><ArrowLeftRegular fontSize={18} /></button>}
           <div className="min-w-0 flex-1">
             <h2 id="meeting-invite-title" className="m-0 text-lg font-semibold leading-6">{view === "actions" ? t("meeting.invitePeopleTitle") : t("meeting.invitePeopleSearchTitle")}</h2>
             {view === "actions" && <p className="mb-0 mt-1.5 text-sm leading-5 text-muted">{t("meeting.invitePeopleDescription")}</p>}
           </div>
-          <button type="button" aria-label={t("meeting.inviteClose")} onClick={onClose} className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><DismissRegular fontSize={19} /></button>
+          <button type="button" aria-label={t("meeting.inviteClose")} onClick={() => { onClose(); requestAnimationFrame(() => returnFocusRef.current?.focus({ preventScroll: true })); }} className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-muted transition-colors hover:bg-surface-3 hover:text-app-text focus-visible:outline-2 focus-visible:outline-brand-bright"><DismissRegular fontSize={19} /></button>
         </header>
 
         {view === "actions" ? (
-          <div className="space-y-2.5 px-6 pb-6">
-            <InviteAction icon={copying ? <SpinnerIosRegular fontSize={19} className="animate-spin" /> : feedback === "copied" ? <CheckmarkRegular fontSize={19} /> : <LinkRegular fontSize={19} />} label={t("meeting.inviteCopyLink")} onClick={() => void copyLink()} />
+          <div className="space-y-2 px-5 pb-5">
+            <InviteAction initialFocus icon={copying ? <SpinnerIosRegular fontSize={19} className="animate-spin" /> : feedback === "copied" ? <CheckmarkRegular fontSize={19} /> : <LinkRegular fontSize={19} />} label={t("meeting.inviteCopyLink")} onClick={() => void copyLink()} />
             <InviteAction icon={<PersonAddRegular fontSize={19} />} label={t("meeting.inviteAddParticipants")} onClick={() => setView("people")} />
             <InviteAction icon={<MailRegular fontSize={19} />} label={t("meeting.inviteShareEmail")} onClick={() => void shareByEmail()} />
             {feedbackText && <p role={feedback === "emailFailed" || feedback === "copyFailed" ? "alert" : "status"} className={`m-0 pt-1 text-sm ${feedback === "emailFailed" || feedback === "copyFailed" ? "text-danger" : "text-emerald-400"}`}>{feedbackText}</p>}
@@ -211,8 +213,8 @@ export function MeetingInviteDialog({
   );
 }
 
-function InviteAction({ icon, label, onClick }: { icon: ReactNode; label: string; onClick: () => void }) {
-  return <button type="button" onClick={onClick} className="flex min-h-14 w-full cursor-pointer items-center gap-4 rounded-lg border border-line bg-surface-0 px-4 text-left text-sm font-medium transition-colors hover:border-muted hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-bright">
+function InviteAction({ icon, label, onClick, initialFocus = false }: { icon: ReactNode; label: string; onClick: () => void; initialFocus?: boolean }) {
+  return <button type="button" data-meeting-initial-focus={initialFocus ? "true" : undefined} onClick={onClick} className="flex min-h-12 w-full cursor-pointer items-center gap-4 rounded-md border border-[#555] bg-transparent px-4 text-left text-sm font-semibold transition-colors hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
     <span className="shrink-0 text-app-text">{icon}</span><span>{label}</span>
   </button>;
 }

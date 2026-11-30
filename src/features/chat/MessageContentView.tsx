@@ -17,7 +17,6 @@ import { isTeamsStickerSource, messageImagePreviewSize } from "./message-media-l
 import { normalizeMessageTextSpacing, trimMessageBoundaryBlankLines } from "./message-text-spacing";
 import { useUserProfileHoverTarget } from "./UserProfileHoverCard";
 import type { AppLocale } from "../../i18n/locale";
-import { formatDate } from "../../i18n/format";
 
 type ImageBlock = {
   kind: "image";
@@ -55,12 +54,12 @@ export function MessageContentView({
   isMine?: boolean;
   onOpenMentionProfile?: (userId: string, displayName: string) => void;
 }) {
-  const { locale, t } = useLocale();
+  const { locale, t, formatDate } = useLocale();
   const sourceBlocks = content?.blocks?.length ? content.blocks : [{ kind: "text" as const, text: fallback }];
   const normalizedBlocks = normalizeMessageBlocks(
     restorePlainTextParagraphSpacing(sourceBlocks, fallback),
     content?.attachments ?? [],
-    locale,
+    formatDate,
   );
   const blocks = hydrateCachedMentionIds(normalizedBlocks, content?.mentions ?? []);
   const files = (content?.attachments ?? []).map((attachment) => readSharedFile(attachment, locale)).filter((file): file is SharedFile => file !== null);
@@ -395,7 +394,7 @@ function SharedFileCard({ file }: { file: SharedFile }) {
   </div>;
 }
 
-function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[], locale: AppLocale) {
+function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[], formatDate: ReturnType<typeof useLocale>["formatDate"]) {
   const quotes = attachments.map(readQuotedAttachment).filter((quote): quote is QuotedAttachment => quote !== null);
   const normalized = blocks.map((block) => block.kind === "quote"
     ? (() => {
@@ -403,7 +402,7 @@ function normalizeMessageBlocks(blocks: MessageBlock[], attachments: unknown[], 
       return {
         ...block,
         senderName: block.senderName ?? attachment?.senderName ?? null,
-        time: block.time ?? quoteTime(block.messageId, locale),
+        time: quoteTime(block.time, block.messageId, formatDate),
         preview: block.preview || attachment?.preview || "",
       };
     })()
@@ -463,14 +462,12 @@ function readQuotedAttachment(value: unknown): QuotedAttachment | null {
   };
 }
 
-function quoteTime(messageId: string, locale: AppLocale) {
-  const timestamp = Number(messageId);
-  if (!Number.isFinite(timestamp)) return null;
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) return null;
-  return formatDate(date, {
+function quoteTime(time: string | null, messageId: string, formatDate: ReturnType<typeof useLocale>["formatDate"]) {
+  if (time && !/^\d{4}-\d{2}-\d{2}T/.test(time)) return time;
+  const timestamp = time ?? Number(messageId);
+  return formatDate(timestamp, {
     day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
-  }, locale);
+  }) || time;
 }
 
 function QuotedMessage({ senderName, time, preview, children }: { senderName: string | null; time: string | null; preview: string; children?: ReactNode }) {

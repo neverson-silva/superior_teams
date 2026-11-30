@@ -1,30 +1,54 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageId } from "../../i18n/messages";
 import { useRef, useState, type FormEvent } from "react";
+import type { Dayjs } from "dayjs";
+import { accountDate, accountWallTime, dayjs } from "../../lib/date-time";
 import { CalendarDialog } from "./CalendarDialog";
-import { calendarIssue, loadCalendarAvailability, localDateTime, scheduleMeeting, updateCalendarEvent, type CalendarAvailability, type CalendarEvent } from "./calendar";
+import { calendarIssue, loadCalendarAvailability, localDateKey, localDateTime, scheduleMeeting, updateCalendarEvent, type CalendarAvailability, type CalendarEvent } from "./calendar";
 import { chatUiStyles } from "../chat/chat-ui-styles";
 
 const HALF_HOUR_MS = 30 * 60_000;
+const dateFormat = "YYYY-MM-DD";
+
+type MeetingDateInput = { value: string; instant?: number };
+
+function timedInput(instant: Dayjs): MeetingDateInput {
+  return { value: localDateTime(instant), instant: instant.valueOf() };
+}
+
+function initialMeetingTimes(week: Dayjs, timeZone: string, event?: CalendarEvent): { start: MeetingDateInput; end: MeetingDateInput } {
+  if (event?.allDay) {
+    return { start: { value: event.startsAt.slice(0, 10) }, end: { value: event.endsAt.slice(0, 10) } };
+  }
+  if (event) {
+    return { start: timedInput(accountDate(event.startsAt, timeZone)), end: timedInput(accountDate(event.endsAt, timeZone)) };
+  }
+  const now = accountDate(undefined, timeZone);
+  const elapsed = (now.minute() % 30) * 60_000 + now.second() * 1_000 + now.millisecond();
+  const nextHalfHour = now.valueOf() + (HALF_HOUR_MS - elapsed) % HALF_HOUR_MS;
+  const weekMorning = accountWallTime(`${localDateKey(week)}T09:00`, timeZone);
+  const start = Math.max(nextHalfHour, weekMorning.valueOf());
+  return {
+    start: timedInput(accountDate(start, timeZone)),
+    end: timedInput(accountDate(start + HALF_HOUR_MS, timeZone)),
+  };
+}
 
 export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSaved }: {
-  week: Date;
+  week: Dayjs;
   event?: CalendarEvent;
   onClose: () => void;
   onSaved: (event: CalendarEvent) => void;
 }) {
-  const { t, formatTime } = useLocale();
+  const { t, timeZone, formatTime } = useLocale();
 
-  const [start, setStart] = useState(() => {
-    if (editingEvent) return localDateTime(new Date(editingEvent.startsAt));
-    const nextHalfHour = new Date(Math.ceil(Date.now() / HALF_HOUR_MS) * HALF_HOUR_MS);
-    const weekMorning = new Date(week.getTime());
-    weekMorning.setHours(9);
-    return localDateTime(new Date(Math.max(nextHalfHour.getTime(), weekMorning.getTime())));
-  });
-  const [end, setEnd] = useState(() => editingEvent
-    ? localDateTime(new Date(editingEvent.endsAt))
-    : localDateTime(new Date(new Date(start).getTime() + HALF_HOUR_MS)));
+  // Keep an open draft bound to the zone in which its wall times were entered.
+  const [formZone] = useState(timeZone);
+  const [initialTimes] = useState(() => initialMeetingTimes(week, formZone, editingEvent));
+  const [start, setStart] = useState(initialTimes.start);
+  const [end, setEnd] = useState(initialTimes.end);
+  const allDay = editingEvent?.allDay ?? false;
+  const inputType = allDay ? "date" : "datetime-local";
   const [title, setTitle] = useState(editingEvent?.title ?? "");
   const [reminder, setReminder] = useState<number | null>(editingEvent?.reminderMinutesBeforeStart ?? 15);
   const [guests, setGuests] = useState("");
@@ -38,10 +62,18 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
 
   const availabilityAddresses = [...new Set(guests.split(/[,;\n]+/).map((value) => value.trim()).filter(Boolean))];
 
+  function parseInput({ value, instant }: MeetingDateInput) {
+    if (allDay) return dayjs.utc(value, dateFormat, true);
+    // Keep original and generated instants distinct during a repeated clock hour.
+    if (instant !== undefined) return dayjs.utc(instant);
+    const parsed = accountWallTime(value, formZone);
+    return parsed.isValid() && localDateTime(parsed) === value ? parsed : dayjs(NaN);
+  }
+
   async function checkAvailability() {
-    const startDate = new Date(start);
-    const endDate = new Date(end);
-    if (!availabilityAddresses.length || !Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) || endDate <= startDate) {
+    const startDate = parseInput(start);
+    const endDate = parseInput(end);
+    if (!availabilityAddresses.length || !(endDate.valueOf() > startDate.valueOf())) {
       setAvailabilityIssue(t("schedule-meeting.availabilityValidation"));
       setAvailability(null);
       return;
@@ -61,11 +93,9 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving.current) return;
-    const startDate = new Date(start);
-    const endDate = new Date(end);
-    if (!Number.isFinite(startDate.getTime()) || !Number.isFinite(endDate.getTime()) ||
-        localDateTime(startDate) !== start || localDateTime(endDate) !== end ||
-        endDate <= startDate || (!editingEvent && endDate.getTime() <= Date.now())) {
+    const startDate = parseInput(start);
+    const endDate = parseInput(end);
+    if (!(endDate.valueOf() > startDate.valueOf()) || (!editingEvent && endDate.valueOf() <= dayjs.utc().valueOf())) {
       setIssue(editingEvent
         ? t("schedule-meeting.invalidEdit")
         : t("schedule-meeting.invalidNew"));
@@ -104,19 +134,27 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
         </label>
         <label className={chatUiStyles.dialogs.field}>
           <span>{t("schedule-meeting.start")}</span>
-          <input className={chatUiStyles.dialogs.input} type="datetime-local" value={start} onChange={(event) => {
+          <input className={chatUiStyles.dialogs.input} type={inputType} title={allDay ? undefined : formZone} value={start.value} onChange={(event) => {
             const value = event.target.value;
-            setStart(value);
+            const input = value === initialTimes.start.value ? initialTimes.start : { value };
+            setStart(input);
             setAvailability(null);
-            const date = new Date(value);
-            if (Number.isFinite(date.getTime()) && date >= new Date(end)) {
-              setEnd(localDateTime(new Date(date.getTime() + HALF_HOUR_MS)));
+            const date = parseInput(input);
+            const previousEnd = parseInput(end);
+            if (date.isValid() && !(previousEnd.valueOf() > date.valueOf())) {
+              setEnd(allDay
+                ? { value: date.add(1, "day").format(dateFormat) }
+                : timedInput(accountDate(date.valueOf() + HALF_HOUR_MS, formZone)));
             }
           }} required disabled={pending} />
         </label>
         <label className={chatUiStyles.dialogs.field}>
           <span>{t("schedule-meeting.end")}</span>
-          <input className={chatUiStyles.dialogs.input} type="datetime-local" value={end} onChange={(event) => { setEnd(event.target.value); setAvailability(null); }} required disabled={pending} />
+          <input className={chatUiStyles.dialogs.input} type={inputType} title={allDay ? undefined : formZone} value={end.value} onChange={(event) => {
+            const value = event.target.value;
+            setEnd(value === initialTimes.end.value ? initialTimes.end : { value });
+            setAvailability(null);
+          }} required disabled={pending} />
         </label>
         <label className={chatUiStyles.dialogs.field}>
           <span>{t("schedule-meeting.reminder")}</span>
@@ -141,8 +179,8 @@ export function ScheduleMeetingDialog({ week, event: editingEvent, onClose, onSa
               {availability.schedules.map((schedule) => <li key={schedule.email} className="flex items-start justify-between gap-2 rounded-md bg-surface-1 px-2 py-1.5">
                 <span className="min-w-0 break-all">{schedule.email}</span>
                 <span className="shrink-0 text-right text-muted">{schedule.conflicts.length === 0 ? t("schedule-meeting.noConflicts") : schedule.conflicts.map((conflict) => {
-                  const startTime = formatTime(conflict.startsAt, { hour: "2-digit", minute: "2-digit" });
-                  const endTime = formatTime(conflict.endsAt, { hour: "2-digit", minute: "2-digit" });
+                  const startTime = formatTime(conflict.startsAt, { hour: "2-digit", minute: "2-digit", timeZone: formZone });
+                  const endTime = formatTime(conflict.endsAt, { hour: "2-digit", minute: "2-digit", timeZone: formZone });
                   const statusIds: Record<string, MessageId> = {
                     busy: "schedule-meeting.status.busy",
                     tentative: "schedule-meeting.status.tentative",

@@ -3,10 +3,9 @@ import { useEffect, useState } from "react";
 import { ArrowClockwiseRegular, DocumentTextRegular } from "@fluentui/react-icons";
 import { CalendarDialog } from "./CalendarDialog";
 import { calendarIssue, getCalendarTranscriptContent, listCalendarTranscripts, type CalendarTranscript } from "./calendar";
-import { formatDate } from "../../i18n/format";
 
 export function CalendarTranscriptDialog({ joinUrl, onClose }: { joinUrl: string; onClose: () => void }) {
-  const { t, locale } = useLocale();
+  const { t, formatDate } = useLocale();
 
   const [items, setItems] = useState<CalendarTranscript[]>([]);
   const [truncated, setTruncated] = useState(false);
@@ -62,7 +61,7 @@ export function CalendarTranscriptDialog({ joinUrl, onClose }: { joinUrl: string
               <li key={item.id}>
                 <button type="button" className="flex min-h-11 w-full items-center gap-3 rounded-md border border-line bg-surface-2 px-3 text-left text-sm text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={loading} onClick={() => void openTranscript(item)}>
                   <DocumentTextRegular fontSize={16} />
-                  <span>{item.createdAt ? formatDate(item.createdAt, { dateStyle: "medium", timeStyle: "short" }, locale) : t("calendar-dialog.transcriptShort")}{item.endedAt ? ` · ${t("calendar-dialog.until")} ${formatDate(item.endedAt, { dateStyle: "medium", timeStyle: "short" }, locale)}` : ""}</span>
+                  <span>{item.createdAt ? formatDate(item.createdAt, { dateStyle: "medium", timeStyle: "short" }) : t("calendar-dialog.transcriptShort")}{item.endedAt ? ` · ${t("calendar-dialog.until")} ${formatDate(item.endedAt, { dateStyle: "medium", timeStyle: "short" })}` : ""}</span>
                 </button>
               </li>
             ))}

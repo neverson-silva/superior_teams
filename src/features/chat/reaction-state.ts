@@ -1,4 +1,5 @@
 import { useLocaleStore } from "../../i18n/locale";
+import { dayjs } from "../../lib/date-time.ts";
 
 export type ReactionPerson = { id: string; displayName: string | null; reactedAt: string | null };
 export type ReactionSummary = {
@@ -72,7 +73,7 @@ export function applyOwnReactionIntent(
   const userId = user?.id || "current-user";
   const people = existing?.people ?? [];
   const nextPeople = mine
-    ? [...people.filter((person) => person.id !== userId), { id: userId, displayName: user?.displayName ?? currentUserDisplayName(), reactedAt: new Date().toISOString() }]
+    ? [...people.filter((person) => person.id !== userId), { id: userId, displayName: user?.displayName ?? currentUserDisplayName(), reactedAt: dayjs.utc().toISOString() }]
     : people.filter((person) => person.id !== userId);
   const next = mine
     ? { ...existing, reactionType, count: (existing?.count ?? 0) + 1, isMine: true, people: nextPeople }

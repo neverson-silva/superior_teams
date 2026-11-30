@@ -5,6 +5,7 @@ import { CopyRegular, DismissRegular, GaugeRegular, PulseRegular, RamRegular } f
 import { readChatOpenMetrics } from "../features/chat/chat-open-metrics";
 import { readStartupTimeline } from "../features/chat/startup-metrics";
 import { readMessageImageLoadStats } from "../lib/message-media";
+import { dayjs } from "../lib/date-time";
 import type { AppLocale } from "../i18n/locale";
 import { formatNumber } from "../i18n/format";
 
@@ -152,7 +153,7 @@ export function PerformanceDiagnostics() {
 
   const copyReport = useCallback(async () => {
     const report = {
-      capturedAt: new Date().toISOString(),
+      capturedAt: dayjs.utc().toISOString(),
       frameSample,
       webView: readWebViewCapabilities(t("performance-diagnostics.runtimeUnknown")),
       messageCache: cache,

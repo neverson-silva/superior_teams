@@ -13,19 +13,14 @@ import {
 } from "@fluentui/react-icons";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { compareLocaleText, formatDate as formatLocalizedDate, formatFileSize } from "../../i18n/format";
+import { compareLocaleText, formatFileSize } from "../../i18n/format";
 
 import { createChannelFolder, deleteChannelFile, fetchChannelFiles, openChannelFile, renameChannelFile, teamsIssue, uploadChannelFile, type AuthIssue, type ChannelFile, type ChannelFilesPage } from "./teams";
 
 type FolderLocation = Pick<ChannelFilesPage, "driveId" | "folderId" | "folderName">;
 
-function formatDate(value: string | null) {
-  if (!value) return "";
-  return formatLocalizedDate(value, { dateStyle: "short" });
-}
-
 export function ChannelFiles({ teamId, channelId }: { teamId: string; channelId: string }) {
-  const { t, locale } = useLocale();
+  const { t, locale, formatDate } = useLocale();
 
   const [folders, setFolders] = useState<FolderLocation[]>([]);
   const [page, setPage] = useState<ChannelFilesPage | null>(null);
@@ -256,7 +251,7 @@ export function ChannelFiles({ teamId, channelId }: { teamId: string; channelId:
                     {item.isFolder ? (
                       <span className="shrink-0 text-[10px] text-muted">{item.childCount == null ? t("channel-files.folder") : t("channel-files.items", { arg1: item.childCount })}</span>
                     ) : (
-                      <span className="shrink-0 text-[10px] text-muted">{item.size ? formatFileSize(item.size, locale) : ""}{item.lastModifiedAt ? ` · ${formatDate(item.lastModifiedAt)}` : ""}</span>
+                      <span className="shrink-0 text-[10px] text-muted">{item.size ? formatFileSize(item.size, locale) : ""}{item.lastModifiedAt ? ` · ${formatDate(item.lastModifiedAt, { dateStyle: "short" })}` : ""}</span>
                     )}
                     {!item.isFolder && item.webUrl && <OpenRegular fontSize={13} className="shrink-0 text-muted" />}
                   </button>

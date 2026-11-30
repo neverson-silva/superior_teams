@@ -6,8 +6,10 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { PrejoinScreen, type MeetingBackgroundOption, type MeetingJoinOptions, type MeetingPrejoinParticipant } from "./PrejoinScreen";
 import { LiveMeetingScreen, type MeetingCallState } from "./LiveMeetingScreen";
 
-import type { InstantMeeting } from "./meeting";
+import { resolveMeetingTitle, type InstantMeeting } from "./meeting";
 import { readAppError } from "../../lib/app-error";
+import { useLocale } from "../../i18n/LocaleProvider";
+import { useAuthStore } from "../../stores/auth.store";
 
 const params = new URLSearchParams(window.location.search);
 
@@ -29,6 +31,9 @@ type MeetingPreparationUpdate = {
 };
 
 export function MeetingPrejoinWindow() {
+  const { t } = useLocale();
+  const cachedProfile = useAuthStore((state) => state.currentUserProfile);
+  const profileCacheSafe = useAuthStore((state) => state.profileCacheSafe);
   const joinedRef = useRef(false);
   const closingRef = useRef(false);
   const joinRequestRef = useRef<Promise<void> | null>(null);
@@ -44,7 +49,22 @@ export function MeetingPrejoinWindow() {
   const [backgroundsUnavailable, setBackgroundsUnavailable] = useState(false);
   const [participants, setParticipants] = useState<MeetingPrejoinParticipant[]>([]);
   const [participantPhotos, setParticipantPhotos] = useState<Record<string, string>>({});
-  const [callState, setCallState] = useState<MeetingCallState>({ state: "connecting", participants: [], participantCount: 0, camera: false, microphone: false, audioDisabled: false, screenShare: false, localScreenShare: false, shareSources: [], audioInputs: [], audioOutputs: [], cameras: [], captions: [], captionsState: "off", recording: false, recordingPending: false, ownHandRaised: false });
+  const [callState, setCallState] = useState<MeetingCallState>({ state: "connecting", participants: [], participantCount: 0, camera: false, cameraFrameReady: false, microphone: false, audioDisabled: false, screenShare: false, localScreenShare: false, shareSources: [], audioInputs: [], audioOutputs: [], cameras: [], captions: [], captionsState: "off", recording: false, recordingPending: false, ownHandRaised: false });
+  const accountMatchesProfile = Boolean(accountId && cachedProfile && [cachedProfile.id, cachedProfile.mail, cachedProfile.userPrincipalName].some((value) => value?.trim().toLowerCase() === accountId.trim().toLowerCase()));
+  const currentUserProfile = profileCacheSafe && accountMatchesProfile && cachedProfile
+    ? { id: cachedProfile.id, displayName: cachedProfile.displayName }
+    : null;
+  const currentUserName = currentUserProfile?.displayName?.trim() ?? "";
+  const resolvedMeetingTitle = resolveMeetingTitle(meetingTitle, currentUserName);
+
+  useEffect(() => {
+    if (!useAuthStore.getState().initialized) void useAuthStore.getState().initialize();
+  }, []);
+
+  useEffect(() => {
+    const title = joined ? resolvedMeetingTitle : t("meeting.prejoinWindowTitle", { title: resolvedMeetingTitle });
+    void getCurrentWindow().setTitle(title).catch(() => {});
+  }, [joined, resolvedMeetingTitle, t]);
 
   useEffect(() => {
     let active = true;
@@ -137,7 +157,7 @@ export function MeetingPrejoinWindow() {
       setCallState((current) => {
         if (payload.type === "state" && typeof payload.value === "string") return { ...current, state: payload.value as MeetingCallState["state"], detail: typeof payload.detail === "string" ? payload.detail : undefined };
         if (payload.type === "roster" && Array.isArray(payload.participants)) return { ...current, participants: payload.participants.filter((person): person is MeetingCallState["participants"][number] => Boolean(person && typeof person === "object" && "id" in person && "name" in person)), participantCount: typeof payload.count === "number" ? payload.count : payload.participants.length, isOrganizer: typeof payload.isOrganizer === "boolean" ? payload.isOrganizer : current.isOrganizer };
-        if ((payload.type === "camera" || payload.type === "microphone") && typeof payload.enabled === "boolean") return payload.type === "camera" ? { ...current, camera: payload.enabled } : { ...current, microphone: payload.enabled };
+        if ((payload.type === "camera" || payload.type === "microphone") && typeof payload.enabled === "boolean") return payload.type === "camera" ? { ...current, camera: payload.enabled, cameraFrameReady: false } : { ...current, microphone: payload.enabled };
         if (payload.type === "levels" && typeof payload.local === "number") return { ...current, localAudioLevel: payload.local <= 1 ? payload.local * 100 : payload.local };
         if (payload.type === "devices") return { ...current, audioInputs: readMeetingDevices(payload.inputs), audioOutputs: readMeetingDevices(payload.outputs) };
         if (payload.type === "selectedDevices") return { ...current, selectedInput: typeof payload.input === "string" ? payload.input : current.selectedInput, selectedOutput: typeof payload.output === "string" ? payload.output : current.selectedOutput };
@@ -163,6 +183,20 @@ export function MeetingPrejoinWindow() {
       });
     });
     return () => { active = false; void unlisten.then((dispose) => dispose()); };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ type: string; key?: string }>("meeting-video-update", ({ payload }) => {
+      if (!active || payload.key !== "local-camera") return;
+      if (payload.type === "frame") setCallState((current) => ({ ...current, cameraFrameReady: true }));
+      if (payload.type === "stopped") setCallState((current) => ({ ...current, cameraFrameReady: false }));
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }).catch(() => {});
+    return () => { active = false; unlisten?.(); };
   }, []);
 
   useEffect(() => {
@@ -210,7 +244,7 @@ export function MeetingPrejoinWindow() {
     try {
       await joinRequest;
       joinedRef.current = true;
-      setCallState((current) => ({ ...current, camera: media.cameraOn, microphone: media.microphoneOn, audioDisabled: media.audioMode === "none" }));
+      setCallState((current) => ({ ...current, camera: media.cameraOn, cameraFrameReady: false, microphone: media.microphoneOn, audioDisabled: media.audioMode === "none" }));
       setJoined(true);
     } catch (error) {
       setJoinIssue(formatJoinIssue(error));
@@ -232,9 +266,9 @@ export function MeetingPrejoinWindow() {
     }
   }
 
-  if (joined) return <LiveMeetingScreen title={meetingTitle} joinUrl={joinUrl} inviteOnJoin={inviteOnJoin} state={callState} onLeave={() => void closeMeetingWindow()} />;
+  if (joined) return <LiveMeetingScreen title={resolvedMeetingTitle} joinUrl={joinUrl} inviteOnJoin={inviteOnJoin} state={callState} currentUserProfile={currentUserProfile} onLeave={() => void closeMeetingWindow()} />;
   return <PrejoinScreen
-    title={meetingTitle}
+    title={resolvedMeetingTitle}
     onJoin={(media) => void join(media)}
     onCancel={() => void closeMeetingWindow()}
     joining={joining}

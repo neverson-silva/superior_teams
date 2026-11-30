@@ -16,6 +16,20 @@ export type InstantMeeting = {
   meetingData: Record<string, unknown>;
 };
 
+export function resolveMeetingTitle(title: string, currentUserName = useAuthStore.getState().currentUserProfile?.displayName?.trim() ?? "") {
+  const fallback = currentUserName
+    ? formatMessage("meeting.quickMeetingDefaultName", { name: currentUserName })
+    : formatMessage("meeting.instantTitle");
+  const candidate = title.trim();
+  if (!candidate) return fallback;
+  if (!/\{name\}/i.test(candidate)) return candidate;
+  return currentUserName ? candidate.replace(/\{name\}/gi, currentUserName) : fallback;
+}
+
+function formatPrejoinWindowTitle(title: string) {
+  return formatMessage("meeting.prejoinWindowTitle", { title: resolveMeetingTitle(title) });
+}
+
 export function createInstantMeeting(title: string) {
   return invoke<InstantMeeting>("create_instant_meeting", { title });
 }
@@ -39,7 +53,7 @@ export async function openMeetingPrejoinWindow(title: string, joinUrl: string, m
   const label = `meeting-${Date.now()}`;
   const meetingWindow = new WebviewWindow(label, {
     url: url.toString(),
-    title: `${formatMessage("meeting.windowTitle")} | ${title}`,
+    title: formatPrejoinWindowTitle(title),
     width: 1120,
     height: 760,
     minWidth: 820,
@@ -104,7 +118,7 @@ export function openPendingInstantMeetingPrejoinWindow(title: string): PendingMe
 
       meetingWindow = new WebviewWindow(label, {
         url: url.toString(),
-        title: `${formatMessage("meeting.windowTitle")} | ${title}`,
+        title: formatPrejoinWindowTitle(title),
         width: 1120,
         height: 760,
         minWidth: 820,

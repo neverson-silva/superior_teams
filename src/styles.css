@@ -183,7 +183,8 @@
   --color-presence-unknown-background: var(--presence-unknown-background);
   --color-presence-oof-background: var(--presence-oof-background);
   --color-presence-symbol-ink: var(--presence-symbol-ink);
-  --color-rail-items-before-background: var(--rail-items-before-background);
+  --color-app-rail-material: var(--app-rail-material);
+  --color-rail-icon: var(--rail-icon);
   --color-rail-link-hover-background: var(--rail-link-hover-background);
   --color-rail-notice-background: var(--rail-notice-background);
   --color-chat-search-background: var(--chat-search-background);
@@ -506,7 +507,7 @@
   --presence-badge-avatar-size: 10px;
   --presence-badge-compact-size: 12px;
   --presence-badge-status-size: 16px;
-  --rail-items-before-background: #232328;
+  --rail-icon: #b8b8b8;
   --rail-link-hover-background: rgba(255,255,255,.04);
   --rail-notice-background: #ff6476;
   --chat-search-background: #19191d;
@@ -741,7 +742,7 @@
   --presence-badge-avatar-size: 10px;
   --presence-badge-compact-size: 12px;
   --presence-badge-status-size: 16px;
-  --rail-items-before-background: var(--brand-wash);
+  --rail-icon: #616161;
   --rail-link-hover-background: var(--line-soft);
   --rail-notice-background: var(--danger);
   --chat-search-background: var(--surface-2);

@@ -1,4 +1,6 @@
 import { createIntl } from "react-intl";
+import type { ConfigType } from "dayjs";
+import { dateForFormatting, getAccountTimeZone } from "../lib/date-time";
 import { messages, type MessageId } from "./messages";
 import { localeTag, useLocaleStore, type AppLocale } from "./locale";
 
@@ -50,13 +52,14 @@ function optionsKey(options: object | undefined) {
 
 export function dateTimeFormat(options?: Intl.DateTimeFormatOptions, locale: AppLocale = useLocaleStore.getState().locale) {
   const tag = localeTag(locale);
-  return cachedFormatter(dateTimeFormatters, `${tag}:${optionsKey(options)}`, () => new Intl.DateTimeFormat(tag, options));
+  const resolvedOptions = { ...options, timeZone: options?.timeZone ?? getAccountTimeZone() };
+  return cachedFormatter(dateTimeFormatters, `${tag}:${optionsKey(resolvedOptions)}`, () => new Intl.DateTimeFormat(tag, resolvedOptions));
 }
 
-export function formatDate(value: Date | number | string, options?: Intl.DateTimeFormatOptions, locale?: AppLocale) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return dateTimeFormat(options, locale).format(date);
+export function formatDate(value: ConfigType, options?: Intl.DateTimeFormatOptions, locale?: AppLocale) {
+  const timeZone = options?.timeZone ?? getAccountTimeZone();
+  const date = dateForFormatting(value, timeZone);
+  return date.isValid() ? dateTimeFormat({ ...options, timeZone }, locale).format(date.valueOf()) : "";
 }
 
 export function formatNumber(value: number, options?: Intl.NumberFormatOptions, locale: AppLocale = useLocaleStore.getState().locale) {

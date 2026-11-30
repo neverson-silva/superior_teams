@@ -1,4 +1,5 @@
 import { normalizeTeamsIdentity } from "./presence-follow.ts";
+import { accountDate, dayjs } from "../../lib/date-time.ts";
 
 export type MessageLayoutMetadata = {
   senderId: string | null;
@@ -8,19 +9,17 @@ export type MessageLayoutMetadata = {
   deliveryState: string;
 };
 
-export function continuesMessageGroup(previous: MessageLayoutMetadata | undefined, current: MessageLayoutMetadata | undefined) {
+export function continuesMessageGroup(previous: MessageLayoutMetadata | undefined, current: MessageLayoutMetadata | undefined, timeZone?: string) {
   if (!previous || !current || previous.deliveryState === "system" || current.deliveryState === "system") return false;
   if (previous.deliveryState === "deleted" || current.deliveryState === "deleted") return false;
   if (previous.isMine !== current.isMine) return false;
 
-  const previousDate = new Date(previous.createdAt);
-  const currentDate = new Date(current.createdAt);
-  if (Number.isNaN(previousDate.getTime()) || Number.isNaN(currentDate.getTime())) return false;
-  if (previousDate.getFullYear() !== currentDate.getFullYear()
-    || previousDate.getMonth() !== currentDate.getMonth()
-    || previousDate.getDate() !== currentDate.getDate()) return false;
-  const elapsed = currentDate.getTime() - previousDate.getTime();
+  const previousDate = dayjs.utc(previous.createdAt);
+  const currentDate = dayjs.utc(current.createdAt);
+  if (!previousDate.isValid() || !currentDate.isValid()) return false;
+  const elapsed = currentDate.diff(previousDate);
   if (elapsed < 0 || elapsed > 5 * 60 * 1000) return false;
+  if (accountDate(previousDate, timeZone).format("YYYY-MM-DD") !== accountDate(currentDate, timeZone).format("YYYY-MM-DD")) return false;
 
   if (previous.isMine) return true;
   const previousSenderId = normalizeTeamsIdentity(previous.senderId ?? "");
@@ -30,11 +29,11 @@ export function continuesMessageGroup(previous: MessageLayoutMetadata | undefine
   return Boolean(previousSenderName && previousSenderName === current.senderName.trim().toLowerCase());
 }
 
-export function messageRowSpacingClass(message: MessageLayoutMetadata, next: MessageLayoutMetadata | undefined) {
+export function messageRowSpacingClass(message: MessageLayoutMetadata, next: MessageLayoutMetadata | undefined, timeZone?: string) {
   if (!next) return "pb-0";
   if (message.deliveryState === "system" && next.deliveryState === "system") return "pb-chat-event-row";
   if (message.deliveryState === "system" || next.deliveryState === "system") return "pb-chat-event-transition";
-  return continuesMessageGroup(message, next) ? "pb-chat-message-group" : "pb-chat-message-section";
+  return continuesMessageGroup(message, next, timeZone) ? "pb-chat-message-group" : "pb-chat-message-section";
 }
 
 export function messageBubbleRadiusClass(isMine: boolean, continuesToNext: boolean) {

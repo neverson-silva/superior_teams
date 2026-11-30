@@ -1,5 +1,8 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, type ReactNode } from "react";
 import { IntlProvider, useIntl } from "react-intl";
+import type { ConfigType } from "dayjs";
+import { dateForFormatting, getAccountTimeZone } from "../lib/date-time";
+import { useAccountTimeZone, useSyncAccountTimeZone } from "../stores/time-zone.store";
 import { messages, type MessageId } from "./messages";
 import { localeTag, useLocaleStore, type AppLocale } from "./locale";
 
@@ -7,6 +10,8 @@ const LocaleContext = createContext<AppLocale>("pt-BR");
 
 export function LocaleProvider({ children }: { children: ReactNode }) {
   const locale = useLocaleStore((state) => state.locale);
+  const timeZone = useAccountTimeZone();
+  useSyncAccountTimeZone();
 
   useLayoutEffect(() => {
     document.documentElement.lang = locale;
@@ -35,7 +40,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return <LocaleContext.Provider value={locale}>
-    <IntlProvider locale={localeTag(locale)} defaultLocale="pt-BR" messages={messages[locale]}>
+    <IntlProvider locale={localeTag(locale)} defaultLocale="pt-BR" messages={messages[locale]} timeZone={timeZone}>
       {children}
     </IntlProvider>
   </LocaleContext.Provider>;
@@ -45,6 +50,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
 export function useLocale() {
   const locale = useContext(LocaleContext);
   const intl = useIntl();
+  const timeZone = intl.timeZone ?? getAccountTimeZone();
   const preference = useLocaleStore((state) => state.preference);
   const setLocale = useLocaleStore((state) => state.setLocale);
   const useSystemLocale = useLocaleStore((state) => state.useSystemLocale);
@@ -53,22 +59,25 @@ export function useLocale() {
   return useMemo(() => {
     return {
     locale,
+    timeZone,
     preference,
     setLocale,
     useSystemLocale,
     t,
-    formatDate: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => {
-      const date = value instanceof Date ? value : new Date(value);
-      return Number.isNaN(date.getTime()) ? "" : intl.formatDate(date, options);
+    formatDate: (value: ConfigType, options?: Intl.DateTimeFormatOptions) => {
+      const zone = options?.timeZone ?? timeZone;
+      const date = dateForFormatting(value, zone);
+      return date.isValid() ? intl.formatDate(date.valueOf(), { ...options, timeZone: zone }) : "";
     },
-    formatTime: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => {
-      const date = value instanceof Date ? value : new Date(value);
-      return Number.isNaN(date.getTime()) ? "" : intl.formatTime(date, options);
+    formatTime: (value: ConfigType, options?: Intl.DateTimeFormatOptions) => {
+      const zone = options?.timeZone ?? timeZone;
+      const date = dateForFormatting(value, zone);
+      return date.isValid() ? intl.formatTime(date.valueOf(), { ...options, timeZone: zone }) : "";
     },
     formatNumber: (value: number, options?: Intl.NumberFormatOptions) => intl.formatNumber(value, options),
     formatRelativeTime: (value: number, unit: Intl.RelativeTimeFormatUnit, options?: Intl.RelativeTimeFormatOptions) => intl.formatRelativeTime(value, unit, options),
   };
-  }, [intl, locale, preference, setLocale, useSystemLocale]);
+  }, [intl, locale, timeZone, preference, setLocale, useSystemLocale]);
 }
 
 /** Kept for non-React startup and native error boundaries. React components should use useLocale(). */

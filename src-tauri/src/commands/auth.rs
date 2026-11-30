@@ -353,9 +353,13 @@ pub async fn set_current_user_status_message(
 #[tauri::command]
 pub async fn set_current_user_work_location(
     location: CurrentUserWorkLocation,
+    ends_at: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    state.graph.set_current_user_work_location(location).await
+    state
+        .graph
+        .set_current_user_work_location(location, ends_at.as_deref())
+        .await
 }
 
 #[tauri::command]

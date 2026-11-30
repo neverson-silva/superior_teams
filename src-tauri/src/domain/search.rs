@@ -47,5 +47,6 @@ pub struct GlobalSearchCalendarResult {
     pub title: String,
     pub starts_at: String,
     pub ends_at: String,
+    pub all_day: bool,
     pub location: Option<String>,
 }

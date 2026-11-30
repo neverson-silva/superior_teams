@@ -13,8 +13,7 @@ import {
   SendRegular,
   VideoRegular,
 } from "@fluentui/react-icons";
-import { calendarIssue, clockTime, loadCalendarEventAttendees, type CalendarAttendee, type CalendarEvent, type CalendarResponse } from "./calendar";
-import { formatDate } from "../../i18n/format";
+import { calendarIssue, eventDayBounds, loadCalendarEventAttendees, type CalendarAttendee, type CalendarEvent, type CalendarResponse } from "./calendar";
 import type { MessageId } from "../../i18n/messages";
 
 
@@ -32,7 +31,7 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
   onDelete: () => void;
   onRespond: (response: CalendarResponse, comment: string, sendEmail: boolean, eventId: string) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale, timeZone, formatDate, formatTime } = useLocale();
   const panelRef = useRef<HTMLElement>(null);
   const [position, setPosition] = useState({ top: 16, left: 16, ready: false });
   const [attendees, setAttendees] = useState<CalendarAttendee[]>([]);
@@ -99,8 +98,9 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
     return () => { active = false; };
   }, [event.id, locale, t("calendar.eventPopover.attendeesLoadFailed")]);
 
-  const start = new Date(event.startsAt);
-  const end = new Date(event.endsAt);
+  const [start, end] = eventDayBounds(event, timeZone);
+  const dateLabel = formatDate(start, { weekday: "short", day: "numeric", month: "short", year: "2-digit" });
+  const timeOptions = { hour: "2-digit", minute: "2-digit" } as const;
   const accepted = attendees.filter((attendee) => attendee.response === "accepted").length;
   const declined = attendees.filter((attendee) => attendee.response === "declined").length;
   const noResponse = attendees.filter((attendee) => !attendee.response || attendee.response === "notResponded" || attendee.response === "none").length;
@@ -132,7 +132,7 @@ export function CalendarEventPopover({ event, anchor, busy, issue, onClose, onJo
           <div className="mx-5 border-t border-line" />
           <DetailRow icon={<ClockRegular fontSize={17} />}>
             <div className="min-w-0 py-3 text-[13px] text-app-text">
-              <p className="m-0 capitalize">{event.allDay ? `${formatDate(start, { weekday: "short", day: "numeric", month: "short", year: "2-digit" }, locale)} · ${t("calendar.eventPopover.allDay")}` : `${formatDate(start, { weekday: "short", day: "numeric", month: "short", year: "2-digit" }, locale)} ${clockTime(start)} – ${clockTime(end)}`}</p>
+              <p className="m-0 capitalize">{event.allDay ? `${dateLabel} · ${t("calendar.eventPopover.allDay")}` : `${dateLabel} ${formatTime(start, timeOptions)} – ${formatTime(end, timeOptions)}`}</p>
               {event.isRecurring && <span className="mt-1 inline-flex items-center gap-1 text-muted"><ArrowClockwiseRegular fontSize={12} /> {t("calendar.eventPopover.series")}</span>}
             </div>
           </DetailRow>

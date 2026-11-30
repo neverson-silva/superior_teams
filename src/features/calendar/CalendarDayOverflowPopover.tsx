@@ -2,6 +2,7 @@ import { useLocale } from "../../i18n/LocaleProvider";
 import type { MessageId } from "../../i18n/messages";
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { Dayjs } from "dayjs";
 import { ArrowRepeatAllRegular, ClockRegular, DismissRegular } from "@fluentui/react-icons";
 import { eventDayBounds, type CalendarEvent } from "./calendar";
 import { calendarEventAppearance } from "./calendarEventAppearance";
@@ -9,14 +10,13 @@ import { calendarEventAppearance } from "./calendarEventAppearance";
 type Translator = ReturnType<typeof useLocale>["t"];
 type DateFormatter = ReturnType<typeof useLocale>["formatDate"];
 
-function formattedDayTitle(date: Date, formatDate: DateFormatter) {
+function formattedDayTitle(date: Dayjs, formatDate: DateFormatter) {
   return formatDate(date, { weekday: "short", day: "numeric", month: "short" });
 }
 
-function durationLabel(event: CalendarEvent, t: Translator) {
+function durationLabel(event: CalendarEvent, start: Dayjs, end: Dayjs, t: Translator) {
   if (event.allDay) return t("calendar-screen.allDay");
-  const [start, end] = eventDayBounds(event);
-  const minutes = Math.max(0, Math.round((end.getTime() - start.getTime()) / 60_000));
+  const minutes = Math.max(0, Math.round(end.diff(start, "minute", true)));
   const hours = Math.floor(minutes / 60);
   const remainder = minutes % 60;
   const id: MessageId = hours && remainder
@@ -26,13 +26,13 @@ function durationLabel(event: CalendarEvent, t: Translator) {
 }
 
 export function CalendarDayOverflowPopover({ date, events, anchor, onClose, onSelect }: {
-  date: Date;
+  date: Dayjs;
   events: CalendarEvent[];
   anchor: HTMLElement;
   onClose: (restoreFocus?: boolean) => void;
   onSelect: (event: CalendarEvent, anchor?: HTMLElement) => void;
 }) {
-  const { t, locale, formatDate, formatTime } = useLocale();
+  const { t, locale, timeZone, formatDate, formatTime } = useLocale();
 
   const panelRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ top: number; left: number; side: "left" | "right"; ready: boolean }>({ top: 8, left: 8, side: "right", ready: false });
@@ -98,21 +98,22 @@ export function CalendarDayOverflowPopover({ date, events, anchor, onClose, onSe
       <div className="min-h-0 overflow-y-auto rounded-b-xl p-1">
         <ul className="m-0 grid list-none gap-0.5 p-0">
           {events.map((event) => {
-            const [start] = eventDayBounds(event);
+            const [start, end] = eventDayBounds(event, timeZone);
             const time = event.allDay ? t("calendar-screen.allDay") : formatTime(start, { hour: "2-digit", minute: "2-digit" });
+            const duration = durationLabel(event, start, end, t);
             const status = calendarEventAppearance(event, locale);
             return <li key={event.id}>
               <button
                 type="button"
                 title={event.title}
-                aria-label={`${time}, ${durationLabel(event, t)}: ${event.title}; ${status.label}${event.cancelled ? `, ${t("calendar-screen.cancelled")}` : ""}${event.isRecurring ? `, ${t("calendar-screen.recurring")}` : ""}${event.joinUrl ? `, ${t("calendar-screen.meeting")}` : ""}`}
+                aria-label={`${time}, ${duration}: ${event.title}; ${status.label}${event.cancelled ? `, ${t("calendar-screen.cancelled")}` : ""}${event.isRecurring ? `, ${t("calendar-screen.recurring")}` : ""}${event.joinUrl ? `, ${t("calendar-screen.meeting")}` : ""}`}
                 className={`grid min-h-14 w-full cursor-pointer grid-cols-[4px_58px_minmax(0,1fr)_auto] items-center gap-2.5 rounded-md border border-transparent px-3 py-2 text-left transition-[border-color,filter] hover:border-line hover:brightness-110 focus-visible:border-line focus-visible:outline-2 focus-visible:outline-brand-bright ${status.fill} ${event.cancelled ? "opacity-75" : ""}`}
                 onClick={() => { onSelect(event, anchor); onClose(); }}
               >
                 <span className={`my-0.5 min-h-10 w-1 rounded-sm ${status.pill}`} aria-hidden="true" />
                 <span className="flex flex-col justify-center gap-0.5 text-xs leading-4 text-muted">
                   <span>{time}</span>
-                  <span>{durationLabel(event, t)}</span>
+                  <span>{duration}</span>
                 </span>
                 <span className={`min-w-0 truncate text-sm font-medium text-app-text ${event.cancelled ? "line-through" : ""}`}>{event.title}</span>
                 <span className="flex items-center gap-1">

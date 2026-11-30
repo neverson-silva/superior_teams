@@ -31,6 +31,7 @@ import { ProfilePhoto } from "./ProfilePhoto";
 import type { MessageId } from "../i18n/messages";
 
 import { readAppError } from "../lib/app-error";
+import { accountDate, accountDayBoundary, dayjs } from "../lib/date-time";
 
 type DesktopPlatform = "macos" | "windows" | "linux";
 type CurrentUserPresence = { availability: string; activity: string | null; outOfOffice?: boolean; statusMessage: string | null };
@@ -99,7 +100,7 @@ export function TopBar({
   onOpenCalendarEvent: (event: GlobalSearchCalendarEvent) => void;
   onShowResults: (query: string, category: GlobalSearchCategory) => void;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale, timeZone } = useLocale();
 
 
   const presenceChoices = presenceValues.map((choice) => ({ ...choice, label: t(`top-bar.presence.${choice.labelKey}` as MessageId) }));
@@ -362,7 +363,10 @@ export function TopBar({
     setWorkLocationPending(true);
     setPresenceIssue("");
     try {
-      await invoke<void>("set_current_user_work_location", { location });
+      const today = accountDate(undefined, timeZone).format("YYYY-MM-DD");
+      const nextMidnight = accountDayBoundary(today, true, timeZone);
+      const endsAt = location === "clear" ? null : dayjs.utc(nextMidnight.valueOf() - 1).toISOString();
+      await invoke<void>("set_current_user_work_location", { location, endsAt });
       setWorkLocation(location === "clear" ? null : location);
       closeProfileMenu();
     } catch (error) {

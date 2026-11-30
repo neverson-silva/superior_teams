@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { Dayjs } from "dayjs";
 import { useAuthStore } from "../../stores/auth.store";
 import { useAppStore } from "../../stores/app.store";
 import { firstDayOfWeek, useLocaleStore, type AppLocale } from "../../i18n/locale";
-import { formatDate } from "../../i18n/format";
 import { readAppError } from "../../lib/app-error";
+import { accountDate, accountDayBoundary, dayjs, getAccountTimeZone } from "../../lib/date-time";
 
 export type CalendarEvent = {
   id: string;
@@ -105,14 +106,14 @@ type MeetingDraft = {
 
 type CalendarEventUpdate = Pick<CalendarEvent, "id" | "title" | "startsAt" | "endsAt" | "reminderMinutesBeforeStart">;
 
-export function loadCalendarRange(startsAt: Date, endsAt: Date) {
+export function loadCalendarRange(startsAt: Dayjs, endsAt: Dayjs) {
   return invoke<CalendarRange>("list_calendar_range", {
     startsAt: startsAt.toISOString(),
     endsAt: endsAt.toISOString(),
   });
 }
 
-export function syncCalendarRangeToCache(startsAt: Date, endsAt: Date, forceRefresh = false) {
+export function syncCalendarRangeToCache(startsAt: Dayjs, endsAt: Dayjs, forceRefresh = false) {
   const key = `${startsAt.toISOString()}:${endsAt.toISOString()}:${forceRefresh}`;
   const existing = calendarSyncsInFlight.get(key);
   if (existing) return existing;
@@ -143,13 +144,15 @@ export async function syncPreferredCalendarRangeToCache() {
     });
   }
   const { calendarView: view } = useAppStore.getState();
-  const selected = addDays(new Date(), 0);
-  const start = view === "month" ? monthGridStart(selected) : view === "day" ? selected : weekStart(selected);
-  const end = addDays(start, view === "month" ? monthGridDayCount(selected) : view === "day" ? 1 : 7);
+  const timeZone = getAccountTimeZone();
+  const locale = useLocaleStore.getState().locale;
+  const selected = addDays(accountDate(undefined, timeZone), 0, timeZone);
+  const start = view === "month" ? monthGridStart(selected, locale, timeZone) : view === "day" ? selected : weekStart(selected, locale, timeZone);
+  const end = addDays(start, view === "month" ? monthGridDayCount(selected, locale) : view === "day" ? 1 : 7, timeZone);
   return syncCalendarRangeToCache(start, end);
 }
 
-export function loadCachedCalendarRange(startsAt: Date, endsAt: Date) {
+export function loadCachedCalendarRange(startsAt: Dayjs, endsAt: Dayjs) {
   return invoke<CachedCalendarRange | null>("get_cached_calendar_range", {
     startsAt: startsAt.toISOString(),
     endsAt: endsAt.toISOString(),
@@ -206,97 +209,105 @@ export function calendarIssue(error: unknown, fallback: string) {
   return issue.message;
 }
 
-export function addDays(day: Date, count: number) {
-  return new Date(day.getFullYear(), day.getMonth(), day.getDate() + count);
+export function localDateKey(day: Dayjs) {
+  return day.format("YYYY-MM-DD");
 }
 
-export function localDateKey(day: Date) {
-  return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+function civilDate(day: Dayjs) {
+  return dayjs.utc(localDateKey(day));
 }
 
-export function parseLocalDateKey(key: string) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-  if (!match) return new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate());
-  const [, year, month, day] = match;
-  const parsed = new Date(Number(year), Number(month) - 1, Number(day));
-  if (parsed.getFullYear() !== Number(year) || parsed.getMonth() !== Number(month) - 1 || parsed.getDate() !== Number(day)) {
-    return new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate());
-  }
-  return parsed;
+export function addDays(day: Dayjs, count: number, timeZone = getAccountTimeZone()) {
+  const target = civilDate(day).add(count, "day");
+  return accountDayBoundary(localDateKey(target), false, timeZone);
 }
 
-export function weekStart(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
-  return addDays(day, -((day.getDay() - firstDayOfWeek(locale) + 7) % 7));
+export function parseLocalDateKey(key: string, timeZone = getAccountTimeZone()) {
+  const day = accountDayBoundary(key, false, timeZone);
+  return day.isValid() ? day : addDays(accountDate(undefined, timeZone), 0, timeZone);
 }
 
-export function monthGridStart(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
-  const first = new Date(day.getFullYear(), day.getMonth(), 1);
-  return weekStart(first, locale);
+export function weekStart(day: Dayjs, locale: AppLocale, timeZone = getAccountTimeZone()) {
+  return addDays(day, -((day.day() - firstDayOfWeek(locale) + 7) % 7), timeZone);
 }
 
-export function monthGridDayCount(day: Date, locale: AppLocale = useLocaleStore.getState().locale) {
-  const first = new Date(day.getFullYear(), day.getMonth(), 1);
-  const daysInMonth = new Date(day.getFullYear(), day.getMonth() + 1, 0).getDate();
-  const offset = (first.getDay() - firstDayOfWeek(locale) + 7) % 7;
-  return Math.ceil((offset + daysInMonth) / 7) * 7;
+export function monthStart(day: Dayjs, timeZone = getAccountTimeZone()) {
+  return accountDayBoundary(localDateKey(civilDate(day).startOf("month")), false, timeZone);
 }
 
-export function calendarWeekdayDate(index: number, locale: AppLocale = useLocaleStore.getState().locale) {
-  return addDays(new Date(2024, 0, 7), firstDayOfWeek(locale) + index);
+export function monthGridStart(day: Dayjs, locale: AppLocale, timeZone = getAccountTimeZone()) {
+  return weekStart(monthStart(day, timeZone), locale, timeZone);
 }
 
-export function addMonths(day: Date, count: number) {
-  const target = new Date(day.getFullYear(), day.getMonth() + count, 1);
-  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-  return new Date(target.getFullYear(), target.getMonth(), Math.min(day.getDate(), lastDay));
+export function monthGridDayCount(day: Dayjs, locale: AppLocale) {
+  const first = civilDate(day).startOf("month");
+  const offset = (first.day() - firstDayOfWeek(locale) + 7) % 7;
+  return Math.ceil((offset + first.daysInMonth()) / 7) * 7;
 }
 
-export function localDateTime(date: Date) {
-  const offset = date.getTimezoneOffset() * 60_000;
-  return new Date(date.getTime() - offset).toISOString().slice(0, 16);
+export function calendarWeekdayDate(index: number, locale: AppLocale, timeZone = getAccountTimeZone()) {
+  const day = dayjs.utc("2024-01-07").add(firstDayOfWeek(locale) + index, "day");
+  return accountDayBoundary(localDateKey(day), false, timeZone);
 }
 
-export function eventDayBounds(event: CalendarEvent) {
+export function addMonths(day: Dayjs, count: number, timeZone = getAccountTimeZone()) {
+  const target = civilDate(day).add(count, "month");
+  return accountDayBoundary(localDateKey(target), false, timeZone);
+}
+
+export function localDateTime(date: Dayjs) {
+  return date.format("YYYY-MM-DDTHH:mm");
+}
+
+export function eventDayBounds(event: CalendarEvent, timeZone = getAccountTimeZone()) {
   if (event.allDay) {
-    return [new Date(event.startsAt.slice(0, 10) + "T00:00"), new Date(event.endsAt.slice(0, 10) + "T00:00")] as const;
+    // Calendar transport and existing cache entries preserve these date-only labels in UTC.
+    return [
+      accountDayBoundary(event.startsAt.slice(0, 10), false, timeZone),
+      accountDayBoundary(event.endsAt.slice(0, 10), false, timeZone),
+    ] as const;
   }
-  return [new Date(event.startsAt), new Date(event.endsAt)] as const;
+  return [accountDate(event.startsAt, timeZone), accountDate(event.endsAt, timeZone)] as const;
 }
 
 export function compareCalendarEventStart(a: CalendarEvent, b: CalendarEvent) {
-  const aTime = Date.parse(a.startsAt);
-  const bTime = Date.parse(b.startsAt);
+  const aTime = dayjs.utc(a.startsAt).valueOf();
+  const bTime = dayjs.utc(b.startsAt).valueOf();
   if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) return aTime - bTime;
   return a.startsAt.localeCompare(b.startsAt) || a.id.localeCompare(b.id);
 }
 
-export function calendarEventDayRange(event: CalendarEvent) {
-  const [start, end] = eventDayBounds(event);
-  const startDay = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-  let endExclusive = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-  if (!event.allDay && (end.getHours() !== 0 || end.getMinutes() !== 0 || end.getSeconds() !== 0 || end.getMilliseconds() !== 0)) {
-    endExclusive = addDays(endExclusive, 1);
-  }
-  if (endExclusive <= startDay) endExclusive = addDays(startDay, 1);
-  return { startDay, endExclusive };
+export type CalendarEventDayRange = {
+  event: CalendarEvent;
+  start: Dayjs;
+  end: Dayjs;
+  startDay: Dayjs;
+  endExclusive: Dayjs;
+};
+
+export function calendarEventDayRange(event: CalendarEvent, timeZone = getAccountTimeZone()): CalendarEventDayRange {
+  const [start, end] = eventDayBounds(event, timeZone);
+  const startDay = event.allDay ? start : addDays(start, 0, timeZone);
+  let endExclusive = event.allDay ? end : addDays(end, 0, timeZone);
+  if (end.valueOf() > endExclusive.valueOf()) endExclusive = addDays(endExclusive, 1, timeZone);
+  if (endExclusive.valueOf() <= startDay.valueOf()) endExclusive = addDays(startDay, 1, timeZone);
+  return { event, start, end, startDay, endExclusive };
 }
 
-export function calendarWeekSpans(days: Date[], events: CalendarEvent[]) {
+export function calendarWeekSpans(days: Dayjs[], ranges: CalendarEventDayRange[], timeZone = getAccountTimeZone()) {
   if (!days.length) return [] as { event: CalendarEvent; startColumn: number; endColumn: number; lane: number; startsHere: boolean; endsHere: boolean }[];
-  const weekStart = new Date(days[0].getFullYear(), days[0].getMonth(), days[0].getDate());
-  const weekEnd = addDays(weekStart, days.length);
-  const candidates = events.flatMap(event => {
-    const { startDay, endExclusive } = calendarEventDayRange(event);
-    const spansDays = endExclusive > addDays(startDay, 1);
+  const weekStart = days[0];
+  const weekEnd = addDays(weekStart, days.length, timeZone);
+  const firstCivilDay = civilDate(weekStart);
+  const dayOffset = (day: Dayjs) => civilDate(day).diff(firstCivilDay, "day");
+  const candidates = ranges.flatMap(({ event, startDay, endExclusive }) => {
+    const spansDays = civilDate(endExclusive).diff(civilDate(startDay), "day") > 1;
     if (!event.allDay && !spansDays) return [];
-    if (startDay >= weekEnd || endExclusive <= weekStart) return [];
-    const visibleStart = startDay < weekStart ? weekStart : startDay;
-    const visibleEnd = endExclusive > weekEnd ? weekEnd : endExclusive;
-    const dayOffset = (date: Date) => Math.round((Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - Date.UTC(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate())) / 86_400_000);
-    const startColumn = Math.max(0, dayOffset(visibleStart));
-    const endColumn = Math.min(days.length, dayOffset(visibleEnd));
+    if (!(startDay.valueOf() < weekEnd.valueOf() && endExclusive.valueOf() > weekStart.valueOf())) return [];
+    const startColumn = Math.max(0, dayOffset(startDay));
+    const endColumn = Math.min(days.length, dayOffset(endExclusive));
     if (endColumn <= startColumn) return [];
-    return [{ event, startColumn, endColumn, lane: 0, startsHere: startDay >= weekStart, endsHere: endExclusive <= weekEnd, allDay: event.allDay }];
+    return [{ event, startColumn, endColumn, lane: 0, startsHere: startDay.valueOf() >= weekStart.valueOf(), endsHere: endExclusive.valueOf() <= weekEnd.valueOf(), allDay: event.allDay }];
   }).sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startColumn - b.startColumn || compareCalendarEventStart(a.event, b.event));
 
   const laneEnds: number[] = [];
@@ -307,8 +318,4 @@ export function calendarWeekSpans(days: Date[], events: CalendarEvent[]) {
     const { allDay: _allDay, ...result } = segment;
     return { ...result, lane };
   });
-}
-
-export function clockTime(date: Date) {
-  return formatDate(date, { hour: "2-digit", minute: "2-digit" });
 }

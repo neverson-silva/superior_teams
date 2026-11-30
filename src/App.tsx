@@ -44,7 +44,7 @@ type TeamChannelNavigationRequest = { channelId: string; messageId?: string; req
 type SearchPageRequest = { query: string; category: GlobalSearchCategory };
 type SearchProfileRequest = { person: GlobalSearchPerson; view: ProfileHoverView; requestId: string };
 type ProfileHoverActionRequest = { person: ProfileChatTarget; accountId: string; requestId: string };
-type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; requestId: string };
+type CalendarSearchNavigationRequest = { eventId: string; startsAt: string; allDay: boolean; requestId: string };
 const CHAT_SCREEN_PRELOAD_DEADLINE_MS = 3_500;
 
 function LocalizedLoadingFallback() {
@@ -857,7 +857,7 @@ export default function App() {
   }, [navigateScreen]);
 
   const openSearchCalendarEvent = useCallback((event: GlobalSearchCalendarEvent) => {
-    setCalendarSearchNavigationRequest({ eventId: event.id, startsAt: event.startsAt, requestId: crypto.randomUUID() });
+    setCalendarSearchNavigationRequest({ eventId: event.id, startsAt: event.startsAt, allDay: event.allDay, requestId: crypto.randomUUID() });
     navigateScreen("calendar");
   }, [navigateScreen]);
 

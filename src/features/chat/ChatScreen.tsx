@@ -51,11 +51,11 @@ import type { ChatSection, SectionChange } from "./useChatSections";
 import type { AppScreen } from "../../App";
 import { isReauthenticationIssue, useAuthStore, type AuthIssue } from "../../stores/auth.store";
 import { readAppError } from "../../lib/app-error";
+import { accountDate, accountDayBoundary, dayjs } from "../../lib/date-time";
 import { useAppStore } from "../../stores/app.store";
 import { formatMessage } from "../../i18n/format";
 import type { MessageId } from "../../i18n/messages";
 
-import { formatDate } from "../../i18n/format";
 import { ChatMembersDialog, type ChatMember } from "./ChatMembersDialog";
 import { NewChatDialog } from "./NewChatDialog";
 import { RenameGroupChatDialog } from "./RenameGroupChatDialog";
@@ -298,7 +298,7 @@ function mergeSharedFiles(current: SharedChatFile[], incoming: SharedChatFile[])
   const byKey = new Map(current.map((file) => [file.key, file]));
   for (const file of incoming) byKey.set(file.key, file);
   return [...byKey.values()]
-    .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+    .sort((left, right) => compareConversationTimestamps(right.createdAt, left.createdAt))
     .slice(0, MAX_SHARED_FILE_REFERENCES);
 }
 
@@ -343,23 +343,12 @@ function colorFor(id: string) {
   return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
 }
 
-function formatTime(value: string | null | undefined, includeDate = false) {
+function formatChatListTime(value: string | null | undefined, today: string, { formatDate, timeZone }: ReturnType<typeof useLocale>) {
   if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  return formatDate(date, includeDate
-    ? { day: "2-digit", month: "2-digit" }
-    : { hour: "2-digit", minute: "2-digit" });
-}
-
-function formatChatListTime(value: string | null | undefined, now = new Date()) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const isToday = date.getFullYear() === now.getFullYear()
-    && date.getMonth() === now.getMonth()
-    && date.getDate() === now.getDate();
-  return formatTime(value, !isToday);
+  const date = accountDate(value, timeZone);
+  if (!date.isValid()) return "";
+  const isToday = date.format("YYYY-MM-DD") === today;
+  return formatDate(date, isToday ? { hour: "2-digit", minute: "2-digit" } : { day: "2-digit", month: "2-digit" });
 }
 
 function formatChatTypingPreview(names: string[]) {
@@ -388,12 +377,8 @@ function formatChatEventDuration(value: string) {
     .join(" ");
 }
 
-function formatDay(value: string | undefined) {
-  const recent = formatMessage("chat-screen.recentMessages");
-  if (!value) return recent;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return recent;
-  return formatDate(date, { day: "numeric", month: "long", year: "numeric" });
+function formatDay(value: string | undefined, { t, formatDate }: ReturnType<typeof useLocale>) {
+  return (value && formatDate(value, { day: "numeric", month: "long", year: "numeric" })) || t("chat-screen.recentMessages");
 }
 
 function savedMessageKey(conversationId: string, messageId: string) {
@@ -436,17 +421,25 @@ export function ChatScreen({
   detachedChatId?: string;
 }) {
   const chatLocale = useLocale();
-  const { t } = chatLocale;
-  const [messageDay, setMessageDay] = useState(() => localStartOfDay(new Date()));
-  useEffect(() => {
+  const { t, timeZone } = chatLocale;
+  const [messageDayState, setMessageDay] = useState(() => ({
+    timeZone,
+    start: localStartOfDay(undefined, timeZone),
+  }));
+  const messageDay = messageDayState.timeZone === timeZone
+    ? messageDayState.start
+    : localStartOfDay(undefined, timeZone);
+  const messageDayKey = accountDate(messageDay, timeZone).format("YYYY-MM-DD");
+  useLayoutEffect(() => {
     let timer: number;
     const updateDay = () => {
       window.clearTimeout(timer);
-      const now = new Date();
-      setMessageDay(localStartOfDay(now));
-      const midnight = new Date(now.getTime());
-      midnight.setHours(24, 0, 0, 0);
-      timer = window.setTimeout(updateDay, midnight.getTime() - now.getTime());
+      const now = accountDate(undefined, timeZone);
+      const day = now.format("YYYY-MM-DD");
+      const start = accountDayBoundary(day, false, timeZone).valueOf();
+      setMessageDay((previous) => previous.timeZone === timeZone && previous.start === start ? previous : { timeZone, start });
+      const midnight = accountDayBoundary(day, true, timeZone);
+      timer = window.setTimeout(updateDay, midnight.valueOf() - now.valueOf());
     };
     updateDay();
     window.addEventListener("focus", updateDay);
@@ -454,7 +447,7 @@ export function ChatScreen({
       window.clearTimeout(timer);
       window.removeEventListener("focus", updateDay);
     };
-  }, []);
+  }, [timeZone]);
 
   const skippedInitialPresenceWatch = useRef(false);
   const mainWindowPresentedRef = useRef(mainWindowPresented);
@@ -3587,7 +3580,7 @@ export function ChatScreen({
       senderId: null,
       senderName: t("chat-screen.currentUserName"),
       body,
-      createdAt: new Date().toISOString(),
+      createdAt: dayjs.utc().toISOString(),
       isMine: true,
       deliveryState: "pending",
       isImportant,
@@ -3648,7 +3641,7 @@ export function ChatScreen({
     setReplyQuote({
       messageId: message.id,
       senderName: message.senderName,
-      time: formatMessageTimestamp(new Date(message.createdAt), new Date(messageDay), chatLocale),
+      time: formatMessageTimestamp(message.createdAt, messageDay, chatLocale),
       preview: message.body.trim().slice(0, 1000),
     });
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-message-composer-textarea='true']")?.focus());
@@ -3708,7 +3701,7 @@ export function ChatScreen({
     const ids = { chatId: message.chatId, messageId: message.id };
     const original = messageRecordsRef.current.get(message.id) ?? message;
     const mutationToken = crypto.randomUUID();
-    const optimisticAt = new Date().toISOString();
+    const optimisticAt = dayjs.utc().toISOString();
     const optimistic: Message = kind === "edit"
       ? {
         ...original,
@@ -4036,7 +4029,7 @@ export function ChatScreen({
       ...original,
       body: original.content.blocks.length ? original.body : t("chat-screen-labels.restoring"),
       deliveryState: "sent",
-      modifiedAt: new Date().toISOString(),
+      modifiedAt: dayjs.utc().toISOString(),
     };
     if (selectedChatIdRef.current === message.chatId) {
       messageRecordsRef.current.set(message.id, optimistic);
@@ -4226,6 +4219,7 @@ export function ChatScreen({
             renderChat={(chat) => (
               <ChatRow
                 chat={chat}
+                today={messageDayKey}
                 typingNames={Object.values(typingByConversation[chat.id] ?? {})}
                 active={chat.id === selectedChatId}
                 showPreview={showChatPreviews}
@@ -4504,7 +4498,7 @@ export function ChatScreen({
           <div className={chatUiStyles.conversationLayout.messageViewport}>
             {messageWindow.length > 0 && (
               <div className={`${!searchTargetMessageId && (initialScrollChatRef.current === selectedChatId || messageScrollModeRef.current === "FOLLOWING_LATEST") ? "mt-auto" : ""} flex min-w-0 shrink-0 flex-col`}>
-                {!selectedChatId.startsWith("19:meeting_") && <div className={chatUiStyles.dateSeparators.day}><span>{formatDay(messageWindow[0]?.createdAt)}</span></div>}
+                {!selectedChatId.startsWith("19:meeting_") && <div className={chatUiStyles.dateSeparators.day}><span>{formatDay(messageWindow[0]?.createdAt, chatLocale)}</span></div>}
                 <div ref={virtualMessagesRef} className="virtual-messages relative shrink-0" style={{ height: `${virtualizer.getTotalSize()}px` }}>
               {virtualItems.map((item) => {
                 const cursor = messageWindow[item.index];
@@ -4532,9 +4526,9 @@ export function ChatScreen({
                   role="status"
                   aria-label={t("chat-list.loadingCachedMessage")}
                 ><span className="inline-block px-2 text-xs leading-5 text-muted">{t("chat-screen-labels.loadingCachedMessages")}</span></div>;
-                const continuesSenderGroup = continuesMessageGroup(previous, message);
-                const continuesNextGroup = continuesMessageGroup(message, nextMessage);
-                const spacingAfterMessage = messageRowSpacingClass(message, nextMessage);
+                const continuesSenderGroup = continuesMessageGroup(previous, message, timeZone);
+                const continuesNextGroup = continuesMessageGroup(message, nextMessage, timeZone);
+                const spacingAfterMessage = messageRowSpacingClass(message, nextMessage, timeZone);
                 return (
                   <div
                     key={stableMessageRenderKey(selectedChatId, cursor.id, messageRenderKeysRef.current)}
@@ -4803,6 +4797,7 @@ export function ChatScreen({
 
 function ChatRow({
   chat,
+  today,
   typingNames,
   active,
   showPreview,
@@ -4814,6 +4809,7 @@ function ChatRow({
   onOpenContextMenu,
 }: {
   chat: Conversation;
+  today: string;
   typingNames: string[];
   active: boolean;
   showPreview: boolean;
@@ -4824,8 +4820,8 @@ function ChatRow({
   onClick: () => void;
   onOpenContextMenu: (x: number, y: number, anchor: "pointer" | "end") => void;
 }) {
-  const { t } = useLocale();
-  const rowLocale = useLocale().locale;
+  const rowFormatting = useLocale();
+  const { t, locale: rowLocale } = rowFormatting;
 
   const rowRef = useRef<HTMLDivElement>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -4912,7 +4908,7 @@ function ChatRow({
         </span>
       </button>
       <div className="relative flex h-9 w-9 shrink-0 flex-col items-end justify-between text-xs font-medium text-muted">
-        <small className={`truncate text-xs group-hover:hidden group-focus-within:hidden ${unread ? "font-semibold text-chat-row-unread" : "text-muted"}`}>{formatChatListTime(chat.lastMessageAt)}</small>
+        <small className={`truncate text-xs group-hover:hidden group-focus-within:hidden ${unread ? "font-semibold text-chat-row-unread" : "text-muted"}`}>{formatChatListTime(chat.lastMessageAt, today, rowFormatting)}</small>
         {(chat.isActiveMeeting === true || chat.isUnread === true) && <span className="flex h-4 items-center justify-end gap-1.5">
         {chat.isActiveMeeting === true && <span
           className="inline-flex h-4 w-4 items-center justify-center text-brand-bright"
@@ -4990,9 +4986,8 @@ function MessageRow({ message, renderKey, isPinned, isLoadingPinned, isPinning, 
   const editBodyRef = useRef<HTMLTextAreaElement>(null);
   const isSystem = message.deliveryState === "system";
   const showTimestamp = isSystem || !continuesPreviousGroup;
-  const createdAt = new Date(message.createdAt);
-  const timestamp = showTimestamp ? formatMessageTimestamp(createdAt, new Date(messageDay), messageLocale) : "";
-  const timestampProps = timestamp ? messageTimestampProps(createdAt, messageLocale) : {};
+  const timestamp = showTimestamp ? formatMessageTimestamp(message.createdAt, messageDay, messageLocale) : "";
+  const timestampProps = timestamp ? messageTimestampProps(message.createdAt, messageLocale) : {};
   const senderHoverProps = useUserProfileHoverTarget({
     id: !isSystem && !message.isMine ? message.senderId : null,
     displayName: message.senderName,

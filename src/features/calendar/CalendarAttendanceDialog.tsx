@@ -1,9 +1,7 @@
 import { useLocale } from "../../i18n/LocaleProvider";
-import { formatMessage } from "../../i18n/format";
 import { useEffect, useState } from "react";
 import { ArrowClockwiseRegular, ClockRegular, PeopleRegular } from "@fluentui/react-icons";
 import { CalendarDialog } from "./CalendarDialog";
-import { formatDate as formatLocalizedDate } from "../../i18n/format";
 
 import {
   calendarIssue,
@@ -13,33 +11,23 @@ import {
   type CalendarAttendanceReport,
 } from "./calendar";
 
-function formatDate(value: string | null, locale: ReturnType<typeof useLocale>["locale"]) {
-
-  if (!value) return formatMessage(locale, "calendar-attendance.unavailable");
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? formatMessage(locale, "calendar-attendance.unavailable") : formatLocalizedDate(date, { dateStyle: "medium", timeStyle: "short" }, locale);
-}
-
-function formatDuration(seconds: number | null, locale: ReturnType<typeof useLocale>["locale"]) {
-
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return formatMessage(locale, "calendar-attendance.durationUnavailable");
+function formatDuration(seconds: number | null, t: ReturnType<typeof useLocale>["t"]) {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return t("calendar-attendance.durationUnavailable");
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
   const remainingSeconds = seconds % 60;
-  if (hours) return formatMessage(locale, "calendar-attendance.hours", { hours: String(hours), minutes: String(minutes) });
-  if (minutes) return formatMessage(locale, "calendar-attendance.minutes", { minutes: String(minutes) });
-  return formatMessage(locale, "calendar-attendance.seconds", { seconds: String(remainingSeconds) });
-}
-
-function reportLabel(report: CalendarAttendanceReport, locale: ReturnType<typeof useLocale>["locale"]) {
-
-  const start = formatDate(report.meetingStartDateTime, locale);
-  const end = report.meetingEndDateTime ? formatDate(report.meetingEndDateTime, locale) : null;
-  return end ? `${start} · ${formatMessage(locale, "calendar-attendance.until")} ${end}` : start;
+  if (hours) return t("calendar-attendance.hours", { hours: String(hours), minutes: String(minutes) });
+  if (minutes) return t("calendar-attendance.minutes", { minutes: String(minutes) });
+  return t("calendar-attendance.seconds", { seconds: String(remainingSeconds) });
 }
 
 export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string; onClose: () => void }) {
-  const { t, locale } = useLocale();
+  const { t, locale, formatDate } = useLocale();
+  const attendanceDate = (value: string | null) => (value && formatDate(value, { dateStyle: "medium", timeStyle: "short" })) || t("calendar-attendance.unavailable");
+  const reportLabel = (report: CalendarAttendanceReport) => {
+    const start = attendanceDate(report.meetingStartDateTime);
+    return report.meetingEndDateTime ? `${start} · ${t("calendar-attendance.until")} ${attendanceDate(report.meetingEndDateTime)}` : start;
+  };
 
   const [reports, setReports] = useState<CalendarAttendanceReport[]>([]);
   const [truncatedReports, setTruncatedReports] = useState(false);
@@ -86,7 +74,7 @@ export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string
         {issue && <p className="text-sm text-danger" role="alert">{issue}</p>}
         {!loading && selected && <button type="button" className="w-fit text-sm font-medium text-brand hover:underline" onClick={() => { setSelected(null); setRecords([]); setIssue(""); }}>{t("calendar-attendance.allReports")}</button>}
         {!loading && !issue && selected && <>
-          <p className="text-xs text-muted">{reportLabel(selected, locale)} · {selected.totalParticipantCount ?? records.length} {(selected.totalParticipantCount ?? records.length) === 1 ? t("calendar-attendance.participant") : t("calendar-attendance.participants")}</p>
+          <p className="text-xs text-muted">{reportLabel(selected)} · {selected.totalParticipantCount ?? records.length} {(selected.totalParticipantCount ?? records.length) === 1 ? t("calendar-attendance.participant") : t("calendar-attendance.participants")}</p>
           {!records.length && <p className="text-sm text-muted">{t("calendar-attendance.noRecords")}</p>}
           <ul className="grid gap-2">
             {records.map((record, index) => (
@@ -95,8 +83,8 @@ export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string
                 {record.emailAddress && record.displayName && <span className="truncate text-xs text-muted">{record.emailAddress}</span>}
                 <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
                   {record.role && <span className="inline-flex items-center gap-1"><PeopleRegular fontSize={12} /> {record.role}</span>}
-                  <span className="inline-flex items-center gap-1"><ClockRegular fontSize={12} /> {formatDuration(record.totalAttendanceInSeconds, locale)}</span>
-                  {record.intervals.length > 0 && <span>{formatDate(record.intervals[0].joinedAt, locale)} – {formatDate(record.intervals[record.intervals.length - 1]?.leftAt ?? null, locale)}</span>}
+                  <span className="inline-flex items-center gap-1"><ClockRegular fontSize={12} /> {formatDuration(record.totalAttendanceInSeconds, t)}</span>
+                  {record.intervals.length > 0 && <span>{attendanceDate(record.intervals[0].joinedAt)} – {attendanceDate(record.intervals[record.intervals.length - 1]?.leftAt ?? null)}</span>}
                 </span>
               </li>
             ))}
@@ -109,7 +97,7 @@ export function CalendarAttendanceDialog({ joinUrl, onClose }: { joinUrl: string
           {reports.map((report) => (
             <li key={report.id}>
               <button type="button" className="flex min-h-11 w-full items-center justify-between gap-3 rounded-md border border-line bg-surface-2 px-3 text-left text-sm text-app-text transition-colors hover:bg-surface-3 disabled:opacity-60" disabled={loading} onClick={() => void openReport(report)}>
-                <span className="min-w-0 truncate">{reportLabel(report, locale)}</span>
+                <span className="min-w-0 truncate">{reportLabel(report)}</span>
                 <span className="shrink-0 text-xs text-muted">{report.totalParticipantCount ?? "—"} {t("calendar-attendance.participants")}</span>
               </button>
             </li>
