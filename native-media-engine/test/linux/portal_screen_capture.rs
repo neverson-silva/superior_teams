@@ -1,0 +1,18 @@
+#![cfg(target_os = "linux")]
+
+use std::time::Duration;
+
+use superiorteams_media_platform::capture_portal_screencast;
+
+#[test]
+#[ignore = "opens the system ScreenCast picker and requires a Wayland/XDG Portal + PipeWire session"]
+fn portal_picker_connects_pipewire_and_delivers_real_screen_frames() {
+    let metrics = capture_portal_screencast(Duration::from_secs(3))
+        .expect("select a screen/window in the system picker and allow capture");
+
+    assert_ne!(metrics.pipewire_node_id, 0);
+    assert!(metrics.frames_received > 0);
+    assert!(metrics.payload_bytes_received > 0);
+    assert!(metrics.width > 0);
+    assert!(metrics.height > 0);
+}

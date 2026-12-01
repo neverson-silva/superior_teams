@@ -12,6 +12,7 @@ dist
 dist-ssr
 *.local
 /src-tauri/target
+/native-media-engine/target
 /src-tauri/gen/schemas
 
 # Editor directories and files

@@ -1,0 +1,150 @@
+//! Native runtime adapters, selected for the host operating system.
+
+use superiorteams_media_core::capability::CapabilityReport;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use superiorteams_media_core::capability::{CapabilityRecord, EvidenceLevel, ResourceKind};
+use superiorteams_media_core::linux::{AudioServer, Desktop};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "linux")]
+pub use linux::{
+    LinuxScreenCaptureMetrics, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
+    LinuxV4l2FailureClass, PipeWireBufferDataCounts, PipeWireMemoryType, capture_portal_screencast,
+    classify_linux_v4l2_failure, classify_pipewire_memory_type, linux_v4l2_video_format,
+    preferred_linux_v4l2_fourcc,
+};
+#[cfg(target_os = "macos")]
+pub use macos::{
+    ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacCameraCapture,
+    MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer, MacMetalFrameImportError,
+    MacMetalFrameImporter, request_camera_access,
+};
+
+/// Query the current host without requesting capture permissions or opening a
+/// media stream. This report is diagnostic; it never labels an advertised API
+/// as active hardware.
+pub fn collect_host_report() -> CapabilityReport {
+    #[cfg(target_os = "linux")]
+    {
+        linux::collect_host_report()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::collect_host_report()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let mut report = CapabilityReport::new(std::env::consts::OS, std::env::consts::ARCH);
+        report.push(
+            CapabilityRecord::new(
+                ResourceKind::Session,
+                "platform-adapter",
+                EvidenceLevel::Unknown,
+                Some("native adapter for this operating system is not implemented yet"),
+            )
+            .with_fact("os", std::env::consts::OS)
+            .with_fact("architecture", std::env::consts::ARCH),
+        );
+        for (resource, backend) in [
+            (ResourceKind::Camera, "native-camera"),
+            (ResourceKind::Microphone, "native-audio"),
+            (ResourceKind::SystemAudio, "native-system-audio"),
+            (ResourceKind::ScreenCapture, "native-screen-capture"),
+            (ResourceKind::Gpu, "native-gpu"),
+            (ResourceKind::VideoEncoder, "native-encoder"),
+            (ResourceKind::VideoDecoder, "native-decoder"),
+            (ResourceKind::SharedFrame, "native-frame-sharing"),
+            (ResourceKind::Compositor, "native-compositor"),
+        ] {
+            report.push(CapabilityRecord::new(
+                resource,
+                backend,
+                EvidenceLevel::Unknown,
+                Some("platform adapter has not probed this resource yet"),
+            ));
+        }
+        report
+    }
+}
+
+/// Parse a desktop environment string as a diagnostic hint only. A caller
+/// must not use this value as evidence that the compositor or its APIs work.
+pub fn linux_desktop_hint(value: Option<&str>) -> Desktop {
+    let value = value.unwrap_or_default().to_ascii_lowercase();
+    if value.contains("gnome") || value.contains("unity") {
+        Desktop::Gnome
+    } else if value.contains("kde") || value.contains("plasma") {
+        Desktop::Kde
+    } else if value.contains("sway") || value.contains("wlroots") || value.contains("hyprland") {
+        Desktop::Wlroots
+    } else if value.trim().is_empty() {
+        Desktop::Unknown
+    } else {
+        Desktop::Other
+    }
+}
+
+/// Classify the server identity returned by a successful PulseAudio-protocol
+/// query. An unrecognized compatible server stays explicitly generic.
+pub fn classify_linux_pulse_server(
+    server_name: Option<&str>,
+    server_version: Option<&str>,
+) -> AudioServer {
+    let identity = format!(
+        "{} {}",
+        server_name.unwrap_or_default(),
+        server_version.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if identity.contains("pipewire") {
+        AudioServer::PipeWirePulse
+    } else if identity.contains("pulseaudio") || identity.contains("pulse audio") {
+        AudioServer::PulseAudio
+    } else {
+        AudioServer::PulseCompatible
+    }
+}
+
+/// Resolve PCI vendor identifiers reported by Vulkan without claiming that a
+/// particular vendor has a usable media encoder or decoder.
+pub fn classify_linux_vulkan_vendor(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x1002 | 0x1022 => "AMD",
+        0x10de => "NVIDIA",
+        0x8086 => "Intel",
+        0x13b5 => "Arm",
+        0x5143 => "Qualcomm",
+        0x1010 => "ImgTec",
+        0x10005 => "Mesa",
+        0x1ae0 => "Google",
+        _ => "Unknown",
+    }
+}
+
+/// Select the Linux audio server by a tested runtime priority. ALSA is only a
+/// fallback when a hardware card was enumerated, not merely because the ALSA
+/// library or a virtual `null` PCM plugin is installed.
+pub fn select_linux_audio_backend(
+    pipewire_native: bool,
+    pulse_backend: Option<AudioServer>,
+    jack_server: bool,
+    alsa_hardware_card: bool,
+) -> Option<AudioServer> {
+    if pipewire_native {
+        Some(AudioServer::PipeWireNative)
+    } else if pulse_backend.is_some() {
+        pulse_backend
+    } else if jack_server {
+        Some(AudioServer::Jack)
+    } else if alsa_hardware_card {
+        Some(AudioServer::Alsa)
+    } else {
+        None
+    }
+}

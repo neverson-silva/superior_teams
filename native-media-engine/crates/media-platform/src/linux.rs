@@ -1,0 +1,882 @@
+use std::{
+    cell::{Cell, RefCell},
+    env,
+    rc::Rc,
+    sync::Once,
+    thread,
+    time::{Duration, Instant},
+};
+
+use libpulse_binding as pulse;
+use pipewire as pw;
+use superiorteams_media_core::{
+    capability::{CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind},
+    linux::{
+        AudioProbe, AudioServer, CompositorProbe, GpuProbe, LinuxRuntimeSnapshot, PipeWireNode,
+        Probe, build_report, classify_linux_compositor,
+    },
+};
+use v4l::{Device as V4lDevice, capability::Flags as V4lFlags, video::Capture as _};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::wl_registry,
+};
+use x11rb::protocol::xproto::ConnectionExt as _;
+use zbus::blocking::{Connection as BusConnection, Proxy};
+
+static PIPEWIRE_INIT: Once = Once::new();
+
+mod screencast;
+mod v4l2_capture;
+pub use screencast::{
+    LinuxScreenCaptureMetrics, PipeWireBufferDataCounts, PipeWireMemoryType,
+    capture_portal_screencast, classify_pipewire_memory_type,
+};
+pub use v4l2_capture::{
+    LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass,
+    classify_linux_v4l2_failure, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+};
+
+#[derive(Default)]
+struct WaylandRegistryState;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandRegistryState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+pub(super) fn collect_host_report() -> CapabilityReport {
+    let (wayland_connection, wayland_protocols) = probe_wayland();
+    let (x11_connection, xwayland_server_marker, x11_extensions) = probe_x11();
+    let desktop_hint = super::linux_desktop_hint(env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
+    let (portal_service, portal_screencast_interface, compositor_probe) =
+        probe_session_bus(&wayland_protocols);
+    let (pipewire_server, pipewire_nodes, pipewire_stream) = probe_pipewire();
+    let audio_nodes_available = pipewire_nodes
+        .iter()
+        .any(|node| node.media_class == "Audio/Source" || node.media_class == "Audio/Sink");
+    let pulse_probe = probe_pulse_server();
+    let alsa_hardware_cards = probe_alsa_hardware_cards();
+    let jack_server = probe_jack_server();
+    let (camera_inventory, cameras) = probe_v4l2_cameras();
+    let gpus = probe_vulkan_gpus();
+
+    let pulse_backend = match &pulse_probe {
+        Probe::Connected(details) => Some(details.backend),
+        _ => None,
+    };
+    let alsa_card_available = matches!(
+        &alsa_hardware_cards,
+        Probe::Connected(cards) if !cards.is_empty()
+    );
+    let selected_audio_backend = super::select_linux_audio_backend(
+        audio_nodes_available,
+        pulse_backend,
+        matches!(&jack_server, Probe::Connected(())),
+        alsa_card_available,
+    );
+    let (audio_server, pulse_details) = match pulse_probe {
+        Probe::Connected(details) => (
+            Probe::Connected(selected_audio_backend.unwrap_or(details.backend)),
+            Some(details),
+        ),
+        Probe::Advertised(details) => (
+            Probe::Advertised(selected_audio_backend.unwrap_or(details.backend)),
+            Some(details),
+        ),
+        Probe::Unavailable(reason) => match selected_audio_backend {
+            Some(backend) => (Probe::Connected(backend), None),
+            None => (Probe::Unavailable(reason), None),
+        },
+        Probe::Failed(reason) => match selected_audio_backend {
+            Some(backend) => (Probe::Connected(backend), None),
+            None => (Probe::Failed(reason), None),
+        },
+        Probe::Denied(reason) => (Probe::Denied(reason), None),
+        Probe::Cancelled => (Probe::Cancelled, None),
+        Probe::NotAttempted => (Probe::NotAttempted, None),
+    };
+    let pulse_server_name = pulse_details
+        .as_ref()
+        .and_then(|details| details.server_name.clone());
+    let pulse_server_version = pulse_details
+        .as_ref()
+        .and_then(|details| details.server_version.clone());
+    let default_input_name = pulse_details
+        .as_ref()
+        .and_then(|details| details.default_input_name.clone());
+    let default_output_name = pulse_details
+        .as_ref()
+        .and_then(|details| details.default_output_name.clone());
+
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection,
+        x11_connection,
+        xwayland_server_marker,
+        desktop_hint,
+        environment_hints: [
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+        ]
+        .into_iter()
+        .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
+        .collect(),
+        x11_extensions,
+        compositor_probe,
+        wayland_protocols,
+        portal_service,
+        portal_screencast_interface,
+        pipewire_server: pipewire_server.clone(),
+        pipewire_nodes,
+        pipewire_stream,
+        audio: AudioProbe {
+            server: audio_server,
+            input_stream: Probe::NotAttempted,
+            output_stream: Probe::NotAttempted,
+            pulse_server_name,
+            pulse_server_version,
+            default_input_name,
+            default_output_name,
+            alsa_hardware_cards,
+            jack_server,
+        },
+        camera_inventory,
+        cameras,
+        gpus,
+        ..Default::default()
+    };
+
+    let mut report = build_report(&snapshot, env::consts::ARCH);
+    report.os_version = kernel_release();
+    add_unprobed_capabilities(&mut report);
+    report
+}
+
+fn probe_alsa_hardware_cards() -> Probe<Vec<String>> {
+    let mut cards = Vec::new();
+    for card in alsa::card::Iter::new() {
+        match card {
+            Ok(card) => {
+                let index = card.get_index();
+                let name = card
+                    .get_name()
+                    .unwrap_or_else(|_| format!("ALSA card {index}"));
+                cards.push(format!("hw:{index}:{name}"));
+            }
+            Err(error) => {
+                return Probe::Failed(format!("ALSA card enumeration failed: {error}"));
+            }
+        }
+    }
+    if cards.is_empty() {
+        Probe::Unavailable("ALSA found no hardware cards".into())
+    } else {
+        Probe::Connected(cards)
+    }
+}
+
+fn probe_jack_server() -> Probe<()> {
+    match jack::Client::new(
+        "SuperiorTeams Native Media Engine capability probe",
+        jack::ClientOptions::NO_START_SERVER,
+    ) {
+        Ok((client, _status)) => {
+            drop(client);
+            Probe::Connected(())
+        }
+        Err(error) => Probe::Unavailable(format!("JACK server unavailable: {error:?}")),
+    }
+}
+
+fn probe_vulkan_gpus() -> Vec<GpuProbe> {
+    use ash::{Entry, vk};
+    use std::ffi::{CStr, CString};
+
+    let entry = match unsafe { Entry::load() } {
+        Ok(entry) => entry,
+        Err(error) => {
+            return vec![gpu_probe_failure(
+                Probe::Failed(format!("Vulkan loader could not be loaded: {error}")),
+                Probe::NotAttempted,
+            )];
+        }
+    };
+    let app_name = CString::new("SuperiorTeams Native Media Engine").expect("valid static name");
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(&app_name)
+        .engine_name(&app_name)
+        .api_version(vk::API_VERSION_1_0);
+    let instance_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+    let instance = match unsafe { entry.create_instance(&instance_info, None) } {
+        Ok(instance) => instance,
+        Err(error) => {
+            return vec![gpu_probe_failure(
+                Probe::Connected(()),
+                Probe::Failed(format!("Vulkan instance creation failed: {error}")),
+            )];
+        }
+    };
+
+    let result = match unsafe { instance.enumerate_physical_devices() } {
+        Ok(devices) if devices.is_empty() => vec![gpu_probe_failure(
+            Probe::Connected(()),
+            Probe::Unavailable("Vulkan returned no physical devices".into()),
+        )],
+        Ok(devices) => devices
+            .into_iter()
+            .map(|physical_device| {
+                let properties =
+                    unsafe { instance.get_physical_device_properties(physical_device) };
+                let vendor = super::classify_linux_vulkan_vendor(properties.vendor_id);
+                let device = properties
+                    .device_name_as_c_str()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "unnamed Vulkan device".into());
+                let device_type = match properties.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+                    vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+                    vk::PhysicalDeviceType::CPU => "cpu",
+                    _ => "other",
+                };
+                let vulkan_device_extensions = match unsafe {
+                    instance.enumerate_device_extension_properties(physical_device)
+                } {
+                    Ok(extensions) => {
+                        let mut names: Vec<_> = extensions
+                            .into_iter()
+                            .map(|extension| unsafe {
+                                CStr::from_ptr(extension.extension_name.as_ptr())
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .collect();
+                        names.sort_unstable();
+                        Probe::Connected(names)
+                    }
+                    Err(error) => Probe::Failed(format!(
+                        "Vulkan device extension enumeration failed: {error}"
+                    )),
+                };
+                GpuProbe {
+                    vendor: vendor.into(),
+                    device,
+                    device_type: device_type.into(),
+                    driver_version_raw: Some(properties.driver_version),
+                    api_version: Some(format!(
+                        "{}.{}.{}",
+                        vk::api_version_major(properties.api_version),
+                        vk::api_version_minor(properties.api_version),
+                        vk::api_version_patch(properties.api_version),
+                    )),
+                    vulkan_loader: Probe::Connected(()),
+                    physical_device: Probe::Connected(()),
+                    vulkan_device_extensions,
+                    logical_device_created: false,
+                    vaapi: Vec::new(),
+                    nvenc: Vec::new(),
+                    nvdec: Vec::new(),
+                    active_in_pipeline: false,
+                }
+            })
+            .collect(),
+        Err(error) => vec![gpu_probe_failure(
+            Probe::Connected(()),
+            Probe::Failed(format!(
+                "Vulkan physical-device enumeration failed: {error}"
+            )),
+        )],
+    };
+    unsafe { instance.destroy_instance(None) };
+    result
+}
+
+fn gpu_probe_failure(loader: Probe<()>, physical_device: Probe<()>) -> GpuProbe {
+    GpuProbe {
+        vendor: "Unknown".into(),
+        device: "No usable Vulkan physical device".into(),
+        device_type: "unknown".into(),
+        driver_version_raw: None,
+        api_version: None,
+        vulkan_loader: loader,
+        physical_device,
+        vulkan_device_extensions: Probe::NotAttempted,
+        logical_device_created: false,
+        vaapi: Vec::new(),
+        nvenc: Vec::new(),
+        nvdec: Vec::new(),
+        active_in_pipeline: false,
+    }
+}
+
+fn probe_wayland() -> (Probe<()>, Vec<String>) {
+    let configured =
+        env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
+    let connection = match Connection::connect_to_env() {
+        Ok(connection) => connection,
+        Err(error) => {
+            return (
+                connection_failure(configured, "Wayland", error.to_string()),
+                Vec::new(),
+            );
+        }
+    };
+
+    match registry_queue_init::<WaylandRegistryState>(&connection) {
+        Ok((globals, _queue)) => {
+            let protocols = globals
+                .contents()
+                .clone_list()
+                .into_iter()
+                .map(|global| global.interface)
+                .collect();
+            (Probe::Connected(()), protocols)
+        }
+        Err(error) => (
+            Probe::Failed(format!("Wayland registry roundtrip: {error}")),
+            Vec::new(),
+        ),
+    }
+}
+
+fn probe_x11() -> (
+    Probe<()>,
+    Probe<bool>,
+    std::collections::BTreeMap<String, Probe<bool>>,
+) {
+    let configured = env::var_os("DISPLAY").is_some();
+    let (connection, _screen) = match x11rb::connect(None) {
+        Ok(value) => value,
+        Err(error) => {
+            let reason = error.to_string();
+            return (
+                connection_failure(configured, "X11", reason.clone()),
+                connection_failure(configured, "XWAYLAND extension", reason),
+                std::collections::BTreeMap::new(),
+            );
+        }
+    };
+
+    let xwayland = probe_x11_extension(&connection, "XWAYLAND");
+    let extensions = ["Composite", "DAMAGE", "MIT-SHM", "RANDR", "XFIXES"]
+        .into_iter()
+        .map(|name| (name.to_owned(), probe_x11_extension(&connection, name)))
+        .collect();
+    (Probe::Connected(()), xwayland, extensions)
+}
+
+fn probe_x11_extension<C: x11rb::connection::Connection>(
+    connection: &C,
+    name: &str,
+) -> Probe<bool> {
+    match connection.query_extension(name.as_bytes()) {
+        Ok(cookie) => match cookie.reply() {
+            Ok(reply) if reply.present => Probe::Connected(true),
+            Ok(_) => Probe::Connected(false),
+            Err(error) => Probe::Failed(format!("{name} extension query: {error}")),
+        },
+        Err(error) => Probe::Failed(format!("{name} extension request: {error}")),
+    }
+}
+
+fn connection_failure<T>(configured: bool, subsystem: &str, detail: String) -> Probe<T> {
+    if configured {
+        Probe::Failed(format!("{subsystem} connection failed: {detail}"))
+    } else {
+        Probe::Unavailable(format!("no {subsystem} endpoint configured"))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PulseServerDetails {
+    backend: AudioServer,
+    server_name: Option<String>,
+    server_version: Option<String>,
+    default_input_name: Option<String>,
+    default_output_name: Option<String>,
+}
+
+fn probe_pulse_server() -> Probe<PulseServerDetails> {
+    let pulse_socket_hint = env::var_os("PULSE_SERVER").is_some()
+        || env::var_os("XDG_RUNTIME_DIR")
+            .map(|runtime| {
+                std::path::PathBuf::from(runtime)
+                    .join("pulse/native")
+                    .exists()
+            })
+            .unwrap_or(false);
+    if !pulse_socket_hint {
+        return Probe::Unavailable(
+            "no default PulseAudio-protocol socket or PULSE_SERVER override is configured".into(),
+        );
+    }
+
+    use pulse::context::{Context, FlagSet, State};
+    use pulse::mainloop::standard::Mainloop;
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut mainloop = match Mainloop::new() {
+        Some(mainloop) => mainloop,
+        None => return Probe::Failed("could not create PulseAudio client main loop".into()),
+    };
+    let mut context = match Context::new(&mainloop, "SuperiorTeams Native Media Engine") {
+        Some(context) => context,
+        None => return Probe::Failed("could not create PulseAudio client context".into()),
+    };
+    if let Err(error) = context.connect(None, FlagSet::NOAUTOSPAWN, None) {
+        return Probe::Failed(format!("PulseAudio-protocol connection failed: {error}"));
+    }
+
+    let connect_deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match context.get_state() {
+            State::Ready => break,
+            State::Failed | State::Terminated => {
+                return Probe::Unavailable(
+                    "no PulseAudio-compatible server accepted the connection".into(),
+                );
+            }
+            _ if Instant::now() >= connect_deadline => {
+                return Probe::Failed("PulseAudio-protocol connection timed out".into());
+            }
+            _ => {}
+        }
+        if let Err(error) = iterate_pulse(&mut mainloop) {
+            return Probe::Failed(error);
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+
+    let result = Rc::new(RefCell::new(None));
+    let result_for_callback = Rc::clone(&result);
+    let _operation = context.introspect().get_server_info(move |info| {
+        let server_name = info.server_name.as_deref().map(str::to_owned);
+        let server_version = info.server_version.as_deref().map(str::to_owned);
+        let backend =
+            super::classify_linux_pulse_server(server_name.as_deref(), server_version.as_deref());
+        *result_for_callback.borrow_mut() = Some(PulseServerDetails {
+            backend,
+            server_name,
+            server_version,
+            default_input_name: info.default_source_name.as_deref().map(str::to_owned),
+            default_output_name: info.default_sink_name.as_deref().map(str::to_owned),
+        });
+    });
+
+    let query_deadline = Instant::now() + Duration::from_millis(400);
+    while result.borrow().is_none() && Instant::now() < query_deadline {
+        if let Err(error) = iterate_pulse(&mut mainloop) {
+            return Probe::Failed(error);
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    drop(_operation);
+    context.disconnect();
+
+    match result.borrow_mut().take() {
+        Some(details) => Probe::Connected(details),
+        None => Probe::Failed("PulseAudio server identity query timed out".into()),
+    }
+}
+
+fn iterate_pulse(mainloop: &mut pulse::mainloop::standard::Mainloop) -> Result<(), String> {
+    match mainloop.iterate(false) {
+        pulse::mainloop::standard::IterateResult::Success(_) => Ok(()),
+        pulse::mainloop::standard::IterateResult::Err(error) => {
+            Err(format!("PulseAudio client loop failed: {error}"))
+        }
+        pulse::mainloop::standard::IterateResult::Quit(code) => {
+            Err(format!("PulseAudio client loop quit: {}", code.0))
+        }
+    }
+}
+
+fn probe_v4l2_cameras() -> (Probe<()>, Vec<superiorteams_media_core::linux::CameraProbe>) {
+    use std::fs;
+    use std::io::ErrorKind;
+    use superiorteams_media_core::linux::CameraProbe;
+
+    let entries = match fs::read_dir("/dev") {
+        Ok(entries) => entries,
+        Err(error) => {
+            let reason = format!("cannot enumerate /dev for V4L2 devices: {error}");
+            let outcome = match error.kind() {
+                ErrorKind::PermissionDenied => Probe::Denied(reason),
+                ErrorKind::NotFound => Probe::Unavailable(reason),
+                _ => Probe::Failed(reason),
+            };
+            return (outcome, Vec::new());
+        }
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("video"))
+        })
+        .collect();
+    paths.sort();
+
+    let mut cameras = Vec::new();
+    for path in paths {
+        let label_path = path.to_string_lossy().into_owned();
+        let device = match V4lDevice::with_path(&path) {
+            Ok(device) => device,
+            Err(error) => {
+                let detail = error.to_string();
+                let state = match classify_linux_v4l2_failure(error.kind(), error.raw_os_error()) {
+                    LinuxV4l2FailureClass::PermissionDenied => Probe::Denied(detail),
+                    LinuxV4l2FailureClass::Busy => {
+                        Probe::Unavailable(format!("V4L2 device is busy: {detail}"))
+                    }
+                    LinuxV4l2FailureClass::Disconnected => {
+                        Probe::Unavailable(format!("V4L2 device disappeared: {detail}"))
+                    }
+                    LinuxV4l2FailureClass::Unsupported => {
+                        Probe::Unavailable(format!("V4L2 device query is unsupported: {detail}"))
+                    }
+                    LinuxV4l2FailureClass::Other => Probe::Failed(detail),
+                };
+                cameras.push(CameraProbe {
+                    path: label_path,
+                    label: None,
+                    device_open: state,
+                    stream_started: false,
+                    single_planar_capture: false,
+                    multi_planar_capture: false,
+                    streaming_io: false,
+                    formats: Vec::new(),
+                    formats_error: None,
+                });
+                continue;
+            }
+        };
+        let capabilities = match device.query_caps() {
+            Ok(capabilities) => capabilities,
+            Err(error) => {
+                cameras.push(CameraProbe {
+                    path: label_path,
+                    label: None,
+                    device_open: Probe::Failed(format!("V4L2 capability query failed: {error}")),
+                    stream_started: false,
+                    single_planar_capture: false,
+                    multi_planar_capture: false,
+                    streaming_io: false,
+                    formats: Vec::new(),
+                    formats_error: None,
+                });
+                continue;
+            }
+        };
+        let is_capture = capabilities
+            .capabilities
+            .intersects(V4lFlags::VIDEO_CAPTURE | V4lFlags::VIDEO_CAPTURE_MPLANE);
+        if !is_capture {
+            continue;
+        }
+        let (formats, formats_error) = match device.enum_formats() {
+            Ok(formats) => (
+                formats
+                    .into_iter()
+                    .map(|format| format!("{} ({})", format.description, format.fourcc))
+                    .collect(),
+                None,
+            ),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("V4L2 format enumeration failed: {error}")),
+            ),
+        };
+        cameras.push(CameraProbe {
+            path: label_path,
+            label: Some(capabilities.card),
+            device_open: Probe::Connected(()),
+            stream_started: false,
+            single_planar_capture: capabilities.capabilities.contains(V4lFlags::VIDEO_CAPTURE),
+            multi_planar_capture: capabilities
+                .capabilities
+                .contains(V4lFlags::VIDEO_CAPTURE_MPLANE),
+            streaming_io: capabilities.capabilities.contains(V4lFlags::STREAMING),
+            formats,
+            formats_error,
+        });
+    }
+    (Probe::Connected(()), cameras)
+}
+
+fn probe_session_bus(protocols: &[String]) -> (Probe<()>, Probe<u32>, CompositorProbe) {
+    let connection = match BusConnection::session() {
+        Ok(connection) => connection,
+        Err(error) => {
+            let reason = format!("session D-Bus unavailable: {error}");
+            return (
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
+            );
+        }
+    };
+
+    let dbus = match Proxy::new(
+        &connection,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    ) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            let reason = format!("cannot create session-bus probe: {error}");
+            return (
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
+            );
+        }
+    };
+
+    let portal_owned = match name_has_owner(&dbus, "org.freedesktop.portal.Desktop") {
+        Ok(owned) => owned,
+        Err(error) => {
+            let reason = format!("portal service owner query failed: {error}");
+            return (
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason.clone()),
+                probe_compositor(&dbus, protocols),
+            );
+        }
+    };
+    let portal_service = if portal_owned {
+        Probe::Connected(())
+    } else {
+        Probe::Unavailable("org.freedesktop.portal.Desktop has no owner".to_owned())
+    };
+
+    let portal_interface = if !portal_owned {
+        Probe::Unavailable(
+            "ScreenCast interface cannot be queried without the portal service".to_owned(),
+        )
+    } else {
+        match Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast",
+        ) {
+            Ok(proxy) => match proxy.get_property::<u32>("version") {
+                Ok(version) => Probe::Connected(version),
+                Err(error) => {
+                    Probe::Unavailable(format!("ScreenCast interface unavailable: {error}"))
+                }
+            },
+            Err(error) => Probe::Failed(format!("cannot create ScreenCast probe: {error}")),
+        }
+    };
+
+    let compositor = probe_compositor(&dbus, protocols);
+    (portal_service, portal_interface, compositor)
+}
+
+fn name_has_owner(proxy: &Proxy<'_>, name: &str) -> zbus::Result<bool> {
+    proxy.call("NameHasOwner", &(name,))
+}
+
+fn probe_compositor(dbus: &Proxy<'_>, protocols: &[String]) -> CompositorProbe {
+    let mutter_owner = match name_has_owner(dbus, "org.gnome.Mutter.DisplayConfig") {
+        Ok(owner) => owner,
+        Err(error) => return Probe::Failed(format!("Mutter owner query failed: {error}")),
+    };
+    let gnome_shell_owner = match name_has_owner(dbus, "org.gnome.Shell") {
+        Ok(owner) => owner,
+        Err(error) => return Probe::Failed(format!("GNOME Shell owner query failed: {error}")),
+    };
+    let kwin_owner = match name_has_owner(dbus, "org.kde.KWin") {
+        Ok(owner) => owner,
+        Err(error) => return Probe::Failed(format!("KWin owner query failed: {error}")),
+    };
+    classify_linux_compositor(mutter_owner, gnome_shell_owner, kwin_owner, protocols)
+}
+
+fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
+    PIPEWIRE_INIT.call_once(pw::init);
+
+    let mainloop = match pw::main_loop::MainLoopBox::new(None) {
+        Ok(mainloop) => mainloop,
+        Err(error) => {
+            return (
+                Probe::Failed(format!("PipeWire main loop creation failed: {error}")),
+                Vec::new(),
+                Probe::NotAttempted,
+            );
+        }
+    };
+    let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
+        Ok(context) => context,
+        Err(error) => {
+            return (
+                Probe::Failed(format!("PipeWire context creation failed: {error}")),
+                Vec::new(),
+                Probe::NotAttempted,
+            );
+        }
+    };
+    let core = match context.connect(None) {
+        Ok(core) => core,
+        Err(error) => {
+            return (
+                Probe::Unavailable(format!("PipeWire server connection failed: {error}")),
+                Vec::new(),
+                Probe::NotAttempted,
+            );
+        }
+    };
+    let registry = match core.get_registry() {
+        Ok(registry) => registry,
+        Err(error) => {
+            return (
+                Probe::Failed(format!("PipeWire registry request failed: {error}")),
+                Vec::new(),
+                Probe::NotAttempted,
+            );
+        }
+    };
+
+    let nodes = Rc::new(RefCell::new(Vec::new()));
+    let nodes_for_listener = Rc::clone(&nodes);
+    let _registry_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if global.type_.to_str() != "PipeWire:Interface:Node" {
+                return;
+            }
+            let props = global.props.as_ref();
+            let media_class = props
+                .and_then(|props| props.get("media.class"))
+                .unwrap_or("unknown")
+                .to_owned();
+            let name = props
+                .and_then(|props| props.get("node.name"))
+                .or_else(|| props.and_then(|props| props.get("node.description")))
+                .unwrap_or("unnamed-node")
+                .to_owned();
+            nodes_for_listener.borrow_mut().push(PipeWireNode {
+                id: global.id,
+                media_class,
+                name,
+                active: false,
+            });
+        })
+        .register();
+
+    let done = Rc::new(Cell::new(false));
+    let done_for_listener = Rc::clone(&done);
+    let pending = match core.sync(0) {
+        Ok(pending) => pending,
+        Err(error) => {
+            return (
+                Probe::Failed(format!("PipeWire registry sync failed: {error}")),
+                Vec::new(),
+                Probe::NotAttempted,
+            );
+        }
+    };
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == pending {
+                done_for_listener.set(true);
+            }
+        })
+        .register();
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !done.get() && Instant::now() < deadline {
+        let result = mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(25)));
+        if result < 0 {
+            return (
+                Probe::Failed("PipeWire main loop iteration failed".to_owned()),
+                nodes.borrow().clone(),
+                Probe::NotAttempted,
+            );
+        }
+    }
+
+    if !done.get() {
+        return (
+            Probe::Failed("PipeWire registry did not answer within 500 ms".to_owned()),
+            nodes.borrow().clone(),
+            Probe::NotAttempted,
+        );
+    }
+
+    (
+        Probe::Connected(()),
+        nodes.borrow().clone(),
+        Probe::NotAttempted,
+    )
+}
+
+fn add_unprobed_capabilities(report: &mut CapabilityReport) {
+    for (resource, backend, reason) in [
+        (
+            ResourceKind::SystemAudio,
+            "pipewire-portal",
+            "system-audio stream probe is not implemented",
+        ),
+        (
+            ResourceKind::Gpu,
+            "vulkan-egl",
+            "GPU and driver probes are not implemented",
+        ),
+        (
+            ResourceKind::VideoEncoder,
+            "vaapi-nvenc",
+            "hardware encoder probes are not implemented",
+        ),
+        (
+            ResourceKind::VideoDecoder,
+            "vaapi-nvdec",
+            "hardware decoder probes are not implemented",
+        ),
+        (
+            ResourceKind::SharedFrame,
+            "dma-buf",
+            "DMA-BUF import/export probes are not implemented",
+        ),
+        (
+            ResourceKind::Compositor,
+            "linux-native-renderer",
+            "native compositor probe is not implemented",
+        ),
+    ] {
+        if resource == ResourceKind::Compositor {
+            continue;
+        }
+        report.push(CapabilityRecord::new(
+            resource,
+            backend,
+            EvidenceLevel::Unknown,
+            Some(reason),
+        ));
+    }
+}
+
+fn kernel_release() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}

@@ -1,0 +1,586 @@
+use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_core::linux::{
+    AudioProbe, AudioServer, CameraProbe, CodecProbe, Desktop, DmaBufProbe, GpuProbe,
+    LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PortalCaptureOutcome, Probe, build_report,
+    classify_session,
+};
+
+fn connected() -> Probe<()> {
+    Probe::Connected(())
+}
+
+fn record<'a>(
+    report: &'a superiorteams_media_core::capability::CapabilityReport,
+    resource: ResourceKind,
+    backend: &str,
+) -> &'a superiorteams_media_core::capability::CapabilityRecord {
+    report
+        .records_for(resource)
+        .find(|record| record.backend.contains(backend))
+        .unwrap()
+}
+
+#[test]
+fn classifies_wayland_from_a_live_connection() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: connected(),
+        x11_connection: Probe::Unavailable("no X11 socket".into()),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::Wayland);
+}
+
+#[test]
+fn classifies_native_x11_when_wayland_is_absent() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: Probe::Unavailable("not available".into()),
+        x11_connection: connected(),
+        xwayland_server_marker: Probe::Connected(false),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::X11);
+}
+
+#[test]
+fn classifies_xwayland_only_after_server_and_wayland_probes() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: connected(),
+        x11_connection: connected(),
+        xwayland_server_marker: Probe::Connected(true),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::XWayland);
+}
+
+#[test]
+fn environment_hints_do_not_prove_a_session_or_xwayland() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: Probe::Advertised(()),
+        x11_connection: Probe::Advertised(()),
+        xwayland_server_marker: Probe::NotAttempted,
+        desktop_hint: Desktop::Gnome,
+        environment_hints: [("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::Unknown);
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        report
+            .records_for(ResourceKind::Session)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Unknown
+    );
+    assert_eq!(
+        report
+            .records_for(ResourceKind::Session)
+            .next()
+            .unwrap()
+            .facts["desktop_hint"],
+        "Gnome"
+    );
+    assert_eq!(
+        report
+            .records_for(ResourceKind::Session)
+            .next()
+            .unwrap()
+            .facts["env_XDG_SESSION_TYPE"],
+        "wayland"
+    );
+}
+
+#[test]
+fn advertised_wlroots_protocol_is_not_reported_as_a_probed_compositor() {
+    let snapshot = LinuxRuntimeSnapshot {
+        compositor_probe: Probe::Advertised(Desktop::Wlroots),
+        wayland_protocols: vec!["zwlr_screencopy_manager_v1".to_owned()],
+        ..Default::default()
+    };
+    let compositor = build_report(&snapshot, "x86_64")
+        .records_for(ResourceKind::Compositor)
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(compositor.evidence, EvidenceLevel::Advertised);
+    assert_eq!(compositor.facts["family"], "Wlroots");
+}
+
+#[test]
+fn unattempted_stream_does_not_appear_as_a_pipewire_or_audio_failure() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        audio: AudioProbe {
+            server: Probe::Advertised(AudioServer::PipeWireNative),
+            input_stream: Probe::NotAttempted,
+            output_stream: Probe::NotAttempted,
+            pulse_server_name: None,
+            pulse_server_version: None,
+            default_input_name: None,
+            default_output_name: None,
+            alsa_hardware_cards: Probe::NotAttempted,
+            jack_server: Probe::NotAttempted,
+        },
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    let pipewire = report
+        .records_for(ResourceKind::MediaServer)
+        .next()
+        .unwrap();
+    let microphone = report.records_for(ResourceKind::Microphone).next().unwrap();
+    assert_eq!(pipewire.evidence, EvidenceLevel::Probed);
+    assert_eq!(pipewire.reason, None);
+    assert_eq!(microphone.evidence, EvidenceLevel::Advertised);
+    assert_eq!(microphone.reason, None);
+}
+
+#[test]
+fn headless_requires_both_graphical_connections_to_be_unavailable() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: Probe::Unavailable("no compositor".into()),
+        x11_connection: Probe::Unavailable("no X server".into()),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::Headless);
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        report
+            .records_for(ResourceKind::Session)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Failed
+    );
+}
+
+#[test]
+fn a_failed_connection_probe_is_unknown_not_headless() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: Probe::Failed("socket error".into()),
+        x11_connection: Probe::Unavailable("not configured".into()),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::Unknown);
+}
+
+#[test]
+fn portal_service_and_interface_are_advertised_before_consent() {
+    let snapshot = LinuxRuntimeSnapshot {
+        portal_service: connected(),
+        portal_screencast_interface: Probe::Connected(5),
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    let portal = record(&report, ResourceKind::ScreenCapture, "portal");
+    assert_eq!(portal.evidence, EvidenceLevel::Advertised);
+    assert_eq!(portal.facts["screencast_interface_version"], "5");
+}
+
+#[test]
+fn portal_session_is_probed_but_not_active_until_a_frame_arrives() {
+    let snapshot = LinuxRuntimeSnapshot {
+        portal_screencast_interface: Probe::Connected(5),
+        portal_capture: PortalCaptureOutcome::SessionCreated,
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        record(&report, ResourceKind::ScreenCapture, "portal").evidence,
+        EvidenceLevel::Probed
+    );
+
+    let active = LinuxRuntimeSnapshot {
+        portal_capture: PortalCaptureOutcome::StreamStarted {
+            pipewire_node_id: 1,
+            first_frame_received: true,
+        },
+        ..snapshot
+    };
+    let report = build_report(&active, "x86_64");
+    assert_eq!(
+        record(&report, ResourceKind::ScreenCapture, "portal").evidence,
+        EvidenceLevel::Active
+    );
+}
+
+#[test]
+fn portal_denial_cancel_missing_service_and_failure_are_distinguishable() {
+    let denied = LinuxRuntimeSnapshot {
+        portal_screencast_interface: Probe::Connected(5),
+        portal_capture: PortalCaptureOutcome::PermissionDenied("permission denied".into()),
+        ..Default::default()
+    };
+    let report = build_report(&denied, "x86_64");
+    assert_eq!(
+        record(&report, ResourceKind::ScreenCapture, "portal")
+            .reason
+            .as_deref(),
+        Some("permission denied")
+    );
+
+    let cancelled = LinuxRuntimeSnapshot {
+        portal_screencast_interface: Probe::Connected(5),
+        portal_capture: PortalCaptureOutcome::Cancelled,
+        ..Default::default()
+    };
+    let report = build_report(&cancelled, "x86_64");
+    assert_eq!(
+        record(&report, ResourceKind::ScreenCapture, "portal")
+            .reason
+            .as_deref(),
+        Some("operation cancelled by the user")
+    );
+
+    let unavailable = LinuxRuntimeSnapshot {
+        portal_service: Probe::Unavailable("service not installed".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        record(
+            &build_report(&unavailable, "x86_64"),
+            ResourceKind::ScreenCapture,
+            "portal"
+        )
+        .evidence,
+        EvidenceLevel::Failed
+    );
+}
+
+#[test]
+fn pipewire_connection_is_probed_and_nodes_keep_their_media_class() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        pipewire_nodes: vec![PipeWireNode {
+            id: 10,
+            media_class: "Video/Source".into(),
+            name: "camera".into(),
+            active: true,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    let pipewire = record(&report, ResourceKind::MediaServer, "pipewire");
+    assert_eq!(pipewire.evidence, EvidenceLevel::Probed);
+    assert_eq!(pipewire.facts["node_10"], "Video/Source:camera:true");
+}
+
+#[test]
+fn pulse_compatibility_is_not_mislabeled_as_native_pipewire() {
+    let snapshot = LinuxRuntimeSnapshot {
+        audio: AudioProbe {
+            server: Probe::Connected(AudioServer::PipeWirePulse),
+            input_stream: Probe::NotAttempted,
+            output_stream: Probe::NotAttempted,
+            pulse_server_name: None,
+            pulse_server_version: None,
+            default_input_name: None,
+            default_output_name: None,
+            alsa_hardware_cards: Probe::NotAttempted,
+            jack_server: Probe::NotAttempted,
+        },
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        report
+            .records_for(ResourceKind::Microphone)
+            .next()
+            .unwrap()
+            .backend,
+        "pipewirepulse"
+    );
+    assert_eq!(
+        report
+            .records_for(ResourceKind::AudioPlayback)
+            .next()
+            .unwrap()
+            .backend,
+        "pipewirepulse"
+    );
+}
+
+#[test]
+fn input_and_output_streams_are_reported_separately() {
+    let snapshot = LinuxRuntimeSnapshot {
+        audio: AudioProbe {
+            server: Probe::Connected(AudioServer::PipeWireNative),
+            input_stream: Probe::Connected("mic0".into()),
+            output_stream: Probe::Connected("sink0".into()),
+            pulse_server_name: None,
+            pulse_server_version: None,
+            default_input_name: None,
+            default_output_name: None,
+            alsa_hardware_cards: Probe::NotAttempted,
+            jack_server: Probe::NotAttempted,
+        },
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(report.records_for(ResourceKind::Microphone).count(), 1);
+    assert_eq!(report.records_for(ResourceKind::AudioPlayback).count(), 1);
+}
+
+#[test]
+fn camera_open_and_stream_lifecycle_have_distinct_evidence() {
+    let mut snapshot = LinuxRuntimeSnapshot {
+        cameras: vec![CameraProbe {
+            path: "/dev/video0".into(),
+            label: Some("USB camera".into()),
+            device_open: connected(),
+            stream_started: false,
+            single_planar_capture: true,
+            multi_planar_capture: false,
+            streaming_io: true,
+            formats: vec!["NV12".into(), "YUYV".into()],
+            formats_error: None,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    let camera = report.records_for(ResourceKind::Camera).next().unwrap();
+    assert_eq!(camera.evidence, EvidenceLevel::Probed);
+    assert_eq!(camera.facts["single_planar_capture"], "true");
+    assert_eq!(camera.facts["multi_planar_capture"], "false");
+    assert_eq!(camera.facts["streaming_io"], "true");
+    snapshot.cameras[0].stream_started = true;
+    assert_eq!(
+        build_report(&snapshot, "x86_64")
+            .records_for(ResourceKind::Camera)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Active
+    );
+}
+
+#[test]
+fn completed_empty_v4l2_inventory_is_distinct_from_a_failed_scan() {
+    let no_camera = LinuxRuntimeSnapshot {
+        camera_inventory: connected(),
+        ..Default::default()
+    };
+    let camera = build_report(&no_camera, "x86_64")
+        .records_for(ResourceKind::Camera)
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(camera.evidence, EvidenceLevel::Probed);
+    assert_eq!(
+        camera.reason.as_deref(),
+        Some("V4L2 inventory completed without finding a capture camera")
+    );
+
+    let denied = LinuxRuntimeSnapshot {
+        camera_inventory: Probe::Denied("permission denied reading /dev".into()),
+        ..Default::default()
+    };
+    let camera = build_report(&denied, "x86_64")
+        .records_for(ResourceKind::Camera)
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(camera.evidence, EvidenceLevel::Failed);
+    assert_eq!(
+        camera.reason.as_deref(),
+        Some("permission denied reading /dev")
+    );
+}
+
+#[test]
+fn an_unattempted_v4l2_inventory_remains_unknown() {
+    let camera = build_report(&LinuxRuntimeSnapshot::default(), "x86_64")
+        .records_for(ResourceKind::Camera)
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(camera.evidence, EvidenceLevel::Unknown);
+    assert_eq!(
+        camera.reason.as_deref(),
+        Some("V4L2 camera inventory was not attempted")
+    );
+}
+
+#[test]
+fn camera_permission_and_busy_errors_retain_their_reason() {
+    for reason in ["permission denied", "device busy"] {
+        let snapshot = LinuxRuntimeSnapshot {
+            cameras: vec![CameraProbe {
+                path: "/dev/video0".into(),
+                label: None,
+                device_open: Probe::Failed(reason.into()),
+                stream_started: false,
+                single_planar_capture: false,
+                multi_planar_capture: false,
+                streaming_io: false,
+                formats: vec![],
+                formats_error: None,
+            }],
+            ..Default::default()
+        };
+        let report = build_report(&snapshot, "x86_64");
+        let camera = report.records_for(ResourceKind::Camera).next().unwrap();
+        assert_eq!(camera.evidence, EvidenceLevel::Failed);
+        assert_eq!(camera.reason.as_deref(), Some(reason));
+    }
+}
+
+#[test]
+fn gpu_vendor_name_does_not_prove_pipeline_activation() {
+    let snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "NVIDIA".into(),
+            device: "GPU 0".into(),
+            device_type: "discrete".into(),
+            driver_version_raw: Some(0x1234_abcd),
+            api_version: Some("1.3.0".into()),
+            vulkan_loader: connected(),
+            physical_device: connected(),
+            vulkan_device_extensions: Probe::Connected(Vec::new()),
+            logical_device_created: false,
+            vaapi: vec![],
+            nvenc: vec![],
+            nvdec: vec![],
+            active_in_pipeline: false,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    let gpu = report.records_for(ResourceKind::Gpu).next().unwrap();
+    assert_eq!(gpu.evidence, EvidenceLevel::Probed);
+    assert_eq!(gpu.facts["driver_version_raw"], "0x1234abcd");
+    assert_eq!(gpu.facts["api_version"], "1.3.0");
+}
+
+#[test]
+fn vulkan_instance_failure_is_reported_as_failed_with_its_actual_reason() {
+    let snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "Unknown".into(),
+            device: "No usable Vulkan physical device".into(),
+            device_type: "unknown".into(),
+            driver_version_raw: None,
+            api_version: None,
+            vulkan_loader: connected(),
+            physical_device: Probe::Failed("Vulkan instance creation failed".into()),
+            vulkan_device_extensions: Probe::NotAttempted,
+            logical_device_created: false,
+            vaapi: vec![],
+            nvenc: vec![],
+            nvdec: vec![],
+            active_in_pipeline: false,
+        }],
+        ..Default::default()
+    };
+
+    let report = build_report(&snapshot, "x86_64");
+    let gpu = report.records_for(ResourceKind::Gpu).next().unwrap();
+    assert_eq!(gpu.evidence, EvidenceLevel::Failed);
+    assert_eq!(
+        gpu.reason.as_deref(),
+        Some("Vulkan instance creation failed")
+    );
+}
+
+#[test]
+fn hardware_codec_moves_from_advertised_to_probed_to_active() {
+    let mut snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "AMD".into(),
+            device: "GPU 0".into(),
+            device_type: "integrated".into(),
+            driver_version_raw: None,
+            api_version: None,
+            vulkan_loader: connected(),
+            physical_device: connected(),
+            vulkan_device_extensions: Probe::Connected(Vec::new()),
+            logical_device_created: true,
+            vaapi: vec![CodecProbe {
+                name: "h264".into(),
+                advertised: true,
+                session_created: false,
+                active_in_pipeline: false,
+                detail: None,
+            }],
+            nvenc: vec![],
+            nvdec: vec![CodecProbe {
+                name: "h264".into(),
+                advertised: true,
+                session_created: true,
+                active_in_pipeline: false,
+                detail: None,
+            }],
+            active_in_pipeline: false,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        report
+            .records_for(ResourceKind::VideoEncoder)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Advertised
+    );
+    assert_eq!(
+        report
+            .records_for(ResourceKind::VideoDecoder)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Probed
+    );
+    snapshot.gpus[0].nvdec[0].active_in_pipeline = true;
+    let report = build_report(&snapshot, "x86_64");
+    assert_eq!(
+        report
+            .records_for(ResourceKind::VideoDecoder)
+            .next()
+            .unwrap()
+            .evidence,
+        EvidenceLevel::Active
+    );
+}
+
+#[test]
+fn dmabuf_proof_requires_export_import_and_synchronization() {
+    for exported in [false, true] {
+        for imported in [false, true] {
+            for synchronized in [false, true] {
+                for active in [false, true] {
+                    let snapshot = LinuxRuntimeSnapshot {
+                        dmabuf: vec![DmaBufProbe {
+                            format: "NV12".into(),
+                            modifier: 0x0100_0000_0000_0001,
+                            producer_exported: exported,
+                            consumer_imported: imported,
+                            synchronization_verified: synchronized,
+                            active_in_pipeline: active,
+                        }],
+                        ..Default::default()
+                    };
+                    let evidence = record(
+                        &build_report(&snapshot, "x86_64"),
+                        ResourceKind::SharedFrame,
+                        "dma-buf",
+                    )
+                    .evidence;
+                    let complete = exported && imported && synchronized;
+                    let expected = if complete && active {
+                        EvidenceLevel::Active
+                    } else if complete {
+                        EvidenceLevel::Probed
+                    } else if exported {
+                        EvidenceLevel::Advertised
+                    } else {
+                        EvidenceLevel::Failed
+                    };
+                    assert_eq!(evidence, expected);
+                }
+            }
+        }
+    }
+}

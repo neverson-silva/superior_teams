@@ -1,0 +1,239 @@
+use objc2::rc::Retained;
+use objc2_av_foundation::{
+    AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession,
+    AVCaptureDevicePosition, AVCaptureDeviceType, AVCaptureDeviceTypeBuiltInWideAngleCamera,
+    AVCaptureDeviceTypeExternal, AVMediaTypeVideo,
+};
+use objc2_foundation::NSArray;
+use superiorteams_media_core::capability::{
+    CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind,
+};
+
+/// Collect non-interactive Metal device inventory from the current Mac.
+/// Listing devices does not create a command queue, submit work, or start a
+/// media pipeline.
+pub(super) fn collect_host_report() -> CapabilityReport {
+    let mut report = CapabilityReport::new("macos", std::env::consts::ARCH);
+    let devices = metal::Device::all();
+
+    if devices.is_empty() {
+        report.push(CapabilityRecord::new(
+            ResourceKind::Gpu,
+            "metal",
+            EvidenceLevel::Unknown,
+            Some("Metal returned no available devices"),
+        ));
+    }
+
+    for (index, device) in devices.iter().enumerate() {
+        report.push(
+            CapabilityRecord::new(
+                ResourceKind::Gpu,
+                "metal",
+                EvidenceLevel::Probed,
+                None::<String>,
+            )
+            .with_fact("index", index.to_string())
+            .with_fact("name", device.name().to_owned())
+            .with_fact("registry_id", device.registry_id().to_string())
+            .with_fact("low_power", device.is_low_power().to_string())
+            .with_fact("unified_memory", device.has_unified_memory().to_string())
+            .with_fact("headless", device.is_headless().to_string())
+            .with_fact("removable", device.is_removable().to_string()),
+        );
+    }
+
+    for record in camera_inventory() {
+        report.push(record);
+    }
+
+    for (resource, backend, detail) in [
+        (
+            ResourceKind::Microphone,
+            "core-audio",
+            "audio device enumeration is not implemented yet",
+        ),
+        (
+            ResourceKind::AudioPlayback,
+            "core-audio",
+            "audio device enumeration is not implemented yet",
+        ),
+        (
+            ResourceKind::SystemAudio,
+            "core-audio",
+            "system audio capture is not implemented yet",
+        ),
+        (
+            ResourceKind::ScreenCapture,
+            "screen-capture-kit",
+            "capture session is not implemented yet",
+        ),
+        (
+            ResourceKind::VideoEncoder,
+            "video-toolbox",
+            "codec capability probe is not implemented yet",
+        ),
+        (
+            ResourceKind::VideoDecoder,
+            "video-toolbox",
+            "codec capability probe is not implemented yet",
+        ),
+        (
+            ResourceKind::SharedFrame,
+            "iosurface-metal",
+            "shared-frame import/export probe is not implemented yet",
+        ),
+        (
+            ResourceKind::Compositor,
+            "metal-renderer",
+            "native compositor is not implemented yet",
+        ),
+    ] {
+        report.push(CapabilityRecord::new(
+            resource,
+            backend,
+            EvidenceLevel::Unknown,
+            Some(detail),
+        ));
+    }
+    report
+}
+
+mod camera;
+mod metal_import;
+
+pub use camera::{
+    MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer,
+    request_camera_access,
+};
+pub use metal_import::{
+    ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImportError,
+    MacMetalFrameImporter,
+};
+
+/// Enumerate currently available camera devices and read the app's existing
+/// authorization state. This does not request authorization or create an
+/// AVCaptureSession/AVCaptureDeviceInput.
+fn camera_inventory() -> Vec<CapabilityRecord> {
+    // SAFETY: These are immutable AVFoundation framework constants.
+    let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
+        return vec![CapabilityRecord::new(
+            ResourceKind::Camera,
+            "avfoundation",
+            EvidenceLevel::Failed,
+            Some("AVMediaTypeVideo constant is unavailable"),
+        )];
+    };
+
+    let authorization = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) };
+    let authorization = authorization_label(authorization);
+    let devices = match discover_camera_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            return vec![CapabilityRecord::new(
+                ResourceKind::Camera,
+                "avfoundation",
+                EvidenceLevel::Failed,
+                Some(error),
+            )];
+        }
+    };
+    let device_count = devices.len();
+
+    let mut records = Vec::with_capacity(device_count.max(1));
+    records.push(
+        CapabilityRecord::new(
+            ResourceKind::Camera,
+            "avfoundation",
+            EvidenceLevel::Probed,
+            if device_count == 0 {
+                Some("AVFoundation discovery returned no available camera devices")
+            } else {
+                None
+            },
+        )
+        .with_fact("device_count", device_count.to_string())
+        .with_fact("authorization", authorization)
+        .with_fact("capture_started", "false")
+        .with_fact("permission_requested", "false"),
+    );
+
+    for (index, device) in devices.iter().enumerate() {
+        // SAFETY: These getters read metadata from devices owned by the
+        // discovery session and do not start capture or change configuration.
+        let (name, manufacturer, connected, in_use, suspended, position) = unsafe {
+            (
+                device.localizedName().to_string(),
+                device.manufacturer().to_string(),
+                device.isConnected(),
+                device.isInUseByAnotherApplication(),
+                device.isSuspended(),
+                device.position().0,
+            )
+        };
+        records.push(
+            CapabilityRecord::new(
+                ResourceKind::Camera,
+                "avfoundation",
+                EvidenceLevel::Probed,
+                None::<String>,
+            )
+            .with_fact("index", index.to_string())
+            .with_fact("name", name)
+            .with_fact("manufacturer", manufacturer)
+            .with_fact("connected", connected.to_string())
+            .with_fact("in_use_by_another_application", in_use.to_string())
+            .with_fact("suspended", suspended.to_string())
+            .with_fact("position", position.to_string())
+            .with_fact("authorization", authorization)
+            .with_fact("capture_started", "false")
+            .with_fact("permission_requested", "false"),
+        );
+    }
+    records
+}
+
+pub(super) fn discover_camera_devices() -> Result<Vec<Retained<AVCaptureDevice>>, String> {
+    // SAFETY: AVMediaTypeVideo is an immutable AVFoundation constant.
+    let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
+        return Err("AVMediaTypeVideo constant is unavailable".into());
+    };
+    // SAFETY: These are immutable AVFoundation constants.
+    let device_types: [&AVCaptureDeviceType; 2] = unsafe {
+        [
+            AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            AVCaptureDeviceTypeExternal,
+        ]
+    };
+    let device_types = NSArray::from_slice(&device_types);
+    // SAFETY: The inputs are valid constants and discovery does not open a
+    // capture device or change its configuration.
+    let discovery = unsafe {
+        AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+            &device_types,
+            Some(media_type),
+            AVCaptureDevicePosition::Unspecified,
+        )
+    };
+    // SAFETY: Reading the devices property is a read-only inventory operation.
+    Ok(unsafe { discovery.devices() }.to_vec())
+}
+
+pub(super) fn camera_authorization_status() -> Result<AVAuthorizationStatus, String> {
+    // SAFETY: AVMediaTypeVideo is an immutable AVFoundation constant.
+    let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
+        return Err("AVMediaTypeVideo constant is unavailable".into());
+    };
+    // SAFETY: This reads the existing authorization status without requesting access.
+    Ok(unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) })
+}
+
+fn authorization_label(status: AVAuthorizationStatus) -> &'static str {
+    match status {
+        AVAuthorizationStatus::NotDetermined => "not_determined",
+        AVAuthorizationStatus::Restricted => "restricted",
+        AVAuthorizationStatus::Denied => "denied",
+        AVAuthorizationStatus::Authorized => "authorized",
+        _ => "unknown",
+    }
+}

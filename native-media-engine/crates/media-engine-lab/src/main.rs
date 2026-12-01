@@ -1,0 +1,376 @@
+use std::env;
+use superiorteams_media_core::capability::CapabilityReport;
+#[cfg(target_os = "linux")]
+use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        print_help();
+        return;
+    }
+    let json = args.iter().any(|arg| arg == "--json");
+    let command = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str);
+
+    if command == Some("camera-capture") {
+        let device_index = match option_usize(&args, "--device", 0) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let seconds = match option_u64(&args, "--seconds", 5) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let metal_import = args.iter().any(|arg| arg == "--metal");
+        if let Err(error) = run_camera_capture(device_index, seconds, metal_import) {
+            eprintln!("camera capture failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if command == Some("screen-capture") {
+        let seconds = match option_u64(&args, "--seconds", 5) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        #[cfg(target_os = "linux")]
+        {
+            match superiorteams_media_platform::capture_portal_screencast(
+                std::time::Duration::from_secs(seconds),
+            ) {
+                Ok(metrics) => {
+                    println!("Portal PipeWire node: {}", metrics.pipewire_node_id);
+                    println!("Frames received: {}", metrics.frames_received);
+                    println!("Payload bytes received: {}", metrics.payload_bytes_received);
+                    println!("Portal recovery attempts: {}", metrics.recovery_attempts);
+                    println!(
+                        "PipeWire data blocks: MemPtr={} MemFd={} DmaBuf={} MemId={} Invalid={} Unknown={} (first unknown raw type: {})",
+                        metrics.buffer_data.mem_ptr,
+                        metrics.buffer_data.mem_fd,
+                        metrics.buffer_data.dma_buf,
+                        metrics.buffer_data.mem_id,
+                        metrics.buffer_data.invalid,
+                        metrics.buffer_data.unknown,
+                        metrics
+                            .buffer_data
+                            .first_unknown_raw_type
+                            .map_or_else(|| "none".to_owned(), |value| value.to_string())
+                    );
+                    println!(
+                        "Last format: {}x{}, SPA video format {}",
+                        metrics.width, metrics.height, metrics.video_format_raw
+                    );
+                }
+                Err(error) => {
+                    eprintln!("screen capture failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = seconds;
+            eprintln!("screen-capture is currently implemented for Linux only");
+            std::process::exit(1);
+        }
+    }
+
+    let report = match command.unwrap_or("capabilities") {
+        "capabilities" => superiorteams_media_platform::collect_host_report(),
+        "linux-model" => {
+            let desktop_hint = superiorteams_media_platform::linux_desktop_hint(
+                env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            );
+            let snapshot = LinuxRuntimeSnapshot {
+                desktop_hint,
+                ..Default::default()
+            };
+            build_report(&snapshot, env::consts::ARCH)
+        }
+        "help" | "--help" | "-h" => {
+            print_help();
+            return;
+        }
+        unknown => {
+            eprintln!("unknown command: {unknown}");
+            print_help();
+            std::process::exit(2);
+        }
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("report serialization")
+        );
+    } else {
+        print_report(&report);
+    }
+}
+
+fn print_report(report: &CapabilityReport) {
+    println!("SuperiorTeams Native Media Engine lab");
+    println!("Host: {} / {}", report.platform, report.architecture);
+    println!("Schema: {}", report.schema_version);
+    for item in &report.capabilities {
+        println!(
+            "- {:?}: {} — {:?}",
+            item.resource, item.backend, item.evidence
+        );
+        if let Some(reason) = &item.reason {
+            println!("  {reason}");
+        }
+        for (key, value) in &item.facts {
+            println!("  {key}: {value}");
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|screen-capture] [options]"
+    );
+    println!("  capabilities  probe the current host without opening media permissions");
+    println!("  linux-model   report the Linux evidence model without probing Linux APIs");
+    println!("  camera-capture open a local camera stream and report received frames");
+    println!("  screen-capture open the Linux system picker and capture a Portal stream");
+    println!("    --device N  camera index from the host capability report (default: 0)");
+    println!("    --seconds N capture duration in seconds (default: 5)");
+    println!("    --metal     import each consumed frame into native Metal textures");
+    println!("    screen-capture accepts --seconds N (default: 5)");
+    println!("    camera-capture requests macOS camera authorization when needed");
+    println!("    Linux camera capture uses V4L2 MMAP and reports owned CPU-copy bytes");
+}
+
+fn option_usize(args: &[String], name: &str, default: usize) -> Result<usize, String> {
+    option_value(args, name, default)
+}
+
+fn option_u64(args: &[String], name: &str, default: u64) -> Result<u64, String> {
+    option_value(args, name, default)
+}
+
+fn option_value<T>(args: &[String], name: &str, default: T) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(default);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{name} requires a value"))?;
+    value
+        .parse()
+        .map_err(|_| format!("invalid value for {name}: {value}"))
+}
+
+fn run_camera_capture(device_index: usize, seconds: u64, metal_import: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::{Duration, Instant};
+        use superiorteams_media_platform::{
+            MacCameraCapture, MacMetalFrameImporter, request_camera_access,
+        };
+
+        let permission = request_camera_access()
+            .map_err(|error| format!("could not request camera access: {error}"))?;
+        let authorized = permission
+            .recv_timeout(Duration::from_secs(120))
+            .map_err(|error| format!("waiting for macOS camera authorization failed: {error}"))?;
+        if !authorized {
+            return Err("macOS camera access was denied; allow access in System Settings".into());
+        }
+        let importer = if metal_import {
+            Some(
+                MacMetalFrameImporter::new()
+                    .map_err(|error| format!("could not initialize Metal import: {error}"))?,
+            )
+        } else {
+            None
+        };
+        let mut capture =
+            MacCameraCapture::start(device_index, 4).map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut consumed = 0_u64;
+        let mut last_format = None;
+        let mut imported = 0_u64;
+        let mut last_metal_planes = None;
+        while Instant::now() < deadline {
+            let (frames, format, imports, plane_count) =
+                consume_camera_frames(&capture, importer.as_ref())?;
+            consumed += frames;
+            if format.is_some() {
+                last_format = format;
+            }
+            imported += imports;
+            if plane_count.is_some() {
+                last_metal_planes = plane_count;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        capture.stop().map_err(|error| error.to_string())?;
+        let (frames, format, imports, plane_count) =
+            consume_camera_frames(&capture, importer.as_ref())?;
+        consumed += frames;
+        if format.is_some() {
+            last_format = format;
+        }
+        imported += imports;
+        if plane_count.is_some() {
+            last_metal_planes = plane_count;
+        }
+        let metrics = capture.metrics();
+        println!("Captured frames consumed: {consumed}");
+        println!("AVFoundation callbacks: {}", metrics.frames_received);
+        println!("Rejected frames: {}", metrics.frames_rejected);
+        println!("Queue replaced oldest: {}", metrics.queue.dropped_oldest);
+        println!(
+            "Deferred release queue overflows: {}",
+            metrics.deferred_release_overflows
+        );
+        if metal_import {
+            println!("Metal texture imports: {imported}");
+            if let Some(plane_count) = last_metal_planes {
+                println!("Last Metal frame planes: {plane_count}");
+            }
+        }
+        if let Some(format) = last_format {
+            println!(
+                "Last frame: {}x{} {:?}, {} bit",
+                format.width, format.height, format.pixel_format, format.bit_depth
+            );
+        }
+        if consumed == 0 {
+            return Err("no frames arrived during the capture interval".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::time::{Duration, Instant};
+        use superiorteams_media_platform::{LinuxV4l2Capture, collect_host_report};
+
+        if metal_import {
+            return Err("--metal is currently available for macOS capture only".into());
+        }
+        let report = collect_host_report();
+        let camera_paths: Vec<_> = report
+            .records_for(ResourceKind::Camera)
+            .filter(|record| {
+                record.backend == "v4l2/pipewire" && record.evidence == EvidenceLevel::Probed
+            })
+            .filter_map(|record| record.facts.get("path").cloned())
+            .collect();
+        let path = camera_paths.get(device_index).ok_or_else(|| {
+            if camera_paths.is_empty() {
+                "no V4L2 camera could be opened; inspect `capabilities` for permission and device errors".to_owned()
+            } else {
+                format!(
+                    "camera index {device_index} is out of range ({} usable V4L2 cameras)",
+                    camera_paths.len()
+                )
+            }
+        })?;
+        let mut capture = LinuxV4l2Capture::start(path, 4)
+            .map_err(|error| format!("could not start {path}: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut consumed = 0_u64;
+        while Instant::now() < deadline {
+            while capture.try_next_frame().is_some() {
+                consumed += 1;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        capture
+            .stop()
+            .map_err(|error| format!("could not stop V4L2 stream: {error}"))?;
+        while capture.try_next_frame().is_some() {
+            consumed += 1;
+        }
+        let metrics = capture.metrics();
+        let format = capture.format();
+        println!("V4L2 device: {}", capture.path().display());
+        println!(
+            "Last format: {}x{} {:?}, {} bit",
+            format.width, format.height, format.pixel_format, format.bit_depth
+        );
+        println!("Frames consumed: {consumed}");
+        println!("Frames received: {}", metrics.frames_received);
+        println!("Frames rejected: {}", metrics.frames_rejected);
+        println!("Queue replaced oldest: {}", metrics.queue.dropped_oldest);
+        println!("Owned CPU copy bytes: {}", metrics.owned_cpu_copy_bytes);
+        println!(
+            "Driver monotonic timestamps: {}; fallback timestamps: {}",
+            metrics.driver_monotonic_timestamps, metrics.fallback_timestamps
+        );
+        if consumed == 0 {
+            return Err("no camera frames arrived during the capture interval".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (device_index, seconds, metal_import);
+        Err("camera-capture is not implemented for this operating system".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn consume_camera_frames(
+    capture: &superiorteams_media_platform::MacCameraCapture,
+    importer: Option<&superiorteams_media_platform::MacMetalFrameImporter>,
+) -> Result<
+    (
+        u64,
+        Option<superiorteams_media_core::frame::VideoFormat>,
+        u64,
+        Option<usize>,
+    ),
+    String,
+> {
+    let mut consumed = 0;
+    let mut last_format = None;
+    let mut imported = 0;
+    let mut last_plane_count = None;
+    while let Some(frame) = capture.try_next_frame() {
+        consumed += 1;
+        last_format = Some(frame.metadata().format.clone());
+        if let Some(importer) = importer {
+            let metal_frame = importer
+                .import_frame(&frame)
+                .map_err(|error| format!("Metal frame import failed: {error}"))?;
+            imported += 1;
+            last_plane_count = Some(metal_frame.planes().len());
+        }
+    }
+    Ok((consumed, last_format, imported, last_plane_count))
+}
