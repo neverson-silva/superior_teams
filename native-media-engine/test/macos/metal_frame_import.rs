@@ -2,8 +2,11 @@
 
 use superiorteams_media_core::frame::PixelFormat;
 use superiorteams_media_platform::{
-    ImportedMetalPixelFormat, MacCameraCapture, MacMetalFrameImporter, request_camera_access,
+    ImportedMetalPixelFormat, MacCameraCapture, MacCameraCaptureError, MacMetalFrameImporter,
+    request_camera_access,
 };
+#[path = "support.rs"]
+mod support;
 
 #[test]
 #[ignore = "requires macOS camera access and a Metal-capable camera pixel buffer"]
@@ -15,23 +18,38 @@ fn avfoundation_camera_frame_imports_into_native_metal_textures() {
     assert!(permission, "camera access was not authorized");
 
     let importer = MacMetalFrameImporter::new().expect("Metal texture cache should initialize");
-    let mut capture = MacCameraCapture::start(0, 4).expect("authorized camera should start");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let imported = loop {
-        if let Some(frame) = capture.try_next_frame() {
-            let imported = importer
-                .import_frame(&frame)
-                .expect("Core Video camera frame should map to Metal textures");
-            break (frame, imported);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "camera did not produce a frame before the deadline"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+    let (mut capture, frame) = support::retry_device_until_signal(
+        "AVFoundation camera frame",
+        support::SignalRetryPolicy::for_device(std::time::Duration::from_secs(1)),
+        || MacCameraCapture::start(0, 4),
+        |capture, timeout| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(frame) = capture.try_next_frame() {
+                    return Some(frame);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        },
+        MacCameraCapture::stop,
+        |error| {
+            !matches!(
+                error,
+                MacCameraCaptureError::Queue(_)
+                    | MacCameraCaptureError::CameraPermission(_)
+                    | MacCameraCaptureError::EmptyDeviceId
+            )
+        },
+    )
+    .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
+    let imported = importer
+        .import_frame(&frame)
+        .expect("Core Video camera frame should map to Metal textures");
 
-    let (frame, metal_frame) = imported;
+    let metal_frame = imported;
     let format = &frame.metadata().format;
     let width = format.width as usize;
     let height = format.height as usize;

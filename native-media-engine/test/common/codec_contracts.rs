@@ -66,6 +66,64 @@ fn encoded_video_stream_config_rejects_incomplete_parameter_sets_and_bad_lengths
 }
 
 #[test]
+fn encoded_video_stream_config_rejects_each_size_and_parameter_set_boundary() {
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 0, 480, 4, vec![]),
+        Err(EncodedVideoStreamConfigError::ZeroDimensions)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 0, 4, vec![]),
+        Err(EncodedVideoStreamConfigError::ZeroDimensions)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 480, 5, vec![vec![0x67], vec![0x68]],),
+        Err(EncodedVideoStreamConfigError::InvalidNalLengthField)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 480, 4, vec![]),
+        Err(EncodedVideoStreamConfigError::MissingParameterSets)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 480, 4, vec![vec![]]),
+        Err(EncodedVideoStreamConfigError::MissingParameterSets)
+    );
+
+    let oversized_parameter_set = vec![0x67; 1024 * 1024 + 1];
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 480, 4, vec![oversized_parameter_set],),
+        Err(EncodedVideoStreamConfigError::ParameterSetTooLarge)
+    );
+}
+
+#[test]
+fn encoded_video_stream_config_covers_missing_avc_and_hevc_parameter_types() {
+    assert_eq!(
+        EncodedVideoStreamConfig::new(VideoCodec::H264, 640, 480, 4, vec![vec![0x01, 0x02]]),
+        Err(EncodedVideoStreamConfigError::IncompleteParameterSets)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(
+            VideoCodec::Hevc,
+            640,
+            480,
+            4,
+            vec![vec![0x42, 0x01], vec![0x44, 0x01]],
+        ),
+        Err(EncodedVideoStreamConfigError::IncompleteParameterSets)
+    );
+    assert_eq!(
+        EncodedVideoStreamConfig::new(
+            VideoCodec::Hevc,
+            640,
+            480,
+            4,
+            vec![vec![0x40, 0x01], vec![0x44, 0x01]],
+        ),
+        Err(EncodedVideoStreamConfigError::IncompleteParameterSets)
+    );
+}
+
+#[test]
 fn encoder_configuration_preserves_codec_profile_and_runtime_policy() {
     let config = VideoEncoderConfig::new(
         VideoCodec::H264,
@@ -161,6 +219,40 @@ fn encoder_configuration_rejects_invalid_geometry_rate_and_limits() {
         Err(VideoEncoderConfigError::ZeroKeyframeInterval)
     );
     assert!(base().is_ok());
+}
+
+#[test]
+fn encoder_configuration_rejects_zero_height_and_out_of_range_frame_rates() {
+    let config = |width, height, numerator, denominator| {
+        VideoEncoderConfig::new(
+            VideoCodec::H264,
+            VideoCodecProfile::H264Baseline,
+            width,
+            height,
+            numerator,
+            denominator,
+            1_000_000,
+            30,
+            HardwareAccelerationPolicy::PreferHardware,
+        )
+    };
+
+    assert_eq!(
+        config(640, 0, 30, 1),
+        Err(VideoEncoderConfigError::ZeroDimensions)
+    );
+    assert_eq!(
+        config(640, 480, 0, 1),
+        Err(VideoEncoderConfigError::InvalidFrameRate)
+    );
+    assert_eq!(
+        config(640, 480, i32::MAX as u32 + 1, 1),
+        Err(VideoEncoderConfigError::FrameRateOutOfRange)
+    );
+    assert_eq!(
+        config(640, 480, 30, i32::MAX as u32 + 1),
+        Err(VideoEncoderConfigError::FrameRateOutOfRange)
+    );
 }
 
 #[test]

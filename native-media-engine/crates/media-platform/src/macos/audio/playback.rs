@@ -332,7 +332,6 @@ impl PlaybackShared {
             })
             .is_ok()
     }
-
 }
 
 struct SubmissionGuard<'a>(&'a AtomicUsize);
@@ -695,8 +694,7 @@ impl MacAudioPlayback {
         self.shared
             .submission_state
             .fetch_or(SUBMISSION_CLOSED, Ordering::AcqRel);
-        while self.shared.submission_state.load(Ordering::Acquire) & ACTIVE_SUBMISSIONS_MASK != 0
-        {
+        while self.shared.submission_state.load(Ordering::Acquire) & ACTIVE_SUBMISSIONS_MASK != 0 {
             std::thread::yield_now();
         }
         let stop_result = if let Some(mut unit) = self.unit.take() {

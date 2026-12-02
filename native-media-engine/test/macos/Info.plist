@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Native Media Engine hardware tests access the camera only when an ignored physical test is run.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Native Media Engine hardware tests access the microphone only when an ignored physical test is run.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Native Media Engine hardware tests capture screen content only when an ignored physical test is run.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Native Media Engine hardware tests capture system audio only when an ignored physical test is run.</string>
+</dict>
+</plist>

@@ -17,14 +17,18 @@ fn authorized_screen_capture_delivers_native_frames_and_stops() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let metrics = capture.metrics();
+    let (display_width, display_height) = capture
+        .display()
+        .map(|display| (display.width_pixels, display.height_pixels))
+        .expect("capture target should be a display");
     capture
         .stop()
         .expect("ScreenCaptureKit stream should stop cleanly");
 
     let frame = first_frame.expect("screen stream should deliver a frame before the deadline");
     let format = &frame.metadata().format;
-    assert_eq!(format.width as usize, capture.display().width_pixels);
-    assert_eq!(format.height as usize, capture.display().height_pixels);
+    assert_eq!(format.width as usize, display_width);
+    assert_eq!(format.height as usize, display_height);
     assert_eq!(
         format.pixel_format,
         superiorteams_media_core::frame::PixelFormat::Nv12

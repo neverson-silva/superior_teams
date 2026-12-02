@@ -58,7 +58,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
         (
             ResourceKind::SystemAudio,
             "core-audio",
-            "system audio capture is not implemented yet",
+            "CoreAudio process-tap capture is implemented for macOS 14.2+; passive inventory does not create a tap or request system-audio permission",
         ),
         (
             ResourceKind::VideoEncoder,
@@ -106,7 +106,8 @@ pub use audio::{
     MacAudioCaptureError, MacAudioCaptureMetrics, MacAudioDevice, MacAudioDirection,
     MacAudioPlayback, MacAudioPlaybackBuffer, MacAudioPlaybackBufferUnavailable,
     MacAudioPlaybackConfig, MacAudioPlaybackConfigError, MacAudioPlaybackError,
-    MacAudioPlaybackMetrics, MacAudioPlaybackSubmitError, discover_audio_devices,
+    MacAudioPlaybackMetrics, MacAudioPlaybackSubmitError, MacSystemAudioCapture,
+    MacSystemAudioCaptureError, discover_audio_devices, request_microphone_access,
 };
 pub use camera::{
     MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraDeviceInfo,
@@ -118,16 +119,20 @@ pub use metal_import::{
     MacMetalFrameImporter,
 };
 pub use metal_process::{
-    MacMetalDiagnosticReport, MacMetalOutputStorage, MacMetalOutputTexture,
-    MacMetalPresentationSubmission, MacMetalResizeDiagnosticReport, MacMetalVideoMetrics,
-    MacMetalVideoProcessError, MacMetalVideoProcessor, MacMetalVideoSubmission,
-    MacMetalYuvConversion, MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange,
+    MacMetalCompositionDiagnosticReport, MacMetalCompositionMetrics, MacMetalCompositionRect,
+    MacMetalCompositionSubmission, MacMetalCompositionTile, MacMetalDiagnosticReport,
+    MacMetalOutputStorage, MacMetalOutputTexture, MacMetalPresentationSubmission,
+    MacMetalResizeDiagnosticReport, MacMetalVideoMetrics, MacMetalVideoProcessError,
+    MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
+    MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange,
 };
 pub use render::{MacMetalDrawable, MacMetalLayerPresenter, MacMetalRenderError};
 pub use screen_capture::{
-    MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureError,
-    MacScreenCaptureMetrics, MacScreenDisplay, discover_screen_displays,
+    MacScreenApplication, MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError,
+    MacScreenCaptureError, MacScreenCaptureMetrics, MacScreenCapturePicker, MacScreenCaptureTarget,
+    MacScreenDisplay, MacScreenWindow, discover_screen_displays, discover_screen_windows,
     request_screen_capture_access, screen_capture_access_granted,
+    screen_content_picker_is_supported,
 };
 pub use video_toolbox::{MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics};
 pub use video_toolbox_decoder::{MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics};

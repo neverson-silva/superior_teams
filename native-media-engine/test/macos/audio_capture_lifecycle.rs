@@ -1,8 +1,10 @@
 #![cfg(target_os = "macos")]
 
 use superiorteams_media_platform::{
-    MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
+    MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError, MacAudioCaptureError,
 };
+#[path = "support.rs"]
+mod support;
 
 #[test]
 fn audio_capture_config_bounds_memory_and_callback_work() {
@@ -34,25 +36,49 @@ fn default_audio_capture_config_is_bounded_and_nonzero() {
 }
 
 #[test]
-#[ignore = "requires an input device and microphone authorization already granted in macOS; does not request permission"]
+#[ignore = "requires microphone authorization granted by media-engine-lab audio-capture; retries input availability"]
 fn authorized_microphone_delivers_bounded_blocks_and_stops() {
-    let mut capture = MacAudioCapture::start_default(MacAudioCaptureConfig::default())
-        .expect("grant microphone access to the standalone lab and connect an input device first");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let mut first = None;
-
-    while std::time::Instant::now() < deadline {
-        if let Some(block) = capture.try_next_block() {
-            first = Some(block);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    const CHILD_MARKER: &str = "SUPERIORTEAMS_MICROPHONE_TEST_CHILD";
+    if support::is_supervised_test_child(CHILD_MARKER) {
+        run_microphone_assertions();
+    } else {
+        support::run_ignored_hardware_test(
+            "authorized_microphone_delivers_bounded_blocks_and_stops",
+            CHILD_MARKER,
+        );
     }
+}
+
+fn run_microphone_assertions() {
+    let (mut capture, block) = support::retry_device_until_signal(
+        "CoreAudio default microphone input",
+        support::SignalRetryPolicy::for_device(std::time::Duration::from_secs(1)),
+        || MacAudioCapture::start_default(MacAudioCaptureConfig::default()),
+        |capture, timeout| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(block) = capture.try_next_block() {
+                    return Some(block);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        },
+        MacAudioCapture::stop,
+        |error| {
+            matches!(
+                error,
+                MacAudioCaptureError::NoDefaultInputDevice | MacAudioCaptureError::AudioUnit(_)
+            )
+        },
+    )
+    .expect("grant microphone permission and connect an input device; startup and first-block acquisition retry for five seconds");
 
     capture
         .stop()
         .expect("CoreAudio Audio Unit should stop cleanly");
-    let block = first.expect("microphone should produce an audio block before the deadline");
     assert!(block.metadata().sequence > 0);
     assert!(block.metadata().timestamp_ns > 0);
     assert!(block.metadata().frames_per_channel > 0);

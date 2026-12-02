@@ -121,6 +121,24 @@ fn rejects_empty_dimensions_and_odd_subsampled_widths() {
 }
 
 #[test]
+fn rejects_zero_height_and_accepts_non_overlapping_planes_in_reverse_address_order() {
+    let mut format = bgra_format(2, 2);
+    format.height = 0;
+    format.planes[0].rows = 0;
+    assert_eq!(format.validate(None), Err(VideoFrameError::EmptyDimensions));
+
+    let reverse_addressed_nv12 = VideoFormat {
+        pixel_format: PixelFormat::Nv12,
+        width: 4,
+        height: 4,
+        planes: vec![plane(16, 4, 4), plane(0, 4, 2)],
+        colorimetry: Colorimetry::default(),
+        bit_depth: 8,
+    };
+    assert!(reverse_addressed_nv12.validate(None).is_ok());
+}
+
+#[test]
 fn accepts_each_declared_pixel_format_with_its_expected_plane_geometry() {
     for (pixel_format, bit_depth, planes) in [
         (PixelFormat::Bgra8, 8, vec![plane(0, 16, 2)]),

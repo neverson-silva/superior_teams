@@ -3,7 +3,7 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_platform::{
     MacScreenCaptureConfig, MacScreenCaptureConfigError, collect_host_report,
-    discover_screen_displays, screen_capture_access_granted,
+    discover_screen_displays, discover_screen_windows, screen_capture_access_granted,
 };
 
 #[test]
@@ -25,6 +25,28 @@ fn screen_capture_inventory_never_starts_stream_or_requests_permission() {
         record.facts.get("permission_requested").map(String::as_str) == Some("false")
             && record.facts.get("capture_started").map(String::as_str) == Some("false")
     }));
+}
+
+#[test]
+fn screen_capture_window_inventory_matches_the_read_only_permission_state() {
+    match (screen_capture_access_granted(), discover_screen_windows()) {
+        (false, Err(_)) => {}
+        (true, Ok(windows)) => {
+            let mut window_ids = std::collections::HashSet::new();
+            for window in windows {
+                assert_ne!(window.window_id, 0);
+                assert!(window.on_screen);
+                assert!(window.width_pixels > 0 && window.height_pixels > 0);
+                assert!(
+                    window_ids.insert(window.window_id),
+                    "ScreenCaptureKit window IDs must uniquely identify listed windows"
+                );
+            }
+        }
+        (granted, result) => panic!(
+            "window discovery result {result:?} disagrees with preflight authorization {granted}"
+        ),
+    }
 }
 
 #[test]

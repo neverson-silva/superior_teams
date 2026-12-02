@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+build = "build.rs"
 
 [dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
@@ -12,6 +13,9 @@ superiorteams-media-platform = { path = "../crates/media-platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [[test]]
 name = "capability_contracts"
@@ -134,8 +138,20 @@ name = "macos_audio_capture_lifecycle"
 path = "macos/audio_capture_lifecycle.rs"
 
 [[test]]
+name = "macos_system_audio_capture"
+path = "macos/system_audio_capture.rs"
+
+[[test]]
 name = "macos_audio_playback_lifecycle"
 path = "macos/audio_playback_lifecycle.rs"
+
+[[test]]
+name = "macos_audio_acoustic_loopback"
+path = "macos/audio_acoustic_loopback.rs"
+
+[[test]]
+name = "macos_retry_policy"
+path = "macos/retry_policy.rs"
 
 [[test]]
 name = "macos_screen_capture_inventory"
@@ -144,6 +160,24 @@ path = "macos/screen_capture_inventory.rs"
 [[test]]
 name = "macos_screen_capture_lifecycle"
 path = "macos/screen_capture_lifecycle.rs"
+
+[[test]]
+name = "macos_screen_window_capture"
+path = "macos/screen_window_capture.rs"
+
+[[test]]
+name = "macos_screen_content_picker"
+path = "macos/screen_content_picker.rs"
+
+[[bin]]
+name = "macos-screen-window-capture"
+path = "macos/screen_window_capture_runner.rs"
+test = false
+
+[[bin]]
+name = "macos-screen-picker-capture"
+path = "macos/screen_content_picker_runner.rs"
+test = false
 
 [[test]]
 name = "macos_screen_capture_metal_pipeline"
@@ -160,6 +194,10 @@ path = "macos/metal_frame_import.rs"
 [[test]]
 name = "macos_metal_compute"
 path = "macos/metal_compute.rs"
+
+[[test]]
+name = "macos_metal_compositor"
+path = "macos/metal_compositor.rs"
 
 [[test]]
 name = "macos_camera_metal_pipeline"
