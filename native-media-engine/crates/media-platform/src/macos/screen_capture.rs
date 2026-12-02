@@ -28,10 +28,14 @@ use objc2_core_graphics::{
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{
+    NSArray, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSThread,
+};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCContentSharingPicker, SCContentSharingPickerConfiguration,
+    SCContentSharingPickerMode, SCContentSharingPickerObserver, SCDisplay, SCFrameStatus,
+    SCShareableContent, SCShareableContentStyle, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use superiorteams_media_core::{
     capability::{CapabilityRecord, EvidenceLevel, ResourceKind},
@@ -72,9 +76,18 @@ pub struct MacScreenWindow {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MacScreenApplication {
+    pub application_name: String,
+    pub bundle_identifier: String,
+    pub width_pixels: usize,
+    pub height_pixels: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MacScreenCaptureTarget {
     Display(MacScreenDisplay),
     Window(MacScreenWindow),
+    Application(MacScreenApplication),
 }
 
 impl MacScreenCaptureTarget {
@@ -82,6 +95,7 @@ impl MacScreenCaptureTarget {
         match self {
             Self::Display(display) => display.width_pixels,
             Self::Window(window) => window.width_pixels,
+            Self::Application(application) => application.width_pixels,
         }
     }
 
@@ -89,6 +103,7 @@ impl MacScreenCaptureTarget {
         match self {
             Self::Display(display) => display.height_pixels,
             Self::Window(window) => window.height_pixels,
+            Self::Application(application) => application.height_pixels,
         }
     }
 
@@ -100,6 +115,9 @@ impl MacScreenCaptureTarget {
                 .clone()
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| format!("Window {}", window.window_id)),
+            Self::Application(application) => {
+                format!("Application {}", application.application_name)
+            }
         }
     }
 
@@ -107,6 +125,7 @@ impl MacScreenCaptureTarget {
         match self {
             Self::Display(display) => display.display_id.to_string(),
             Self::Window(window) => window.window_id.to_string(),
+            Self::Application(application) => application.bundle_identifier.clone(),
         }
     }
 }
@@ -230,6 +249,333 @@ pub fn screen_capture_access_granted() -> bool {
 /// This function is never called by inventory or by `MacScreenCapture::start`.
 pub fn request_screen_capture_access() -> bool {
     CGRequestScreenCaptureAccess()
+}
+
+/// Report whether the system sharing picker API exists on this macOS release.
+pub fn screen_content_picker_is_supported() -> bool {
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: 14,
+        minorVersion: 0,
+        patchVersion: 0,
+    })
+}
+
+enum PickerResult {
+    Pending,
+    Cancelled,
+    Failed(String),
+    Selected(PickerFilterToken),
+}
+
+/// A retained Objective-C object transferred through a thread-safe mailbox.
+/// The picker callback only handles its opaque address; ScreenCaptureKit
+/// methods are called after the token is taken back on the AppKit main thread.
+struct PickerFilterToken(Option<usize>);
+
+impl PickerFilterToken {
+    fn retain(filter: &SCContentFilter) -> Option<Self> {
+        let pointer = std::ptr::from_ref(filter).cast_mut();
+        // SAFETY: the callback supplies a live Objective-C object for this
+        // invocation. Retain it before the callback returns.
+        let filter = unsafe { Retained::retain(pointer) }?;
+        Some(Self(Some(Retained::into_raw(filter) as usize)))
+    }
+
+    fn take(mut self) -> Option<Retained<SCContentFilter>> {
+        let pointer = self.0.take()? as *mut SCContentFilter;
+        // SAFETY: `retain` created this +1 reference and the token transfers it
+        // exactly once to the main-thread caller.
+        unsafe { Retained::from_raw(pointer) }
+    }
+}
+
+impl Drop for PickerFilterToken {
+    fn drop(&mut self) {
+        let Some(pointer) = self.0.take() else {
+            return;
+        };
+        // SAFETY: this token exclusively owns the +1 reference created by
+        // `retain`; reconstructing and dropping releases it exactly once.
+        drop(unsafe { Retained::<SCContentFilter>::from_raw(pointer as *mut _) });
+    }
+}
+
+struct ScreenContentPickerObserverIvars {
+    result: Arc<Mutex<PickerResult>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AnyThread]
+    #[ivars = ScreenContentPickerObserverIvars]
+    struct ScreenContentPickerObserver;
+
+    unsafe impl NSObjectProtocol for ScreenContentPickerObserver {}
+
+    unsafe impl SCContentSharingPickerObserver for ScreenContentPickerObserver {
+        #[unsafe(method(contentSharingPicker:didCancelForStream:))]
+        unsafe fn content_sharing_picker_did_cancel_for_stream(
+            &self,
+            _picker: &SCContentSharingPicker,
+            _stream: Option<&SCStream>,
+        ) {
+            self.store_result(PickerResult::Cancelled);
+        }
+
+        #[unsafe(method(contentSharingPicker:didUpdateWithFilter:forStream:))]
+        unsafe fn content_sharing_picker_did_update_with_filter_for_stream(
+            &self,
+            _picker: &SCContentSharingPicker,
+            filter: &SCContentFilter,
+            _stream: Option<&SCStream>,
+        ) {
+            match PickerFilterToken::retain(filter) {
+                Some(filter) => self.store_result(PickerResult::Selected(filter)),
+                None => self.store_result(PickerResult::Failed(
+                    "could not retain the selected ScreenCaptureKit filter".into(),
+                )),
+            }
+        }
+
+        #[unsafe(method(contentSharingPickerStartDidFailWithError:))]
+        unsafe fn content_sharing_picker_start_did_fail_with_error(&self, error: &NSError) {
+            self.store_result(PickerResult::Failed(
+                error.localizedDescription().to_string(),
+            ));
+        }
+    }
+);
+
+impl ScreenContentPickerObserver {
+    fn new(result: Arc<Mutex<PickerResult>>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ScreenContentPickerObserverIvars { result });
+        // SAFETY: NSObject's init method is valid for this NSObject subclass.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn store_result(&self, result: PickerResult) {
+        let mut state = self
+            .ivars()
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*state, PickerResult::Pending) {
+            *state = result;
+        }
+    }
+}
+
+/// Main-thread owner for Apple's system content-sharing picker.
+///
+/// Create, present, poll and drop this value on the AppKit main thread. A
+/// selected filter is started as a normal bounded ScreenCaptureKit stream.
+pub struct MacScreenCapturePicker {
+    picker: Retained<SCContentSharingPicker>,
+    observer: Retained<ScreenContentPickerObserver>,
+    result: Arc<Mutex<PickerResult>>,
+    registered: bool,
+    active: bool,
+    _main_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl MacScreenCapturePicker {
+    pub fn new() -> Result<Self, MacScreenCaptureError> {
+        if !NSThread::isMainThread_class() {
+            return Err(MacScreenCaptureError::PickerMustRunOnMainThread);
+        }
+        if !screen_content_picker_is_supported() {
+            return Err(MacScreenCaptureError::PickerUnavailable);
+        }
+        let result = Arc::new(Mutex::new(PickerResult::Pending));
+        let observer = ScreenContentPickerObserver::new(Arc::clone(&result));
+        // SAFETY: the runtime availability check above guards this macOS 14+
+        // API, and construction occurs on the AppKit main thread.
+        let picker = unsafe { SCContentSharingPicker::sharedPicker() };
+        Ok(Self {
+            picker,
+            observer,
+            result,
+            registered: false,
+            active: false,
+            _main_thread: std::marker::PhantomData,
+        })
+    }
+
+    /// Present Apple's picker for one display, app, or window selection.
+    /// User selection is the authorization boundary for this capture path.
+    pub fn present(&mut self) -> Result<(), MacScreenCaptureError> {
+        if !NSThread::isMainThread_class() {
+            return Err(MacScreenCaptureError::PickerMustRunOnMainThread);
+        }
+        if self.registered || self.active {
+            return Err(MacScreenCaptureError::PickerAlreadyPresented);
+        }
+        // SAFETY: construction is available on macOS 14+ and this picker is
+        // used only on the main thread.
+        let configuration = unsafe { SCContentSharingPickerConfiguration::new() };
+        let modes = SCContentSharingPickerMode::SingleDisplay
+            | SCContentSharingPickerMode::SingleApplication
+            | SCContentSharingPickerMode::SingleWindow;
+        let observer: &ProtocolObject<dyn SCContentSharingPickerObserver> =
+            ProtocolObject::from_ref(&*self.observer);
+        // SAFETY: configuration and observer remain retained by this object;
+        // the singleton picker copies its default configuration.
+        unsafe {
+            configuration.setAllowedPickerModes(modes);
+            self.picker.setDefaultConfiguration(&configuration);
+            self.picker.addObserver(observer);
+            self.registered = true;
+            self.picker.setActive(true);
+            self.active = true;
+            self.picker.present();
+        }
+        Ok(())
+    }
+
+    /// Poll the callback mailbox from the AppKit event loop. The returned
+    /// capture already owns a running stream and its native frame queue.
+    pub fn try_start_capture(
+        &mut self,
+        config: MacScreenCaptureConfig,
+    ) -> Result<Option<MacScreenCapture>, MacScreenCaptureError> {
+        if !NSThread::isMainThread_class() {
+            return Err(MacScreenCaptureError::PickerMustRunOnMainThread);
+        }
+        if !self.registered || !self.active {
+            return Err(MacScreenCaptureError::PickerNotPresented);
+        }
+        let result = {
+            let mut state = self
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *state, PickerResult::Pending)
+        };
+        match result {
+            PickerResult::Pending => Ok(None),
+            PickerResult::Cancelled => {
+                self.finish();
+                Err(MacScreenCaptureError::PickerCancelled)
+            }
+            PickerResult::Failed(error) => {
+                self.finish();
+                Err(MacScreenCaptureError::PickerStart(error))
+            }
+            PickerResult::Selected(filter_token) => {
+                self.finish();
+                let filter = filter_token.take().ok_or_else(|| {
+                    MacScreenCaptureError::PickerSelectionInvalid(
+                        "selected filter ownership was already consumed".into(),
+                    )
+                })?;
+                let target = screen_target_from_picker_filter(&filter)?;
+                MacScreenCapture::start_with_filter(filter, target, config).map(Some)
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.active {
+            // SAFETY: this object enabled the singleton picker's active state.
+            unsafe { self.picker.setActive(false) };
+            self.active = false;
+        }
+        if self.registered {
+            let observer: &ProtocolObject<dyn SCContentSharingPickerObserver> =
+                ProtocolObject::from_ref(&*self.observer);
+            // SAFETY: this is the same observer registered in `present`.
+            unsafe { self.picker.removeObserver(observer) };
+            self.registered = false;
+        }
+    }
+}
+
+impl Drop for MacScreenCapturePicker {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn screen_target_from_picker_filter(
+    filter: &SCContentFilter,
+) -> Result<MacScreenCaptureTarget, MacScreenCaptureError> {
+    match unsafe { filter.style() } {
+        SCShareableContentStyle::Display => {
+            let displays = unsafe { filter.includedDisplays() };
+            if displays.count() == 0 {
+                return Err(MacScreenCaptureError::PickerSelectionInvalid(
+                    "the picker returned a display filter without a display".into(),
+                ));
+            }
+            let display = screen_display(&displays.objectAtIndex(0));
+            if display.width_pixels == 0 || display.height_pixels == 0 {
+                return Err(MacScreenCaptureError::InvalidDisplayDimensions {
+                    width: display.width_pixels,
+                    height: display.height_pixels,
+                });
+            }
+            Ok(MacScreenCaptureTarget::Display(display))
+        }
+        SCShareableContentStyle::Window => {
+            let windows = unsafe { filter.includedWindows() };
+            if windows.count() == 0 {
+                return Err(MacScreenCaptureError::PickerSelectionInvalid(
+                    "the picker returned a window filter without a window".into(),
+                ));
+            }
+            let window = windows.objectAtIndex(0);
+            let content_rect = unsafe { filter.contentRect() };
+            let target = screen_window(
+                &window,
+                content_rect.size.width,
+                content_rect.size.height,
+                f64::from(unsafe { filter.pointPixelScale() }),
+            )?;
+            Ok(MacScreenCaptureTarget::Window(target))
+        }
+        SCShareableContentStyle::Application => {
+            let applications = unsafe { filter.includedApplications() };
+            if applications.count() == 0 {
+                return Err(MacScreenCaptureError::PickerSelectionInvalid(
+                    "the picker returned an application filter without an application".into(),
+                ));
+            }
+            let application = applications.objectAtIndex(0);
+            let content_rect = unsafe { filter.contentRect() };
+            let scale = f64::from(unsafe { filter.pointPixelScale() });
+            let (width_pixels, height_pixels) = picked_content_dimensions(
+                content_rect.size.width,
+                content_rect.size.height,
+                scale,
+            )?;
+            Ok(MacScreenCaptureTarget::Application(MacScreenApplication {
+                application_name: unsafe { application.applicationName() }.to_string(),
+                bundle_identifier: unsafe { application.bundleIdentifier() }.to_string(),
+                width_pixels,
+                height_pixels,
+            }))
+        }
+        style => Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+            "unsupported ScreenCaptureKit content style {style:?}"
+        ))),
+    }
+}
+
+fn picked_content_dimensions(
+    width_points: f64,
+    height_points: f64,
+    point_pixel_scale: f64,
+) -> Result<(usize, usize), MacScreenCaptureError> {
+    let width_pixels = screen_dimension_pixels(width_points, point_pixel_scale);
+    let height_pixels = screen_dimension_pixels(height_points, point_pixel_scale);
+    match (width_pixels, height_pixels) {
+        (Some(width), Some(height)) => Ok((width, height)),
+        _ => Err(MacScreenCaptureError::InvalidPickerDimensions {
+            width_points,
+            height_points,
+            point_pixel_scale,
+        }),
+    }
 }
 
 /// Discover displays available to ScreenCaptureKit without requesting access.
@@ -735,14 +1081,21 @@ impl MacScreenCapture {
     pub fn display(&self) -> Option<&MacScreenDisplay> {
         match &self.target {
             MacScreenCaptureTarget::Display(display) => Some(display),
-            MacScreenCaptureTarget::Window(_) => None,
+            MacScreenCaptureTarget::Window(_) | MacScreenCaptureTarget::Application(_) => None,
         }
     }
 
     pub fn window(&self) -> Option<&MacScreenWindow> {
         match &self.target {
-            MacScreenCaptureTarget::Display(_) => None,
+            MacScreenCaptureTarget::Display(_) | MacScreenCaptureTarget::Application(_) => None,
             MacScreenCaptureTarget::Window(window) => Some(window),
+        }
+    }
+
+    pub fn application(&self) -> Option<&MacScreenApplication> {
+        match &self.target {
+            MacScreenCaptureTarget::Application(application) => Some(application),
+            MacScreenCaptureTarget::Display(_) | MacScreenCaptureTarget::Window(_) => None,
         }
     }
 
@@ -1035,6 +1388,18 @@ impl ScreenStreamOutput {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MacScreenCaptureError {
     PermissionNotGranted,
+    PickerUnavailable,
+    PickerMustRunOnMainThread,
+    PickerAlreadyPresented,
+    PickerNotPresented,
+    PickerCancelled,
+    PickerStart(String),
+    PickerSelectionInvalid(String),
+    InvalidPickerDimensions {
+        width_points: f64,
+        height_points: f64,
+        point_pixel_scale: f64,
+    },
     ContentQuery(String),
     ContentQueryTimeout,
     ContentQueryDisconnected,
@@ -1074,6 +1439,14 @@ impl fmt::Display for MacScreenCaptureError {
             Self::PermissionNotGranted => formatter.write_str(
                 "Screen Recording access is not granted; enable it for media-engine-lab in System Settings, then restart the lab",
             ),
+            Self::PickerUnavailable => formatter.write_str("the macOS system content-sharing picker requires macOS 14 or later"),
+            Self::PickerMustRunOnMainThread => formatter.write_str("the macOS system content-sharing picker must run on the AppKit main thread"),
+            Self::PickerAlreadyPresented => formatter.write_str("the ScreenCaptureKit content picker is already presented"),
+            Self::PickerNotPresented => formatter.write_str("present the ScreenCaptureKit content picker before polling for a selection"),
+            Self::PickerCancelled => formatter.write_str("ScreenCaptureKit content selection was cancelled"),
+            Self::PickerStart(error) => write!(formatter, "macOS could not start the ScreenCaptureKit content picker: {error}"),
+            Self::PickerSelectionInvalid(error) => write!(formatter, "ScreenCaptureKit returned an unusable picker selection: {error}"),
+            Self::InvalidPickerDimensions { width_points, height_points, point_pixel_scale } => write!(formatter, "ScreenCaptureKit picker selection has invalid dimensions {width_points}x{height_points} points at scale {point_pixel_scale}"),
             Self::ContentQuery(error) => write!(formatter, "ScreenCaptureKit content query failed: {error}"),
             Self::ContentQueryTimeout => formatter.write_str("ScreenCaptureKit content query timed out"),
             Self::ContentQueryDisconnected => formatter.write_str("ScreenCaptureKit content query ended without a result"),

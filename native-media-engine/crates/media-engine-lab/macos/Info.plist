@@ -18,6 +18,8 @@
 	<string>The Native Media Engine accesses a camera only when you explicitly run a camera capture or preview command.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The Native Media Engine accesses the microphone only when you explicitly run the audio-capture command.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>The Native Media Engine captures screen content only after you explicitly choose a source in the system sharing picker or run a screen-capture command.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>The Native Media Engine captures system audio only when you run the explicit audio-system-capture command.</string>
 </dict>

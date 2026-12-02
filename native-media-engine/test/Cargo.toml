@@ -122,6 +122,10 @@ name = "macos_audio_playback_lifecycle"
 path = "macos/audio_playback_lifecycle.rs"
 
 [[test]]
+name = "macos_audio_acoustic_loopback"
+path = "macos/audio_acoustic_loopback.rs"
+
+[[test]]
 name = "macos_retry_policy"
 path = "macos/retry_policy.rs"
 
@@ -137,9 +141,18 @@ path = "macos/screen_capture_lifecycle.rs"
 name = "macos_screen_window_capture"
 path = "macos/screen_window_capture.rs"
 
+[[test]]
+name = "macos_screen_content_picker"
+path = "macos/screen_content_picker.rs"
+
 [[bin]]
 name = "macos-screen-window-capture"
 path = "macos/screen_window_capture_runner.rs"
+test = false
+
+[[bin]]
+name = "macos-screen-picker-capture"
+path = "macos/screen_content_picker_runner.rs"
 test = false
 
 [[test]]
@@ -157,6 +170,10 @@ path = "macos/metal_frame_import.rs"
 [[test]]
 name = "macos_metal_compute"
 path = "macos/metal_compute.rs"
+
+[[test]]
+name = "macos_metal_compositor"
+path = "macos/metal_compositor.rs"
 
 [[test]]
 name = "macos_camera_metal_pipeline"

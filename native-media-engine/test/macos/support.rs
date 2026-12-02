@@ -26,11 +26,18 @@ pub fn is_supervised_test_child(child_marker: &str) -> bool {
 #[allow(dead_code)]
 pub fn run_ignored_hardware_test(test_name: &str, child_marker: &str) {
     let test_binary = std::env::current_exe().expect("test executable path should be available");
+    let show_successful_output =
+        std::env::var_os("SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT").is_some();
     let mut last_failure = String::new();
 
     for attempt in 1..=HARDWARE_TEST_MAX_ATTEMPTS {
         match run_hardware_test_child(&test_binary, test_name, child_marker) {
-            Ok(output) if output.status.success() => return,
+            Ok(output) if output.status.success() => {
+                if show_successful_output {
+                    eprint!("{}", child_output(&output));
+                }
+                return;
+            }
             Ok(output) => {
                 let details = child_output(&output);
                 if !details.contains("remained unavailable for") {

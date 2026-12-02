@@ -6,6 +6,8 @@
 	<string>Native Media Engine hardware tests access the camera only when an ignored physical test is run.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Native Media Engine hardware tests access the microphone only when an ignored physical test is run.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Native Media Engine hardware tests capture screen content only when an ignored physical test is run.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Native Media Engine hardware tests capture system audio only when an ignored physical test is run.</string>
 </dict>

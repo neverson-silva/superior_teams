@@ -13,5 +13,9 @@ fn main() {
             "cargo:rustc-link-arg-bin=macos-screen-window-capture=-Wl,-sectcreate,__TEXT,__info_plist,{}",
             info_plist.display()
         );
+        println!(
+            "cargo:rustc-link-arg-bin=macos-screen-picker-capture=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            info_plist.display()
+        );
     }
 }

@@ -43,3 +43,27 @@ fn failed_session_can_be_stopped_without_claiming_it_ran() {
     assert!(session.transition(SessionState::Running).is_err());
     session.transition(SessionState::Stopped).unwrap();
 }
+
+#[test]
+fn direct_failure_transition_records_a_fallback_reason() {
+    let mut session = MediaSession::new("camera-preview");
+    session.transition(SessionState::Starting).unwrap();
+    session.transition(SessionState::Failed).unwrap();
+
+    assert_eq!(session.state, SessionState::Failed);
+    assert_eq!(
+        session.failure.as_deref(),
+        Some("unspecified media session failure")
+    );
+}
+
+#[test]
+fn repeated_failure_after_cleanup_preserves_the_original_reason() {
+    let mut session = MediaSession::new("camera-preview");
+    session.transition(SessionState::Starting).unwrap();
+    session.fail("camera was disconnected").unwrap();
+    session.transition(SessionState::Stopping).unwrap();
+    session.transition(SessionState::Failed).unwrap();
+
+    assert_eq!(session.failure.as_deref(), Some("camera was disconnected"));
+}

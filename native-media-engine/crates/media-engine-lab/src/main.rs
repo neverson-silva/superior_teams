@@ -9,6 +9,8 @@ mod macos_playback;
 #[cfg(target_os = "macos")]
 mod macos_preview;
 #[cfg(target_os = "macos")]
+mod macos_screen_picker;
+#[cfg(target_os = "macos")]
 mod macos_system_audio;
 
 fn main() {
@@ -192,8 +194,9 @@ fn main() {
         {
             let has_window = args.iter().any(|arg| arg == "--window");
             let has_display = args.iter().any(|arg| arg == "--display");
-            if has_window && has_display {
-                eprintln!("use either --display or --window, not both");
+            let use_picker = args.iter().any(|arg| arg == "--pick");
+            if (has_window && has_display) || (use_picker && (has_window || has_display)) {
+                eprintln!("use exactly one of --display, --window, or --pick");
                 std::process::exit(2);
             }
             let window_id = if has_window {
@@ -229,6 +232,7 @@ fn main() {
             if let Err(error) = run_macos_screen_capture(
                 display_index,
                 window_id,
+                use_picker,
                 seconds,
                 metal_import || metal_process,
                 metal_process,
@@ -355,17 +359,15 @@ fn print_help() {
     println!("    --seconds N capture duration in seconds (default: 5)");
     println!("    --metal     import each consumed frame into native Metal textures");
     println!("    --metal-process submit NV12 camera frames to bounded Metal compute");
-    println!(
-        "    screen-capture accepts --display N or --window ID and --metal/--metal-process on macOS"
-    );
+    println!("    screen-capture accepts --display N, --window ID, or --pick on macOS");
+    println!("    --pick opens Apple's system picker for a display, app, or window");
     println!("    discover ScreenCaptureKit window IDs with the capabilities command");
     println!("    camera-capture requests macOS camera authorization when needed");
     println!("    audio-capture requests macOS microphone authorization when needed");
     println!("    audio-playback generates a diagnostic tone; stop it with Ctrl-C");
     println!("    audio-system-capture requires macOS 14.2+ and system-audio recording permission");
-    println!(
-        "    macOS screen-capture requires existing Screen Recording authorization; it does not request access or show the content picker"
-    );
+    println!("    --display/--window require existing Screen Recording authorization");
+    println!("    --pick opens the native picker and may show the macOS privacy prompt");
     println!("    Linux screen-capture opens the system Portal picker");
     println!("    Linux camera capture uses V4L2 MMAP and reports owned CPU-copy bytes");
 }
@@ -480,6 +482,7 @@ fn run_audio_capture(seconds: u64) -> Result<(), String> {
 fn run_macos_screen_capture(
     display_index: usize,
     window_id: Option<u32>,
+    use_picker: bool,
     seconds: u64,
     metal_import: bool,
     metal_process: bool,
@@ -506,19 +509,25 @@ fn run_macos_screen_capture(
     } else {
         None
     };
-    // Window-specific ScreenCaptureKit filters use WindowServer APIs that
-    // require AppKit to complete its launch lifecycle on the process main
-    // thread. The CLI display-capture path remains headless.
-    let _appkit_host = window_id
-        .map(|_| macos_preview::initialize_appkit_host())
-        .transpose()?;
-    let mut capture = match window_id {
-        Some(window_id) => {
-            MacScreenCapture::start_window(window_id, MacScreenCaptureConfig::default())
+    let mut capture = if use_picker {
+        macos_screen_picker::select_content_and_start_capture(MacScreenCaptureConfig::default())?
+    } else {
+        // Window-specific ScreenCaptureKit filters use WindowServer APIs that
+        // require AppKit to complete its launch lifecycle on the process main
+        // thread. The CLI display-capture path remains headless.
+        let _appkit_host = window_id
+            .map(|_| macos_preview::initialize_appkit_host())
+            .transpose()?;
+        match window_id {
+            Some(window_id) => {
+                MacScreenCapture::start_window(window_id, MacScreenCaptureConfig::default())
+            }
+            None => {
+                MacScreenCapture::start_display(display_index, MacScreenCaptureConfig::default())
+            }
         }
-        None => MacScreenCapture::start_display(display_index, MacScreenCaptureConfig::default()),
-    }
-    .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+    };
     let target = capture.target().clone();
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut frames = 0_u64;
@@ -578,6 +587,13 @@ fn run_macos_screen_capture(
             window.application_name.as_deref().unwrap_or("unknown app"),
             window.width_pixels,
             window.height_pixels
+        ),
+        MacScreenCaptureTarget::Application(application) => println!(
+            "ScreenCaptureKit application {} ({}) : {}x{} pixels",
+            application.application_name,
+            application.bundle_identifier,
+            application.width_pixels,
+            application.height_pixels
         ),
     }
     println!("Screen frames consumed: {frames}");
