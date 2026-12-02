@@ -5,6 +5,8 @@ use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
 
 #[cfg(target_os = "macos")]
+mod macos_benchmark;
+#[cfg(target_os = "macos")]
 mod macos_playback;
 #[cfg(target_os = "macos")]
 mod macos_preview;
@@ -57,6 +59,69 @@ fn main() {
             metal_process,
         ) {
             eprintln!("camera capture failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if command == Some("camera-benchmark") {
+        let (device_index, device_id) = match camera_device_options(&args) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let seconds = match option_u64(&args, "--seconds", 30) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let warmup_seconds = match option_u64(&args, "--warmup-seconds", 3) {
+            Ok(0) => {
+                eprintln!("--warmup-seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let output_path = match option_optional_string(&args, "--output") {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        if let Err(error) = macos_benchmark::run_camera_benchmark(
+            device_index,
+            device_id.as_deref(),
+            warmup_seconds,
+            seconds,
+            output_path.as_deref(),
+        ) {
+            eprintln!("camera benchmark failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                device_index,
+                device_id,
+                warmup_seconds,
+                seconds,
+                output_path,
+            );
+            eprintln!("camera-benchmark is currently implemented for macOS only");
             std::process::exit(1);
         }
         return;
@@ -338,11 +403,12 @@ fn print_report(report: &CapabilityReport) {
 
 fn print_help() {
     println!(
-        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-preview|audio-capture|audio-playback|audio-system-capture|screen-capture|metal-self-test] [options]"
+        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-benchmark|camera-preview|audio-capture|audio-playback|audio-system-capture|screen-capture|metal-self-test] [options]"
     );
     println!("  capabilities  probe the current host without opening media permissions");
     println!("  linux-model   report the Linux evidence model without probing Linux APIs");
     println!("  camera-capture open a local camera stream and report received frames");
+    println!("  camera-benchmark run a headless AVFoundation-to-Metal performance sample");
     println!("  camera-preview show the macOS camera as a native Metal window");
     println!("  audio-capture open the default macOS microphone and report audio blocks");
     println!("  audio-playback play a quiet 440 Hz tone through the default Mac output");
@@ -351,6 +417,8 @@ fn print_help() {
     println!("  metal-self-test run an NV12-to-BGRA Metal compute diagnostic on synthetic pixels");
     println!("    --device N  camera index from the host capability report (default: 0)");
     println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
+    println!("    camera-benchmark accepts --warmup-seconds N (default: 3)");
+    println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
     println!("    --display N macOS display index from capabilities (default: 0)");
     println!(

@@ -15,5 +15,6 @@ superiorteams-media-core = { path = "../media-core" }
 superiorteams-media-platform = { path = "../media-platform" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 

@@ -247,6 +247,13 @@ pub struct MacMetalVideoMetrics {
     pub frames_retired: u64,
 }
 
+/// GPU execution time reported by Metal after a command buffer completes.
+/// `None` means this device/driver did not provide valid timestamps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MacMetalGpuTiming {
+    pub execution_seconds: Option<f64>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct YuvToRgbParameters {
@@ -961,17 +968,43 @@ impl MacMetalVideoSubmission {
     /// Wait for this conversion and return its GPU-resident output. Realtime
     /// consumers should retire submissions on a worker, not block capture or
     /// audio callbacks.
-    pub fn wait(mut self) -> Result<MacMetalOutputTexture, MacMetalVideoProcessError> {
+    pub fn wait(self) -> Result<MacMetalOutputTexture, MacMetalVideoProcessError> {
+        self.wait_inner(false).map(|(output, _)| output)
+    }
+
+    /// Wait for conversion and return Metal's GPU execution duration when the
+    /// completed command buffer exposes valid GPU start/end timestamps.
+    pub fn wait_with_timing(
+        self,
+    ) -> Result<(MacMetalOutputTexture, MacMetalGpuTiming), MacMetalVideoProcessError> {
+        self.wait_inner(true).map(|(output, timing)| {
+            (
+                output,
+                timing.unwrap_or(MacMetalGpuTiming {
+                    execution_seconds: None,
+                }),
+            )
+        })
+    }
+
+    fn wait_inner(
+        mut self,
+        capture_timing: bool,
+    ) -> Result<(MacMetalOutputTexture, Option<MacMetalGpuTiming>), MacMetalVideoProcessError> {
         autoreleasepool(|_| self.command_buffer.wait_until_completed());
         let status = self.command_buffer.status();
+        let timing = (capture_timing && status == metal::MTLCommandBufferStatus::Completed)
+            .then(|| macos_gpu_timing(&self.command_buffer));
         self.input.take();
         self.permit.take();
         if status != metal::MTLCommandBufferStatus::Completed {
             return Err(MacMetalVideoProcessError::CommandBufferFailed(status));
         }
-        self.output
+        let output = self
+            .output
             .take()
-            .ok_or(MacMetalVideoProcessError::CommandBufferFailed(status))
+            .ok_or(MacMetalVideoProcessError::CommandBufferFailed(status))?;
+        Ok((output, timing.flatten()))
     }
 
     pub fn is_complete(&self) -> bool {
@@ -980,6 +1013,21 @@ impl MacMetalVideoSubmission {
             metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
         )
     }
+}
+
+fn macos_gpu_timing(command_buffer: &CommandBuffer) -> Option<MacMetalGpuTiming> {
+    let object = command_buffer.as_ptr().cast::<AnyObject>();
+    // SAFETY: MTLCommandBuffer exposes these read-only NSTimeInterval
+    // properties. Metal documents them as available after completion.
+    let start_seconds: f64 = unsafe { msg_send![object, GPUStartTime] };
+    // SAFETY: same completed MTLCommandBuffer and property contract as above.
+    let end_seconds: f64 = unsafe { msg_send![object, GPUEndTime] };
+    let execution_seconds = end_seconds - start_seconds;
+    (start_seconds.is_finite() && end_seconds.is_finite() && execution_seconds > 0.0).then_some(
+        MacMetalGpuTiming {
+            execution_seconds: Some(execution_seconds),
+        },
+    )
 }
 
 impl Drop for MacMetalVideoSubmission {
@@ -994,17 +1042,43 @@ impl Drop for MacMetalVideoSubmission {
 
 impl MacMetalCompositionSubmission {
     /// Wait for the composition and return its GPU-resident BGRA texture.
-    pub fn wait(mut self) -> Result<MacMetalOutputTexture, MacMetalVideoProcessError> {
+    pub fn wait(self) -> Result<MacMetalOutputTexture, MacMetalVideoProcessError> {
+        self.wait_inner(false).map(|(output, _)| output)
+    }
+
+    /// Wait for composition and return Metal's GPU execution duration when
+    /// the completed command buffer exposes valid GPU timestamps.
+    pub fn wait_with_timing(
+        self,
+    ) -> Result<(MacMetalOutputTexture, MacMetalGpuTiming), MacMetalVideoProcessError> {
+        self.wait_inner(true).map(|(output, timing)| {
+            (
+                output,
+                timing.unwrap_or(MacMetalGpuTiming {
+                    execution_seconds: None,
+                }),
+            )
+        })
+    }
+
+    fn wait_inner(
+        mut self,
+        capture_timing: bool,
+    ) -> Result<(MacMetalOutputTexture, Option<MacMetalGpuTiming>), MacMetalVideoProcessError> {
         autoreleasepool(|_| self.command_buffer.wait_until_completed());
         let status = self.command_buffer.status();
+        let timing = (capture_timing && status == metal::MTLCommandBufferStatus::Completed)
+            .then(|| macos_gpu_timing(&self.command_buffer));
         self.inputs.take();
         self.permit.take();
         if status != metal::MTLCommandBufferStatus::Completed {
             return Err(MacMetalVideoProcessError::CommandBufferFailed(status));
         }
-        self.output
+        let output = self
+            .output
             .take()
-            .ok_or(MacMetalVideoProcessError::CommandBufferFailed(status))
+            .ok_or(MacMetalVideoProcessError::CommandBufferFailed(status))?;
+        Ok((output, timing.flatten()))
     }
 
     pub fn is_complete(&self) -> bool {

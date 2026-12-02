@@ -78,7 +78,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
         (
             ResourceKind::Compositor,
             "metal-renderer",
-            "native compositor is not implemented yet",
+            "Metal composition accepts imported NV12 frames and writes physical-pixel tiles into one bounded BGRA texture; passive inventory does not allocate pipelines or start composition",
         ),
     ] {
         report.push(CapabilityRecord::new(
@@ -121,10 +121,10 @@ pub use metal_import::{
 pub use metal_process::{
     MacMetalCompositionDiagnosticReport, MacMetalCompositionMetrics, MacMetalCompositionRect,
     MacMetalCompositionSubmission, MacMetalCompositionTile, MacMetalDiagnosticReport,
-    MacMetalOutputStorage, MacMetalOutputTexture, MacMetalPresentationSubmission,
-    MacMetalResizeDiagnosticReport, MacMetalVideoMetrics, MacMetalVideoProcessError,
-    MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
-    MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange,
+    MacMetalGpuTiming, MacMetalOutputStorage, MacMetalOutputTexture,
+    MacMetalPresentationSubmission, MacMetalResizeDiagnosticReport, MacMetalVideoMetrics,
+    MacMetalVideoProcessError, MacMetalVideoProcessor, MacMetalVideoSubmission,
+    MacMetalYuvConversion, MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange,
 };
 pub use render::{MacMetalDrawable, MacMetalLayerPresenter, MacMetalRenderError};
 pub use screen_capture::{

@@ -27,6 +27,14 @@ O core da engine, as filas, a sessão, o ownership e a telemetria são responsab
 - Signaling, chamadas Teams ou compatibilidade de protocolo presumida. A fronteira RTC é um contrato futuro e substituível.
 - Declarar a engine pronta para integração porque uma API foi enumerada, um binário compilou ou um mock passou.
 
+### Execução headless e provas visuais
+
+- A engine e o `media-engine-lab` devem funcionar por API/CLI sem janela de produto, WebView ou interação manual com o usuário.
+- Não construir interfaces de câmera, reunião, controles ou preview como parte da engine. A integração futura consumirá os contratos e surfaces nativas dentro do SuperiorTeams.
+- Uma ferramenta visual nativa só é permitida como teste/diagnóstico opt-in quando for necessária para provar captura/apresentação; ela não pode ser requisito do caminho headless, do CI ou do uso futuro da engine.
+- Pickers e prompts de privacidade pertencem ao sistema operacional e só podem aparecer quando a API testada exige consentimento/seleção. Se a prova exigir interação, manter o teste isolado/opt-in e automatizá-lo com REA/CUA quando suportado; nunca descrever a janela do sistema como UI da engine.
+- Prefira validar processamento por frames sintéticos e métricas headless; use câmera/áudio/tela reais quando a evidência depender de hardware.
+
 Não adicione dependências da aplicação a este workspace nem mova a engine para dentro de `src-tauri`. A integração futura exige decisão separada e não é pré-requisito para desenvolver a engine.
 
 ## 2. Arquitetura do workspace atual

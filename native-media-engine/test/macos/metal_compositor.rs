@@ -149,11 +149,19 @@ fn run_camera_compositor_assertions() {
         )
         .expect("two imported camera frames should compose on the GPU");
     capture.stop().expect("camera capture should stop cleanly");
-    let output = submission
-        .wait()
+    let (output, timing) = submission
+        .wait_with_timing()
         .expect("Metal should finish composition before releasing both source frames");
 
     assert_eq!((output.width(), output.height()), (640, 360));
+    let gpu_execution_seconds = timing
+        .execution_seconds
+        .filter(|seconds| *seconds > 0.0)
+        .expect("completed camera composition should expose Metal GPU timestamps");
+    println!(
+        "Metal composition GPU execution: {:.3} ms",
+        gpu_execution_seconds * 1_000.0
+    );
     assert_eq!(
         processor.composition_metrics(),
         superiorteams_media_platform::MacMetalCompositionMetrics {
