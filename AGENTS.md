@@ -48,3 +48,9 @@ Estas regras se aplicam ao SuperiorTeams em todo o repositório. Preserve o comp
 - Não adicione nem execute testes sem solicitação explícita de teste. Se a validação pedida não puder ser feita no sistema operacional ou dispositivo disponível, informe essa limitação em vez de afirmar que foi validada.
 - Revise `git diff` e `git diff --check`; não reverta alterações preexistentes do usuário nem reformate arquivos sem relação com a tarefa.
 - Ao concluir, resuma o que mudou, por que, quais verificações foram executadas e quaisquer limites de validação relevantes.
+
+
+
+ESSE EH UM LINUX TEMPORARIO
+
+senha: never123

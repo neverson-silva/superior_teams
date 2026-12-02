@@ -57,6 +57,7 @@ fn advertised_vulkan_extensions_do_not_claim_a_dma_buf_import_was_tested() {
             physical_device: Probe::Connected(()),
             vulkan_device_extensions: Probe::Connected(extensions),
             logical_device_created: false,
+            logical_device_creation: Probe::NotAttempted,
             vaapi: Vec::new(),
             nvenc: Vec::new(),
             nvdec: Vec::new(),
@@ -82,5 +83,67 @@ fn advertised_vulkan_extensions_do_not_claim_a_dma_buf_import_was_tested() {
     assert_eq!(
         shared_frame.reason.as_deref(),
         Some("no DMA-BUF import probe was supplied")
+    );
+}
+
+#[test]
+fn logical_device_probe_is_reported_without_claiming_active_gpu_use() {
+    let snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "Mesa".into(),
+            device: "llvmpipe".into(),
+            device_type: "cpu".into(),
+            driver_version_raw: Some(1),
+            api_version: Some("1.3.0".into()),
+            vulkan_loader: Probe::Connected(()),
+            physical_device: Probe::Connected(()),
+            vulkan_device_extensions: Probe::Connected(Vec::new()),
+            logical_device_created: true,
+            logical_device_creation: Probe::Connected(()),
+            vaapi: Vec::new(),
+            nvenc: Vec::new(),
+            nvdec: Vec::new(),
+            active_in_pipeline: false,
+        }],
+        ..LinuxRuntimeSnapshot::default()
+    };
+
+    let report = build_report(&snapshot, "aarch64");
+    let gpu = report.records_for(ResourceKind::Gpu).next().unwrap();
+    assert_eq!(gpu.evidence, EvidenceLevel::Probed);
+    assert_eq!(gpu.facts["logical_device_probe"], "present");
+    assert_eq!(gpu.facts["device_type"], "cpu");
+}
+
+#[test]
+fn logical_device_failure_preserves_the_driver_error_in_the_report() {
+    let snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "AMD".into(),
+            device: "GPU 0".into(),
+            device_type: "discrete".into(),
+            driver_version_raw: None,
+            api_version: None,
+            vulkan_loader: Probe::Connected(()),
+            physical_device: Probe::Connected(()),
+            vulkan_device_extensions: Probe::Connected(Vec::new()),
+            logical_device_created: false,
+            logical_device_creation: Probe::Failed(
+                "Vulkan logical-device creation failed: ERROR_DEVICE_LOST".into(),
+            ),
+            vaapi: Vec::new(),
+            nvenc: Vec::new(),
+            nvdec: Vec::new(),
+            active_in_pipeline: false,
+        }],
+        ..LinuxRuntimeSnapshot::default()
+    };
+
+    let report = build_report(&snapshot, "x86_64");
+    let gpu = report.records_for(ResourceKind::Gpu).next().unwrap();
+    assert_eq!(gpu.evidence, EvidenceLevel::Failed);
+    assert_eq!(
+        gpu.reason.as_deref(),
+        Some("Vulkan logical-device creation failed: ERROR_DEVICE_LOST")
     );
 }

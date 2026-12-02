@@ -27,15 +27,32 @@ use zbus::blocking::{Connection as BusConnection, Proxy};
 
 static PIPEWIRE_INIT: Once = Once::new();
 
+mod audio_capture;
+mod audio_playback;
 mod screencast;
 mod v4l2_capture;
+mod video_capture;
+pub use audio_capture::{
+    LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
+    PipeWireAudioChunkError, capture_pipewire_audio, capture_pipewire_system_audio,
+    copy_pipewire_f32le_chunk, resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
+};
+pub use audio_playback::{
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics,
+    PipeWireAudioPlaybackSubmitError, play_pipewire_tone,
+};
 pub use screencast::{
-    LinuxScreenCaptureMetrics, PipeWireBufferDataCounts, PipeWireMemoryType,
-    capture_portal_screencast, classify_pipewire_memory_type,
+    LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, PipeWireBufferDataCounts,
+    PipeWireMemoryType, PipeWireVideoFrameError, capture_portal_screencast,
+    classify_pipewire_memory_type, copy_pipewire_packed_video_frame,
 };
 pub use v4l2_capture::{
     LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass,
     classify_linux_v4l2_failure, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+};
+pub use video_capture::{
+    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, capture_pipewire_video,
+    copy_pipewire_video_frame,
 };
 
 #[derive(Default)]
@@ -143,6 +160,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
             server: audio_server,
             input_stream: Probe::NotAttempted,
             output_stream: Probe::NotAttempted,
+            system_audio_stream: Probe::NotAttempted,
             pulse_server_name,
             pulse_server_version,
             default_input_name,
@@ -268,6 +286,8 @@ fn probe_vulkan_gpus() -> Vec<GpuProbe> {
                         "Vulkan device extension enumeration failed: {error}"
                     )),
                 };
+                let logical_device_creation =
+                    probe_vulkan_logical_device(&instance, physical_device);
                 GpuProbe {
                     vendor: vendor.into(),
                     device,
@@ -282,7 +302,11 @@ fn probe_vulkan_gpus() -> Vec<GpuProbe> {
                     vulkan_loader: Probe::Connected(()),
                     physical_device: Probe::Connected(()),
                     vulkan_device_extensions,
-                    logical_device_created: false,
+                    logical_device_created: matches!(
+                        &logical_device_creation,
+                        Probe::Connected(())
+                    ),
+                    logical_device_creation,
                     vaapi: Vec::new(),
                     nvenc: Vec::new(),
                     nvdec: Vec::new(),
@@ -301,6 +325,47 @@ fn probe_vulkan_gpus() -> Vec<GpuProbe> {
     result
 }
 
+fn probe_vulkan_logical_device(
+    instance: &ash::Instance,
+    physical_device: ash::vk::PhysicalDevice,
+) -> Probe<()> {
+    use ash::vk;
+
+    let queue_families =
+        unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+    let Some((queue_family_index, _)) = queue_families
+        .iter()
+        .enumerate()
+        .filter(|(_, family)| family.queue_count > 0)
+        .max_by_key(|(_, family)| {
+            let supports_graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+            let supports_compute = family.queue_flags.contains(vk::QueueFlags::COMPUTE);
+            (
+                supports_graphics as u8 + supports_compute as u8,
+                supports_graphics as u8,
+            )
+        })
+    else {
+        return Probe::Unavailable("Vulkan device has no graphics or compute queue".into());
+    };
+    let Ok(queue_family_index) = u32::try_from(queue_family_index) else {
+        return Probe::Failed("Vulkan queue family index exceeds u32".into());
+    };
+    let queue_priorities = [1.0_f32];
+    let queue_info = vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(queue_family_index)
+        .queue_priorities(&queue_priorities);
+    let device_info =
+        vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info));
+    match unsafe { instance.create_device(physical_device, &device_info, None) } {
+        Ok(device) => {
+            unsafe { device.destroy_device(None) };
+            Probe::Connected(())
+        }
+        Err(error) => Probe::Failed(format!("Vulkan logical-device creation failed: {error}")),
+    }
+}
+
 fn gpu_probe_failure(loader: Probe<()>, physical_device: Probe<()>) -> GpuProbe {
     GpuProbe {
         vendor: "Unknown".into(),
@@ -312,6 +377,7 @@ fn gpu_probe_failure(loader: Probe<()>, physical_device: Probe<()>) -> GpuProbe 
         physical_device,
         vulkan_device_extensions: Probe::NotAttempted,
         logical_device_created: false,
+        logical_device_creation: Probe::NotAttempted,
         vaapi: Vec::new(),
         nvenc: Vec::new(),
         nvdec: Vec::new(),
@@ -831,11 +897,6 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
 
 fn add_unprobed_capabilities(report: &mut CapabilityReport) {
     for (resource, backend, reason) in [
-        (
-            ResourceKind::SystemAudio,
-            "pipewire-portal",
-            "system-audio stream probe is not implemented",
-        ),
         (
             ResourceKind::Gpu,
             "vulkan-egl",

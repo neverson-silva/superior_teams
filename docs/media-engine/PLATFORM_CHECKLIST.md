@@ -2,11 +2,11 @@
 
 **Atualizado em:** 2026-12-02
 
-**Foco de implementação atual:** macOS
+**Foco de implementação atual:** Linux arm64 em KDE Plasma/Wayland com XDG Portal e PipeWire (D-015)
 
 **Fonte de status por feature:** este documento
 
-Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. Linux e Windows continuam no plano multiplataforma, mas estão fora do foco de implementação desta etapa.
+Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-015 prioriza Linux KDE/Wayland + Portal/PipeWire; os quatro perfis Linux mantêm andamento independente, e macOS/Windows continuam registrados no mesmo roadmap.
 
 ## Como atualizar o checklist
 
@@ -17,7 +17,7 @@ Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operac
 
 Um mock, teste de política executado no Mac, cross-compilation, inventário passivo ou build não prova integração física em outro SO. Registre data, SO/versão, hardware, comando e resultado em `TEST_MATRIX.md`; depois marque aqui somente o item específico cuja evidência foi satisfeita. Preserve as alterações existentes e mantenha os testes em arquivos externos dentro de `native-media-engine/test/{common,macos,linux,windows}/`.
 
-## macOS — foco ativo
+## macOS — implementação e validações registradas
 
 ### Descoberta, sessão e permissões
 
@@ -71,7 +71,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 - [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 14 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
 - [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, Metal, compositor e VideoToolbox têm evidência física registrada; o picker aguarda seleção real, e os cenários parciais acima continuam abertos.
 
-### Próxima sequência de trabalho no Mac
+### Próximas validações macOS após o foco Linux atual
 
 1. Repetir `camera-benchmark` em várias execuções equivalentes e cenários de resolução/formato; completar CPU/RSS/GPU/per-stage e energia/Instruments quando disponível.
 2. Concluir a seleção real do `SCContentSharingPicker` e registrar primeiro frame/stop quando for possível fazer a seleção assistida.
@@ -134,14 +134,14 @@ Alvo: sessão KDE Plasma/KWin com PipeWire ativo como servidor/grafo nativo de m
 - [ ] **Parcial** Confirmar Plasma/KWin por sessão e owner D-Bus; distinguir a sessão alvo de GNOME/Mutter, wlroots ou compositor desconhecido.
 - [ ] **Parcial** Detectar Portal, interfaces/versões e backend efetivamente ativo; cobrir serviço ausente, interface insuficiente, D-Bus indisponível, timeout e falha.
 - [ ] **Parcial** Confirmar conexão ao PipeWire nativo, identidade do servidor, registry e nodes; cobrir conexão recusada, registry vazio, node removido/recriado e reinício.
-- [ ] **Pendente** Validar detecção e identidade do servidor em host KDE real, cobrindo Wayland e X11 quando disponíveis; fixtures no Mac não concluem este gate.
+- [ ] **Parcial** Validar detecção e identidade do servidor em host KDE real, cobrindo Wayland e X11 quando disponíveis. Fedora 45 `aarch64` confirmou KWin/Wayland, Portal v6 e PipeWire; X11 e recuperação de serviços seguem pendentes.
 
 #### Tela, câmera, memória e GPU
 
 - [ ] **Implementado; execução real pendente** Exercitar XDG ScreenCast Portal → consentimento/picker → FD PipeWire → stream e primeiro frame em KDE/Wayland.
 - [ ] **Parcial** Cobrir Portal cancelado/negado, `Start` falho, FD ausente/inválido, stream inválido/interrompido e revogação; comprovar retry limitado e novo consentimento.
 - [ ] **Parcial** Capturar câmera V4L2 single-planar via MMAP, negociar formatos e contabilizar cópias CPU; a rota/testes de formato e erro existem, mas falta câmera Linux neste perfil.
-- [ ] **Pendente** Implementar e validar câmera PipeWire, V4L2 multi-planar e DMA-BUF, com hotplug, device ocupado/removido e formatos incompatíveis.
+- [ ] **Parcial** Implementar e validar câmera PipeWire, V4L2 multi-planar e DMA-BUF, com hotplug, device ocupado/removido e formatos incompatíveis. A rota PipeWire Video/Source recebeu 59 buffers NV12 em 2 s de uma fonte GStreamer sintética na VM; câmera física, multi-planar e DMA-BUF seguem pendentes.
 - [ ] **Parcial** Inventariar Vulkan e classificar memória SPA `MemPtr`/`MemFd`/`DmaBuf`/`MemId`; inventário não comprova import GPU.
 - [ ] **Pendente** Importar DMA-BUF validando planos, formato/modifier, identidade do device, export/import, fences e sincronização; contabilizar fallback e cópias.
 - [ ] **Pendente** Validar captura X11 pelo Portal quando disponível e alternativas autorizadas XComposite/XDamage/XShm, registrando readback/cópias CPU.
@@ -149,7 +149,7 @@ Alvo: sessão KDE Plasma/KWin com PipeWire ativo como servidor/grafo nativo de m
 #### Áudio, codecs e recuperação
 
 - [ ] **Parcial** Inventariar PipeWire nativo, `pipewire-pulse`, PulseAudio real, ALSA e JACK; provar qual servidor fornece o grafo deste perfil e quais compatibilidades estão ativas.
-- [ ] **Pendente** Abrir/encerrar captura, reprodução e monitor/loopback pelo PipeWire nativo; verificar formatos, clock, underflow/overflow, hotplug e recuperação.
+- [ ] **Parcial** Abrir/encerrar captura, reprodução e monitor/loopback pelo PipeWire nativo; verificar formatos, clock, underflow/overflow, hotplug e recuperação. Na VM, playback e monitor trocaram 144.000 frames e o tom apareceu no monitor; o stream de microfone entregou samples silenciosos. Dispositivos físicos e recuperação seguem pendentes.
 - [ ] **Parcial** Enumerar devices/extensões Vulkan por GPU; extensão anunciada não prova importação ou pipeline ativo.
 - [ ] **Pendente** Validar GPUs Intel/AMD/NVIDIA/software e drivers reais, importação de formatos, fences, perda/recuperação de device e fallback EGL/CPU.
 - [ ] **Pendente** Implementar/validar encode/decode VA-API/NVENC/NVDEC conforme device/driver/perfil e registrar fallback software.
@@ -159,8 +159,8 @@ Alvo: sessão KDE Plasma/KWin com PipeWire ativo como servidor/grafo nativo de m
 
 - [x] Manter cenários Linux em arquivos externos sob `native-media-engine/test/linux/`; testes executados no Mac não contam como runtime Linux.
 - [ ] **Parcial** Completar cobertura simulada de combinações e falhas do `AGENTS.md` da engine e de `TEST_MATRIX.md`.
-- [ ] **Implementado; execução real pendente** Executar adapter e integrações neste perfil; registrar ambiente completo, comando, resultado e evidência em `TEST_MATRIX.md`.
-- [ ] **Pendente** Executar Portal/tela, câmera, PipeWire, GPU e codecs em KDE real, separando resultados Wayland e X11.
+- [x] Executar a suíte externa na VM Fedora 45 `aarch64` com KDE/Wayland e PipeWire: 155 aprovados, 0 falhas e 7 ignorados. A GPU reportada foi `llvmpipe`; isso não valida aceleração física.
+- [ ] **Parcial** Executar Portal/tela, câmera, PipeWire, GPU e codecs em KDE real, separando resultados Wayland e X11. PipeWire de áudio e fonte de vídeo sintética foram exercitados; o picker Portal expirou sem resposta, não há câmera física validada e falta GPU física.
 
 ### Linux GNOME + PulseAudio
 

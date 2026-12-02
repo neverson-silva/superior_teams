@@ -189,6 +189,48 @@ pub fn choose_pipewire_recovery(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeWireAudioRecoveryAction {
+    ReconnectStream,
+    Stop,
+}
+
+pub const MAX_PIPEWIRE_AUDIO_RECOVERIES: u8 = 1;
+
+/// Stable PipeWire target returned by XDG ScreenCast v6, or the node-ID
+/// fallback required for older portal implementations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeWireStreamTarget {
+    NodeId(u32),
+    ObjectSerial(u64),
+}
+
+pub fn choose_pipewire_stream_target(
+    node_id: u32,
+    object_serial: Option<u64>,
+) -> Result<PipeWireStreamTarget, &'static str> {
+    if node_id == 0 {
+        return Err("Portal returned an invalid PipeWire node id (0)");
+    }
+
+    Ok(object_serial
+        .map(PipeWireStreamTarget::ObjectSerial)
+        .unwrap_or(PipeWireStreamTarget::NodeId(node_id)))
+}
+
+/// Audio may reconnect once only after the stream reached Streaming. Setup and
+/// initial negotiation failures are not retried as if they were interruptions.
+pub fn choose_pipewire_audio_recovery(
+    stream_was_active: bool,
+    recoveries_attempted: u8,
+) -> PipeWireAudioRecoveryAction {
+    if stream_was_active && recoveries_attempted < MAX_PIPEWIRE_AUDIO_RECOVERIES {
+        PipeWireAudioRecoveryAction::ReconnectStream
+    } else {
+        PipeWireAudioRecoveryAction::Stop
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxScreenCaptureBackend {
@@ -252,6 +294,10 @@ pub struct AudioProbe {
     pub server: Probe<AudioServer>,
     pub input_stream: Probe<String>,
     pub output_stream: Probe<String>,
+    /// Explicitly started PipeWire sink-monitor capture. Runtime inventory
+    /// leaves this unattempted and reports sink monitors as advertised.
+    #[serde(default)]
+    pub system_audio_stream: Probe<String>,
     pub pulse_server_name: Option<String>,
     pub pulse_server_version: Option<String>,
     pub default_input_name: Option<String>,
@@ -297,7 +343,14 @@ pub struct GpuProbe {
     /// Device extensions enumerated from this Vulkan physical device.
     #[serde(default)]
     pub vulkan_device_extensions: Probe<Vec<String>>,
+    /// Retained for compatibility with serialized runtime snapshots. True means
+    /// a temporary logical device was created, not that it is active.
+    #[serde(default)]
     pub logical_device_created: bool,
+    /// Result of a bounded Vulkan logical-device/queue creation probe. A
+    /// successful probe does not mean the device is active in a media path.
+    #[serde(default)]
+    pub logical_device_creation: Probe<()>,
     pub vaapi: Vec<CodecProbe>,
     pub nvenc: Vec<CodecProbe>,
     pub nvdec: Vec<CodecProbe>,
@@ -386,6 +439,7 @@ impl Default for LinuxRuntimeSnapshot {
                 server: Probe::NotAttempted,
                 input_stream: Probe::NotAttempted,
                 output_stream: Probe::NotAttempted,
+                system_audio_stream: Probe::NotAttempted,
                 pulse_server_name: None,
                 pulse_server_version: None,
                 default_input_name: None,
@@ -751,6 +805,7 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
     report.push(pipewire_record(snapshot));
     report.push(audio_record(snapshot, false));
     report.push(audio_record(snapshot, true));
+    report.push(system_audio_record(snapshot));
 
     if snapshot.cameras.is_empty() {
         let (evidence, reason) = match &snapshot.camera_inventory {
@@ -817,6 +872,23 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
             report.push(record);
         }
     }
+    for node in snapshot
+        .pipewire_nodes
+        .iter()
+        .filter(|node| node.media_class == "Video/Source")
+    {
+        report.push(
+            CapabilityRecord::new(
+                ResourceKind::Camera,
+                "pipewire-video-source",
+                EvidenceLevel::Advertised,
+                Some("PipeWire video source is enumerated; capture has not been started"),
+            )
+            .with_fact("node_id", node.id.to_string())
+            .with_fact("node_name", node.name.clone())
+            .with_fact("stream_active", "false"),
+        );
+    }
 
     if snapshot.gpus.is_empty() {
         report.push(CapabilityRecord::new(
@@ -831,7 +903,15 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
             EvidenceLevel::Active
         } else if matches!(&gpu.physical_device, Probe::Denied(_) | Probe::Failed(_)) {
             EvidenceLevel::Failed
-        } else if gpu.logical_device_created || gpu.physical_device.connected().is_some() {
+        } else if matches!(
+            &gpu.logical_device_creation,
+            Probe::Denied(_) | Probe::Failed(_)
+        ) {
+            EvidenceLevel::Failed
+        } else if gpu.logical_device_created
+            || gpu.logical_device_creation.connected().is_some()
+            || gpu.physical_device.connected().is_some()
+        {
             EvidenceLevel::Probed
         } else if gpu.vulkan_loader.advertised().is_some() {
             EvidenceLevel::Advertised
@@ -840,9 +920,14 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
         } else {
             EvidenceLevel::Unknown
         };
-        let reason = match &gpu.physical_device {
-            Probe::NotAttempted => gpu.vulkan_loader.failure_reason(),
-            _ => gpu.physical_device.failure_reason(),
+        let reason = match &gpu.logical_device_creation {
+            Probe::Denied(detail) | Probe::Failed(detail) | Probe::Unavailable(detail) => {
+                Some(detail.clone())
+            }
+            _ => match &gpu.physical_device {
+                Probe::NotAttempted => gpu.vulkan_loader.failure_reason(),
+                _ => gpu.physical_device.failure_reason(),
+            },
         };
         let mut gpu_record =
             CapabilityRecord::new(ResourceKind::Gpu, "vulkan", gpu_evidence, reason)
@@ -858,6 +943,10 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
         gpu_record = gpu_record.with_fact(
             "device_extensions_probe",
             probe_description(&gpu.vulkan_device_extensions),
+        );
+        gpu_record = gpu_record.with_fact(
+            "logical_device_probe",
+            probe_description(&gpu.logical_device_creation),
         );
         if let Probe::Connected(extensions) | Probe::Advertised(extensions) =
             &gpu.vulkan_device_extensions
@@ -1179,6 +1268,84 @@ fn audio_record(snapshot: &LinuxRuntimeSnapshot, output: bool) -> CapabilityReco
         &snapshot.audio.default_input_name
     } {
         record = record.with_fact("default_device", name.clone());
+    }
+    record
+}
+
+fn system_audio_record(snapshot: &LinuxRuntimeSnapshot) -> CapabilityRecord {
+    let sinks: Vec<_> = snapshot
+        .pipewire_nodes
+        .iter()
+        .filter(|node| node.media_class == "Audio/Sink")
+        .collect();
+    let (evidence, reason) = match &snapshot.audio.system_audio_stream {
+        Probe::Connected(_) => (EvidenceLevel::Probed, None),
+        Probe::Unavailable(reason) | Probe::Denied(reason) | Probe::Failed(reason) => {
+            (EvidenceLevel::Failed, Some(reason.clone()))
+        }
+        Probe::Cancelled => (
+            EvidenceLevel::Unknown,
+            Some("system-audio capture probe was cancelled".to_owned()),
+        ),
+        Probe::Advertised(_) => (
+            EvidenceLevel::Advertised,
+            Some("PipeWire sink-monitor capture has not been started".to_owned()),
+        ),
+        Probe::NotAttempted if !sinks.is_empty() => (
+            EvidenceLevel::Advertised,
+            Some("PipeWire sink-monitor capture has not been started".to_owned()),
+        ),
+        Probe::NotAttempted => match &snapshot.pipewire_server {
+            Probe::Connected(()) => (
+                EvidenceLevel::Failed,
+                Some("PipeWire registry has no Audio/Sink node".to_owned()),
+            ),
+            Probe::Unavailable(reason) | Probe::Denied(reason) | Probe::Failed(reason) => {
+                (EvidenceLevel::Failed, Some(reason.clone()))
+            }
+            Probe::Cancelled => (
+                EvidenceLevel::Unknown,
+                Some("PipeWire discovery was cancelled".to_owned()),
+            ),
+            Probe::Advertised(()) => (
+                EvidenceLevel::Advertised,
+                Some("PipeWire sink-monitor capture has not been started".to_owned()),
+            ),
+            Probe::NotAttempted => (
+                EvidenceLevel::Unknown,
+                Some("PipeWire sink-monitor availability was not probed".to_owned()),
+            ),
+        },
+    };
+    let mut record = CapabilityRecord::new(
+        ResourceKind::SystemAudio,
+        "pipewire-sink-monitor",
+        evidence,
+        reason,
+    )
+    .with_fact(
+        "pipewire_server",
+        probe_description(&snapshot.pipewire_server),
+    )
+    .with_fact(
+        "stream_probe",
+        probe_description(&snapshot.audio.system_audio_stream),
+    )
+    .with_fact("monitor_capture", "stream.capture.sink=true")
+    .with_fact("explicit_sink_target_required", "true")
+    .with_fact("sink_count", sinks.len().to_string());
+    if !sinks.is_empty() {
+        record = record.with_fact(
+            "sinks",
+            sinks
+                .iter()
+                .map(|node| format!("{}:{}", node.id, node.name))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if let Probe::Connected(target) = &snapshot.audio.system_audio_stream {
+        record = record.with_fact("active_target", target.clone());
     }
     record
 }

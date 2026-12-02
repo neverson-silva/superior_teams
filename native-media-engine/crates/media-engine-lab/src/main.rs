@@ -127,6 +127,36 @@ fn main() {
         return;
     }
 
+    if command == Some("pipewire-video-capture") {
+        let target_object = match option_optional_string(&args, "--device") {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                eprintln!("PipeWire video capture requires --device NODE");
+                std::process::exit(2);
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let seconds = match option_u64(&args, "--seconds", 5) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = run_pipewire_video_capture(seconds, &target_object) {
+            eprintln!("PipeWire video capture failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if command == Some("camera-preview") {
         let (device_index, device_id) = match camera_device_options(&args) {
             Ok(value) => value,
@@ -170,7 +200,15 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        if let Err(error) = run_audio_capture(seconds) {
+        let target_object = match option_optional_string(&args, "--device") {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        let system_audio = args.iter().any(|argument| argument == "--system-audio");
+        if let Err(error) = run_audio_capture(seconds, target_object.as_deref(), system_audio) {
             eprintln!("audio capture failed: {error}");
             std::process::exit(1);
         }
@@ -189,15 +227,28 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        #[cfg(not(target_os = "macos"))]
+        let target_object = match option_optional_string(&args, "--device") {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
         #[cfg(target_os = "macos")]
         if let Err(error) = macos_playback::run_audio_playback(seconds) {
             eprintln!("audio playback failed: {error}");
             std::process::exit(1);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        if let Err(error) = run_linux_audio_playback(seconds, target_object.as_deref()) {
+            eprintln!("audio playback failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = seconds;
-            eprintln!("audio-playback is currently implemented for macOS only");
+            let _ = (seconds, target_object);
+            eprintln!("audio-playback is currently implemented for macOS and Linux only");
             std::process::exit(1);
         }
         return;
@@ -312,10 +363,22 @@ fn main() {
             match superiorteams_media_platform::capture_portal_screencast(
                 std::time::Duration::from_secs(seconds),
             ) {
-                Ok(metrics) => {
+                Ok(result) => {
+                    let metrics = result.metrics;
                     println!("Portal PipeWire node: {}", metrics.pipewire_node_id);
+                    if let Some(serial) = metrics.pipewire_serial {
+                        println!("Portal PipeWire object serial: {serial}");
+                    }
                     println!("Frames received: {}", metrics.frames_received);
                     println!("Payload bytes received: {}", metrics.payload_bytes_received);
+                    println!("Owned CPU frames retained: {}", result.frames.len());
+                    println!("CPU frames copied: {}", metrics.cpu_frames_copied);
+                    println!("CPU copy bytes: {}", metrics.cpu_copy_bytes);
+                    println!("Frame copy failures: {}", metrics.frame_copy_failures);
+                    println!(
+                        "Oldest frames dropped from bounded queue: {}",
+                        metrics.queue_dropped_oldest
+                    );
                     println!("Portal recovery attempts: {}", metrics.recovery_attempts);
                     println!(
                         "PipeWire data blocks: MemPtr={} MemFd={} DmaBuf={} MemId={} Invalid={} Unknown={} (first unknown raw type: {})",
@@ -403,19 +466,25 @@ fn print_report(report: &CapabilityReport) {
 
 fn print_help() {
     println!(
-        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-benchmark|camera-preview|audio-capture|audio-playback|audio-system-capture|screen-capture|metal-self-test] [options]"
+        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-benchmark|pipewire-video-capture|camera-preview|audio-capture|audio-playback|audio-system-capture|screen-capture|metal-self-test] [options]"
     );
     println!("  capabilities  probe the current host without opening media permissions");
     println!("  linux-model   report the Linux evidence model without probing Linux APIs");
     println!("  camera-capture open a local camera stream and report received frames");
     println!("  camera-benchmark run a headless AVFoundation-to-Metal performance sample");
+    println!("  pipewire-video-capture capture a PipeWire Video/Source node");
     println!("  camera-preview show the macOS camera as a native Metal window");
-    println!("  audio-capture open the default macOS microphone and report audio blocks");
-    println!("  audio-playback play a quiet 440 Hz tone through the default Mac output");
+    println!("  audio-capture capture bounded microphone or system-audio blocks");
+    println!("  audio-playback play a quiet 440 Hz tone through the default output");
     println!("  audio-system-capture capture system output with a native CoreAudio process tap");
     println!("  screen-capture capture a macOS display or Linux Portal stream");
     println!("  metal-self-test run an NV12-to-BGRA Metal compute diagnostic on synthetic pixels");
     println!("    --device N  camera index from the host capability report (default: 0)");
+    println!(
+        "    Linux mic: audio-capture --device SOURCE; system audio: audio-capture --system-audio --device SINK"
+    );
+    println!("    Linux audio-playback accepts optional --device SINK (PipeWire node id or name)");
+    println!("    Linux pipewire-video-capture requires --device NODE (id, serial, or node name)");
     println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
     println!("    camera-benchmark accepts --warmup-seconds N (default: 3)");
     println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
@@ -438,6 +507,53 @@ fn print_help() {
     println!("    --pick opens the native picker and may show the macOS privacy prompt");
     println!("    Linux screen-capture opens the system Portal picker");
     println!("    Linux camera capture uses V4L2 MMAP and reports owned CPU-copy bytes");
+}
+
+fn run_pipewire_video_capture(seconds: u64, target_object: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let result = superiorteams_media_platform::capture_pipewire_video(
+            std::time::Duration::from_secs(seconds),
+            target_object,
+        )?;
+        let metrics = result.metrics;
+        println!("PipeWire stream node: {}", metrics.stream_node_id);
+        println!("Selected Video/Source: {target_object}");
+        println!(
+            "Negotiated format: {}x{}, SPA format {}",
+            metrics.width, metrics.height, metrics.video_format_raw
+        );
+        println!("PipeWire buffers received: {}", metrics.frames_received);
+        println!("CPU frames copied: {}", metrics.cpu_frames_copied);
+        println!("Recent frames retained: {}", result.frames.len());
+        println!("Payload bytes received: {}", metrics.payload_bytes_received);
+        println!("Owned CPU copy bytes: {}", metrics.cpu_copy_bytes);
+        println!("Frame copy failures: {}", metrics.frame_copy_failures);
+        println!("Malformed buffers: {}", metrics.malformed_buffers);
+        println!(
+            "Buffers with PipeWire timestamp metadata: {}; fallback timestamps: {}",
+            metrics.timestamp_metadata_buffers, metrics.timestamp_fallbacks
+        );
+        println!("Queue replaced oldest: {}", metrics.queue_dropped_oldest);
+        println!(
+            "Memory buffers: MemPtr {}, MemFd {}, DMA-BUF {}, MemId {}, invalid {}, unknown {}",
+            metrics.buffer_data.mem_ptr,
+            metrics.buffer_data.mem_fd,
+            metrics.buffer_data.dma_buf,
+            metrics.buffer_data.mem_id,
+            metrics.buffer_data.invalid,
+            metrics.buffer_data.unknown,
+        );
+        if result.frames.is_empty() {
+            return Err("PipeWire stream delivered no mapped packed frames".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (seconds, target_object);
+        Err("pipewire-video-capture is available only on Linux".into())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -467,9 +583,46 @@ fn run_metal_self_test() -> Result<(), String> {
     Ok(())
 }
 
-fn run_audio_capture(seconds: u64) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+fn run_linux_audio_playback(seconds: u64, target_object: Option<&str>) -> Result<(), String> {
+    let metrics = superiorteams_media_platform::play_pipewire_tone(
+        std::time::Duration::from_secs(seconds),
+        target_object,
+    )?;
+    println!("PipeWire output stream node: {}", metrics.stream_node_id);
+    println!(
+        "PipeWire output: {} Hz, {} channel(s)",
+        metrics.sample_rate_hz, metrics.channels
+    );
+    println!("Frames submitted: {}", metrics.frames_submitted);
+    println!("Frames played: {}", metrics.frames_played);
+    println!("Frames requested by PipeWire: {}", metrics.frames_requested);
+    println!(
+        "Silence frames due to underrun: {}",
+        metrics.callback_silence_frames
+    );
+    println!("PipeWire callbacks: {}", metrics.callbacks);
+    println!("Callback underflows: {}", metrics.callback_underflows);
+    println!("Queue overflows: {}", metrics.queue_overflows);
+    println!(
+        "Buffer pool starvations: {}",
+        metrics.buffer_pool_starvations
+    );
+    println!("Output buffer failures: {}", metrics.output_buffer_failures);
+    Ok(())
+}
+
+fn run_audio_capture(
+    seconds: u64,
+    target_object: Option<&str>,
+    system_audio: bool,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        if system_audio {
+            return Err("--system-audio is currently supported on Linux PipeWire only".into());
+        }
+        let _ = target_object;
         use std::time::{Duration, Instant};
         use superiorteams_media_platform::{MacAudioCapture, MacAudioCaptureConfig};
 
@@ -539,10 +692,62 @@ fn run_audio_capture(seconds: u64) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = seconds;
-        Err("audio-capture is currently implemented for macOS only".into())
+        let target_object = target_object.ok_or_else(|| {
+            if system_audio {
+                "Linux system audio capture requires --device SINK; use capabilities to find a PipeWire Audio/Sink node".to_owned()
+            } else {
+                "Linux microphone capture requires --device NODE; use capabilities to find a PipeWire Audio/Source node".to_owned()
+            }
+        })?;
+        let metrics = if system_audio {
+            superiorteams_media_platform::capture_pipewire_system_audio(
+                std::time::Duration::from_secs(seconds),
+                target_object,
+            )?
+        } else {
+            superiorteams_media_platform::capture_pipewire_audio(
+                std::time::Duration::from_secs(seconds),
+                target_object,
+            )?
+        };
+        println!(
+            "PipeWire stream node: {}; selected {}: {target_object}",
+            metrics.stream_node_id,
+            if system_audio {
+                "sink monitor"
+            } else {
+                "source"
+            },
+        );
+        println!(
+            "PipeWire input: {} Hz, {} channel(s)",
+            metrics.sample_rate_hz, metrics.channels
+        );
+        println!("Audio blocks received: {}", metrics.blocks_received);
+        println!("Frames per channel: {}", metrics.frames_per_channel);
+        println!("Peak absolute sample: {:.6}", metrics.peak());
+        println!("PipeWire callbacks: {}", metrics.callbacks);
+        println!("Queue overflows: {}", metrics.queue_overflows);
+        println!(
+            "Buffer pool starvations: {}",
+            metrics.buffer_pool_starvations
+        );
+        println!("Malformed buffers: {}", metrics.malformed_buffers);
+        println!(
+            "Buffers with PipeWire timestamp metadata: {}",
+            metrics.timestamp_metadata_buffers
+        );
+        println!("Timestamp fallbacks: {}", metrics.timestamp_fallbacks);
+        println!("PipeWire recovery attempts: {}", metrics.recovery_attempts);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (seconds, target_object, system_audio);
+        Err("audio-capture is currently implemented for macOS and Linux only".into())
     }
 }
 

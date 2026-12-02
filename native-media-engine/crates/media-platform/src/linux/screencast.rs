@@ -15,10 +15,116 @@ use ashpd::desktop::{
 };
 use pipewire as pw;
 use pw::{properties::properties, spa};
+use superiorteams_media_core::frame::{
+    Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameError, VideoFrameMetadata,
+    VideoPlaneLayout,
+};
 use superiorteams_media_core::linux::{
     PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
-    choose_pipewire_recovery,
+    PipeWireStreamTarget, choose_pipewire_recovery, choose_pipewire_stream_target,
 };
+use superiorteams_media_core::video_queue::VideoFrameQueue;
+
+const SCREEN_FRAME_QUEUE_CAPACITY: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeWireVideoFrameError {
+    UnsupportedFormat(u32),
+    InvalidPlaneCount { expected: usize, actual: usize },
+    EmptyDimensions,
+    InvalidStride(i32),
+    ChunkOutOfBounds,
+    InvalidFrame(VideoFrameError),
+}
+
+/// Copy one mapped, packed raw PipeWire video chunk into an owned core frame.
+/// DMA-BUF and planar formats deliberately require a different import/copy path.
+pub fn copy_pipewire_packed_video_frame(
+    sequence: u64,
+    timestamp_ns: u64,
+    source_format: spa::param::video::VideoFormat,
+    width: u32,
+    height: u32,
+    source: &[u8],
+    chunk_offset: u32,
+    chunk_size: u32,
+    row_stride: i32,
+) -> Result<VideoFrame, PipeWireVideoFrameError> {
+    let pixel_format = match source_format {
+        spa::param::video::VideoFormat::BGRx | spa::param::video::VideoFormat::BGRA => {
+            PixelFormat::Bgra8
+        }
+        spa::param::video::VideoFormat::RGBx | spa::param::video::VideoFormat::RGBA => {
+            PixelFormat::Rgba8
+        }
+        spa::param::video::VideoFormat::YUY2 => PixelFormat::Yuyv,
+        _ => {
+            return Err(PipeWireVideoFrameError::UnsupportedFormat(
+                source_format.as_raw(),
+            ));
+        }
+    };
+    if width == 0 || height == 0 {
+        return Err(PipeWireVideoFrameError::EmptyDimensions);
+    }
+    let row_stride = usize::try_from(row_stride)
+        .ok()
+        .filter(|stride| *stride > 0)
+        .ok_or(PipeWireVideoFrameError::InvalidStride(row_stride))?;
+    let start =
+        usize::try_from(chunk_offset).map_err(|_| PipeWireVideoFrameError::ChunkOutOfBounds)?;
+    let size =
+        usize::try_from(chunk_size).map_err(|_| PipeWireVideoFrameError::ChunkOutOfBounds)?;
+    let end = start
+        .checked_add(size)
+        .ok_or(PipeWireVideoFrameError::ChunkOutOfBounds)?;
+    let payload = source
+        .get(start..end)
+        .ok_or(PipeWireVideoFrameError::ChunkOutOfBounds)?;
+    let opaque_padding_channel = matches!(
+        source_format,
+        spa::param::video::VideoFormat::BGRx | spa::param::video::VideoFormat::RGBx
+    );
+    let format = VideoFormat {
+        pixel_format,
+        width,
+        height,
+        planes: vec![VideoPlaneLayout {
+            offset: Some(0),
+            row_stride,
+            rows: usize::try_from(height).map_err(|_| PipeWireVideoFrameError::EmptyDimensions)?,
+        }],
+        colorimetry: Colorimetry::default(),
+        bit_depth: 8,
+    };
+    format
+        .validate(Some(payload.len()))
+        .map_err(PipeWireVideoFrameError::InvalidFrame)?;
+    let mut owned_bytes = payload.to_vec();
+    if opaque_padding_channel {
+        let visible_row_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(4))
+            .ok_or(PipeWireVideoFrameError::EmptyDimensions)?;
+        for row in owned_bytes
+            .chunks_exact_mut(row_stride)
+            .take(height as usize)
+        {
+            for pixel in row[..visible_row_bytes].chunks_exact_mut(4) {
+                pixel[3] = u8::MAX;
+            }
+        }
+    }
+    Ok(VideoFrame::from_cpu(
+        VideoFrameMetadata {
+            sequence,
+            timestamp_ns,
+            format,
+        },
+        std::sync::Arc::from(owned_bytes),
+    )
+    .map_err(PipeWireVideoFrameError::InvalidFrame)?)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PipeWireMemoryType {
@@ -79,8 +185,14 @@ impl PipeWireBufferDataCounts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinuxScreenCaptureMetrics {
     pub pipewire_node_id: u32,
+    pub pipewire_serial: Option<u64>,
     pub frames_received: u64,
     pub payload_bytes_received: u64,
+    /// Bytes copied from mapped MemPtr/MemFd buffers into owned CPU frames.
+    pub cpu_copy_bytes: u64,
+    pub cpu_frames_copied: u64,
+    pub frame_copy_failures: u64,
+    pub queue_dropped_oldest: u64,
     pub width: u32,
     pub height: u32,
     pub video_format_raw: u32,
@@ -90,10 +202,20 @@ pub struct LinuxScreenCaptureMetrics {
     pub recovery_attempts: u8,
 }
 
+pub struct LinuxScreenCaptureResult {
+    pub metrics: LinuxScreenCaptureMetrics,
+    /// At most `SCREEN_FRAME_QUEUE_CAPACITY` recent mapped packed frames.
+    pub frames: Vec<VideoFrame>,
+}
+
 #[derive(Default)]
 struct CaptureStats {
     frames_received: AtomicU64,
     payload_bytes_received: AtomicU64,
+    cpu_copy_bytes: AtomicU64,
+    cpu_frames_copied: AtomicU64,
+    frame_copy_failures: AtomicU64,
+    sequence: AtomicU64,
     width: AtomicU32,
     height: AtomicU32,
     video_format_raw: AtomicU32,
@@ -153,6 +275,8 @@ impl AtomicPipeWireBufferDataCounts {
 struct StreamUserData {
     negotiated_format: spa::param::video::VideoInfoRaw,
     stats: Arc<CaptureStats>,
+    frames: Arc<VideoFrameQueue>,
+    capture_started: Instant,
     stream_lifecycle: PipeWireStreamLifecycle,
 }
 
@@ -174,11 +298,11 @@ impl From<&str> for PipeWireReceiveError {
 }
 
 /// Open the desktop's XDG ScreenCast picker and receive frames from its
-/// PipeWire remote for a bounded duration. Buffer metadata is inspected and
-/// immediately returned to PipeWire; this smoke path does not retain, import,
-/// copy, render, or encode pixel data. It does not request PipeWire to map
-/// buffer memory into the process.
-pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptureMetrics, String> {
+/// PipeWire remote for a bounded duration. It retains a bounded set of recent
+/// packed CPU frames from already mapped MemPtr/MemFd buffers. DMA-BUF frames
+/// remain unimported and are reported by storage type; no CPU mapping is
+/// requested from PipeWire.
+pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptureResult, String> {
     if duration.is_zero() {
         return Err("screen capture duration must be greater than zero".into());
     }
@@ -197,11 +321,11 @@ pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptur
         })?;
 
         match receive_pipewire_stream(stream, remote_fd, capture_time_remaining) {
-            Ok(mut metrics) => {
-                metrics.recovery_attempts = recovery_attempts;
+            Ok(mut result) => {
+                result.metrics.recovery_attempts = recovery_attempts;
                 drop(session);
                 drop(proxy);
-                return Ok(metrics);
+                return Ok(result);
             }
             Err(PipeWireReceiveError::Interrupted { reason, elapsed }) => {
                 drop(session);
@@ -246,8 +370,8 @@ async fn open_portal_session()
         .select_sources(
             &session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::Embedded)
-                .set_sources(SourceType::Monitor | SourceType::Window)
+                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
                 .set_multiple(false)
                 .set_restore_token(None)
                 .set_persist_mode(PersistMode::DoNot),
@@ -281,7 +405,12 @@ fn receive_pipewire_stream(
     portal_stream: ScreenCastStream,
     remote_fd: OwnedFd,
     duration: Duration,
-) -> Result<LinuxScreenCaptureMetrics, PipeWireReceiveError> {
+) -> Result<LinuxScreenCaptureResult, PipeWireReceiveError> {
+    let target = choose_pipewire_stream_target(
+        portal_stream.pipe_wire_node_id(),
+        portal_stream.pipewire_serial(),
+    )
+    .map_err(str::to_owned)?;
     pw::init();
     let mainloop = pw::main_loop::MainLoopBox::new(None)
         .map_err(|error| format!("could not create PipeWire main loop: {error}"))?;
@@ -291,19 +420,30 @@ fn receive_pipewire_stream(
         .connect_fd(remote_fd, None)
         .map_err(|error| format!("could not connect to Portal PipeWire remote: {error}"))?;
     let stats = Arc::new(CaptureStats::default());
+    let frames = Arc::new(
+        VideoFrameQueue::new(SCREEN_FRAME_QUEUE_CAPACITY)
+            .map_err(|error| PipeWireReceiveError::Failed(error.to_string()))?,
+    );
+    let capture_started = Instant::now();
     let user_data = StreamUserData {
         negotiated_format: Default::default(),
         stats: Arc::clone(&stats),
+        frames: Arc::clone(&frames),
+        capture_started,
         stream_lifecycle: PipeWireStreamLifecycle::default(),
     };
+    let mut stream_properties = properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+    };
+    if let PipeWireStreamTarget::ObjectSerial(serial) = target {
+        stream_properties.insert(*pw::keys::TARGET_OBJECT, serial.to_string());
+    }
     let stream = pw::stream::StreamBox::new(
         &core,
         "SuperiorTeams Native Media Engine screen capture",
-        properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-        },
+        stream_properties,
     )
     .map_err(|error| format!("could not create PipeWire screen stream: {error}"))?;
 
@@ -361,9 +501,64 @@ fn receive_pipewire_stream(
                 return;
             };
             let mut payload_bytes = 0_u64;
+            let mut frame_copy_attempted = false;
             for data in buffer.datas_mut() {
-                payload_bytes += u64::from(data.chunk().size());
-                user_data.stats.buffer_data.record(data.type_());
+                let data_type = data.type_();
+                let chunk = data.chunk();
+                let chunk_offset = chunk.offset();
+                let chunk_size = chunk.size();
+                let row_stride = chunk.stride();
+                payload_bytes += u64::from(chunk_size);
+                user_data.stats.buffer_data.record(data_type);
+
+                if frame_copy_attempted
+                    || !matches!(
+                        data_type,
+                        spa::buffer::DataType::MemPtr | spa::buffer::DataType::MemFd
+                    )
+                    || chunk_size == 0
+                {
+                    continue;
+                }
+                frame_copy_attempted = true;
+                let Some(source) = data.data() else {
+                    continue;
+                };
+                let size = user_data.negotiated_format.size();
+                let sequence = user_data.stats.sequence.fetch_add(1, Ordering::Relaxed);
+                match copy_pipewire_packed_video_frame(
+                    sequence,
+                    user_data
+                        .capture_started
+                        .elapsed()
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64,
+                    user_data.negotiated_format.format(),
+                    size.width,
+                    size.height,
+                    source,
+                    chunk_offset,
+                    chunk_size,
+                    row_stride,
+                ) {
+                    Ok(frame) => {
+                        user_data.stats.cpu_copy_bytes.fetch_add(
+                            frame.cpu_bytes().map_or(0, |bytes| bytes.len()) as u64,
+                            Ordering::Relaxed,
+                        );
+                        user_data
+                            .stats
+                            .cpu_frames_copied
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = user_data.frames.push_latest(frame);
+                    }
+                    Err(_) => {
+                        user_data
+                            .stats
+                            .frame_copy_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             if payload_bytes > 0 {
                 user_data
@@ -386,13 +581,15 @@ fn receive_pipewire_stream(
     stream
         .connect(
             spa::utils::Direction::Input,
-            Some(portal_stream.pipe_wire_node_id()),
+            match target {
+                PipeWireStreamTarget::NodeId(node_id) => Some(node_id),
+                PipeWireStreamTarget::ObjectSerial(_) => None,
+            },
             pw::stream::StreamFlags::AUTOCONNECT,
             &mut params,
         )
         .map_err(|error| format!("could not connect to Portal PipeWire node: {error}"))?;
 
-    let capture_started = Instant::now();
     let deadline = capture_started + duration;
     while Instant::now() < deadline {
         let wait = (deadline - Instant::now()).min(Duration::from_millis(50));
@@ -428,8 +625,13 @@ fn receive_pipewire_stream(
 
     let metrics = LinuxScreenCaptureMetrics {
         pipewire_node_id: portal_stream.pipe_wire_node_id(),
+        pipewire_serial: portal_stream.pipewire_serial(),
         frames_received: stats.frames_received.load(Ordering::Relaxed),
         payload_bytes_received: stats.payload_bytes_received.load(Ordering::Relaxed),
+        cpu_copy_bytes: stats.cpu_copy_bytes.load(Ordering::Relaxed),
+        cpu_frames_copied: stats.cpu_frames_copied.load(Ordering::Relaxed),
+        frame_copy_failures: stats.frame_copy_failures.load(Ordering::Relaxed),
+        queue_dropped_oldest: frames.metrics().dropped_oldest,
         width: stats.width.load(Ordering::Relaxed),
         height: stats.height.load(Ordering::Relaxed),
         video_format_raw: stats.video_format_raw.load(Ordering::Relaxed),
@@ -441,7 +643,14 @@ fn receive_pipewire_stream(
             "PipeWire stream started but delivered no frame during the interval".into(),
         ));
     }
-    Ok(metrics)
+    let mut captured_frames = Vec::with_capacity(frames.metrics().queued);
+    while let Some(frame) = frames.try_pop() {
+        captured_frames.push(frame);
+    }
+    Ok(LinuxScreenCaptureResult {
+        metrics,
+        frames: captured_frames,
+    })
 }
 
 fn video_format_pod_bytes() -> Result<Vec<u8>, String> {

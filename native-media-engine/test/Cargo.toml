@@ -94,8 +94,32 @@ name = "linux_pipewire_buffer_memory"
 path = "linux/pipewire_buffer_memory.rs"
 
 [[test]]
+name = "linux_pipewire_video_frames"
+path = "linux/pipewire_video_frames.rs"
+
+[[test]]
+name = "linux_pipewire_video_capture"
+path = "linux/pipewire_video_capture.rs"
+
+[[test]]
 name = "linux_pipewire_stream_recovery"
 path = "linux/pipewire_stream_recovery.rs"
+
+[[test]]
+name = "linux_pipewire_stream_target"
+path = "linux/pipewire_stream_target.rs"
+
+[[test]]
+name = "linux_pipewire_audio_capture"
+path = "linux/pipewire_audio_capture.rs"
+
+[[test]]
+name = "linux_pipewire_audio_playback"
+path = "linux/pipewire_audio_playback.rs"
+
+[[test]]
+name = "linux_pipewire_audio_recovery"
+path = "linux/pipewire_audio_recovery.rs"
 
 [[test]]
 name = "macos_gpu_inventory"

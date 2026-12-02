@@ -12,10 +12,17 @@ mod macos;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    LinuxScreenCaptureMetrics, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
-    LinuxV4l2FailureClass, PipeWireBufferDataCounts, PipeWireMemoryType, capture_portal_screencast,
-    classify_linux_v4l2_failure, classify_pipewire_memory_type, linux_v4l2_video_format,
-    preferred_linux_v4l2_fourcc,
+    LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics,
+    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, LinuxScreenCaptureMetrics,
+    LinuxScreenCaptureResult, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
+    LinuxV4l2FailureClass, PipeWireAudioChunkError, PipeWireAudioPlaybackSubmitError,
+    PipeWireBufferDataCounts, PipeWireMemoryType, PipeWireVideoFrameError, capture_pipewire_audio,
+    capture_pipewire_system_audio, capture_pipewire_video, capture_portal_screencast,
+    classify_linux_v4l2_failure, classify_pipewire_memory_type, copy_pipewire_f32le_chunk,
+    copy_pipewire_packed_video_frame, copy_pipewire_video_frame, linux_v4l2_video_format,
+    play_pipewire_tone, preferred_linux_v4l2_fourcc, resolve_pipewire_audio_timestamp,
+    resolve_pipewire_timestamp,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{

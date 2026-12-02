@@ -116,6 +116,7 @@ fn unattempted_stream_does_not_appear_as_a_pipewire_or_audio_failure() {
             server: Probe::Advertised(AudioServer::PipeWireNative),
             input_stream: Probe::NotAttempted,
             output_stream: Probe::NotAttempted,
+            system_audio_stream: Probe::NotAttempted,
             pulse_server_name: None,
             pulse_server_version: None,
             default_input_name: None,
@@ -268,12 +269,36 @@ fn pipewire_connection_is_probed_and_nodes_keep_their_media_class() {
 }
 
 #[test]
+fn pipewire_video_source_is_advertised_without_claiming_capture_is_active() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        pipewire_nodes: vec![PipeWireNode {
+            id: 89,
+            media_class: "Video/Source".into(),
+            name: "virtual-camera".into(),
+            active: true,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "aarch64");
+    let source = report
+        .records_for(ResourceKind::Camera)
+        .find(|record| record.backend == "pipewire-video-source")
+        .unwrap();
+    assert_eq!(source.evidence, EvidenceLevel::Advertised);
+    assert_eq!(source.facts["node_id"], "89");
+    assert_eq!(source.facts["node_name"], "virtual-camera");
+    assert_eq!(source.facts["stream_active"], "false");
+}
+
+#[test]
 fn pulse_compatibility_is_not_mislabeled_as_native_pipewire() {
     let snapshot = LinuxRuntimeSnapshot {
         audio: AudioProbe {
             server: Probe::Connected(AudioServer::PipeWirePulse),
             input_stream: Probe::NotAttempted,
             output_stream: Probe::NotAttempted,
+            system_audio_stream: Probe::NotAttempted,
             pulse_server_name: None,
             pulse_server_version: None,
             default_input_name: None,
@@ -309,6 +334,7 @@ fn input_and_output_streams_are_reported_separately() {
             server: Probe::Connected(AudioServer::PipeWireNative),
             input_stream: Probe::Connected("mic0".into()),
             output_stream: Probe::Connected("sink0".into()),
+            system_audio_stream: Probe::NotAttempted,
             pulse_server_name: None,
             pulse_server_version: None,
             default_input_name: None,
@@ -321,6 +347,74 @@ fn input_and_output_streams_are_reported_separately() {
     let report = build_report(&snapshot, "x86_64");
     assert_eq!(report.records_for(ResourceKind::Microphone).count(), 1);
     assert_eq!(report.records_for(ResourceKind::AudioPlayback).count(), 1);
+}
+
+#[test]
+fn pipewire_sink_advertises_system_audio_without_starting_capture() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        pipewire_nodes: vec![PipeWireNode {
+            id: 62,
+            media_class: "Audio/Sink".into(),
+            name: "alsa_output.default".into(),
+            active: true,
+        }],
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "aarch64");
+    let system_audio = report
+        .records_for(ResourceKind::SystemAudio)
+        .next()
+        .unwrap();
+    assert_eq!(system_audio.backend, "pipewire-sink-monitor");
+    assert_eq!(system_audio.evidence, EvidenceLevel::Advertised);
+    assert_eq!(system_audio.facts["stream_probe"], "not_attempted");
+    assert_eq!(
+        system_audio.facts["monitor_capture"],
+        "stream.capture.sink=true"
+    );
+    assert_eq!(system_audio.facts["explicit_sink_target_required"], "true");
+    assert_eq!(system_audio.facts["sink_count"], "1");
+    assert_eq!(system_audio.facts["sinks"], "62:alsa_output.default");
+}
+
+#[test]
+fn started_pipewire_sink_monitor_is_reported_as_probed() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        audio: AudioProbe {
+            system_audio_stream: Probe::Connected("sink-62".into()),
+            ..LinuxRuntimeSnapshot::default().audio
+        },
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "aarch64");
+    let system_audio = report
+        .records_for(ResourceKind::SystemAudio)
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(system_audio.evidence, EvidenceLevel::Probed);
+    assert_eq!(system_audio.reason, None);
+    assert_eq!(system_audio.facts["active_target"], "sink-62");
+}
+
+#[test]
+fn pipewire_without_sink_reports_system_audio_unavailable() {
+    let snapshot = LinuxRuntimeSnapshot {
+        pipewire_server: connected(),
+        ..Default::default()
+    };
+    let report = build_report(&snapshot, "aarch64");
+    let system_audio = report
+        .records_for(ResourceKind::SystemAudio)
+        .next()
+        .unwrap();
+    assert_eq!(system_audio.evidence, EvidenceLevel::Failed);
+    assert_eq!(
+        system_audio.reason.as_deref(),
+        Some("PipeWire registry has no Audio/Sink node")
+    );
 }
 
 #[test]
@@ -440,6 +534,7 @@ fn gpu_vendor_name_does_not_prove_pipeline_activation() {
             physical_device: connected(),
             vulkan_device_extensions: Probe::Connected(Vec::new()),
             logical_device_created: false,
+            logical_device_creation: Probe::NotAttempted,
             vaapi: vec![],
             nvenc: vec![],
             nvdec: vec![],
@@ -467,6 +562,7 @@ fn vulkan_instance_failure_is_reported_as_failed_with_its_actual_reason() {
             physical_device: Probe::Failed("Vulkan instance creation failed".into()),
             vulkan_device_extensions: Probe::NotAttempted,
             logical_device_created: false,
+            logical_device_creation: Probe::NotAttempted,
             vaapi: vec![],
             nvenc: vec![],
             nvdec: vec![],
@@ -497,6 +593,7 @@ fn hardware_codec_moves_from_advertised_to_probed_to_active() {
             physical_device: connected(),
             vulkan_device_extensions: Probe::Connected(Vec::new()),
             logical_device_created: true,
+            logical_device_creation: Probe::Connected(()),
             vaapi: vec![CodecProbe {
                 name: "h264".into(),
                 advertised: true,
