@@ -18,6 +18,7 @@ Decisões de escopo para orientar planejamento. “Aceita” define a direção 
 | D-012 | Usar Vulkan como alvo principal de composição Linux, com EGL/OpenGL como fallback a ser validado. | Provisória | A escolha final depende de compatibilidade real de PipeWire, DMA-BUF, drivers e codecs. |
 | D-013 | Escolher harness entre CLI, preview nativo ou ambos durante a fase de fundação. | Em aberto | A opção precisa inspecionar capabilities sem app Tauri; um executável CLI de diagnóstico é requisito mínimo. |
 | D-014 | Escolher biblioteca RTC/codec e suas versões depois das POCs de pipeline/interoperabilidade. | Em aberto | Comparar integração nativa, licença, codecs, desempenho, manutenção e Teams interop; não implementar protocolo próprio sem requisito comprovado. |
+| D-015 | Priorizar, nesta etapa, uma fatia Linux em KDE Plasma/Wayland com captura consentida via XDG Portal e transporte PipeWire. | Aceita como foco temporário | Não remove macOS/Windows do escopo final. Não avançar adapters dessas plataformas enquanto o foco atual estiver ativo; registrar build, teste de contrato e runtime Linux separadamente. |
 
 ## Autoridade das decisões
 
