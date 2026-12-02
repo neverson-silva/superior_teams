@@ -336,9 +336,12 @@ impl MacAudioCapture {
             audio_unit_from_device_id_uninitialized(device_id, true)
                 .map_err(|error| MacAudioCaptureError::AudioUnit(error.to_string()))?,
         );
+        // AUHAL bus 1 exposes the physical device format on input scope.
+        // `input_stream_format()` reads the client-facing output scope and can
+        // still contain the unit's default format before we configure it.
         let device_format = session
             .unit()
-            .input_stream_format()
+            .stream_format(Scope::Input, Element::Input)
             .map_err(|error| MacAudioCaptureError::AudioUnit(error.to_string()))?;
         if device_format.channels == 0 || device_format.channels > MAX_AUDIO_CHANNELS {
             return Err(MacAudioCaptureError::UnsupportedChannelCount(
@@ -583,6 +586,14 @@ unsafe extern "C-unwind" fn audio_input_callback(
     // same refcon for this callback.
     let context = unsafe { &*(refcon.as_ptr().cast::<CallbackContext>()) };
     context.counters.callbacks.fetch_add(1, Ordering::Relaxed);
+    context
+        .counters
+        .last_render_bus_number
+        .store(u64::from(bus_number), Ordering::Relaxed);
+    context
+        .counters
+        .last_render_frame_count
+        .store(u64::from(frame_count), Ordering::Relaxed);
 
     if frame_count > context.maximum_frames {
         context
@@ -663,17 +674,13 @@ unsafe extern "C-unwind" fn audio_input_callback(
             .counters
             .last_render_status
             .store(status, Ordering::Relaxed);
-        context
-            .counters
-            .last_render_bus_number
-            .store(u64::from(bus_number), Ordering::Relaxed);
-        context
-            .counters
-            .last_render_frame_count
-            .store(u64::from(frame_count), Ordering::Relaxed);
         context.pool.recycle(samples);
         return status;
     }
+    context
+        .counters
+        .last_render_status
+        .store(NO_ERROR, Ordering::Relaxed);
 
     // SAFETY: CoreAudio supplied a valid timestamp pointer for this callback.
     let timestamp = unsafe { timestamp.as_ref() };
@@ -716,10 +723,6 @@ unsafe extern "C-unwind" fn audio_input_callback(
                 .counters
                 .blocks_queued
                 .fetch_add(1, Ordering::Relaxed);
-            context
-                .counters
-                .last_render_status
-                .store(NO_ERROR, Ordering::Relaxed);
         }
         Err(block) => {
             context
