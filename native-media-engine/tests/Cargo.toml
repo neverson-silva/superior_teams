@@ -174,6 +174,10 @@ name = "macos_screen_capture_lifecycle"
 path = "macos/screen_capture_lifecycle.rs"
 
 [[test]]
+name = "macos_media_clock_synchronization"
+path = "macos/media_clock_synchronization.rs"
+
+[[test]]
 name = "macos_screen_window_capture"
 path = "macos/screen_window_capture.rs"
 

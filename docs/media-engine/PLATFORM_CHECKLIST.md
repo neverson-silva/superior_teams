@@ -59,7 +59,8 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 - [x] Capturar pelo CoreAudio process tap o tom de playback, validar amostras/timestamps e encerrar corretamente após consentimento TCC.
 - [ ] **Parcial** Validar duração longa, taxas/canais alternativos, ausência/ocupação/hotplug de endpoint, negação/revogação e cleanup após falha de inicialização.
 - [ ] **Pendente** Medir latência e glitches do caminho acústico e repetir em outros dispositivos; CPU, energia e latência também entram na baseline pendente.
-- [ ] **Pendente** Conectar playout contínuo ao decoder e implementar/validar sincronização A/V, resampling, AEC, VAD e denoise/AGC.
+- [x] Normalizar PTS de AVFoundation e ScreenCaptureKit para o host clock via `CMSyncConvertTime`, compatível com timestamps host do CoreAudio; teste físico câmera + microfone observou skew de 70,8 ms sem fallback de timestamp ([evidência](evidence/macos/media-clock-synchronization/2026-12-02/run-01.json)).
+- [ ] **Pendente** Validar drift/jitter em sessão longa, latência ponta a ponta e sincronização contínua de playout A/V; conectar playout ao decoder e implementar/validar resampling, AEC, VAD e denoise/AGC.
 
 ### GPU, composição e codecs
 
@@ -80,7 +81,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 
 - [x] Manter testes de plataforma em arquivos externos sob `native-media-engine/tests/macos/`; testes físicos/permissões são opt-in e ignorados pela suíte padrão.
 - [x] Manter uma política de retry limitado e testada para indisponibilidade transitória de câmera, microfone, saída e system tap; cada tentativa tem limite e cleanup, e falhas definitivas de permissão/configuração não entram em retry. A adoção foi auditada nos testes físicos atuais.
-- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 19 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 20 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
 - [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, app, Metal, compositor e VideoToolbox têm evidência física registrada; continuam abertos apenas os cenários parciais descritos acima e abaixo.
 
 ### Próximas validações macOS

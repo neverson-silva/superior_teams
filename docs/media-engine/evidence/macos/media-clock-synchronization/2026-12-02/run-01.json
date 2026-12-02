@@ -1,0 +1,41 @@
+{
+  "schema": "superiorteams.native-media-engine.media-clock-synchronization.v1",
+  "captured_at": "2026-12-02",
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "cpu": "Apple M4"
+  },
+  "executions": [
+    {
+      "scenario": "AVFoundation camera and CoreAudio microphone use the host-clock domain",
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_media_clock_synchronization camera_and_microphone_timestamps_share_the_host_clock -- --ignored --exact --nocapture",
+      "result": "passed",
+      "camera_synchronization_clock_available": true,
+      "camera_timestamp_fallbacks": 0,
+      "microphone_timestamp_fallbacks": 0,
+      "camera_timestamp_ns": 328733337200000,
+      "microphone_timestamp_ns": 328733408002666,
+      "absolute_skew_ns": 70802666,
+      "reported_skew_ms": 70,
+      "asserted_maximum_skew_ns": 5000000000,
+      "stream_stop": "clean"
+    },
+    {
+      "scenario": "ScreenCaptureKit stream exposes a synchronization clock and emits normalized timestamps",
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_screen_capture_lifecycle authorized_screen_capture_delivers_native_frames_and_stops -- --ignored --exact --nocapture",
+      "result": "passed",
+      "synchronization_clock_available": true,
+      "timestamp_fallbacks": 0,
+      "native_frame_delivered": true,
+      "stream_stop": "clean"
+    }
+  ],
+  "scope_and_limits": [
+    "AVFoundation and ScreenCaptureKit presentation timestamps are converted with CMSyncConvertTime to the CoreMedia host clock domain used for CoreAudio host timestamps.",
+    "The physical camera/microphone comparison is a bounded sample of stream timestamps; it is not an end-to-end latency measurement or long-duration drift/jitter validation.",
+    "Continuous A/V synchronization, resampling, playout, AEC, and long-session drift correction remain unvalidated."
+  ]
+}

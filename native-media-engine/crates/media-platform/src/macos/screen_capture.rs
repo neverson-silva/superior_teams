@@ -8,8 +8,8 @@ use std::{
     ffi::c_void,
     fmt,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -26,7 +26,7 @@ use objc2_core_graphics::{
     CGDisplayPixelsHigh, CGDisplayPixelsWide, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess,
 };
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{
     NSArray, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSThread,
@@ -43,6 +43,7 @@ use superiorteams_media_core::{
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
+use super::clock::{host_clock_now_ns, to_host_clock_time};
 use super::core_video::frame_from_pixel_buffer;
 
 const MAX_QUEUE_CAPACITY: usize = 8;
@@ -222,6 +223,10 @@ pub struct MacScreenCaptureMetrics {
     /// Samples with an unknown status value; these fail closed and are skipped.
     pub frames_unknown_status: u64,
     pub frames_rejected: u64,
+    pub synchronization_clock_available: bool,
+    /// Frames whose ScreenCaptureKit timestamp was invalid or could not be
+    /// converted to the host clock and therefore used host-clock arrival time.
+    pub timestamp_fallbacks: u64,
     pub deferred_release_overflows: u64,
     pub stream_failures: u64,
     pub last_stream_error: Option<String>,
@@ -235,6 +240,8 @@ struct CaptureStats {
     missing_status: AtomicU64,
     unknown_status: AtomicU64,
     rejected: AtomicU64,
+    synchronization_clock_available: AtomicBool,
+    timestamp_fallbacks: AtomicU64,
     release_overflows: AtomicU64,
     stream_failures: AtomicU64,
     last_stream_error: Mutex<Option<String>>,
@@ -1083,7 +1090,7 @@ impl MacScreenCapture {
             sequence: AtomicU64::new(0),
             source_name: target.source_name(),
             source_identity: target.source_identity(),
-            started_at: std::time::Instant::now(),
+            synchronization_clock: OnceLock::new(),
         });
         let callback_queue = DispatchQueue::new(
             "com.superiorteams.native-media-engine.screencapture",
@@ -1104,6 +1111,15 @@ impl MacScreenCapture {
                 Some(delegate_protocol),
             )
         };
+        // ScreenCaptureKit timestamps are expressed in this stream's own
+        // synchronization clock. Retain it before capture starts so callbacks
+        // can normalize their frames to the same host clock as CoreAudio.
+        if let Some(clock) = unsafe { stream.synchronizationClock() } {
+            let _ = output.ivars().synchronization_clock.set(clock);
+            stats
+                .synchronization_clock_available
+                .store(true, Ordering::Relaxed);
+        }
         // SAFETY: The serial dispatch queue and output delegate are retained
         // for the full stream lifetime; callbacks use bounded queue operations.
         unsafe {
@@ -1171,6 +1187,11 @@ impl MacScreenCapture {
             frames_missing_status: self.stats.missing_status.load(Ordering::Relaxed),
             frames_unknown_status: self.stats.unknown_status.load(Ordering::Relaxed),
             frames_rejected: self.stats.rejected.load(Ordering::Relaxed),
+            synchronization_clock_available: self
+                .stats
+                .synchronization_clock_available
+                .load(Ordering::Relaxed),
+            timestamp_fallbacks: self.stats.timestamp_fallbacks.load(Ordering::Relaxed),
             deferred_release_overflows: self.stats.release_overflows.load(Ordering::Relaxed),
             stream_failures: self.stats.stream_failures.load(Ordering::Relaxed),
             last_stream_error: self
@@ -1293,7 +1314,7 @@ struct ScreenStreamOutputIvars {
     sequence: AtomicU64,
     source_name: String,
     source_identity: String,
-    started_at: std::time::Instant,
+    synchronization_clock: OnceLock<Retained<CMClock>>,
 }
 
 define_class!(
@@ -1308,7 +1329,7 @@ define_class!(
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn stream_did_output_sample_buffer_of_type(
             &self,
-            _stream: &SCStream,
+            stream: &SCStream,
             sample_buffer: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
@@ -1350,7 +1371,35 @@ define_class!(
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let presentation_time = unsafe { sample_buffer.presentation_time_stamp() };
+            let source_timestamp = unsafe { sample_buffer.presentation_time_stamp() };
+            let mut synchronization_clock = self.ivars().synchronization_clock.get();
+            if synchronization_clock.is_none()
+                && let Some(clock) = unsafe { stream.synchronizationClock() }
+            {
+                let _ = self.ivars().synchronization_clock.set(clock);
+                synchronization_clock = self.ivars().synchronization_clock.get();
+                self.ivars()
+                    .stats
+                    .synchronization_clock_available
+                    .store(synchronization_clock.is_some(), Ordering::Relaxed);
+            }
+            let presentation_time =
+                synchronization_clock.and_then(|clock| to_host_clock_time(source_timestamp, clock));
+            let Some(arrival_time_ns) = host_clock_now_ns() else {
+                self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if presentation_time.is_none() {
+                self.ivars()
+                    .stats
+                    .timestamp_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: kCMTimeInvalid is an immutable Core Media constant. The
+            // helper uses the host-clock arrival timestamp when conversion is
+            // unavailable.
+            let invalid_timestamp = unsafe { objc2_core_media::kCMTimeInvalid };
+            let presentation_time = presentation_time.unwrap_or(invalid_timestamp);
             let result = frame_from_pixel_buffer(
                 pixel_buffer,
                 &self.ivars().source_name,
@@ -1360,7 +1409,7 @@ define_class!(
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1),
                 presentation_time,
-                self.ivars().started_at.elapsed().as_nanos(),
+                u128::from(arrival_time_ns),
             );
             let Ok((metadata, resource)) = result else {
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
