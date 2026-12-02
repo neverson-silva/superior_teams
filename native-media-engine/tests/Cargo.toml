@@ -21,6 +21,9 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+superiorteams-media-platform = { path = "../crates/media-platform" }
+
 [[test]]
 name = "capability_contracts"
 path = "common/capability_contracts.rs"
@@ -258,4 +261,8 @@ path = "macos/video_toolbox_encoder.rs"
 [[test]]
 name = "macos_video_toolbox_session"
 path = "macos/video_toolbox_session.rs"
+
+[[test]]
+name = "windows_media_foundation_inventory"
+path = "windows/media_foundation_inventory.rs"
 

@@ -1,6 +1,6 @@
 # Limitações e riscos conhecidos
 
-**Status:** limitações da implementação incremental standalone. O foco temporário atual é macOS (D-017); o trabalho Linux/Windows existente e suas evidências permanecem preservados, mas não recebem novos incrementos específicos nesta fase. `camera-preview` é diagnóstico visual opt-in. O pipeline de mídia local completo ainda não está implementado.
+**Status:** limitações da implementação incremental standalone. O foco temporário atual é Windows 11 (D-018); as implementações e evidências Linux/macOS permanecem preservadas. `camera-preview` é diagnóstico visual opt-in. O pipeline de mídia local completo ainda não está implementado.
 
 ## Limites de evidência
 
@@ -15,7 +15,7 @@
 - Em validação separada na VM Fedora 45 `aarch64` com KDE Plasma/KWin, Wayland e PipeWire, a suíte Linux registrada passou; a fonte GStreamer NV12 sintética forneceu 59 buffers em 2 s ao adapter PipeWire Video/Source. O teste opt-in de captura PipeWire no node físico 84 da câmera UVC `/dev/video1` passou com frames YUY2 160×90; o CLI recebeu 39 frames em 3 s, todos MemFd, 1.123.200 bytes copiados, timestamps PipeWire em todos e zero falhas de cópia/buffers malformados. Playback e monitor trocaram 144.000 frames e o tom apareceu no monitor; a captura do source de microfone recebeu samples silenciosos. O teste Portal real entregou frames; a GPU disponível foi `llvmpipe`. Aceleração GPU não foi validada. Esses resultados provam somente os fluxos executados nesta VM.
 - A auditoria do app Tauri é estática. Ela mostra caminhos e contratos existentes, não confirma qual hardware ou backend ficou ativo em uma chamada.
 - O workspace Cargo inicial existe; os nomes de crates nativos na arquitetura ainda são ilustrativos e podem ser consolidados.
-- No Mac, cargo test --workspace --all-targets --quiet passou sem falhas; 15 integrações físicas/permissão permanecem ignoradas por padrão. cargo fmt --all -- --check e cargo clippy --workspace --all-targets -- -D warnings passaram no Mac. A cobertura do core no Mac é 211/248 branches (85,08%) e 1.199/1.444 linhas (83,03%); 37 branches do modelo Linux não foram cobertos por fixtures. Separadamente, a VM Fedora 45 arm64 passou a suíte Linux com 168 aprovados, 0 falhas e 10 ignorados, conforme os fluxos PipeWire descritos acima. Esse runtime ainda não valida microfone físico em geral, revogação/nova seleção explícita do Portal, GPU acelerada, hotplug físico ou os outros perfis Linux; a recuperação da stream após restart do PipeWire passou e uma câmera UVC específica passou por V4L2 e PipeWire. Windows ainda não tem adapter.
+- No Mac, cargo test --workspace --all-targets --quiet passou sem falhas; 15 integrações físicas/permissão permanecem ignoradas por padrão. cargo fmt --all -- --check e cargo clippy --workspace --all-targets -- -D warnings passaram no Mac. A cobertura do core no Mac é 211/248 branches (85,08%) e 1.199/1.444 linhas (83,03%); 37 branches do modelo Linux não foram cobertos por fixtures. Separadamente, a VM Fedora 45 arm64 passou a suíte Linux com 168 aprovados, 0 falhas e 10 ignorados, conforme os fluxos PipeWire descritos acima. Esse runtime ainda não valida microfone físico em geral, revogação/nova seleção explícita do Portal, GPU acelerada, hotplug físico ou os outros perfis Linux; a recuperação da stream após restart do PipeWire passou e uma câmera UVC específica passou por V4L2 e PipeWire. Windows agora tem inventário passivo Media Foundation validado; captura, áudio, tela e GPU nativos permanecem pendentes.
 
 ## Riscos técnicos
 
@@ -29,7 +29,7 @@ Wayland e X11, GNOME/KDE/wlroots, XDG Portal, PipeWire/session manager, PulseAud
 
 ### Diferenças de APIs e hardware Windows
 
-Media Foundation, WGC, WASAPI, D3D e codecs disponíveis variam por versão, device, driver, perfil e políticas do sistema. A escolha de D3D11 como base inicial é uma hipótese de cobertura/compatibilidade; D3D12 somente entra quando uma necessidade medida justificar o custo. Builds cruzadas não confirmam picker, permissões ou device real.
+Media Foundation, WGC, WASAPI, D3D e codecs disponíveis variam por versão, device, driver, perfil e políticas do sistema. O host ARM64 atual executou enumeração passiva Media Foundation, mas é uma VM com GPU `VMware SVGA 3D`; os MFTs H.264/HEVC descobertos reportaram `hardware=false`. Nenhuma captura ou sessão de codec foi aberta, então este resultado não valida aceleração física. A captura ativa ainda exige uma estratégia COM segura compatível com o contrato `NativeFrameResource: Send + Sync`; não marcar uma amostra `IMFSample` como `Send`/`Sync` sem uma garantia de threading e ownership demonstrada. A escolha de D3D11 como base inicial é uma hipótese de cobertura/compatibilidade; D3D12 somente entra quando uma necessidade medida justificar o custo. Builds cruzadas não confirmam picker, permissões ou device real.
 
 ### Áudio realtime
 

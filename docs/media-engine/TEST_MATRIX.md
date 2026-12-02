@@ -1,6 +1,6 @@
 # Matriz de testes — Native Media Engine
 
-**Status:** o foco atual de implementação e validação é macOS (D-017); resultados dos sistemas permanecem separados. No Mac, `cargo test --workspace --all-targets --quiet` passou sem falhas; 15 integrações físicas/permissão seguem ignoradas por padrão. Na VM Fedora, `cargo test --offline --workspace --all-targets --quiet` passou com 168 aprovados, 0 falhas e 10 ignorados; `cargo fmt --all -- --check` e `cargo clippy --offline --workspace --all-targets -- -D warnings` também passaram no Linux. Esses resultados Linux já registrados não são alterados por esta mudança de prioridade.
+**Status:** o foco atual de implementação e validação é Windows 11 (D-018); resultados dos sistemas permanecem separados. No Mac, `cargo test --workspace --all-targets --quiet` passou sem falhas; 15 integrações físicas/permissão seguem ignoradas por padrão. Na VM Fedora, `cargo test --offline --workspace --all-targets --quiet` passou com 168 aprovados, 0 falhas e 10 ignorados; `cargo fmt --all -- --check` e `cargo clippy --offline --workspace --all-targets -- -D warnings` também passaram no Linux. Esses resultados Linux já registrados não são alterados por esta mudança de prioridade.
 
 Em 02/12/2026, os testes físicos opt-in de câmera AVFoundation, câmera→Metal, composição Metal, saída CoreAudio, microfone e process tap de áudio do sistema passaram. O compositor foi exercitado com dois CVPixelBuffers NV12 reais e YUYV reais; cada composição produziu textura BGRA privada 640×360 com três dispatches compute e zero blits/readbacks. A composição YUYV teve três execuções release, 5 warmups e 100 amostras por rodada usando pares novos de frames AVFoundation; p95 GPU ficou entre 0,094 e 0,1127 ms, sem drops de fila ou frames rejeitados. A amostragem não mede sincronização de câmeras independentes nem apresentação. O tap capturou o tom reproduzido de 440 Hz e confirmou consumo da fila. O novo `tests/macos/audio_acoustic_loopback.rs` também passou no MacBook Pro: 24.000 frames foram enviados a “Alto-falantes (MacBook Pro)” e 32.256 frames retornaram pelo “Microfone (MacBook Pro)”; a amplitude de 440 Hz foi 0,01482, contra baseline 0,00055.
 
@@ -95,11 +95,15 @@ No fluxo `screen-capture --pick`, o lab abre primeiro uma janela host nativa; é
 - No Mac, executar apenas regras puras, mocks e testes de classificação que não aleguem execução de APIs Linux.
 - O runtime KDE/Wayland da VM já foi validado; continua pendente uma sessão X11 pura e ampliar cobertura para outros desktops Linux. Registrar GPU/driver, backend Portal e servidor de áudio reais em cada ambiente.
 
-### Windows — implementação e validação manual futura
+### Windows 11 ARM64 — build e inventário passivo Media Foundation validados; captura e hardware pendentes
 
-- Implementar suites comuns e específicas para Media Foundation, WASAPI, WGC, D3D/DXGI, codecs, permissões e recuperação de device.
+Em 02/12/2026, o host ARM64 reportou Windows `10.0.26300` (linha compatível com Windows 11; nome do produto retornado pelo sistema: `Windows 10 Pro`) e GPU `VMware SVGA 3D`. A máquina está virtualizada. Rust/Cargo 1.100.1 (`aarch64-pc-windows-msvc`), Visual Studio Build Tools 2022 17.14.45 (MSVC 19.44.35230) e Windows SDK 10.0.26100.0 foram inicializados por `VsDevCmd.bat -no_logo -host_arch=arm64 -arch=arm64`. `cargo build --workspace --locked`, `cargo check -p superiorteams-media-platform --target aarch64-pc-windows-msvc` e `cargo build -p superiorteams-media-engine-lab --target aarch64-pc-windows-msvc` passaram; o build do workspace registra warnings existentes de statement inalcançável no lab e dependência de teste não usada pelo alvo padrão. O teste nativo `cargo test -p superiorteams-media-engine-tests --target aarch64-pc-windows-msvc --test windows_media_foundation_inventory -- --nocapture` passou (1 aprovado, 0 falhas), e `media-engine-lab capabilities --json` executou no host.
+
+O inventário Media Foundation retornou uma câmera (`VMware Virtual USB Video Device`) e um MFT para cada caminho H.264/HEVC de encode/decode (`H264 Encoder MFT`, `HEVCVideoExtensionEncoder`, `Microsoft H264 Video Decoder MFT`, `HEVCVideoExtension`). Os quatro MFTs reportaram `hardware=false`; nenhum foi ativado e nenhum stream foi criado. Isso valida a chamada nativa de inventário e os resultados de registro neste guest, não captura, encode/decode de frames nem aceleração física. Como verificação de formatação, `rustfmt` passou nos três arquivos Rust alterados; `cargo fmt --all -- --check` ainda aponta a diferença preexistente em `tests/macos/p010_videotoolbox_roundtrip.rs`, que foi preservada.
+
+- Ampliar as suites Windows para captura ativa e sessões de codec Media Foundation, WASAPI, WGC, D3D/DXGI, permissões e recuperação de device.
 - No Mac, executar apenas regras puras, mocks e verificações de código que não aleguem execução de APIs Windows.
-- Quando houver host Windows, cobrir versões suportadas, device de câmera/áudio real, captura de janela/tela e confirmação do encoder/decoder selecionado no hardware testado.
+- Neste host Windows ARM64, ainda cobrir device de câmera/áudio real, captura de janela/tela e confirmação do encoder/decoder selecionado no hardware testado.
 
 ## Regras de aprovação
 
