@@ -31,7 +31,7 @@ use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use superiorteams_media_core::{
     capability::{CapabilityRecord, EvidenceLevel, ResourceKind},
@@ -53,6 +53,62 @@ pub struct MacScreenDisplay {
     pub display_id: u32,
     pub width_pixels: usize,
     pub height_pixels: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MacScreenWindow {
+    /// Runtime Core Graphics window identifier; rediscover it before capture.
+    pub window_id: u32,
+    pub title: Option<String>,
+    pub application_name: Option<String>,
+    pub bundle_identifier: Option<String>,
+    /// Inventory estimate from the display with the largest window overlap.
+    /// A started capture target uses ScreenCaptureKit's exact filter scale.
+    pub width_pixels: usize,
+    /// Inventory estimate from the display with the largest window overlap.
+    pub height_pixels: usize,
+    pub on_screen: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MacScreenCaptureTarget {
+    Display(MacScreenDisplay),
+    Window(MacScreenWindow),
+}
+
+impl MacScreenCaptureTarget {
+    pub fn width_pixels(&self) -> usize {
+        match self {
+            Self::Display(display) => display.width_pixels,
+            Self::Window(window) => window.width_pixels,
+        }
+    }
+
+    pub fn height_pixels(&self) -> usize {
+        match self {
+            Self::Display(display) => display.height_pixels,
+            Self::Window(window) => window.height_pixels,
+        }
+    }
+
+    fn source_name(&self) -> String {
+        match self {
+            Self::Display(display) => format!("Display {}", display.display_id),
+            Self::Window(window) => window
+                .title
+                .clone()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| format!("Window {}", window.window_id)),
+        }
+    }
+
+    fn source_identity(&self) -> String {
+        match self {
+            Self::Display(display) => display.display_id.to_string(),
+            Self::Window(window) => window.window_id.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,11 +238,55 @@ pub fn discover_screen_displays() -> Result<Vec<MacScreenDisplay>, MacScreenCapt
         return Err(MacScreenCaptureError::PermissionNotGranted);
     }
     let content = query_shareable_content()?;
+    Ok(screen_displays_from_content(&content))
+}
+
+/// Discover on-screen application windows available to ScreenCaptureKit.
+/// This reads Screen Recording authorization and shareable-content metadata;
+/// it never starts a stream or requests permission.
+pub fn discover_screen_windows() -> Result<Vec<MacScreenWindow>, MacScreenCaptureError> {
+    if !screen_capture_access_granted() {
+        return Err(MacScreenCaptureError::PermissionNotGranted);
+    }
+    let content = query_shareable_content()?;
+    screen_windows_from_content(&content)
+}
+
+fn screen_displays_from_content(content: &SCShareableContent) -> Vec<MacScreenDisplay> {
     let displays = unsafe { content.displays() };
     let mut results = Vec::with_capacity(displays.count());
     for index in 0..displays.count() {
         let display = displays.objectAtIndex(index);
         results.push(screen_display(&display));
+    }
+    results
+}
+
+fn screen_windows_from_content(
+    content: &SCShareableContent,
+) -> Result<Vec<MacScreenWindow>, MacScreenCaptureError> {
+    let windows = unsafe { content.windows() };
+    let mut results = Vec::with_capacity(windows.count());
+    for index in 0..windows.count() {
+        let window = windows.objectAtIndex(index);
+        // Layer zero is the normal application-window layer. Excluding hidden
+        // windows and system overlays keeps IDs usable for interactive capture.
+        if !unsafe { window.isOnScreen() } || unsafe { window.windowLayer() } != 0 {
+            continue;
+        }
+        let point_pixel_scale = screen_window_point_pixel_scale(content, &window).ok_or(
+            MacScreenCaptureError::WindowDisplayScaleUnavailable(unsafe { window.windowID() }),
+        )?;
+        let frame = unsafe { window.frame() };
+        let info = screen_window(
+            &window,
+            frame.size.width,
+            frame.size.height,
+            point_pixel_scale,
+        )?;
+        if info.width_pixels > 0 && info.height_pixels > 0 {
+            results.push(info);
+        }
     }
     Ok(results)
 }
@@ -207,8 +307,12 @@ pub(super) fn screen_capture_inventory_report() -> Vec<CapabilityRecord> {
         ];
     }
 
-    match discover_screen_displays() {
-        Ok(displays) => {
+    match query_shareable_content().and_then(|content| {
+        let displays = screen_displays_from_content(&content);
+        let windows = screen_windows_from_content(&content)?;
+        Ok((displays, windows))
+    }) {
+        Ok((displays, windows)) => {
             let mut records = vec![
                 CapabilityRecord::new(
                     ResourceKind::ScreenCapture,
@@ -222,6 +326,7 @@ pub(super) fn screen_capture_inventory_report() -> Vec<CapabilityRecord> {
                 )
                 .with_fact("authorization", "authorized")
                 .with_fact("display_count", displays.len().to_string())
+                .with_fact("window_count", windows.len().to_string())
                 .with_fact("permission_requested", "false")
                 .with_fact("capture_started", "false"),
             ];
@@ -237,6 +342,32 @@ pub(super) fn screen_capture_inventory_report() -> Vec<CapabilityRecord> {
                     .with_fact("display_id", display.display_id.to_string())
                     .with_fact("width_pixels", display.width_pixels.to_string())
                     .with_fact("height_pixels", display.height_pixels.to_string())
+                    .with_fact("capture_started", "false")
+                    .with_fact("permission_requested", "false"),
+                );
+            }
+            for window in windows {
+                records.push(
+                    CapabilityRecord::new(
+                        ResourceKind::ScreenCapture,
+                        "screen-capture-kit",
+                        EvidenceLevel::Probed,
+                        None::<String>,
+                    )
+                    .with_fact("window_id", window.window_id.to_string())
+                    .with_fact("title", window.title.unwrap_or_default())
+                    .with_fact(
+                        "application_name",
+                        window.application_name.unwrap_or_default(),
+                    )
+                    .with_fact(
+                        "bundle_identifier",
+                        window.bundle_identifier.unwrap_or_default(),
+                    )
+                    .with_fact("width_pixels", window.width_pixels.to_string())
+                    .with_fact("height_pixels", window.height_pixels.to_string())
+                    .with_fact("on_screen", window.on_screen.to_string())
+                    .with_fact("active", window.active.to_string())
                     .with_fact("capture_started", "false")
                     .with_fact("permission_requested", "false"),
                 );
@@ -303,13 +434,129 @@ fn screen_display(display: &SCDisplay) -> MacScreenDisplay {
     }
 }
 
+fn desktop_independent_window_filter(window: &SCWindow) -> Retained<SCContentFilter> {
+    // SAFETY: `window` is retained by its `SCShareableContent` owner and the
+    // filter initializer retains the window for the lifetime of the stream.
+    unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window) }
+}
+
+fn screen_window_point_pixel_scale(content: &SCShareableContent, window: &SCWindow) -> Option<f64> {
+    // Shareable-content window frames and display frames are both in points.
+    // Derive inventory dimensions from the display with the largest overlap;
+    // capture itself uses ScreenCaptureKit's exact filter scale below.
+    let window_frame = unsafe { window.frame() };
+    if !window_frame.origin.x.is_finite()
+        || !window_frame.origin.y.is_finite()
+        || !window_frame.size.width.is_finite()
+        || !window_frame.size.height.is_finite()
+        || window_frame.size.width <= 0.0
+        || window_frame.size.height <= 0.0
+    {
+        return None;
+    }
+
+    let displays = unsafe { content.displays() };
+    let mut best: Option<(f64, f64)> = None;
+    for index in 0..displays.count() {
+        let display = displays.objectAtIndex(index);
+        let display_frame = unsafe { display.frame() };
+        let display_id = unsafe { display.displayID() };
+        let display_width_points = unsafe { display.width() } as f64;
+        let display_height_points = unsafe { display.height() } as f64;
+        if display_width_points <= 0.0 || display_height_points <= 0.0 {
+            continue;
+        }
+        let scale_x = CGDisplayPixelsWide(display_id) as f64 / display_width_points;
+        let scale_y = CGDisplayPixelsHigh(display_id) as f64 / display_height_points;
+        if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+            continue;
+        }
+
+        let overlap_width = (window_frame.origin.x + window_frame.size.width)
+            .min(display_frame.origin.x + display_frame.size.width)
+            - window_frame.origin.x.max(display_frame.origin.x);
+        let overlap_height = (window_frame.origin.y + window_frame.size.height)
+            .min(display_frame.origin.y + display_frame.size.height)
+            - window_frame.origin.y.max(display_frame.origin.y);
+        let overlap_area = overlap_width.max(0.0) * overlap_height.max(0.0);
+        if overlap_area > best.map_or(0.0, |(area, _)| area) {
+            best = Some((overlap_area, (scale_x + scale_y) / 2.0));
+        }
+    }
+    best.filter(|(overlap, _)| *overlap > 0.0)
+        .map(|(_, scale)| scale)
+}
+
+fn screen_window(
+    window: &SCWindow,
+    width_points: f64,
+    height_points: f64,
+    point_pixel_scale: f64,
+) -> Result<MacScreenWindow, MacScreenCaptureError> {
+    // SAFETY: ScreenCaptureKit owns these immutable metadata objects while
+    // their containing shareable-content instance remains alive.
+    let window_id = unsafe { window.windowID() };
+    let title = unsafe { window.title() }.map(|title| title.to_string());
+    let application = unsafe { window.owningApplication() };
+    let application_name = application
+        .as_ref()
+        .map(|application| unsafe { application.applicationName() }.to_string());
+    let bundle_identifier = application
+        .as_ref()
+        .map(|application| unsafe { application.bundleIdentifier() }.to_string());
+    let width_pixels = screen_dimension_pixels(width_points, point_pixel_scale);
+    let height_pixels = screen_dimension_pixels(height_points, point_pixel_scale);
+    let Some(width_pixels) = width_pixels else {
+        return Err(MacScreenCaptureError::InvalidWindowDimensions {
+            window_id,
+            width_points,
+            height_points,
+            point_pixel_scale,
+        });
+    };
+    let Some(height_pixels) = height_pixels else {
+        return Err(MacScreenCaptureError::InvalidWindowDimensions {
+            window_id,
+            width_points,
+            height_points,
+            point_pixel_scale,
+        });
+    };
+    Ok(MacScreenWindow {
+        window_id,
+        title,
+        application_name,
+        bundle_identifier,
+        width_pixels,
+        height_pixels,
+        on_screen: unsafe { window.isOnScreen() },
+        active: unsafe { window.isActive() },
+    })
+}
+
+fn screen_dimension_pixels(points: f64, point_pixel_scale: f64) -> Option<usize> {
+    if !points.is_finite()
+        || points <= 0.0
+        || !point_pixel_scale.is_finite()
+        || point_pixel_scale <= 0.0
+    {
+        return None;
+    }
+    let pixels = (points * point_pixel_scale).ceil();
+    if !pixels.is_finite() || pixels > usize::MAX as f64 {
+        None
+    } else {
+        Some(pixels as usize)
+    }
+}
+
 pub struct MacScreenCapture {
     stream: Option<Retained<SCStream>>,
     output: Option<Retained<ScreenStreamOutput>>,
     callback_queue: Option<DispatchRetained<DispatchQueue>>,
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
-    display: MacScreenDisplay,
+    target: MacScreenCaptureTarget,
     release_sender: Option<SyncSender<VideoFrame>>,
     release_worker: Option<JoinHandle<()>>,
 }
@@ -356,12 +603,55 @@ impl MacScreenCapture {
                 &excluded_windows,
             )
         };
+        Self::start_with_filter(
+            filter,
+            MacScreenCaptureTarget::Display(display_info),
+            config,
+        )
+    }
+
+    /// Start a desktop-independent window stream by the `window_id` returned
+    /// by [`discover_screen_windows`]. This does not open the system picker.
+    /// The host must have completed AppKit initialization on the main thread;
+    /// command-line hosts should run their AppKit launch lifecycle first.
+    pub fn start_window(
+        window_id: u32,
+        config: MacScreenCaptureConfig,
+    ) -> Result<Self, MacScreenCaptureError> {
+        if !screen_capture_access_granted() {
+            return Err(MacScreenCaptureError::PermissionNotGranted);
+        }
+        let content = query_shareable_content()?;
+        let windows = unsafe { content.windows() };
+        let window = (0..windows.count())
+            .map(|index| windows.objectAtIndex(index))
+            .find(|window| unsafe { window.windowID() } == window_id)
+            .ok_or(MacScreenCaptureError::WindowIdNotFound(window_id))?;
+        if !unsafe { window.isOnScreen() } || unsafe { window.windowLayer() } != 0 {
+            return Err(MacScreenCaptureError::WindowNotCapturable(window_id));
+        }
+        let filter = desktop_independent_window_filter(&window);
+        let content_rect = unsafe { filter.contentRect() };
+        let window_info = screen_window(
+            &window,
+            content_rect.size.width,
+            content_rect.size.height,
+            f64::from(unsafe { filter.pointPixelScale() }),
+        )?;
+        Self::start_with_filter(filter, MacScreenCaptureTarget::Window(window_info), config)
+    }
+
+    fn start_with_filter(
+        filter: Retained<SCContentFilter>,
+        target: MacScreenCaptureTarget,
+        config: MacScreenCaptureConfig,
+    ) -> Result<Self, MacScreenCaptureError> {
         // SAFETY: SCStreamConfiguration is initialized by its documented
         // Objective-C initializer before its properties are configured.
         let stream_configuration = unsafe { SCStreamConfiguration::new() };
         unsafe {
-            stream_configuration.setWidth(display_info.width_pixels);
-            stream_configuration.setHeight(display_info.height_pixels);
+            stream_configuration.setWidth(target.width_pixels());
+            stream_configuration.setHeight(target.height_pixels());
             stream_configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             stream_configuration.setQueueDepth(3);
             stream_configuration.setMinimumFrameInterval(CMTime::new(
@@ -384,8 +674,8 @@ impl MacScreenCapture {
             stats: Arc::clone(&stats),
             release_frames: release_sender.clone(),
             sequence: AtomicU64::new(0),
-            display_name: format!("Display {}", display_info.display_id),
-            display_identity: display_info.display_id.to_string(),
+            source_name: target.source_name(),
+            source_identity: target.source_identity(),
             started_at: std::time::Instant::now(),
         });
         let callback_queue = DispatchQueue::new(
@@ -427,7 +717,7 @@ impl MacScreenCapture {
             callback_queue: Some(callback_queue),
             frames,
             stats,
-            display: display_info,
+            target,
             release_sender: Some(release_sender),
             release_worker: Some(release_worker),
         };
@@ -438,8 +728,22 @@ impl MacScreenCapture {
         Ok(capture)
     }
 
-    pub fn display(&self) -> &MacScreenDisplay {
-        &self.display
+    pub fn target(&self) -> &MacScreenCaptureTarget {
+        &self.target
+    }
+
+    pub fn display(&self) -> Option<&MacScreenDisplay> {
+        match &self.target {
+            MacScreenCaptureTarget::Display(display) => Some(display),
+            MacScreenCaptureTarget::Window(_) => None,
+        }
+    }
+
+    pub fn window(&self) -> Option<&MacScreenWindow> {
+        match &self.target {
+            MacScreenCaptureTarget::Display(_) => None,
+            MacScreenCaptureTarget::Window(window) => Some(window),
+        }
     }
 
     pub fn try_next_frame(&self) -> Option<VideoFrame> {
@@ -573,8 +877,8 @@ struct ScreenStreamOutputIvars {
     stats: Arc<CaptureStats>,
     release_frames: SyncSender<VideoFrame>,
     sequence: AtomicU64,
-    display_name: String,
-    display_identity: String,
+    source_name: String,
+    source_identity: String,
     started_at: std::time::Instant,
 }
 
@@ -635,8 +939,8 @@ define_class!(
             let presentation_time = unsafe { sample_buffer.presentation_time_stamp() };
             let result = frame_from_pixel_buffer(
                 pixel_buffer,
-                &self.ivars().display_name,
-                &self.ivars().display_identity,
+                &self.ivars().source_name,
+                &self.ivars().source_identity,
                 self.ivars()
                     .sequence
                     .fetch_add(1, Ordering::Relaxed)
@@ -728,15 +1032,30 @@ impl ScreenStreamOutput {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MacScreenCaptureError {
     PermissionNotGranted,
     ContentQuery(String),
     ContentQueryTimeout,
     ContentQueryDisconnected,
     NoShareableDisplay,
-    DisplayIndexOutOfRange { requested: usize, count: usize },
-    InvalidDisplayDimensions { width: usize, height: usize },
+    DisplayIndexOutOfRange {
+        requested: usize,
+        count: usize,
+    },
+    InvalidDisplayDimensions {
+        width: usize,
+        height: usize,
+    },
+    WindowIdNotFound(u32),
+    WindowNotCapturable(u32),
+    WindowDisplayScaleUnavailable(u32),
+    InvalidWindowDimensions {
+        window_id: u32,
+        width_points: f64,
+        height_points: f64,
+        point_pixel_scale: f64,
+    },
     Queue(VideoFrameQueueError),
     ReleaseWorkerStart(String),
     ReleaseWorkerPanicked,
@@ -761,6 +1080,10 @@ impl fmt::Display for MacScreenCaptureError {
             Self::NoShareableDisplay => formatter.write_str("ScreenCaptureKit found no shareable display"),
             Self::DisplayIndexOutOfRange { requested, count } => write!(formatter, "display index {requested} is outside the available range (count: {count})"),
             Self::InvalidDisplayDimensions { width, height } => write!(formatter, "ScreenCaptureKit display has invalid pixel dimensions {width}x{height}"),
+            Self::WindowIdNotFound(window_id) => write!(formatter, "ScreenCaptureKit window ID {window_id} is no longer available"),
+            Self::WindowNotCapturable(window_id) => write!(formatter, "ScreenCaptureKit window ID {window_id} is not an on-screen application window"),
+            Self::WindowDisplayScaleUnavailable(window_id) => write!(formatter, "could not determine the display scale for ScreenCaptureKit window {window_id}"),
+            Self::InvalidWindowDimensions { window_id, width_points, height_points, point_pixel_scale } => write!(formatter, "ScreenCaptureKit window {window_id} has invalid dimensions {width_points}x{height_points} points at scale {point_pixel_scale}"),
             Self::Queue(error) => write!(formatter, "invalid screen frame queue: {error}"),
             Self::ReleaseWorkerStart(error) => write!(formatter, "could not start screen-frame release worker: {error}"),
             Self::ReleaseWorkerPanicked => formatter.write_str("screen-frame release worker panicked"),

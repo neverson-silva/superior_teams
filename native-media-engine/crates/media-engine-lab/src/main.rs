@@ -8,6 +8,8 @@ use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
 mod macos_playback;
 #[cfg(target_os = "macos")]
 mod macos_preview;
+#[cfg(target_os = "macos")]
+mod macos_system_audio;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -134,6 +136,32 @@ fn main() {
         return;
     }
 
+    if command == Some("audio-system-capture") {
+        let seconds = match option_u64(&args, "--seconds", 5) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        if let Err(error) = macos_system_audio::run_system_audio_capture(seconds) {
+            eprintln!("system-audio capture failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = seconds;
+            eprintln!("audio-system-capture is currently implemented for macOS only");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if command == Some("metal-self-test") {
         #[cfg(target_os = "macos")]
         if let Err(error) = run_metal_self_test() {
@@ -162,6 +190,33 @@ fn main() {
         };
         #[cfg(target_os = "macos")]
         {
+            let has_window = args.iter().any(|arg| arg == "--window");
+            let has_display = args.iter().any(|arg| arg == "--display");
+            if has_window && has_display {
+                eprintln!("use either --display or --window, not both");
+                std::process::exit(2);
+            }
+            let window_id = if has_window {
+                match option_u64(&args, "--window", 0) {
+                    Ok(0) => {
+                        eprintln!("--window must be a non-zero ScreenCaptureKit window ID");
+                        std::process::exit(2);
+                    }
+                    Ok(value) => match u32::try_from(value) {
+                        Ok(value) => Some(value),
+                        Err(_) => {
+                            eprintln!("--window is outside the supported window ID range");
+                            std::process::exit(2);
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
             let display_index = match option_usize(&args, "--display", 0) {
                 Ok(value) => value,
                 Err(error) => {
@@ -173,6 +228,7 @@ fn main() {
             let metal_process = args.iter().any(|arg| arg == "--metal-process");
             if let Err(error) = run_macos_screen_capture(
                 display_index,
+                window_id,
                 seconds,
                 metal_import || metal_process,
                 metal_process,
@@ -278,7 +334,7 @@ fn print_report(report: &CapabilityReport) {
 
 fn print_help() {
     println!(
-        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-preview|audio-capture|audio-playback|screen-capture|metal-self-test] [options]"
+        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-preview|audio-capture|audio-playback|audio-system-capture|screen-capture|metal-self-test] [options]"
     );
     println!("  capabilities  probe the current host without opening media permissions");
     println!("  linux-model   report the Linux evidence model without probing Linux APIs");
@@ -286,21 +342,27 @@ fn print_help() {
     println!("  camera-preview show the macOS camera as a native Metal window");
     println!("  audio-capture open the default macOS microphone and report audio blocks");
     println!("  audio-playback play a quiet 440 Hz tone through the default Mac output");
+    println!("  audio-system-capture capture system output with a native CoreAudio process tap");
     println!("  screen-capture capture a macOS display or Linux Portal stream");
     println!("  metal-self-test run an NV12-to-BGRA Metal compute diagnostic on synthetic pixels");
     println!("    --device N  camera index from the host capability report (default: 0)");
     println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
     println!("    --display N macOS display index from capabilities (default: 0)");
+    println!(
+        "    --window ID capture an on-screen macOS application window by ScreenCaptureKit ID"
+    );
     println!("    --seconds N capture duration in seconds (default: 5)");
     println!("    --metal     import each consumed frame into native Metal textures");
     println!("    --metal-process submit NV12 camera frames to bounded Metal compute");
-    println!("    screen-capture accepts --display N and --metal/--metal-process on macOS");
-    println!("    camera-capture requests macOS camera authorization when needed");
     println!(
-        "    audio-capture requires existing microphone authorization; it does not request access"
+        "    screen-capture accepts --display N or --window ID and --metal/--metal-process on macOS"
     );
+    println!("    discover ScreenCaptureKit window IDs with the capabilities command");
+    println!("    camera-capture requests macOS camera authorization when needed");
+    println!("    audio-capture requests macOS microphone authorization when needed");
     println!("    audio-playback generates a diagnostic tone; stop it with Ctrl-C");
+    println!("    audio-system-capture requires macOS 14.2+ and system-audio recording permission");
     println!(
         "    macOS screen-capture requires existing Screen Recording authorization; it does not request access or show the content picker"
     );
@@ -340,6 +402,14 @@ fn run_audio_capture(seconds: u64) -> Result<(), String> {
     {
         use std::time::{Duration, Instant};
         use superiorteams_media_platform::{MacAudioCapture, MacAudioCaptureConfig};
+
+        eprintln!("Requesting macOS microphone authorization");
+        let authorized = macos_preview::request_microphone_access_with_appkit()
+            .map_err(|error| format!("could not request microphone access: {error}"))?;
+        if !authorized {
+            return Err("macOS microphone access was denied; allow it in System Settings".into());
+        }
+        eprintln!("Microphone authorization granted; starting CoreAudio input");
 
         let mut capture = MacAudioCapture::start_default(MacAudioCaptureConfig::default())
             .map_err(|error| error.to_string())?;
@@ -409,6 +479,7 @@ fn run_audio_capture(seconds: u64) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn run_macos_screen_capture(
     display_index: usize,
+    window_id: Option<u32>,
     seconds: u64,
     metal_import: bool,
     metal_process: bool,
@@ -416,6 +487,7 @@ fn run_macos_screen_capture(
     use std::time::{Duration, Instant};
     use superiorteams_media_platform::{
         MacMetalFrameImporter, MacMetalVideoProcessor, MacScreenCapture, MacScreenCaptureConfig,
+        MacScreenCaptureTarget,
     };
 
     let importer = if metal_import {
@@ -434,10 +506,20 @@ fn run_macos_screen_capture(
     } else {
         None
     };
-    let mut capture =
-        MacScreenCapture::start_display(display_index, MacScreenCaptureConfig::default())
-            .map_err(|error| error.to_string())?;
-    let display = capture.display().clone();
+    // Window-specific ScreenCaptureKit filters use WindowServer APIs that
+    // require AppKit to complete its launch lifecycle on the process main
+    // thread. The CLI display-capture path remains headless.
+    let _appkit_host = window_id
+        .map(|_| macos_preview::initialize_appkit_host())
+        .transpose()?;
+    let mut capture = match window_id {
+        Some(window_id) => {
+            MacScreenCapture::start_window(window_id, MacScreenCaptureConfig::default())
+        }
+        None => MacScreenCapture::start_display(display_index, MacScreenCaptureConfig::default()),
+    }
+    .map_err(|error| error.to_string())?;
+    let target = capture.target().clone();
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut frames = 0_u64;
     let mut last_format = None;
@@ -484,10 +566,20 @@ fn run_macos_screen_capture(
     }
 
     let metrics = capture.metrics();
-    println!(
-        "ScreenCaptureKit display {}: {}x{} pixels",
-        display.display_id, display.width_pixels, display.height_pixels
-    );
+    match &target {
+        MacScreenCaptureTarget::Display(display) => println!(
+            "ScreenCaptureKit display {}: {}x{} pixels",
+            display.display_id, display.width_pixels, display.height_pixels
+        ),
+        MacScreenCaptureTarget::Window(window) => println!(
+            "ScreenCaptureKit window {} ({}) from {}: {}x{} pixels",
+            window.window_id,
+            window.title.as_deref().unwrap_or("untitled"),
+            window.application_name.as_deref().unwrap_or("unknown app"),
+            window.width_pixels,
+            window.height_pixels
+        ),
+    }
     println!("Screen frames consumed: {frames}");
     println!("ScreenCaptureKit callbacks: {}", metrics.frames_received);
     println!(

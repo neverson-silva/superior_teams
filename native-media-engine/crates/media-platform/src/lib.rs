@@ -32,10 +32,12 @@ pub use macos::{
     MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
     MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange, MacScreenCapture,
     MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureError,
-    MacScreenCaptureMetrics, MacScreenDisplay, MacVideoDecoder, MacVideoDecoderError,
+    MacScreenCaptureMetrics, MacScreenCaptureTarget, MacScreenDisplay, MacScreenWindow,
+    MacSystemAudioCapture, MacSystemAudioCaptureError, MacVideoDecoder, MacVideoDecoderError,
     MacVideoDecoderMetrics, MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics,
-    discover_audio_devices, discover_cameras, discover_screen_displays, request_camera_access,
-    request_screen_capture_access, screen_capture_access_granted,
+    discover_audio_devices, discover_cameras, discover_screen_displays, discover_screen_windows,
+    request_camera_access, request_microphone_access, request_screen_capture_access,
+    screen_capture_access_granted,
 };
 
 /// Query the current host without requesting capture permissions or opening a

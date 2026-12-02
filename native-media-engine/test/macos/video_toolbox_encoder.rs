@@ -8,21 +8,68 @@ use superiorteams_media_core::codec::{
 };
 use superiorteams_media_core::frame::VideoFrame;
 use superiorteams_media_platform::{
-    MacCameraCapture, MacMetalFrameImporter, MacVideoDecoder, MacVideoEncoder,
+    MacCameraCapture, MacCameraCaptureError, MacMetalFrameImporter, MacVideoDecoder,
+    MacVideoEncoder,
 };
+#[path = "support.rs"]
+mod support;
 
 #[test]
 #[ignore = "requires an authorized camera and H.264/HEVC support from VideoToolbox"]
 fn avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox() {
-    let mut capture = MacCameraCapture::start(0, 3)
-        .expect("grant camera access in System Settings and connect a camera first");
+    const CHILD_MARKER: &str = "SUPERIORTEAMS_CAMERA_VIDEOTOOLBOX_TEST_CHILD";
+    if support::is_supervised_test_child(CHILD_MARKER) {
+        run_camera_videotoolbox_assertions();
+    } else {
+        support::run_ignored_hardware_test(
+            "avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox",
+            CHILD_MARKER,
+        );
+    }
+}
+
+fn run_camera_videotoolbox_assertions() {
+    let (mut capture, first_frame) = support::retry_device_until_signal(
+        "AVFoundation camera frame",
+        support::SignalRetryPolicy::for_device(std::time::Duration::from_secs(1)),
+        || MacCameraCapture::start(0, 3),
+        |capture, timeout| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(frame) = capture.try_next_frame() {
+                    return Some(frame);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+        MacCameraCapture::stop,
+        |error| {
+            !matches!(
+                error,
+                MacCameraCaptureError::Queue(_)
+                    | MacCameraCaptureError::CameraPermission(_)
+                    | MacCameraCaptureError::EmptyDeviceId
+            )
+        },
+    )
+    .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
     let metal_importer =
         MacMetalFrameImporter::new().expect("Metal should be available on this Mac");
+    let mut initial_frame = Some(first_frame);
     for (codec, profile) in [
         (VideoCodec::H264, VideoCodecProfile::H264Main),
         (VideoCodec::Hevc, VideoCodecProfile::HevcMain),
     ] {
-        let first_frame = next_frame(&capture, Duration::from_secs(8));
+        let first_frame = if codec == VideoCodec::H264 {
+            initial_frame
+                .take()
+                .expect("the first camera frame should be used for H.264")
+        } else {
+            next_frame(&capture, Duration::from_secs(8))
+        };
         let format = &first_frame.metadata().format;
         let config = VideoEncoderConfig::new(
             codec,

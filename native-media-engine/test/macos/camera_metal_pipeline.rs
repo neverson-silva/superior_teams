@@ -5,21 +5,61 @@ use superiorteams_media_platform::{
     MacCameraCapture, MacMetalFrameImporter, MacMetalVideoProcessError, MacMetalVideoProcessor,
     MacMetalVideoSubmission, MacMetalYuvConversion,
 };
+#[path = "support.rs"]
+mod support;
 
 #[test]
 #[ignore = "requires a connected camera with macOS camera authorization already granted"]
 fn authorized_camera_nv12_frames_run_through_bounded_metal_compute() {
-    let mut capture = MacCameraCapture::start(0, 3)
-        .expect("grant camera access in System Settings and connect a camera first");
+    const CHILD_MARKER: &str = "SUPERIORTEAMS_CAMERA_METAL_TEST_CHILD";
+    if support::is_supervised_test_child(CHILD_MARKER) {
+        run_camera_metal_assertions();
+    } else {
+        support::run_ignored_hardware_test(
+            "authorized_camera_nv12_frames_run_through_bounded_metal_compute",
+            CHILD_MARKER,
+        );
+    }
+}
+
+fn run_camera_metal_assertions() {
+    let (mut capture, first_frame) = support::retry_device_until_signal(
+        "AVFoundation camera frame",
+        support::SignalRetryPolicy::for_device(std::time::Duration::from_secs(1)),
+        || MacCameraCapture::start(0, 3),
+        |capture, timeout| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(frame) = capture.try_next_frame() {
+                    return Some(frame);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        },
+        MacCameraCapture::stop,
+        |error| {
+            !matches!(
+                error,
+                superiorteams_media_platform::MacCameraCaptureError::Queue(_)
+                    | superiorteams_media_platform::MacCameraCaptureError::CameraPermission(_)
+                    | superiorteams_media_platform::MacCameraCaptureError::EmptyDeviceId
+            )
+        },
+    )
+    .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
     let importer = MacMetalFrameImporter::new().expect("Metal import should initialize");
     let processor = MacMetalVideoProcessor::new().expect("Metal compute should initialize");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut submissions: Vec<MacMetalVideoSubmission> = Vec::with_capacity(3);
     let mut expected_size = None;
     let mut backpressure_observed = false;
+    let mut pending_frame = Some(first_frame);
 
     while std::time::Instant::now() < deadline && !backpressure_observed {
-        if let Some(frame) = capture.try_next_frame() {
+        if let Some(frame) = pending_frame.take().or_else(|| capture.try_next_frame()) {
             let format = &frame.metadata().format;
             assert_eq!(
                 format.pixel_format,

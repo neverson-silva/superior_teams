@@ -2,9 +2,11 @@
 //!
 //! Enumeration reads HAL properties and the existing TCC microphone status. It
 //! does not open an Audio Unit, start an IOProc, or request microphone access.
+//! Permission requests are explicit through [`request_microphone_access`].
 
 mod capture;
 mod playback;
+mod system_capture;
 
 pub use capture::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
@@ -15,9 +17,15 @@ pub use playback::{
     MacAudioPlaybackConfig, MacAudioPlaybackConfigError, MacAudioPlaybackError,
     MacAudioPlaybackMetrics, MacAudioPlaybackSubmitError,
 };
+pub use system_capture::{MacSystemAudioCapture, MacSystemAudioCaptureError};
 
+use block2::RcBlock;
 use coreaudio::audio_unit::{Scope, macos_helpers};
+use objc2::runtime::Bool;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_avf_audio::{AVAudioApplication, AVAudioApplicationRecordPermission};
+use objc2_foundation::NSProcessInfo;
+use std::sync::mpsc::{self, Receiver};
 use superiorteams_media_core::capability::{CapabilityRecord, EvidenceLevel, ResourceKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +80,77 @@ pub fn discover_audio_devices() -> Result<Vec<MacAudioDevice>, String> {
         devices.extend(discover_direction(direction)?.0);
     }
     Ok(devices)
+}
+
+/// Request microphone access without blocking the calling thread.
+///
+/// The receiver resolves immediately for an existing TCC decision or when
+/// macOS completes its permission prompt. Callers must wait for the response
+/// before starting microphone capture.
+pub fn request_microphone_access() -> Result<Receiver<bool>, MacAudioCaptureError> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+
+    let os_version = NSProcessInfo::processInfo().operatingSystemVersion();
+    if os_version.majorVersion >= 14 {
+        // SAFETY: AVAudioApplication is available from macOS 14; the runtime
+        // version check keeps older systems on the AVFoundation fallback.
+        let permission = unsafe { AVAudioApplication::sharedInstance().recordPermission() };
+        match permission {
+            AVAudioApplicationRecordPermission::Granted => {
+                let _ = sender.send(true);
+            }
+            AVAudioApplicationRecordPermission::Denied => {
+                let _ = sender.send(false);
+            }
+            AVAudioApplicationRecordPermission::Undetermined => {
+                let completion = RcBlock::new(move |granted: Bool| {
+                    let _ = sender.send(granted.as_bool());
+                });
+                // SAFETY: AVAudioApplication retains the completion block and
+                // invokes it when the user resolves the microphone prompt.
+                unsafe {
+                    AVAudioApplication::requestRecordPermissionWithCompletionHandler(&completion)
+                };
+            }
+            _ => {
+                let _ = sender.send(false);
+            }
+        }
+    } else {
+        // SAFETY: AVMediaTypeAudio is an immutable AVFoundation media type.
+        let Some(media_type) = (unsafe { AVMediaTypeAudio }) else {
+            return Err(MacAudioCaptureError::MicrophonePermissionRequest(
+                "AVMediaTypeAudio constant is unavailable",
+            ));
+        };
+        // SAFETY: This reads TCC state and does not open an audio stream.
+        let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) };
+        match status {
+            AVAuthorizationStatus::Authorized => {
+                let _ = sender.send(true);
+            }
+            AVAuthorizationStatus::Denied | AVAuthorizationStatus::Restricted => {
+                let _ = sender.send(false);
+            }
+            AVAuthorizationStatus::NotDetermined => {
+                let completion = RcBlock::new(move |granted: Bool| {
+                    let _ = sender.send(granted.as_bool());
+                });
+                // SAFETY: The block sends the result over a thread-safe channel;
+                // AVFoundation invokes it on an arbitrary dispatch queue.
+                unsafe {
+                    AVCaptureDevice::requestAccessForMediaType_completionHandler(
+                        media_type,
+                        &completion,
+                    )
+                };
+            }
+            _ => {
+                let _ = sender.send(false);
+            }
+        }
+    }
+    Ok(receiver)
 }
 
 pub(super) fn audio_inventory_report() -> Vec<CapabilityRecord> {

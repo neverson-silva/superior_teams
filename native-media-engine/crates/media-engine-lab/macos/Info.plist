@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>media-engine-lab</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.superiorteams.native-media-engine.lab</string>
+	<key>CFBundleName</key>
+	<string>SuperiorTeams Native Media Lab</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSUIElement</key>
+	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>The Native Media Engine accesses a camera only when you explicitly run a camera capture or preview command.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The Native Media Engine accesses the microphone only when you explicitly run the audio-capture command.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>The Native Media Engine captures system audio only when you run the explicit audio-system-capture command.</string>
+</dict>
+</plist>

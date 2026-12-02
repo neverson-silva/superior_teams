@@ -4,12 +4,13 @@ use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureMetrics, MacMetalFrameImporter, MacMetalLayerPresenter,
     MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
     MacMetalYuvConversion, MacMetalYuvConversionResolution, request_camera_access,
+    request_microphone_access,
 };
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::{Window, WindowId},
 };
@@ -91,6 +92,134 @@ pub fn run_camera_preview(
         println!("Last camera frame: {width}x{height}");
     }
     Ok(())
+}
+
+pub fn initialize_appkit_host() -> Result<(), String> {
+    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+
+    struct AppKitInitialization;
+
+    impl ApplicationHandler for AppKitInitialization {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            event_loop.exit();
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _window_id: WindowId,
+            _event: WindowEvent,
+        ) {
+        }
+    }
+
+    let mut builder = EventLoop::builder();
+    builder.with_activation_policy(ActivationPolicy::Accessory);
+    let event_loop = builder
+        .build()
+        .map_err(|error| format!("could not initialize the macOS AppKit host: {error}"))?;
+    event_loop
+        .run_app(&mut AppKitInitialization)
+        .map_err(|error| format!("could not launch the macOS AppKit host: {error}"))?;
+    Ok(())
+}
+
+enum MicrophonePermissionEvent {
+    Resolved(Result<bool, String>),
+}
+
+struct MicrophonePermissionApp {
+    requested: bool,
+    result: Option<Result<bool, String>>,
+    proxy: EventLoopProxy<MicrophonePermissionEvent>,
+    window: Option<Window>,
+}
+
+impl ApplicationHandler<MicrophonePermissionEvent> for MicrophonePermissionApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.requested {
+            return;
+        }
+        self.requested = true;
+
+        let window = match event_loop.create_window(
+            Window::default_attributes()
+                .with_title("SuperiorTeams Native Media Engine — Microphone Access")
+                .with_inner_size(PhysicalSize::new(480, 160))
+                .with_visible(true),
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                self.result = Some(Err(format!(
+                    "could not create microphone permission window: {error}"
+                )));
+                event_loop.exit();
+                return;
+            }
+        };
+        window.focus_window();
+        self.window = Some(window);
+
+        eprintln!("Microphone permission window focused; requesting native access");
+        let receiver = match request_microphone_access() {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.result = Some(Err(error.to_string()));
+                event_loop.exit();
+                return;
+            }
+        };
+        eprintln!("Native microphone permission request returned");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = receiver
+                .recv_timeout(Duration::from_secs(120))
+                .map_err(|error| {
+                    format!("waiting for macOS microphone authorization failed: {error}")
+                });
+            let _ = proxy.send_event(MicrophonePermissionEvent::Resolved(result));
+        });
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MicrophonePermissionEvent) {
+        let MicrophonePermissionEvent::Resolved(result) = event;
+        self.result = Some(result);
+        event_loop.exit();
+    }
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        _event: WindowEvent,
+    ) {
+    }
+}
+
+/// Request microphone access while keeping the native AppKit event loop alive
+/// so macOS can present and deliver its privacy decision dialog.
+pub fn request_microphone_access_with_appkit() -> Result<bool, String> {
+    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+
+    let mut builder = EventLoop::<MicrophonePermissionEvent>::with_user_event();
+    builder.with_activation_policy(ActivationPolicy::Regular);
+    let event_loop = builder
+        .build()
+        .map_err(|error| format!("could not initialize microphone permission UI: {error}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+
+    let mut app = MicrophonePermissionApp {
+        requested: false,
+        result: None,
+        proxy,
+        window: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .map_err(|error| format!("microphone permission event loop failed: {error}"))?;
+    app.result
+        .ok_or_else(|| "microphone permission event loop exited without a result".to_owned())?
 }
 
 struct CameraPreviewApp {
