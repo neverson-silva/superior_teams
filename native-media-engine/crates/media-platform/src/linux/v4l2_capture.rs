@@ -33,7 +33,7 @@ use v4l::{
 };
 
 const MMAP_BUFFER_COUNT: u32 = 4;
-const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(100);
+const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FORMAT_PREFERENCE: [[u8; 4]; 4] = [*b"NV12", *b"P010", *b"YUYV", *b"GREY"];
 
@@ -482,16 +482,13 @@ fn capture_worker(
             return Err(error);
         }
     };
-    let mut stream = match MmapStream::with_buffers(&device, Type::VideoCapture, MMAP_BUFFER_COUNT)
-    {
+    let mut stream = match create_mmap_stream(&device) {
         Ok(stream) => stream,
         Err(error) => {
-            let capture_error = map_io_error("MMAP stream setup", error);
-            let _ = ready_sender.send(Err(capture_error.clone()));
-            return Err(capture_error);
+            let _ = ready_sender.send(Err(error.clone()));
+            return Err(error);
         }
     };
-    stream.set_timeout(DEQUEUE_TIMEOUT);
     let stream_started = Instant::now();
 
     // `next` queues the MMAP buffers and starts streaming on first use. A
@@ -508,6 +505,8 @@ fn capture_worker(
             if ready_sender.send(Ok(video_format.clone())).is_err() {
                 return Ok(());
             }
+            drop(stream);
+            stream = create_mmap_stream(&device)?;
         }
         Err(LinuxV4l2CaptureError::CorruptDriverFrame)
         | Err(LinuxV4l2CaptureError::FrameBufferTruncated { .. })
@@ -530,7 +529,10 @@ fn capture_worker(
         }
         match next_owned_frame(&mut stream, &video_format, stream_started, &metrics) {
             Ok(frame) => enqueue_frame(&frames, &metrics, frame),
-            Err(LinuxV4l2CaptureError::Timeout) => {}
+            Err(LinuxV4l2CaptureError::Timeout) => {
+                drop(stream);
+                stream = create_mmap_stream(&device)?;
+            }
             Err(LinuxV4l2CaptureError::CorruptDriverFrame)
             | Err(LinuxV4l2CaptureError::FrameBufferTruncated { .. })
             | Err(LinuxV4l2CaptureError::InvalidFrameFormat(_)) => {
@@ -539,6 +541,13 @@ fn capture_worker(
             Err(error) => return Err(error),
         }
     }
+}
+
+fn create_mmap_stream(device: &Device) -> Result<MmapStream<'_>, LinuxV4l2CaptureError> {
+    let mut stream = MmapStream::with_buffers(device, Type::VideoCapture, MMAP_BUFFER_COUNT)
+        .map_err(|error| map_io_error("MMAP stream setup", error))?;
+    stream.set_timeout(DEQUEUE_TIMEOUT);
+    Ok(stream)
 }
 
 fn select_capture_format(

@@ -5,8 +5,10 @@
 //! queue and the report records that transfer.
 
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -193,6 +195,7 @@ struct CaptureStats {
     stream_node_id: AtomicU32,
     stream_state: AtomicU32,
     stream_failed: AtomicBool,
+    stream_error: Mutex<Option<String>>,
     frames_received: AtomicU64,
     payload_bytes_received: AtomicU64,
     cpu_copy_bytes: AtomicU64,
@@ -246,6 +249,8 @@ pub fn capture_pipewire_video(
     let core = context
         .connect_rc(None)
         .map_err(|error| format!("PipeWire server connection failed: {error}"))?;
+    let (target_node_id, target_formats) =
+        enumerate_target_video_formats(&core, &mainloop, target_object)?;
     let stats = Arc::new(CaptureStats::default());
     let frames = Arc::new(
         VideoFrameQueue::new(VIDEO_FRAME_QUEUE_CAPACITY)
@@ -285,9 +290,14 @@ pub fn capture_pipewire_video(
                 .store(state_code, Ordering::Release);
             if state_code == 4 {
                 user_data.stats.stream_failed.store(true, Ordering::Release);
+                if let pw::stream::StreamState::Error(reason) = state {
+                    if let Ok(mut stream_error) = user_data.stats.stream_error.lock() {
+                        *stream_error = Some(reason);
+                    }
+                }
             }
         })
-        .param_changed(|_, user_data, id, param| {
+        .param_changed(|stream, user_data, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
             }
@@ -311,6 +321,42 @@ pub fn capture_pipewire_video(
                 user_data.negotiated_format.format().as_raw(),
                 Ordering::Relaxed,
             );
+            let buffers = match video_buffer_negotiation_params() {
+                Ok(params) => params,
+                Err(reason) => {
+                    user_data.stats.stream_failed.store(true, Ordering::Release);
+                    if let Ok(mut error) = user_data.stats.stream_error.lock() {
+                        *error = Some(reason);
+                    }
+                    return;
+                }
+            };
+            let mut pods = match buffers
+                .iter()
+                .map(|bytes| {
+                    spa::pod::Pod::from_bytes(bytes).ok_or_else(|| {
+                        "could not build PipeWire video buffer negotiation parameters".to_owned()
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(pods) => pods,
+                Err(reason) => {
+                    user_data.stats.stream_failed.store(true, Ordering::Release);
+                    if let Ok(mut error) = user_data.stats.stream_error.lock() {
+                        *error = Some(reason);
+                    }
+                    return;
+                }
+            };
+            if let Err(error) = stream.update_params(&mut pods) {
+                user_data.stats.stream_failed.store(true, Ordering::Release);
+                if let Ok(mut stream_error) = user_data.stats.stream_error.lock() {
+                    *stream_error = Some(format!(
+                        "could not negotiate PipeWire video buffers: {error}"
+                    ));
+                }
+            }
         })
         .process(|stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -482,14 +528,20 @@ pub fn capture_pipewire_video(
         .register()
         .map_err(|error| format!("could not register PipeWire video callbacks: {error}"))?;
 
-    let format_bytes = packed_video_format_pod_bytes()?;
-    let format = spa::pod::Pod::from_bytes(&format_bytes)
-        .ok_or_else(|| "could not build the PipeWire video format parameter".to_owned())?;
-    let mut params = [format];
+    let mut params = target_formats
+        .iter()
+        .map(|format| {
+            spa::pod::Pod::from_bytes(format)
+                .ok_or_else(|| "PipeWire returned a malformed video format capability".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if params.is_empty() {
+        return Err("PipeWire source exposed no video format capabilities".into());
+    }
     stream
         .connect(
             spa::utils::Direction::Input,
-            None,
+            Some(target_node_id),
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
@@ -512,7 +564,16 @@ pub fn capture_pipewire_video(
         drop(listener);
         drop(stream);
         return Err(if stats.stream_failed.load(Ordering::Acquire) {
-            "PipeWire video stream failed before becoming active".into()
+            let reason = stats
+                .stream_error
+                .lock()
+                .ok()
+                .and_then(|error| error.clone())
+                .filter(|reason| !reason.is_empty());
+            reason.map_or_else(
+                || "PipeWire video stream failed before becoming active".into(),
+                |reason| format!("PipeWire video stream failed before becoming active: {reason}"),
+            )
         } else {
             "PipeWire video stream did not become active within 5 seconds".into()
         });
@@ -584,67 +645,195 @@ pub fn capture_pipewire_video(
     })
 }
 
-fn packed_video_format_pod_bytes() -> Result<Vec<u8>, String> {
-    let object = spa::pod::object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaType,
-            Id,
-            spa::param::format::MediaType::Video
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            spa::param::format::MediaSubtype::Raw
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            spa::param::video::VideoFormat::NV12,
-            spa::param::video::VideoFormat::NV12,
-            spa::param::video::VideoFormat::P010_10LE,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRA,
-            spa::param::video::VideoFormat::RGBx,
-            spa::param::video::VideoFormat::RGBA,
-            spa::param::video::VideoFormat::YUY2,
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            spa::utils::Rectangle {
-                width: 1280,
-                height: 720
-            },
-            spa::utils::Rectangle {
-                width: 1,
-                height: 1
-            },
-            spa::utils::Rectangle {
-                width: 8192,
-                height: 8192
+fn enumerate_target_video_formats(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+    target_object: &str,
+) -> Result<(u32, Vec<Vec<u8>>), String> {
+    let registry = core
+        .get_registry_rc()
+        .map_err(|error| format!("could not access PipeWire registry: {error}"))?;
+    let formats = Rc::new(RefCell::new(Vec::new()));
+    let nodes_and_listeners = Rc::new(RefCell::new(Vec::new()));
+    let target_found = Rc::new(AtomicBool::new(false));
+    let matched_node_id = Arc::new(AtomicU32::new(u32::MAX));
+    let target_numeric = target_object.parse::<u32>().ok();
+    let target_name = target_object.to_owned();
+    let event_formats = Rc::clone(&formats);
+    let event_nodes = Rc::clone(&nodes_and_listeners);
+    let event_found = Rc::clone(&target_found);
+    let event_node_id = Arc::clone(&matched_node_id);
+    let event_registry = registry.clone();
+    let listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if global.type_ != pw::types::ObjectType::Node {
+                return;
             }
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            spa::utils::Fraction { num: 30, denom: 1 },
-            spa::utils::Fraction { num: 1, denom: 1 },
-            spa::utils::Fraction { num: 120, denom: 1 }
-        ),
-    );
+            let props = global.props.as_ref();
+            let matches_name = props
+                .and_then(|props| props.get("node.name"))
+                .is_some_and(|name| name == target_name);
+            let matches_serial = props
+                .and_then(|props| props.get("object.serial"))
+                .is_some_and(|serial| serial.parse::<u32>().ok() == target_numeric);
+            if !matches_name && !matches_serial && Some(global.id) != target_numeric {
+                return;
+            }
+
+            event_found.store(true, Ordering::Release);
+            event_node_id.store(global.id, Ordering::Release);
+            let Ok(node) = event_registry.bind::<pw::node::Node, _>(global) else {
+                return;
+            };
+            let node_formats = Rc::clone(&event_formats);
+            let node_listener = node
+                .add_listener_local()
+                .param(move |_, id, _, _, param| {
+                    if id != spa::param::ParamType::EnumFormat {
+                        return;
+                    }
+                    if let Some(param) = param {
+                        if let Ok(mut formats) = node_formats.try_borrow_mut() {
+                            if formats.len() < 128 {
+                                formats.push(param.as_bytes().to_vec());
+                            }
+                        }
+                    }
+                })
+                .register();
+            node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 128);
+            if let Ok(mut nodes) = event_nodes.try_borrow_mut() {
+                nodes.push((node, node_listener));
+            }
+        })
+        .register();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut formats_settled_at = None;
+    while Instant::now() < deadline {
+        if mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(20)))
+            < 0
+        {
+            return Err("PipeWire main loop failed while enumerating camera formats".into());
+        }
+        if target_found.load(Ordering::Acquire)
+            && formats
+                .try_borrow()
+                .is_ok_and(|formats| !formats.is_empty())
+        {
+            let settle_deadline = formats_settled_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(80));
+            if Instant::now() >= *settle_deadline {
+                break;
+            }
+        }
+    }
+    drop(listener);
+    drop(nodes_and_listeners);
+    let formats = formats
+        .try_borrow()
+        .map_err(|_| "PipeWire video format enumeration remained busy".to_owned())?
+        .clone();
+    if formats.is_empty() {
+        return Err(if target_found.load(Ordering::Acquire) {
+            format!("PipeWire node {target_object} exposed no EnumFormat capabilities")
+        } else {
+            format!("PipeWire video source {target_object} was not found in the registry")
+        });
+    }
+    let node_id = matched_node_id.load(Ordering::Acquire);
+    if node_id == u32::MAX {
+        return Err(format!(
+            "PipeWire video source {target_object} could not be bound"
+        ));
+    }
+    Ok((node_id, formats))
+}
+
+fn video_buffer_negotiation_params() -> Result<Vec<Vec<u8>>, String> {
+    let buffer_types = (1_i32 << spa::buffer::DataType::MemFd.as_raw())
+        | (1_i32 << spa::buffer::DataType::MemPtr.as_raw());
+    let buffer_param = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(spa::sys::SPA_PARAM_BUFFERS_buffers, spa_int_range(4, 2, 8)),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_blocks,
+                spa_int_range(0, 1, i32::MAX),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_size,
+                spa_int_range(0, 1, i32::MAX),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_stride,
+                spa_int_range(0, 0, i32::MAX),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_dataType,
+                spa_int_flags(buffer_types),
+            ),
+        ],
+    };
+    let mut params = vec![serialize_video_param(buffer_param)?];
+    params.push(serialize_video_meta_param(
+        spa::sys::SPA_META_Header,
+        std::mem::size_of::<spa::sys::spa_meta_header>(),
+    )?);
+    params.push(serialize_video_meta_param(
+        spa::sys::SPA_META_VideoCrop,
+        std::mem::size_of::<spa::sys::spa_meta_region>(),
+    )?);
+    params.push(serialize_video_meta_param(
+        spa::sys::SPA_META_VideoTransform,
+        std::mem::size_of::<spa::sys::spa_meta_videotransform>(),
+    )?);
+    Ok(params)
+}
+
+fn serialize_video_meta_param(meta_type: u32, size: usize) -> Result<Vec<u8>, String> {
+    let size = i32::try_from(size)
+        .map_err(|_| "PipeWire video metadata size is out of range".to_owned())?;
+    let param = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(meta_type)),
+            ),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_META_size, spa::pod::Value::Int(size)),
+        ],
+    };
+    serialize_video_param(param)
+}
+
+fn spa_int_range(default: i32, min: i32, max: i32) -> spa::pod::Value {
+    spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+        spa::utils::ChoiceFlags::empty(),
+        spa::utils::ChoiceEnum::Range { default, min, max },
+    )))
+}
+
+fn spa_int_flags(flags: i32) -> spa::pod::Value {
+    spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+        spa::utils::ChoiceFlags::empty(),
+        spa::utils::ChoiceEnum::Flags {
+            default: flags,
+            flags: vec![flags],
+        },
+    )))
+}
+
+fn serialize_video_param(param: spa::pod::Object) -> Result<Vec<u8>, String> {
     spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(object),
+        &spa::pod::Value::Object(param),
     )
     .map(|serialized| serialized.0.into_inner())
-    .map_err(|error| format!("could not serialize PipeWire packed video format: {error}"))
+    .map_err(|error| format!("could not serialize PipeWire video parameters: {error}"))
 }
