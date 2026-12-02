@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-02",
+  "host": {
+    "os": "macOS 27.2.1",
+    "architecture": "arm64",
+    "hardware": "Apple M4, Mac16,1"
+  },
+  "test": {
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_screen_content_picker system_picker_application_selection_starts_native_capture_and_stops_cleanly -- --ignored --exact --nocapture",
+    "result": "passed",
+    "selection_mode": "SCContentSharingPicker single application",
+    "selection_automation": "automated system-picker confirmation; no manual interaction",
+    "selected_application": {
+      "name": "Code",
+      "bundle_identifier": "com.microsoft.VSCode"
+    },
+    "native_filter": {
+      "style": "Display",
+      "included_applications": 1,
+      "included_windows": 0,
+      "adapter_target": "Application"
+    },
+    "capture": {
+      "frames_received": 1,
+      "width_pixels": 3024,
+      "height_pixels": 1964,
+      "pixel_format": "NV12"
+    },
+    "stop": "clean",
+    "notes": "Repeated after the integration runner was fixed to stop polling the picker after consuming its selection. ScreenCaptureKit returned a display-style filter constrained to exactly one included application; the adapter classified the effective scope as Application."
+  }
+}

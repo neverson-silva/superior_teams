@@ -46,10 +46,10 @@ pub use macos::{
     MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureError,
     MacScreenCaptureMetrics, MacScreenCapturePicker, MacScreenCaptureTarget, MacScreenDisplay,
     MacScreenWindow, MacSystemAudioCapture, MacSystemAudioCaptureError, MacVideoDecoder,
-    MacVideoDecoderError, MacVideoDecoderMetrics, MacVideoEncoder, MacVideoEncoderError,
-    MacVideoEncoderMetrics, discover_audio_devices, discover_cameras, discover_screen_displays,
-    discover_screen_windows, request_camera_access, request_microphone_access,
-    request_screen_capture_access, screen_capture_access_granted,
+    MacVideoDecoderError, MacVideoDecoderMetrics, MacVideoDecoderOutputPixelFormat,
+    MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics, discover_audio_devices,
+    discover_cameras, discover_screen_displays, discover_screen_windows, request_camera_access,
+    request_microphone_access, request_screen_capture_access, screen_capture_access_granted,
     screen_content_picker_is_supported, wrap_core_video_pixel_buffer,
 };
 /// Query the current host without requesting capture permissions or opening a

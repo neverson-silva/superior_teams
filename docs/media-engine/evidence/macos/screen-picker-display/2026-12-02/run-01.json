@@ -1,0 +1,33 @@
+{
+  "recorded_at_utc": "2026-12-02T21:39:31Z",
+  "git": {
+    "commit": "8eb1ae2",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1"
+  },
+  "test": {
+    "name": "system_picker_selection_starts_native_capture_and_stops_cleanly",
+    "path": "native-media-engine/tests/macos/screen_content_picker.rs",
+    "profile": "debug",
+    "status": "passed",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_screen_content_picker system_picker_selection_starts_native_capture_and_stops_cleanly -- --ignored --exact --nocapture",
+    "requires_visible_picker_selection": true,
+    "camera_required": false,
+    "microphone_required": false
+  },
+  "screen_capture": {
+    "selection": "entire display",
+    "target_kind": "Display",
+    "display_id": 1,
+    "dimensions_pixels": "1512x982",
+    "first_frame_pixel_format": "NV12",
+    "frames_received": 1,
+    "stop": "clean"
+  },
+  "scope": "This run validates explicit display selection through SCContentSharingPicker, delivery of a native NV12 frame by ScreenCaptureKit, and stream shutdown on this Mac. It does not validate application selection, multiple displays, display changes, HiDPI, audio capture, permission revocation, or long-running recovery."
+}

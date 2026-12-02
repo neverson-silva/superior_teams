@@ -10,7 +10,9 @@ use std::{
     time::Instant,
 };
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
     CMVideoFormatDescriptionCreateFromH264ParameterSets,
@@ -18,8 +20,12 @@ use objc2_core_media::{
     kCMTimeInvalid,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth,
+    CVImageBuffer, CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
@@ -38,6 +44,29 @@ use super::core_video::frame_from_pixel_buffer;
 
 const NANOSECONDS_TIMESCALE: i32 = 1_000_000_000;
 const MAX_ENCODED_PACKET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Core Video pixel format requested for decoded output. These native
+/// surfaces can be imported into Metal without CPU conversion or readback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacVideoDecoderOutputPixelFormat {
+    Nv12VideoRange,
+    Nv12FullRange,
+    P010VideoRange,
+    P010FullRange,
+    Bgra,
+}
+
+impl MacVideoDecoderOutputPixelFormat {
+    const fn core_video_type(self) -> u32 {
+        match self {
+            Self::Nv12VideoRange => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            Self::Nv12FullRange => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            Self::P010VideoRange => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            Self::P010FullRange => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            Self::Bgra => kCVPixelFormatType_32BGRA,
+        }
+    }
+}
 
 /// A bounded VideoToolbox decoder. It reconstructs a CoreMedia sample around
 /// each encoded packet and keeps decoded frames in native CoreVideo buffers.
@@ -80,6 +109,17 @@ impl MacVideoDecoder {
         acceleration: HardwareAccelerationPolicy,
         frame_queue_capacity: usize,
     ) -> Result<Self, MacVideoDecoderError> {
+        Self::new_with_output_pixel_format(stream_config, acceleration, frame_queue_capacity, None)
+    }
+
+    /// Create a decoder that asks VideoToolbox for one documented Core Video
+    /// output format, such as P010 for a Main10 stream.
+    pub fn new_with_output_pixel_format(
+        stream_config: Arc<EncodedVideoStreamConfig>,
+        acceleration: HardwareAccelerationPolicy,
+        frame_queue_capacity: usize,
+        output_pixel_format: Option<MacVideoDecoderOutputPixelFormat>,
+    ) -> Result<Self, MacVideoDecoderError> {
         let format_description = create_video_format_description(&stream_config)?;
         let frames = Arc::new(VideoFrameQueue::new(frame_queue_capacity)?);
         let callbacks = Box::new(DecoderCallbacks {
@@ -95,6 +135,8 @@ impl MacVideoDecoder {
             decompressionOutputRefCon: (&*callbacks as *const DecoderCallbacks).cast_mut().cast(),
         };
         let decoder_specification = decoder_specification(acceleration);
+        let destination_image_buffer_attributes =
+            output_pixel_format.map(destination_image_buffer_attributes);
         let mut raw_session = ptr::null_mut();
         // SAFETY: The format description, specification and callback record
         // remain valid for the create call. VideoToolbox copies the callback
@@ -104,7 +146,7 @@ impl MacVideoDecoder {
                 None,
                 &format_description,
                 Some(&decoder_specification),
-                None,
+                destination_image_buffer_attributes.as_deref(),
                 &callback_record,
                 NonNull::from(&mut raw_session),
             )
@@ -412,11 +454,6 @@ unsafe extern "C-unwind" fn decompression_output_callback(
     let pixel_buffer = unsafe { CFRetained::retain(image_buffer) };
     let sequence = u64::try_from(source_frame_refcon.addr()).unwrap_or(u64::MAX);
     let fallback_timestamp = monotonic_arrival_time_ns();
-    let output_dimensions = (
-        CVPixelBufferGetWidth(&pixel_buffer),
-        CVPixelBufferGetHeight(&pixel_buffer),
-    );
-    let output_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
     let frame_result = frame_from_pixel_buffer(
         pixel_buffer,
         "VideoToolbox decoded frame",
@@ -425,12 +462,6 @@ unsafe extern "C-unwind" fn decompression_output_callback(
         presentation_time,
         u128::from(fallback_timestamp),
     );
-    if frame_result.is_err() {
-        eprintln!(
-            "temporary VT output probe: {}x{} fourcc={:#010x}",
-            output_dimensions.0, output_dimensions.1, output_pixel_format
-        );
-    }
     let Ok((metadata, resource)) = frame_result else {
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
@@ -469,6 +500,22 @@ fn decoder_specification(policy: HardwareAccelerationPolicy) -> CFRetained<CFDic
     let dictionary = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
     // SAFETY: The dictionary owns its valid retained string keys and CF values.
     unsafe { CFRetained::cast_unchecked(dictionary) }
+}
+
+fn destination_image_buffer_attributes(
+    pixel_format: MacVideoDecoderOutputPixelFormat,
+) -> CFRetained<CFDictionary> {
+    let attributes = CFMutableDictionary::<CFString, CFType>::empty();
+    let pixel_format = CFNumber::new_i32(pixel_format.core_video_type() as i32);
+    let iosurface_properties = CFDictionary::<CFString, CFType>::empty();
+    // SAFETY: These are CoreVideo keys and values of the CF types expected by
+    // VTDecompressionSessionCreate. The dictionary uses CF retain callbacks.
+    unsafe {
+        attributes.set(kCVPixelBufferPixelFormatTypeKey, &pixel_format);
+        attributes.set(kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true));
+        attributes.set(kCVPixelBufferIOSurfacePropertiesKey, &iosurface_properties);
+        CFRetained::cast_unchecked::<CFDictionary>(attributes)
+    }
 }
 
 fn query_hardware_acceleration(session: &CFRetained<VTDecompressionSession>) -> Option<bool> {

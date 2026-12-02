@@ -6,7 +6,6 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Instant,
 };
 
 use block2::RcBlock;
@@ -20,13 +19,14 @@ use objc2_av_foundation::{
     AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
 };
-use objc2_core_media::{CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
 use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSString};
 use superiorteams_media_core::{
     frame::VideoFrame,
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
+use super::clock::{host_clock_now_ns, to_host_clock_time};
 use super::core_video::frame_from_pixel_buffer;
 use super::{camera_authorization_status, discover_camera_devices};
 
@@ -217,6 +217,10 @@ pub fn request_camera_access() -> Result<Receiver<bool>, MacCameraCaptureError> 
 pub struct MacCameraCaptureMetrics {
     pub frames_received: u64,
     pub frames_rejected: u64,
+    pub synchronization_clock_available: bool,
+    /// Frames whose native timestamp was invalid or could not be converted
+    /// to the host clock and therefore used host-clock arrival time.
+    pub timestamp_fallbacks: u64,
     pub deferred_release_overflows: u64,
     pub queue: VideoFrameQueueMetrics,
 }
@@ -343,6 +347,11 @@ impl MacCameraCapture {
         MacCameraCaptureMetrics {
             frames_received: self.stats.received.load(Ordering::Relaxed),
             frames_rejected: self.stats.rejected.load(Ordering::Relaxed),
+            synchronization_clock_available: self
+                .stats
+                .synchronization_clock_available
+                .load(Ordering::Relaxed),
+            timestamp_fallbacks: self.stats.timestamp_fallbacks.load(Ordering::Relaxed),
             deferred_release_overflows: self.stats.release_overflows.load(Ordering::Relaxed),
             queue: self.frames.metrics(),
         }
@@ -463,6 +472,8 @@ impl From<VideoFrameQueueError> for MacCameraCaptureError {
 struct CaptureStats {
     received: AtomicU64,
     rejected: AtomicU64,
+    synchronization_clock_available: std::sync::atomic::AtomicBool,
+    timestamp_fallbacks: AtomicU64,
     release_overflows: AtomicU64,
 }
 
@@ -576,23 +587,7 @@ fn run_camera_session(
         return Err(MacCameraCaptureError::SessionRejectedOutput);
     }
 
-    let delegate = CameraFrameDelegate::new(CameraFrameDelegateIvars {
-        frames,
-        stats,
-        release_frames: release_tx,
-        sequence: AtomicU64::new(0),
-        camera_name: name,
-        device_identity: identity,
-        started_at: Instant::now(),
-    });
-    let callback_queue = DispatchQueue::new(
-        "com.superiorteams.media.avfoundation.video-output",
-        DispatchQueueAttr::SERIAL,
-    );
-    let protocol_delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
-        ProtocolObject::from_ref(&*delegate);
     unsafe {
-        output.setSampleBufferDelegate_queue(Some(protocol_delegate), Some(&callback_queue));
         session.beginConfiguration();
         session.addInput(&input);
         session.addOutput(&output);
@@ -601,13 +596,7 @@ fn run_camera_session(
         match ActiveCameraFormatLease::apply(device.clone(), &format) {
             Ok(lease) => Some(lease),
             Err(error) => {
-                unsafe {
-                    session.commitConfiguration();
-                    output.setSampleBufferDelegate_queue(None, None);
-                }
-                callback_queue.exec_sync(|| {});
-                drop(delegate);
-                drop(callback_queue);
+                unsafe { session.commitConfiguration() };
                 while let Ok(frame) = release_rx.try_recv() {
                     drop(frame);
                 }
@@ -624,18 +613,13 @@ fn run_camera_session(
     } else {
         None
     };
+    unsafe { session.commitConfiguration() };
     unsafe {
         session.commitConfiguration();
         session.startRunning();
     }
     if !unsafe { session.isRunning() } {
-        unsafe {
-            session.stopRunning();
-            output.setSampleBufferDelegate_queue(None, None);
-        }
-        callback_queue.exec_sync(|| {});
-        drop(delegate);
-        drop(callback_queue);
+        unsafe { session.stopRunning() };
         while let Ok(frame) = release_rx.try_recv() {
             drop(frame);
         }
@@ -644,6 +628,31 @@ fn run_camera_session(
         }
         let _ = ready.send(Err(MacCameraCaptureError::SessionDidNotStart));
         return Err(MacCameraCaptureError::SessionDidNotStart);
+    }
+    // AVCaptureOutput timestamps use this session clock. Query it after the
+    // session starts; some devices publish it only once the capture graph is
+    // active. Normalize its PTS to Core Media's host clock for CoreAudio sync.
+    let synchronization_clock = unsafe { session.synchronizationClock() };
+    stats
+        .synchronization_clock_available
+        .store(synchronization_clock.is_some(), Ordering::Relaxed);
+    let delegate = CameraFrameDelegate::new(CameraFrameDelegateIvars {
+        frames,
+        stats,
+        release_frames: release_tx,
+        sequence: AtomicU64::new(0),
+        camera_name: name,
+        device_identity: identity,
+        synchronization_clock,
+    });
+    let callback_queue = DispatchQueue::new(
+        "com.superiorteams.media.avfoundation.video-output",
+        DispatchQueueAttr::SERIAL,
+    );
+    let protocol_delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
+        ProtocolObject::from_ref(&*delegate);
+    unsafe {
+        output.setSampleBufferDelegate_queue(Some(protocol_delegate), Some(&callback_queue));
     }
     if ready.send(Ok(())).is_err() {
         unsafe {
@@ -777,7 +786,7 @@ struct CameraFrameDelegateIvars {
     sequence: AtomicU64,
     camera_name: String,
     device_identity: String,
-    started_at: Instant,
+    synchronization_clock: Option<Retained<CMClock>>,
 }
 
 define_class!(
@@ -801,6 +810,27 @@ define_class!(
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            let source_timestamp = unsafe { sample_buffer.presentation_time_stamp() };
+            let presentation_time = self
+                .ivars()
+                .synchronization_clock
+                .as_ref()
+                .and_then(|clock| to_host_clock_time(source_timestamp, clock));
+            let Some(arrival_time_ns) = host_clock_now_ns() else {
+                self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if presentation_time.is_none() {
+                self.ivars()
+                    .stats
+                    .timestamp_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // SAFETY: kCMTimeInvalid is an immutable Core Media constant. The
+            // frame helper uses `arrival_time_ns`, which is already host-clock
+            // time, when a source timestamp could not be normalized.
+            let invalid_timestamp = unsafe { objc2_core_media::kCMTimeInvalid };
+            let presentation_time = presentation_time.unwrap_or(invalid_timestamp);
             let result = frame_from_pixel_buffer(
                 pixel_buffer,
                 &self.ivars().camera_name,
@@ -809,8 +839,8 @@ define_class!(
                     .sequence
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1),
-                unsafe { sample_buffer.presentation_time_stamp() },
-                self.ivars().started_at.elapsed().as_nanos(),
+                presentation_time,
+                u128::from(arrival_time_ns),
             );
             let Ok((frame, resource)) = result else {
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);

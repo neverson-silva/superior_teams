@@ -93,6 +93,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
 
 mod audio;
 mod camera;
+mod clock;
 mod core_video;
 mod metal_import;
 mod metal_process;
@@ -138,7 +139,9 @@ pub use screen_capture::{
     screen_content_picker_is_supported,
 };
 pub use video_toolbox::{MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics};
-pub use video_toolbox_decoder::{MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics};
+pub use video_toolbox_decoder::{
+    MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics, MacVideoDecoderOutputPixelFormat,
+};
 
 /// Enumerate currently available camera devices and read the app's existing
 /// authorization state. This does not request authorization or create an

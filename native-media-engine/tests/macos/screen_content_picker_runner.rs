@@ -23,7 +23,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use winit::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
-        event::{ElementState, MouseButton, WindowEvent},
+        event::WindowEvent,
         event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
         platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS},
         window::{Window, WindowId},
@@ -31,10 +31,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     const PICKER_TIMEOUT: Duration = Duration::from_secs(120);
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    let application_only = std::env::args().any(|argument| argument == "--application");
 
     struct PickerApp {
         started: bool,
-        picker_presented: bool,
+        application_only: bool,
         deadline: Option<Instant>,
         window: Option<Window>,
         picker: Option<MacScreenCapturePicker>,
@@ -50,7 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             self.started = true;
             let window = match event_loop.create_window(
                 Window::default_attributes()
-                    .with_title("Click this window to open the macOS screen-sharing picker")
+                    .with_title("ScreenCaptureKit picker integration test")
                     .with_inner_size(PhysicalSize::new(560, 120))
                     .with_visible(true),
             ) {
@@ -64,7 +65,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             window.focus_window();
             self.window = Some(window);
 
-            let picker = match MacScreenCapturePicker::new() {
+            let mut picker = match MacScreenCapturePicker::new() {
                 Ok(picker) => picker,
                 Err(error) => {
                     self.error = Some(error.to_string());
@@ -72,9 +73,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
             };
+            let result = if self.application_only {
+                picker.present_application()
+            } else {
+                picker.present()
+            };
+            if let Err(error) = result {
+                self.error = Some(error.to_string());
+                event_loop.exit();
+                return;
+            }
             self.picker = Some(picker);
-            eprintln!("Click the picker test window to open the macOS screen-sharing picker");
-            event_loop.set_control_flow(ControlFlow::Wait);
+            self.deadline = Some(Instant::now() + PICKER_TIMEOUT);
+            if self.application_only {
+                eprintln!("Select one application in the macOS screen-sharing picker");
+            } else {
+                eprintln!("Select one display, app, or window in the macOS screen-sharing picker");
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL));
         }
 
         fn window_event(
@@ -83,45 +99,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _window_id: WindowId,
             event: WindowEvent,
         ) {
-            match event {
-                WindowEvent::CloseRequested => {
-                    self.error =
-                        Some("picker selection was cancelled by closing the test window".into());
-                    event_loop.exit();
-                }
-                WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
-                    button: MouseButton::Left,
-                    ..
-                } if !self.picker_presented => {
-                    let Some(picker) = self.picker.as_mut() else {
-                        self.error = Some("screen sharing picker was not initialized".into());
-                        event_loop.exit();
-                        return;
-                    };
-                    if let Err(error) = picker.present() {
-                        self.error = Some(error.to_string());
-                        event_loop.exit();
-                        return;
-                    }
-                    self.picker_presented = true;
-                    self.deadline = Some(Instant::now() + PICKER_TIMEOUT);
-                    eprintln!(
-                        "Select one display, app, or window in the macOS screen-sharing picker"
-                    );
-                    event_loop
-                        .set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL));
-                }
-                _ => {}
+            if let WindowEvent::CloseRequested = event {
+                self.error =
+                    Some("picker selection was cancelled by closing the test window".into());
+                event_loop.exit();
             }
         }
 
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-            let Some(picker) = self.picker.as_mut() else {
-                return;
-            };
-            if !self.picker_presented {
-                event_loop.set_control_flow(ControlFlow::Wait);
+            if self.picker.is_none() {
                 return;
             }
             if self
@@ -129,12 +115,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 self.error = Some("no picker source selected within 120 seconds".into());
+                self.picker.take();
                 event_loop.exit();
                 return;
             }
-            match picker.try_start_capture(MacScreenCaptureConfig::default()) {
+
+            let selection = self
+                .picker
+                .as_mut()
+                .expect("picker was checked above")
+                .try_start_capture(MacScreenCaptureConfig::default());
+            match selection {
                 Ok(Some(capture)) => {
                     self.capture = Some(capture);
+                    self.picker.take();
                     event_loop.exit();
                 }
                 Ok(None) => {
@@ -143,6 +137,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(error) => {
                     self.error = Some(error.to_string());
+                    self.picker.take();
                     event_loop.exit();
                 }
             }
@@ -155,7 +150,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = PickerApp {
         started: false,
-        picker_presented: false,
+        application_only,
         deadline: None,
         window: None,
         picker: None,
@@ -173,6 +168,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .take()
         .ok_or("picker closed before ScreenCaptureKit started a stream")?;
     let target = capture.target().clone();
+    if application_only {
+        match &target {
+            MacScreenCaptureTarget::Application(application) => {
+                assert!(!application.bundle_identifier.trim().is_empty());
+            }
+            _ => {
+                return Err(format!(
+                    "application picker returned non-application target: {target:?}"
+                )
+                .into());
+            }
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(8);
     let frame = loop {
         if let Some(frame) = capture.try_next_frame() {
