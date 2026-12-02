@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+use std::collections::HashSet;
+
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_platform::collect_host_report;
 
@@ -26,6 +28,21 @@ fn macos_probe_uses_avfoundation_inventory_without_starting_capture_or_prompting
         record.facts.get("capture_started").map(String::as_str) == Some("false")
             && record.facts.get("permission_requested").map(String::as_str) == Some("false")
     }));
+    let mut unique_ids = HashSet::new();
+    for record in cameras
+        .iter()
+        .filter(|record| record.facts.contains_key("index"))
+    {
+        let unique_id = record
+            .facts
+            .get("unique_id")
+            .filter(|unique_id| !unique_id.is_empty())
+            .expect("every discovered camera has an AVFoundation unique ID");
+        assert!(
+            unique_ids.insert(unique_id),
+            "AVFoundation unique IDs must distinguish cameras"
+        );
+    }
 }
 
 #[test]

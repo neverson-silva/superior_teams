@@ -23,7 +23,7 @@ fn main() {
         .map(String::as_str);
 
     if command == Some("camera-capture") {
-        let device_index = match option_usize(&args, "--device", 0) {
+        let (device_index, device_id) = match camera_device_options(&args) {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("{error}");
@@ -43,7 +43,13 @@ fn main() {
         };
         let metal_import = args.iter().any(|arg| arg == "--metal");
         let metal_process = args.iter().any(|arg| arg == "--metal-process");
-        if let Err(error) = run_camera_capture(device_index, seconds, metal_import, metal_process) {
+        if let Err(error) = run_camera_capture(
+            device_index,
+            device_id.as_deref(),
+            seconds,
+            metal_import,
+            metal_process,
+        ) {
             eprintln!("camera capture failed: {error}");
             std::process::exit(1);
         }
@@ -51,7 +57,7 @@ fn main() {
     }
 
     if command == Some("camera-preview") {
-        let device_index = match option_usize(&args, "--device", 0) {
+        let (device_index, device_id) = match camera_device_options(&args) {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("{error}");
@@ -66,13 +72,15 @@ fn main() {
             }
         };
         #[cfg(target_os = "macos")]
-        if let Err(error) = macos_preview::run_camera_preview(device_index, seconds) {
+        if let Err(error) =
+            macos_preview::run_camera_preview(device_index, device_id.as_deref(), seconds)
+        {
             eprintln!("camera preview failed: {error}");
             std::process::exit(1);
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (device_index, seconds);
+            let _ = (device_index, device_id, seconds);
             eprintln!("camera-preview is currently implemented for macOS only");
             std::process::exit(1);
         }
@@ -246,6 +254,7 @@ fn print_help() {
     println!("  screen-capture capture a macOS display or Linux Portal stream");
     println!("  metal-self-test run an NV12-to-BGRA Metal compute diagnostic on synthetic pixels");
     println!("    --device N  camera index from the host capability report (default: 0)");
+    println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
     println!("    --display N macOS display index from capabilities (default: 0)");
     println!("    --seconds N capture duration in seconds (default: 5)");
@@ -334,6 +343,18 @@ fn run_audio_capture(seconds: u64) -> Result<(), String> {
         println!("Buffer pool starvations: {}", metrics.buffer_starvations);
         println!("Queue overflows: {}", metrics.queue_overflows);
         println!("Render failures: {}", metrics.render_failures);
+        println!(
+            "Last AudioUnitRender status: {}",
+            metrics.last_render_status
+        );
+        println!(
+            "Last AudioUnitRender bus: {}",
+            metrics.last_render_bus_number
+        );
+        println!(
+            "Last AudioUnitRender frame count: {}",
+            metrics.last_render_frame_count
+        );
         println!("Oversized callbacks: {}", metrics.oversized_callbacks);
         println!("Timestamp fallbacks: {}", metrics.timestamp_fallbacks);
         if blocks == 0 {
@@ -479,6 +500,28 @@ fn option_usize(args: &[String], name: &str, default: usize) -> Result<usize, St
     option_value(args, name, default)
 }
 
+fn camera_device_options(args: &[String]) -> Result<(usize, Option<String>), String> {
+    let has_index = args.iter().any(|arg| arg == "--device");
+    let device_id = option_optional_string(args, "--device-id")?;
+    if has_index && device_id.is_some() {
+        return Err("use either --device or --device-id, not both".into());
+    }
+    Ok((option_usize(args, "--device", 0)?, device_id))
+}
+
+fn option_optional_string(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{name} requires a value"))?;
+    if value.trim().is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(Some(value.clone()))
+}
+
 fn option_u64(args: &[String], name: &str, default: u64) -> Result<u64, String> {
     option_value(args, name, default)
 }
@@ -500,6 +543,7 @@ where
 
 fn run_camera_capture(
     device_index: usize,
+    device_id: Option<&str>,
     seconds: u64,
     metal_import: bool,
     metal_process: bool,
@@ -537,8 +581,11 @@ fn run_camera_capture(
         } else {
             None
         };
-        let mut capture =
-            MacCameraCapture::start(device_index, 4).map_err(|error| error.to_string())?;
+        let mut capture = match device_id {
+            Some(unique_id) => MacCameraCapture::start_with_unique_id(unique_id, 4),
+            None => MacCameraCapture::start(device_index, 4),
+        }
+        .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut consumed = 0_u64;
         let mut last_format = None;
@@ -631,6 +678,9 @@ fn run_camera_capture(
         use std::time::{Duration, Instant};
         use superiorteams_media_platform::{LinuxV4l2Capture, collect_host_report};
 
+        if device_id.is_some() {
+            return Err("--device-id is currently supported only for macOS cameras".into());
+        }
         if metal_import || metal_process {
             return Err(
                 "--metal and --metal-process are currently available for macOS capture only".into(),
@@ -694,7 +744,13 @@ fn run_camera_capture(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (device_index, seconds, metal_import, metal_process);
+        let _ = (
+            device_index,
+            device_id,
+            seconds,
+            metal_import,
+            metal_process,
+        );
         Err("camera-capture is not implemented for this operating system".into())
     }
 }

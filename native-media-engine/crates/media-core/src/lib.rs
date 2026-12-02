@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod capability;
+pub mod codec;
 pub mod frame;
 pub mod linux;
 pub mod metrics;

@@ -22,6 +22,10 @@ name = "audio_contracts"
 path = "common/audio_contracts.rs"
 
 [[test]]
+name = "codec_contracts"
+path = "common/codec_contracts.rs"
+
+[[test]]
 name = "lifecycle_contracts"
 path = "common/lifecycle_contracts.rs"
 
@@ -128,4 +132,12 @@ path = "macos/metal_compute.rs"
 [[test]]
 name = "macos_camera_metal_pipeline"
 path = "macos/camera_metal_pipeline.rs"
+
+[[test]]
+name = "macos_video_toolbox_encoder"
+path = "macos/video_toolbox_encoder.rs"
+
+[[test]]
+name = "macos_video_toolbox_session"
+path = "macos/video_toolbox_session.rs"
 

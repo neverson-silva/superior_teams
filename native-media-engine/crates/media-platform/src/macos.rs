@@ -63,12 +63,12 @@ pub(super) fn collect_host_report() -> CapabilityReport {
         (
             ResourceKind::VideoEncoder,
             "video-toolbox",
-            "codec capability probe is not implemented yet",
+            "no encoder session is allocated during passive inventory; create a VideoToolbox session for an explicit codec probe",
         ),
         (
             ResourceKind::VideoDecoder,
             "video-toolbox",
-            "codec capability probe is not implemented yet",
+            "no decoder session is allocated during passive inventory; create a VideoToolbox session for an explicit codec probe",
         ),
         (
             ResourceKind::SharedFrame,
@@ -97,6 +97,8 @@ mod metal_import;
 mod metal_process;
 mod render;
 mod screen_capture;
+mod video_toolbox;
+mod video_toolbox_decoder;
 
 pub use audio::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
@@ -104,8 +106,8 @@ pub use audio::{
     discover_audio_devices,
 };
 pub use camera::{
-    MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer,
-    request_camera_access,
+    MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraDeviceInfo,
+    MacCameraPixelBuffer, discover_cameras, request_camera_access,
 };
 pub use metal_import::{
     ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImportError,
@@ -123,6 +125,8 @@ pub use screen_capture::{
     MacScreenCaptureMetrics, MacScreenDisplay, discover_screen_displays,
     request_screen_capture_access, screen_capture_access_granted,
 };
+pub use video_toolbox::{MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics};
+pub use video_toolbox_decoder::{MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics};
 
 /// Enumerate currently available camera devices and read the app's existing
 /// authorization state. This does not request authorization or create an
@@ -174,9 +178,10 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
     for (index, device) in devices.iter().enumerate() {
         // SAFETY: These getters read metadata from devices owned by the
         // discovery session and do not start capture or change configuration.
-        let (name, manufacturer, connected, in_use, suspended, position) = unsafe {
+        let (name, unique_id, manufacturer, connected, in_use, suspended, position) = unsafe {
             (
                 device.localizedName().to_string(),
+                device.uniqueID().to_string(),
                 device.manufacturer().to_string(),
                 device.isConnected(),
                 device.isInUseByAnotherApplication(),
@@ -193,6 +198,7 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
             )
             .with_fact("index", index.to_string())
             .with_fact("name", name)
+            .with_fact("unique_id", unique_id)
             .with_fact("manufacturer", manufacturer)
             .with_fact("connected", connected.to_string())
             .with_fact("in_use_by_another_application", in_use.to_string())

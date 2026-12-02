@@ -17,7 +17,11 @@ use winit::{
 const MAX_PENDING_PRESENTATIONS: usize = 3;
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-pub fn run_camera_preview(device_index: usize, seconds: u64) -> Result<(), String> {
+pub fn run_camera_preview(
+    device_index: usize,
+    device_id: Option<&str>,
+    seconds: u64,
+) -> Result<(), String> {
     let permission = request_camera_access()
         .map_err(|error| format!("could not request camera access: {error}"))?;
     let authorized = permission
@@ -31,7 +35,7 @@ pub fn run_camera_preview(device_index: usize, seconds: u64) -> Result<(), Strin
         EventLoop::new().map_err(|error| format!("could not create window event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut app = CameraPreviewApp::new(device_index, seconds);
+    let mut app = CameraPreviewApp::new(device_index, device_id, seconds);
     let event_loop_result = event_loop
         .run_app(&mut app)
         .map_err(|error| format!("camera preview event loop failed: {error}"));
@@ -78,6 +82,7 @@ pub fn run_camera_preview(device_index: usize, seconds: u64) -> Result<(), Strin
 
 struct CameraPreviewApp {
     device_index: usize,
+    device_id: Option<String>,
     deadline: Option<Instant>,
     window: Option<Window>,
     presenter: Option<MacMetalLayerPresenter>,
@@ -95,9 +100,10 @@ struct CameraPreviewApp {
 }
 
 impl CameraPreviewApp {
-    fn new(device_index: usize, seconds: u64) -> Self {
+    fn new(device_index: usize, device_id: Option<&str>, seconds: u64) -> Self {
         Self {
             device_index,
+            device_id: device_id.map(str::to_owned),
             deadline: (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds)),
             window: None,
             presenter: None,
@@ -154,8 +160,11 @@ impl CameraPreviewApp {
             )
         }
         .map_err(|error| format!("could not attach CAMetalLayer: {error}"))?;
-        let capture = MacCameraCapture::start(self.device_index, 4)
-            .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
+        let capture = match self.device_id.as_deref() {
+            Some(unique_id) => MacCameraCapture::start_with_unique_id(unique_id, 4),
+            None => MacCameraCapture::start(self.device_index, 4),
+        }
+        .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
 
         window.set_visible(true);
         self.window = Some(window);

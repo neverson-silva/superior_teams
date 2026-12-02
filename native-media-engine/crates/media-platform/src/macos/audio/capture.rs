@@ -202,6 +202,8 @@ struct CaptureCounters {
     oversized_callbacks: AtomicU64,
     timestamp_fallbacks: AtomicU64,
     last_render_status: AtomicI32,
+    last_render_bus_number: AtomicU64,
+    last_render_frame_count: AtomicU64,
     sequence: AtomicU64,
 }
 
@@ -216,6 +218,8 @@ pub struct MacAudioCaptureMetrics {
     pub oversized_callbacks: u64,
     pub timestamp_fallbacks: u64,
     pub last_render_status: i32,
+    pub last_render_bus_number: u32,
+    pub last_render_frame_count: u32,
     pub queued_blocks: usize,
     pub available_buffers: usize,
     pub buffer_capacity: usize,
@@ -469,6 +473,12 @@ impl MacAudioCapture {
             oversized_callbacks: self.counters.oversized_callbacks.load(Ordering::Relaxed),
             timestamp_fallbacks: self.counters.timestamp_fallbacks.load(Ordering::Relaxed),
             last_render_status: self.counters.last_render_status.load(Ordering::Relaxed),
+            last_render_bus_number: self.counters.last_render_bus_number.load(Ordering::Relaxed)
+                as u32,
+            last_render_frame_count: self
+                .counters
+                .last_render_frame_count
+                .load(Ordering::Relaxed) as u32,
             queued_blocks: self.ready.len(),
             available_buffers: self.pool.free.len(),
             buffer_capacity: self.config.queue_capacity,
@@ -611,7 +621,10 @@ unsafe extern "C-unwind" fn audio_input_callback(
             .fetch_add(1, Ordering::Relaxed);
         return kAudioUnitErr_TooManyFramesToProcess;
     }
-    let Ok(buffer_bytes) = u32::try_from(samples.len() * mem::size_of::<f32>()) else {
+    let Some(buffer_bytes) = sample_count
+        .checked_mul(mem::size_of::<f32>())
+        .and_then(|bytes| u32::try_from(bytes).ok())
+    else {
         context.pool.recycle(samples);
         context
             .counters
@@ -650,6 +663,14 @@ unsafe extern "C-unwind" fn audio_input_callback(
             .counters
             .last_render_status
             .store(status, Ordering::Relaxed);
+        context
+            .counters
+            .last_render_bus_number
+            .store(u64::from(bus_number), Ordering::Relaxed);
+        context
+            .counters
+            .last_render_frame_count
+            .store(u64::from(frame_count), Ordering::Relaxed);
         context.pool.recycle(samples);
         return status;
     }

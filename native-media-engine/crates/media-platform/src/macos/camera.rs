@@ -42,6 +42,30 @@ use superiorteams_media_core::{
 
 use super::{camera_authorization_status, discover_camera_devices};
 
+/// Read-only identity returned by AVFoundation camera discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MacCameraDeviceInfo {
+    pub name: String,
+    pub unique_id: String,
+}
+
+/// Enumerate cameras without requesting permission or starting a capture session.
+pub fn discover_cameras() -> Result<Vec<MacCameraDeviceInfo>, MacCameraCaptureError> {
+    discover_camera_devices()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .map(|device| unsafe {
+                    MacCameraDeviceInfo {
+                        name: device.localizedName().to_string(),
+                        unique_id: device.uniqueID().to_string(),
+                    }
+                })
+                .collect()
+        })
+        .map_err(MacCameraCaptureError::CameraDiscovery)
+}
+
 /// Request macOS camera authorization without blocking the calling thread.
 /// The receiver resolves immediately for an existing decision or when the
 /// system completes its permission prompt.
@@ -105,6 +129,27 @@ impl MacCameraCapture {
         device_index: usize,
         queue_capacity: usize,
     ) -> Result<Self, MacCameraCaptureError> {
+        Self::start_with_selector(CameraDeviceSelector::Index(device_index), queue_capacity)
+    }
+
+    /// Start capture using the AVFoundation unique ID returned by
+    /// [`discover_cameras`]. If the device disappeared after discovery, the
+    /// start fails with `DeviceIdNotFound` instead of selecting another camera.
+    pub fn start_with_unique_id(
+        unique_id: impl Into<String>,
+        queue_capacity: usize,
+    ) -> Result<Self, MacCameraCaptureError> {
+        let unique_id = unique_id.into();
+        if unique_id.trim().is_empty() {
+            return Err(MacCameraCaptureError::EmptyDeviceId);
+        }
+        Self::start_with_selector(CameraDeviceSelector::UniqueId(unique_id), queue_capacity)
+    }
+
+    fn start_with_selector(
+        selector: CameraDeviceSelector,
+        queue_capacity: usize,
+    ) -> Result<Self, MacCameraCaptureError> {
         let frames = Arc::new(VideoFrameQueue::new(queue_capacity)?);
         let stats = Arc::new(CaptureStats::default());
         let (command_tx, command_rx) = mpsc::sync_channel(1);
@@ -116,7 +161,7 @@ impl MacCameraCapture {
             .name("superiorteams-avfoundation-camera".into())
             .spawn(move || {
                 run_camera_session(
-                    device_index,
+                    selector,
                     worker_frames,
                     worker_stats,
                     release_tx,
@@ -187,6 +232,8 @@ pub enum MacCameraCaptureError {
     CameraDiscovery(String),
     NoCamera,
     DeviceIndexOutOfRange { requested: usize, count: usize },
+    EmptyDeviceId,
+    DeviceIdNotFound(String),
     DeviceInput(String),
     SessionRejectedInput,
     SessionRejectedOutput,
@@ -209,6 +256,11 @@ impl fmt::Display for MacCameraCaptureError {
             Self::DeviceIndexOutOfRange { requested, count } => write!(
                 formatter,
                 "camera index {requested} is outside the available range (count: {count})"
+            ),
+            Self::EmptyDeviceId => formatter.write_str("camera unique ID must not be empty"),
+            Self::DeviceIdNotFound(unique_id) => write!(
+                formatter,
+                "AVFoundation camera with unique ID {unique_id:?} is no longer available"
             ),
             Self::DeviceInput(error) => write!(formatter, "could not open camera input: {error}"),
             Self::SessionRejectedInput => {
@@ -246,8 +298,13 @@ enum CameraCommand {
     Stop,
 }
 
+enum CameraDeviceSelector {
+    Index(usize),
+    UniqueId(String),
+}
+
 fn run_camera_session(
-    device_index: usize,
+    selector: CameraDeviceSelector,
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
     release_tx: SyncSender<VideoFrame>,
@@ -276,19 +333,32 @@ fn run_camera_session(
         return Err(MacCameraCaptureError::NoCamera);
     }
     let count = devices.len();
-    let device = match devices.into_iter().nth(device_index) {
-        Some(device) => device,
-        None => {
-            let error = MacCameraCaptureError::DeviceIndexOutOfRange {
-                requested: device_index,
-                count,
-            };
-            let _ = ready.send(Err(error));
-            return Err(MacCameraCaptureError::DeviceIndexOutOfRange {
-                requested: device_index,
-                count,
-            });
+    let device_index = match selector {
+        CameraDeviceSelector::Index(device_index) => device_index,
+        CameraDeviceSelector::UniqueId(unique_id) => {
+            let found = devices
+                .iter()
+                .position(|device| unsafe { device.uniqueID().to_string() == unique_id });
+            match found {
+                Some(index) => index,
+                None => {
+                    let _ = ready.send(Err(MacCameraCaptureError::DeviceIdNotFound(
+                        unique_id.clone(),
+                    )));
+                    return Err(MacCameraCaptureError::DeviceIdNotFound(unique_id));
+                }
+            }
         }
+    };
+    let Some(device) = devices.into_iter().nth(device_index) else {
+        let _ = ready.send(Err(MacCameraCaptureError::DeviceIndexOutOfRange {
+            requested: device_index,
+            count,
+        }));
+        return Err(MacCameraCaptureError::DeviceIndexOutOfRange {
+            requested: device_index,
+            count,
+        });
     };
 
     let (name, identity) = unsafe {
