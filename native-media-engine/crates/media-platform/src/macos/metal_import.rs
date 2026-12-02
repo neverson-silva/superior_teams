@@ -36,6 +36,7 @@ pub enum ImportedMetalPixelFormat {
     Rg8Unorm,
     R16Unorm,
     Rg16Unorm,
+    Gbgr422,
 }
 
 impl MacMetalFrameImporter {
@@ -114,6 +115,17 @@ impl MacMetalFrameImporter {
                         height / 2,
                     ),
                 ],
+                PixelFormat::Yuyv => {
+                    if !width.is_multiple_of(2) {
+                        return Err(MacMetalFrameImportError::InvalidDimensions);
+                    }
+                    vec![(
+                        ImportedMetalPixelFormat::Gbgr422,
+                        MTLPixelFormat::GBGR422,
+                        width,
+                        height,
+                    )]
+                }
                 pixel_format => {
                     return Err(MacMetalFrameImportError::UnsupportedPixelFormat(
                         pixel_format,

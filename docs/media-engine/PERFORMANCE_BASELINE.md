@@ -4,7 +4,7 @@
 
 Não há números de baseline auditados para CPU, GPU, energia, RAM, latência ou estabilidade do app. A auditoria encontrou conversões/cópias de frames entre Rust e WebView, mas leitura de código não mede custo nem comprova que uma implementação futura será melhor.
 
-Há uma execução exploratória headless da engine, mas ela não constitui uma baseline comparável de ponta a ponta. A primeira baseline auditada ainda exige repetições equivalentes, métricas complementares e separação entre engine standalone e app atual.
+Há execuções exploratórias headless e séries repetidas de cenários específicos da engine, mas elas ainda não constituem uma baseline comparável de ponta a ponta. A primeira baseline auditada exige métricas complementares e separação entre engine standalone e app atual.
 
 ### Amostra exploratória atual — macOS
 
@@ -17,6 +17,20 @@ cargo run --bin media-engine-lab -- camera-benchmark --warmup-seconds 3 --second
 ```
 
 O benchmark usa permissão de câmera já concedida, não abre janela e repete apenas falhas transitórias de inicialização por até três tentativas. Energia/termal, Instruments, stalls por estágio, capture→present, outras resoluções/formats e soak continuam sem medida.
+
+### Repetição exploratória — webcam C920
+
+Em 02/12/2026 foram feitas três execuções equivalentes em build release, com warmup de 3 s e janela medida de 10 s, usando a webcam HD Pro Webcam C920 em NV12 1920×1080. O Mac foi o mesmo Mac16,1 / Apple M4 / macOS 27.2.1. Cada rodada processou 241, 240 e 240 frames, respectivamente, com 240 callbacks AVFoundation em cada rodada, zero rejeições, zero drops de fila, zero backpressure e nenhum PTS inválido. O p95 GPU foi 0,606 / 0,870 / 0,621 ms; a mediana das três rodadas foi 0,621 ms. CPU foi 5,18 / 6,50 / 5,95% de um core; mediana 5,95%. O pico amostrado de alocação Metal foi 300.957.696 / 272.793.600 / 294.699.008 bytes (mediana 294.699.008 bytes), com escopo device-wide. O RSS high-water após cada rodada ficou em 124.092.416 / 123.404.288 / 124.043.264 bytes; a métrica é high-water do processo, não pico durante a janela.
+
+Os JSONs completos estão em [`evidence/macos/camera-benchmark/2026-12-02/`](evidence/macos/camera-benchmark/2026-12-02/). A repetição permite comparar esta configuração específica ao longo de mudanças futuras; ela não fecha uma baseline geral. Continua faltando medir preview/capture→present, perfis e resoluções adicionais, encode/decode, áudio, energia/termal, Instruments e sessões longas.
+
+### Câmera YUYV single-tile — repetição exploratória
+
+Três execuções release na C920 `640×480 yuvs`, com warmup de 3 s e janela de 10 s, processaram 300 frames cada (~30 FPS). Não houve rejeições, drops, backpressure ou PTS inválidos. O p95 GPU ficou entre 0,086 e 0,093 ms (mediana entre rodadas: 0,091 ms); CPU ficou entre 5,92% e 6,52% de um core (mediana: 6,19%). Esta configuração mede captura AVFoundation → importação `CVMetalTextureCache` → compute YUYV → textura BGRA privada, sem apresentação. Relatórios JSON: [`evidence/macos/camera-yuyv-benchmark/2026-12-02/`](evidence/macos/camera-yuyv-benchmark/2026-12-02/).
+
+### Composição YUYV de duas tiles — timing GPU repetido
+
+O teste físico opt-in `tests/macos/camera_yuyv_capture.rs` executou três rodadas release com 5 warmups e 100 amostras medidas por rodada. Cada composição de duas tiles `640×480 yuvs` numa textura BGRA privada `640×360` consumiu dois frames AVFoundation novos; sequência e timestamps aumentaram, e não houve drops de fila nem frames rejeitados. Os p50 foram 0,0708/0,0701/0,0740 ms; p95: 0,1127/0,0982/0,0940 ms; máximos: 0,3773/0,2163/0,2889 ms. A série mede execução GPU da composição com frames novos de uma câmera, mas não captura→compose latência, sincronização entre fontes independentes, apresentação, energia ou estabilidade prolongada. Evidências: [`evidence/macos/camera-yuyv-continuous-composition-benchmark/2026-12-02/`](evidence/macos/camera-yuyv-continuous-composition-benchmark/2026-12-02/).
 
 ## Cenários de comparação
 

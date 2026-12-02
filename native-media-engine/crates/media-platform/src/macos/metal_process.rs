@@ -21,7 +21,7 @@ const MAX_FRAMES_IN_FLIGHT: usize = 3;
 const MAX_COMPOSITION_TILES: usize = 9;
 const THREADS_PER_GROUP: u64 = 16;
 
-const NV12_TO_BGRA_SHADER: &str = r#"
+const YUV420_TO_BGRA_SHADER: &str = r#"
 using namespace metal;
 
 struct YuvToRgbParameters {
@@ -29,6 +29,7 @@ struct YuvToRgbParameters {
     float y_scale;
     float chroma_offset;
     float chroma_scale;
+    float sample_scale;
     float red_v;
     float green_u;
     float green_v;
@@ -39,7 +40,7 @@ struct YuvToRgbParameters {
     uint viewport_height;
 };
 
-kernel void nv12_to_bgra(
+kernel void yuv420_to_bgra(
     texture2d<float, access::read> luma [[texture(0)]],
     texture2d<float, access::read> chroma [[texture(1)]],
     texture2d<float, access::write> output [[texture(2)]],
@@ -70,11 +71,58 @@ kernel void nv12_to_bgra(
     const uint2 source_position = uint2(
         min((sample_position - displayed_origin) / scale, source_size - 1.0)
     );
-    const float y_sample = luma.read(source_position).r;
-    const float2 chroma_sample = chroma.read(source_position / 2).rg;
+    const float y_sample = luma.read(source_position).r * parameters.sample_scale;
+    const float2 chroma_sample = chroma.read(source_position / 2).rg * parameters.sample_scale;
     const float y = (y_sample - parameters.y_offset) * parameters.y_scale;
     const float u = (chroma_sample.x - parameters.chroma_offset) * parameters.chroma_scale;
     const float v = (chroma_sample.y - parameters.chroma_offset) * parameters.chroma_scale;
+
+    const float3 rgb = clamp(float3(
+        y + parameters.red_v * v,
+        y - parameters.green_u * u - parameters.green_v * v,
+        y + parameters.blue_u * u
+    ), 0.0, 1.0);
+    output.write(float4(rgb, 1.0), output_position);
+}
+
+kernel void yuyv422_to_bgra(
+    texture2d<float, access::read> packed [[texture(0)]],
+    texture2d<float, access::write> output [[texture(1)]],
+    constant YuvToRgbParameters& parameters [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    if (position.x >= output.get_width() || position.y >= output.get_height()) {
+        return;
+    }
+
+    const uint2 output_position = uint2(parameters.viewport_x, parameters.viewport_y) + position;
+    if (output_position.x >= output.get_width() || output_position.y >= output.get_height()
+        || position.x >= parameters.viewport_width || position.y >= parameters.viewport_height) {
+        return;
+    }
+    const float2 source_size = float2(packed.get_width(), packed.get_height());
+    const float2 output_size = float2(parameters.viewport_width, parameters.viewport_height);
+    const float2 output_origin = float2(parameters.viewport_x, parameters.viewport_y);
+    const float scale = min(output_size.x / source_size.x, output_size.y / source_size.y);
+    const float2 displayed_size = source_size * scale;
+    const float2 displayed_origin = output_origin + (output_size - displayed_size) * 0.5;
+    const float2 sample_position = float2(output_position) + 0.5;
+    if (any(sample_position < displayed_origin)
+        || any(sample_position >= displayed_origin + displayed_size)) {
+        output.write(float4(0.0, 0.0, 0.0, 1.0), output_position);
+        return;
+    }
+    const uint2 source_position = uint2(
+        min((sample_position - displayed_origin) / scale, source_size - 1.0)
+    );
+    // GBGR422 exposes packed Y0 Cb Y1 Cr as (Cr, per-pixel Y, Cb, 1).
+    const float4 packed_sample = packed.read(source_position);
+    const float y = (packed_sample.g * parameters.sample_scale - parameters.y_offset)
+        * parameters.y_scale;
+    const float u = (packed_sample.b * parameters.sample_scale - parameters.chroma_offset)
+        * parameters.chroma_scale;
+    const float v = (packed_sample.r * parameters.sample_scale - parameters.chroma_offset)
+        * parameters.chroma_scale;
 
     const float3 rgb = clamp(float3(
         y + parameters.red_v * v,
@@ -186,8 +234,9 @@ pub struct MacMetalCompositionRect {
     pub height: u32,
 }
 
-/// One retained NV12 input and its physical-pixel destination in a GPU
-/// composition. The source is aspect-fitted inside the destination rectangle.
+/// One retained NV12, P010, or packed YUYV input and its physical-pixel
+/// destination in a GPU composition. The source is aspect-fitted inside the
+/// destination rectangle.
 pub struct MacMetalCompositionTile {
     pub frame: ImportedMetalFrame,
     pub destination: MacMetalCompositionRect,
@@ -261,6 +310,7 @@ struct YuvToRgbParameters {
     y_scale: f32,
     chroma_offset: f32,
     chroma_scale: f32,
+    sample_scale: f32,
     red_v: f32,
     green_u: f32,
     green_v: f32,
@@ -271,12 +321,60 @@ struct YuvToRgbParameters {
     viewport_height: u32,
 }
 
+#[derive(Clone, Copy)]
+enum YuvTextureFormat {
+    Nv12,
+    P010,
+    Yuyv,
+}
+
+#[derive(Clone, Copy)]
+enum ImportedCompositionSource<'a> {
+    Planar {
+        luma: &'a TextureRef,
+        chroma: &'a TextureRef,
+        format: YuvTextureFormat,
+    },
+    Packed422(&'a TextureRef),
+}
+
+#[derive(Clone, Copy)]
+struct YuvTextureInput {
+    viewport: MacMetalCompositionRect,
+    format: YuvTextureFormat,
+}
+
 impl YuvToRgbParameters {
-    fn new(conversion: MacMetalYuvConversion, viewport: MacMetalCompositionRect) -> Self {
-        let (y_offset, y_scale, chroma_offset, chroma_scale) = match conversion.range {
-            MacMetalYuvRange::Full => (0.0, 1.0, 0.5, 1.0),
-            MacMetalYuvRange::Limited => {
-                (16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0)
+    fn new(
+        conversion: MacMetalYuvConversion,
+        viewport: MacMetalCompositionRect,
+        format: YuvTextureFormat,
+    ) -> Self {
+        let (y_offset, y_scale, chroma_offset, chroma_scale, sample_scale) = match format {
+            YuvTextureFormat::Nv12 | YuvTextureFormat::Yuyv => match conversion.range {
+                MacMetalYuvRange::Full => (0.0, 1.0, 0.5, 1.0, 1.0),
+                MacMetalYuvRange::Limited => (
+                    16.0 / 255.0,
+                    255.0 / 219.0,
+                    128.0 / 255.0,
+                    255.0 / 224.0,
+                    1.0,
+                ),
+            },
+            YuvTextureFormat::P010 => {
+                // P010 stores each 10-bit code in the high bits of a 16-bit
+                // word; R16Unorm divides by 65535, not by 1023 * 64.
+                let sample_scale = 65_535.0 / 65_472.0;
+                match conversion.range {
+                    MacMetalYuvRange::Full => (0.0, 1.0, 512.0 / 1023.0, 1.0, sample_scale),
+                    MacMetalYuvRange::Limited => (
+                        64.0 / 1023.0,
+                        1023.0 / 876.0,
+                        512.0 / 1023.0,
+                        1023.0 / 896.0,
+                        sample_scale,
+                    ),
+                }
             }
         };
         let (red_v, green_u, green_v, blue_u) = match conversion.matrix {
@@ -289,6 +387,7 @@ impl YuvToRgbParameters {
             y_scale,
             chroma_offset,
             chroma_scale,
+            sample_scale,
             red_v,
             green_u,
             green_v,
@@ -305,6 +404,7 @@ pub struct MacMetalVideoProcessor {
     device: Device,
     command_queue: metal::CommandQueue,
     pipeline: ComputePipelineState,
+    yuyv_pipeline: ComputePipelineState,
     clear_pipeline: ComputePipelineState,
     compute_dispatches: AtomicU64,
     compositions_submitted: AtomicU64,
@@ -354,13 +454,19 @@ impl MacMetalVideoProcessor {
             let device =
                 Device::system_default().ok_or(MacMetalVideoProcessError::NoMetalDevice)?;
             let library = device
-                .new_library_with_source(NV12_TO_BGRA_SHADER, &metal::CompileOptions::new())
+                .new_library_with_source(YUV420_TO_BGRA_SHADER, &metal::CompileOptions::new())
                 .map_err(MacMetalVideoProcessError::ShaderCompile)?;
             let function = library
-                .get_function("nv12_to_bgra", None)
+                .get_function("yuv420_to_bgra", None)
                 .map_err(MacMetalVideoProcessError::ShaderFunction)?;
             let pipeline = device
                 .new_compute_pipeline_state_with_function(&function)
+                .map_err(MacMetalVideoProcessError::PipelineCreation)?;
+            let yuyv_function = library
+                .get_function("yuyv422_to_bgra", None)
+                .map_err(MacMetalVideoProcessError::ShaderFunction)?;
+            let yuyv_pipeline = device
+                .new_compute_pipeline_state_with_function(&yuyv_function)
                 .map_err(MacMetalVideoProcessError::PipelineCreation)?;
             let clear_function = library
                 .get_function("clear_bgra", None)
@@ -373,6 +479,7 @@ impl MacMetalVideoProcessor {
                 device,
                 command_queue,
                 pipeline,
+                yuyv_pipeline,
                 clear_pipeline,
                 compute_dispatches: AtomicU64::new(0),
                 compositions_submitted: AtomicU64::new(0),
@@ -420,10 +527,67 @@ impl MacMetalVideoProcessor {
         })
     }
 
-    /// Compose 1–9 imported NV12 frames into one private BGRA texture.
-    /// Conversion and aspect-fit tiles are written directly into one Metal
-    /// output texture; source CVPixelBuffers remain retained until completion.
-    pub fn submit_nv12_composition(
+    /// Convert an imported packed YUYV/YUVS frame to a private BGRA8 texture.
+    /// The Core Video surface remains retained until the asynchronous Metal
+    /// conversion completes.
+    pub fn submit_imported_yuyv_to_bgra(
+        &self,
+        input: ImportedMetalFrame,
+        conversion: MacMetalYuvConversion,
+    ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
+        let (width, height) = validate_imported_yuyv(&input)?;
+        let packed = input.planes()[0].texture();
+        let mut permit = self.acquire_in_flight_permit()?;
+        let output = self.create_output_texture(width, height, MacMetalOutputStorage::Private)?;
+        let command_buffer = self.new_command_buffer();
+        self.encode_yuyv_to_bgra(packed, &output, &command_buffer, conversion)?;
+        command_buffer.commit();
+        permit.submitted = true;
+
+        Ok(MacMetalVideoSubmission {
+            command_buffer,
+            input: Some(input),
+            output: Some(output),
+            permit: Some(permit),
+        })
+    }
+
+    /// Convert an imported P010 frame to a private BGRA8 Metal texture.
+    /// This applies YUV matrix/range conversion but no transfer-function
+    /// conversion or HDR tone mapping.
+    pub fn submit_imported_p010_to_bgra(
+        &self,
+        input: ImportedMetalFrame,
+        conversion: MacMetalYuvConversion,
+    ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
+        let (width, height) = validate_imported_p010(&input)?;
+        let planes = input.planes();
+        let mut permit = self.acquire_in_flight_permit()?;
+        let output = self.create_output_texture(width, height, MacMetalOutputStorage::Private)?;
+        let command_buffer = self.new_command_buffer();
+        self.encode_p010_to_bgra(
+            planes[0].texture(),
+            planes[1].texture(),
+            &output,
+            &command_buffer,
+            conversion,
+        )?;
+        command_buffer.commit();
+        permit.submitted = true;
+
+        Ok(MacMetalVideoSubmission {
+            command_buffer,
+            input: Some(input),
+            output: Some(output),
+            permit: Some(permit),
+        })
+    }
+
+    /// Compose 1–9 imported NV12/P010/YUYV frames into one private BGRA
+    /// texture. Conversion and aspect-fit tiles are written directly into one
+    /// Metal output texture; source CVPixelBuffers remain retained until
+    /// completion.
+    pub fn submit_video_composition(
         &self,
         width: u32,
         height: u32,
@@ -431,18 +595,25 @@ impl MacMetalVideoProcessor {
     ) -> Result<MacMetalCompositionSubmission, MacMetalVideoProcessError> {
         validate_output_dimensions(width, height)?;
         validate_composition_tiles(width, height, &tiles)?;
-        for tile in &tiles {
-            let (luma, chroma) = validate_imported_nv12_planes(&tile.frame)?;
+        let sources = tiles
+            .iter()
+            .map(|tile| validate_imported_composition_source(&tile.frame))
+            .collect::<Result<Vec<_>, _>>()?;
+        for source in &sources {
             let device_id = self.device.registry_id();
-            if luma.device().registry_id() != device_id
-                || chroma.device().registry_id() != device_id
-            {
-                return Err(MacMetalVideoProcessError::DeviceMismatch);
-            }
-            if !luma.usage().contains(MTLTextureUsage::ShaderRead)
-                || !chroma.usage().contains(MTLTextureUsage::ShaderRead)
-            {
-                return Err(MacMetalVideoProcessError::TextureUsageMismatch);
+            let textures = match source {
+                ImportedCompositionSource::Planar { luma, chroma, .. } => {
+                    [Some(*luma), Some(*chroma)]
+                }
+                ImportedCompositionSource::Packed422(packed) => [Some(*packed), None],
+            };
+            for texture in textures.into_iter().flatten() {
+                if texture.device().registry_id() != device_id {
+                    return Err(MacMetalVideoProcessError::DeviceMismatch);
+                }
+                if !texture.usage().contains(MTLTextureUsage::ShaderRead) {
+                    return Err(MacMetalVideoProcessError::TextureUsageMismatch);
+                }
             }
         }
 
@@ -450,16 +621,35 @@ impl MacMetalVideoProcessor {
         let output = self.create_output_texture(width, height, MacMetalOutputStorage::Private)?;
         let command_buffer = self.new_command_buffer();
         self.encode_clear_bgra(&output, &command_buffer);
-        for tile in &tiles {
-            let (luma, chroma) = validate_imported_nv12_planes(&tile.frame)?;
-            self.encode_nv12_to_texture(
-                luma,
-                chroma,
-                output.texture(),
-                tile.destination,
-                &command_buffer,
-                tile.conversion,
-            )?;
+        for (tile, source) in tiles.iter().zip(&sources) {
+            match source {
+                ImportedCompositionSource::Planar {
+                    luma,
+                    chroma,
+                    format,
+                } => {
+                    self.encode_yuv420_to_texture(
+                        luma,
+                        chroma,
+                        output.texture(),
+                        &command_buffer,
+                        tile.conversion,
+                        YuvTextureInput {
+                            viewport: tile.destination,
+                            format: *format,
+                        },
+                    )?;
+                }
+                ImportedCompositionSource::Packed422(packed) => {
+                    self.encode_yuyv_to_texture(
+                        packed,
+                        output.texture(),
+                        &command_buffer,
+                        tile.conversion,
+                        tile.destination,
+                    )?;
+                }
+            }
         }
         command_buffer.commit();
         permit.submitted = true;
@@ -475,6 +665,106 @@ impl MacMetalVideoProcessor {
             inputs: Some(tiles.into_iter().map(|tile| tile.frame).collect()),
             output: Some(output),
             permit: Some(permit),
+        })
+    }
+
+    /// Backwards-compatible name retained for callers that originally used
+    /// this API for NV12/P010-only layouts. It now accepts every supported
+    /// video format handled by the compositor.
+    pub fn submit_yuv420_composition(
+        &self,
+        width: u32,
+        height: u32,
+        tiles: Vec<MacMetalCompositionTile>,
+    ) -> Result<MacMetalCompositionSubmission, MacMetalVideoProcessError> {
+        self.submit_video_composition(width, height, tiles)
+    }
+
+    /// Diagnostic composition using synthetic P010 sources. Readback is
+    /// limited to this diagnostic; realtime composition keeps the output on
+    /// the GPU.
+    pub fn synthetic_p010_composition_diagnostic(
+        &self,
+    ) -> Result<MacMetalCompositionDiagnosticReport, MacMetalVideoProcessError> {
+        autoreleasepool(|_| {
+            let white_luma = p010_codes_to_bytes(&[940; 4]);
+            let gray_luma = p010_codes_to_bytes(&[502; 4]);
+            let neutral_chroma = p010_codes_to_bytes(&[512, 512]);
+            let white_luma =
+                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, &white_luma, 4)?;
+            let gray_luma =
+                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, &gray_luma, 4)?;
+            let white_chroma =
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &neutral_chroma, 4)?;
+            let gray_chroma =
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &neutral_chroma, 4)?;
+            let output =
+                self.create_output_texture(6, 2, MacMetalOutputStorage::SharedForDiagnostics)?;
+            let command_buffer = self.new_command_buffer();
+            self.encode_clear_bgra(&output, &command_buffer);
+            for (luma, chroma, x) in [
+                (&white_luma, &white_chroma, 0),
+                (&gray_luma, &gray_chroma, 4),
+            ] {
+                self.encode_yuv420_to_texture(
+                    luma,
+                    chroma,
+                    output.texture(),
+                    &command_buffer,
+                    MacMetalYuvConversion::bt709_limited(),
+                    YuvTextureInput {
+                        viewport: MacMetalCompositionRect {
+                            x,
+                            y: 0,
+                            width: 2,
+                            height: 2,
+                        },
+                        format: YuvTextureFormat::P010,
+                    },
+                )?;
+            }
+            command_buffer.commit();
+            command_buffer.wait_until_completed();
+            if command_buffer.status() != metal::MTLCommandBufferStatus::Completed {
+                return Err(MacMetalVideoProcessError::CommandBufferFailed(
+                    command_buffer.status(),
+                ));
+            }
+            let pixels = output.readback_bgra()?;
+            let pixel_at = |x: usize| {
+                let offset = x * 4;
+                <[u8; 4]>::try_from(&pixels[offset..offset + 4]).expect("BGRA pixel is four bytes")
+            };
+            let left_white_bgra = pixel_at(0);
+            let uncovered_black_bgra = pixel_at(2);
+            let right_gray_bgra = pixel_at(4);
+            if left_white_bgra[..3].iter().any(|channel| *channel < 254)
+                || left_white_bgra[3] < 254
+                || uncovered_black_bgra[..3].iter().any(|channel| *channel > 1)
+                || uncovered_black_bgra[3] < 254
+                || right_gray_bgra[..3]
+                    .iter()
+                    .any(|channel| !(124..=130).contains(channel))
+                || right_gray_bgra[3] < 254
+            {
+                return Err(
+                    MacMetalVideoProcessError::CompositionDiagnosticPixelMismatch {
+                        left_white_bgra,
+                        uncovered_black_bgra,
+                        right_gray_bgra,
+                    },
+                );
+            }
+            Ok(MacMetalCompositionDiagnosticReport {
+                width: 6,
+                height: 2,
+                tiles: 2,
+                gpu_blits: 0,
+                cpu_readback_bytes: pixels.len(),
+                left_white_bgra,
+                uncovered_black_bgra,
+                right_gray_bgra,
+            })
         })
     }
 
@@ -496,31 +786,37 @@ impl MacMetalVideoProcessor {
                 self.create_output_texture(6, 2, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
             self.encode_clear_bgra(&output, &command_buffer);
-            self.encode_nv12_to_texture(
+            self.encode_yuv420_to_texture(
                 &white_luma,
                 &white_chroma,
                 output.texture(),
-                MacMetalCompositionRect {
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                },
                 &command_buffer,
                 MacMetalYuvConversion::bt709_limited(),
+                YuvTextureInput {
+                    viewport: MacMetalCompositionRect {
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                    },
+                    format: YuvTextureFormat::Nv12,
+                },
             )?;
-            self.encode_nv12_to_texture(
+            self.encode_yuv420_to_texture(
                 &gray_luma,
                 &gray_chroma,
                 output.texture(),
-                MacMetalCompositionRect {
-                    x: 4,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                },
                 &command_buffer,
                 MacMetalYuvConversion::bt709_limited(),
+                YuvTextureInput {
+                    viewport: MacMetalCompositionRect {
+                        x: 4,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                    },
+                    format: YuvTextureFormat::Nv12,
+                },
             )?;
             command_buffer.commit();
             command_buffer.wait_until_completed();
@@ -586,18 +882,21 @@ impl MacMetalVideoProcessor {
         let planes = input.planes();
         let mut permit = self.acquire_in_flight_permit()?;
         let command_buffer = self.new_command_buffer();
-        self.encode_nv12_to_texture(
+        self.encode_yuv420_to_texture(
             planes[0].texture(),
             planes[1].texture(),
             drawable.texture(),
-            MacMetalCompositionRect {
-                x: 0,
-                y: 0,
-                width: drawable_width,
-                height: drawable_height,
-            },
             &command_buffer,
             conversion,
+            YuvTextureInput {
+                viewport: MacMetalCompositionRect {
+                    x: 0,
+                    y: 0,
+                    width: drawable_width,
+                    height: drawable_height,
+                },
+                format: YuvTextureFormat::Nv12,
+            },
         )?;
         command_buffer.present_drawable(drawable.as_drawable_ref());
         command_buffer.commit();
@@ -685,30 +984,159 @@ impl MacMetalVideoProcessor {
         command_buffer: &CommandBufferRef,
         conversion: MacMetalYuvConversion,
     ) -> Result<(), MacMetalVideoProcessError> {
-        self.encode_nv12_to_texture(
+        self.encode_yuv420_to_texture(
             luma,
             chroma,
             &output.texture,
-            MacMetalCompositionRect {
-                x: 0,
-                y: 0,
-                width: output.width,
-                height: output.height,
-            },
             command_buffer,
             conversion,
+            YuvTextureInput {
+                viewport: MacMetalCompositionRect {
+                    x: 0,
+                    y: 0,
+                    width: output.width,
+                    height: output.height,
+                },
+                format: YuvTextureFormat::Nv12,
+            },
         )
     }
 
-    fn encode_nv12_to_texture(
+    /// Encode P010-to-BGRA8 matrix/range conversion into a caller-owned command
+    /// buffer. Source values stay in Metal; transfer conversion and HDR tone
+    /// mapping are not performed.
+    pub fn encode_p010_to_bgra(
+        &self,
+        luma: &TextureRef,
+        chroma: &TextureRef,
+        output: &MacMetalOutputTexture,
+        command_buffer: &CommandBufferRef,
+        conversion: MacMetalYuvConversion,
+    ) -> Result<(), MacMetalVideoProcessError> {
+        self.encode_yuv420_to_texture(
+            luma,
+            chroma,
+            &output.texture,
+            command_buffer,
+            conversion,
+            YuvTextureInput {
+                viewport: MacMetalCompositionRect {
+                    x: 0,
+                    y: 0,
+                    width: output.width,
+                    height: output.height,
+                },
+                format: YuvTextureFormat::P010,
+            },
+        )
+    }
+
+    /// Encode packed YUYV/YUVS-to-BGRA conversion into a caller-owned command
+    /// buffer. GBGR422 exposes the source bytes without implicit color
+    /// conversion, so the shader applies matrix and range explicitly.
+    pub fn encode_yuyv_to_bgra(
+        &self,
+        packed: &TextureRef,
+        output: &MacMetalOutputTexture,
+        command_buffer: &CommandBufferRef,
+        conversion: MacMetalYuvConversion,
+    ) -> Result<(), MacMetalVideoProcessError> {
+        self.encode_yuyv_to_texture(
+            packed,
+            output.texture(),
+            command_buffer,
+            conversion,
+            MacMetalCompositionRect {
+                x: 0,
+                y: 0,
+                width: output.width(),
+                height: output.height(),
+            },
+        )
+    }
+
+    fn encode_yuyv_to_texture(
+        &self,
+        packed: &TextureRef,
+        output: &TextureRef,
+        command_buffer: &CommandBufferRef,
+        conversion: MacMetalYuvConversion,
+        viewport: MacMetalCompositionRect,
+    ) -> Result<(), MacMetalVideoProcessError> {
+        let output_width = u32::try_from(output.width())
+            .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+        let output_height = u32::try_from(output.height())
+            .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+        validate_output_dimensions(output_width, output_height)?;
+        let Some(viewport_right) = viewport.x.checked_add(viewport.width) else {
+            return Err(MacMetalVideoProcessError::InvalidCompositionRectangle { index: 0 });
+        };
+        let Some(viewport_bottom) = viewport.y.checked_add(viewport.height) else {
+            return Err(MacMetalVideoProcessError::InvalidCompositionRectangle { index: 0 });
+        };
+        if viewport.width == 0
+            || viewport.height == 0
+            || viewport_right > output_width
+            || viewport_bottom > output_height
+        {
+            return Err(MacMetalVideoProcessError::InvalidCompositionRectangle { index: 0 });
+        }
+        if packed.pixel_format() != MTLPixelFormat::GBGR422
+            || output.pixel_format() != MTLPixelFormat::BGRA8Unorm
+        {
+            return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
+        }
+        if packed.width() == 0
+            || packed.height() == 0
+            || !packed.width().is_multiple_of(2)
+            || output_width == 0
+            || output_height == 0
+        {
+            return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
+        }
+        let device_id = self.device.registry_id();
+        if packed.device().registry_id() != device_id || output.device().registry_id() != device_id
+        {
+            return Err(MacMetalVideoProcessError::DeviceMismatch);
+        }
+        if !packed.usage().contains(MTLTextureUsage::ShaderRead)
+            || !output.usage().contains(MTLTextureUsage::ShaderWrite)
+        {
+            return Err(MacMetalVideoProcessError::TextureUsageMismatch);
+        }
+
+        let parameters = YuvToRgbParameters::new(conversion, viewport, YuvTextureFormat::Yuyv);
+        autoreleasepool(|_| {
+            let encoder = command_buffer.new_compute_command_encoder();
+            encoder.set_compute_pipeline_state(&self.yuyv_pipeline);
+            encoder.set_texture(0, Some(packed));
+            encoder.set_texture(1, Some(output));
+            encoder.set_bytes(
+                0,
+                std::mem::size_of::<YuvToRgbParameters>() as u64,
+                (&parameters as *const YuvToRgbParameters).cast::<c_void>(),
+            );
+            encoder.dispatch_threads(
+                MTLSize::new(u64::from(viewport.width), u64::from(viewport.height), 1),
+                MTLSize::new(THREADS_PER_GROUP, THREADS_PER_GROUP, 1),
+            );
+            encoder.end_encoding();
+        });
+        self.compute_dispatches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn encode_yuv420_to_texture(
         &self,
         luma: &TextureRef,
         chroma: &TextureRef,
         output: &TextureRef,
-        viewport: MacMetalCompositionRect,
         command_buffer: &CommandBufferRef,
         conversion: MacMetalYuvConversion,
+        input: YuvTextureInput,
     ) -> Result<(), MacMetalVideoProcessError> {
+        let viewport = input.viewport;
+        let format = input.format;
         let output_width = u32::try_from(output.width())
             .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
         let output_height = u32::try_from(output.height())
@@ -729,10 +1157,18 @@ impl MacMetalVideoProcessor {
         }
         let dispatch_width = u64::from(viewport.width);
         let dispatch_height = u64::from(viewport.height);
-        if luma.pixel_format() != MTLPixelFormat::R8Unorm
-            || chroma.pixel_format() != MTLPixelFormat::RG8Unorm
-            || output.pixel_format() != MTLPixelFormat::BGRA8Unorm
-        {
+        let input_formats_match = match format {
+            YuvTextureFormat::Nv12 => {
+                luma.pixel_format() == MTLPixelFormat::R8Unorm
+                    && chroma.pixel_format() == MTLPixelFormat::RG8Unorm
+            }
+            YuvTextureFormat::P010 => {
+                luma.pixel_format() == MTLPixelFormat::R16Unorm
+                    && chroma.pixel_format() == MTLPixelFormat::RG16Unorm
+            }
+            YuvTextureFormat::Yuyv => false,
+        };
+        if !input_formats_match || output.pixel_format() != MTLPixelFormat::BGRA8Unorm {
             return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
         }
         if luma.width() == 0
@@ -756,7 +1192,7 @@ impl MacMetalVideoProcessor {
             return Err(MacMetalVideoProcessError::TextureUsageMismatch);
         }
 
-        let parameters = YuvToRgbParameters::new(conversion, viewport);
+        let parameters = YuvToRgbParameters::new(conversion, viewport, format);
         autoreleasepool(|_| {
             let encoder = command_buffer.new_compute_command_encoder();
             encoder.set_compute_pipeline_state(&self.pipeline);
@@ -834,6 +1270,66 @@ impl MacMetalVideoProcessor {
                 &command_buffer,
                 MacMetalYuvConversion::bt709_limited(),
             )?;
+            command_buffer.commit();
+            command_buffer.wait_until_completed();
+            if command_buffer.status() != metal::MTLCommandBufferStatus::Completed {
+                return Err(MacMetalVideoProcessError::CommandBufferFailed(
+                    command_buffer.status(),
+                ));
+            }
+            let pixels = output.readback_bgra()?;
+            let black_pixel_bgra: [u8; 4] = pixels[0..4].try_into().expect("four bytes per pixel");
+            let white_pixel_bgra: [u8; 4] = pixels[4..8].try_into().expect("four bytes per pixel");
+            if black_pixel_bgra[..3].iter().any(|channel| *channel > 1)
+                || black_pixel_bgra[3] < 254
+                || white_pixel_bgra[..3].iter().any(|channel| *channel < 254)
+                || white_pixel_bgra[3] < 254
+            {
+                return Err(MacMetalVideoProcessError::DiagnosticPixelMismatch {
+                    black: black_pixel_bgra,
+                    white: white_pixel_bgra,
+                });
+            }
+            Ok(MacMetalDiagnosticReport {
+                width: 2,
+                height: 1,
+                compute_dispatches: 1,
+                cpu_readback_bytes: pixels.len(),
+                black_pixel_bgra,
+                white_pixel_bgra,
+            })
+        })
+    }
+
+    /// Convert synthetic black/white P010 values through the production Metal
+    /// shader. The tiny CPU readback is diagnostic only and does not represent
+    /// the realtime pipeline; no transfer conversion or HDR tone mapping runs.
+    pub fn synthetic_p010_diagnostic(
+        &self,
+        conversion: MacMetalYuvConversion,
+    ) -> Result<MacMetalDiagnosticReport, MacMetalVideoProcessError> {
+        autoreleasepool(|_| {
+            let luma_values: [u16; 2] = match conversion.range {
+                MacMetalYuvRange::Full => [0, 1023],
+                MacMetalYuvRange::Limited => [64, 940],
+            };
+            let luma_bytes: Vec<u8> = luma_values
+                .map(|code| code << 6)
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let chroma_bytes: Vec<u8> = [512_u16, 512_u16]
+                .map(|code| code << 6)
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let luma = self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 1, &luma_bytes, 4)?;
+            let chroma =
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &chroma_bytes, 4)?;
+            let output =
+                self.create_output_texture(2, 1, MacMetalOutputStorage::SharedForDiagnostics)?;
+            let command_buffer = self.new_command_buffer();
+            self.encode_p010_to_bgra(&luma, &chroma, &output, &command_buffer, conversion)?;
             command_buffer.commit();
             command_buffer.wait_until_completed();
             if command_buffer.status() != metal::MTLCommandBufferStatus::Completed {
@@ -1207,6 +1703,43 @@ fn validate_imported_nv12(
     Ok((width, height))
 }
 
+fn validate_imported_yuyv(
+    input: &ImportedMetalFrame,
+) -> Result<(u32, u32), MacMetalVideoProcessError> {
+    let planes = input.planes();
+    if planes.len() != 1 || planes[0].pixel_format() != ImportedMetalPixelFormat::Gbgr422 {
+        return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
+    }
+    let width = u32::try_from(planes[0].width())
+        .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+    let height = u32::try_from(planes[0].height())
+        .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+    if width == 0 || height == 0 || !width.is_multiple_of(2) {
+        return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
+    }
+    Ok((width, height))
+}
+
+fn validate_imported_composition_source(
+    input: &ImportedMetalFrame,
+) -> Result<ImportedCompositionSource<'_>, MacMetalVideoProcessError> {
+    match input.planes() {
+        [plane] if plane.pixel_format() == ImportedMetalPixelFormat::Gbgr422 => {
+            validate_imported_yuyv(input)?;
+            Ok(ImportedCompositionSource::Packed422(plane.texture()))
+        }
+        [_, _] => {
+            let (luma, chroma, format) = validate_imported_yuv420_planes(input)?;
+            Ok(ImportedCompositionSource::Planar {
+                luma,
+                chroma,
+                format,
+            })
+        }
+        _ => Err(MacMetalVideoProcessError::UnexpectedTextureFormat),
+    }
+}
+
 fn validate_imported_nv12_planes(
     input: &ImportedMetalFrame,
 ) -> Result<(&TextureRef, &TextureRef), MacMetalVideoProcessError> {
@@ -1227,6 +1760,81 @@ fn validate_imported_nv12_planes(
         return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
     }
     Ok((luma, chroma))
+}
+
+fn validate_imported_p010(
+    input: &ImportedMetalFrame,
+) -> Result<(u32, u32), MacMetalVideoProcessError> {
+    let (luma, chroma) = validate_imported_p010_planes(input)?;
+    let width = u32::try_from(luma.width())
+        .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+    let height = u32::try_from(luma.height())
+        .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+    if width == 0
+        || height == 0
+        || chroma.width() < u64::from(width.div_ceil(2))
+        || chroma.height() < u64::from(height.div_ceil(2))
+    {
+        return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
+    }
+    Ok((width, height))
+}
+
+fn validate_imported_p010_planes(
+    input: &ImportedMetalFrame,
+) -> Result<(&TextureRef, &TextureRef), MacMetalVideoProcessError> {
+    let planes = input.planes();
+    if planes.len() != 2
+        || planes[0].pixel_format() != ImportedMetalPixelFormat::R16Unorm
+        || planes[1].pixel_format() != ImportedMetalPixelFormat::Rg16Unorm
+    {
+        return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
+    }
+    let luma = planes[0].texture();
+    let chroma = planes[1].texture();
+    if luma.width() == 0
+        || luma.height() == 0
+        || chroma.width() < luma.width().div_ceil(2)
+        || chroma.height() < luma.height().div_ceil(2)
+    {
+        return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
+    }
+    Ok((luma, chroma))
+}
+
+fn validate_imported_yuv420_planes(
+    input: &ImportedMetalFrame,
+) -> Result<(&TextureRef, &TextureRef, YuvTextureFormat), MacMetalVideoProcessError> {
+    let planes = input.planes();
+    if planes.len() != 2 {
+        return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
+    }
+    let format = match (planes[0].pixel_format(), planes[1].pixel_format()) {
+        (ImportedMetalPixelFormat::R8Unorm, ImportedMetalPixelFormat::Rg8Unorm) => {
+            YuvTextureFormat::Nv12
+        }
+        (ImportedMetalPixelFormat::R16Unorm, ImportedMetalPixelFormat::Rg16Unorm) => {
+            YuvTextureFormat::P010
+        }
+        _ => return Err(MacMetalVideoProcessError::UnexpectedTextureFormat),
+    };
+    let luma = planes[0].texture();
+    let chroma = planes[1].texture();
+    if luma.width() == 0
+        || luma.height() == 0
+        || chroma.width() < luma.width().div_ceil(2)
+        || chroma.height() < luma.height().div_ceil(2)
+    {
+        return Err(MacMetalVideoProcessError::InputDimensionsMismatch);
+    }
+    Ok((luma, chroma, format))
+}
+
+fn p010_codes_to_bytes(codes: &[u16]) -> Vec<u8> {
+    codes
+        .iter()
+        .flat_map(|code| (*code << 6).to_le_bytes())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1323,13 +1931,13 @@ impl fmt::Display for MacMetalVideoProcessError {
             Self::InputBufferSizeMismatch => formatter
                 .write_str("synthetic Metal input byte length does not match its texture layout"),
             Self::UnexpectedTextureFormat => formatter.write_str(
-                "NV12 conversion requires R8 luma, RG8 chroma and BGRA8 output textures",
+                "video conversion requires supported YUV planes or packed YUYV and BGRA8 output textures",
             ),
             Self::InputDimensionsMismatch => {
-                formatter.write_str("NV12 plane or output dimensions do not match")
+                formatter.write_str("video input plane or output dimensions do not match")
             }
             Self::DeviceMismatch => formatter.write_str(
-                "NV12 input and output textures must belong to the processor's Metal device",
+                "YUV input and output textures must belong to the processor's Metal device",
             ),
             Self::TextureUsageMismatch => formatter.write_str(
                 "Metal input textures need ShaderRead and output texture needs ShaderWrite usage",
@@ -1357,7 +1965,7 @@ impl fmt::Display for MacMetalVideoProcessError {
             ),
             Self::DiagnosticPixelMismatch { black, white } => write!(
                 formatter,
-                "NV12 diagnostic output mismatch: black={black:?}, white={white:?}"
+                "YUV diagnostic output mismatch: black={black:?}, white={white:?}"
             ),
             Self::ResizeDiagnosticPixelMismatch {
                 top_bar,
@@ -1366,7 +1974,7 @@ impl fmt::Display for MacMetalVideoProcessError {
                 bottom_bar,
             } => write!(
                 formatter,
-                "NV12 resize diagnostic mismatch: bars={top_bar:?}/{bottom_bar:?}, content={fitted_black:?}/{fitted_white:?}"
+                "YUV resize diagnostic mismatch: bars={top_bar:?}/{bottom_bar:?}, content={fitted_black:?}/{fitted_white:?}"
             ),
             Self::CompositionDiagnosticPixelMismatch {
                 left_white_bgra,

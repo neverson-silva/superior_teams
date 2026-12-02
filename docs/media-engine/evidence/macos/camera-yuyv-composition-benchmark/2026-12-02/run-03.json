@@ -1,0 +1,60 @@
+{
+  "recorded_at_utc": "2026-12-02T18:46:42Z",
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "aarch64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1",
+    "camera": "HD Pro Webcam C920",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "name": "selected_yuvs_mode_composes_native_yuyv_frames_and_restores_previous_mode",
+    "path": "native-media-engine/tests/macos/camera_yuyv_capture.rs",
+    "status": "passed",
+    "duration_seconds": 0.62,
+    "ignored_by_default": true,
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release -p superiorteams-media-engine-tests --test macos_camera_yuyv_capture -- --ignored --nocapture",
+    "permission": "used existing authorized AVFoundation camera permission"
+  },
+  "input": {
+    "camera_mode": {
+      "width": 640,
+      "height": 480,
+      "pixel_format_fourcc": "yuvs",
+      "engine_pixel_format": "Yuyv"
+    },
+    "captured_frames": 2,
+    "measurement_policy": "the same two captured CVPixelBuffers are retained and reimported for every sample; this measures repeated GPU composition, not live capture throughput",
+    "previous_camera_mode_restored": {
+      "width": 1920,
+      "height": 1080,
+      "pixel_format_fourcc": "420v"
+    }
+  },
+  "composition": {
+    "output": {
+      "width": 640,
+      "height": 360,
+      "pixel_format": "BGRA8 private Metal texture"
+    },
+    "tiles_per_composition": 2,
+    "warmup_samples": 5,
+    "measured_samples": 100,
+    "compositions_submitted": 105,
+    "tiles_submitted": 210,
+    "compute_dispatches_submitted": 315,
+    "gpu_blits": 0,
+    "cpu_readbacks": 0,
+    "gpu_timing": {
+      "p50_milliseconds": 0.0618,
+      "p95_milliseconds": 0.0642,
+      "max_milliseconds": 0.0683
+    }
+  },
+  "scope": "Release-profile timing of repeated two-tile YUYV compute on the Apple M4. These samples reuse two captured frames and do not measure camera cadence, new-frame ingestion, presentation, energy, or sustained session stability."
+}

@@ -2,11 +2,11 @@
 
 **Atualizado em:** 2026-12-02
 
-**Foco de implementação atual:** Linux arm64 em KDE Plasma/Wayland com XDG Portal e PipeWire (D-015)
+**Foco de implementação atual:** macOS (D-017). O checklist e as evidências Linux/Windows existentes são preservados; novos incrementos específicos desses adapters ficam adiados nesta fase.
 
 **Fonte de status por feature:** este documento
 
-Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-015 prioriza Linux KDE/Wayland + Portal/PipeWire; os quatro perfis Linux mantêm andamento independente, e macOS/Windows continuam registrados no mesmo roadmap.
+Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-017 prioriza macOS nesta fase. Os quatro perfis Linux mantêm checklists independentes com o estado já alcançado, sem receber novos incrementos específicos até o foco voltar a eles; Windows permanece registrado no roadmap.
 
 ## Como atualizar o checklist
 
@@ -29,10 +29,16 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 ### Câmera, importação e preview
 
 - [x] Selecionar câmera AVFoundation por `unique_id`, receber `CVPixelBuffer` NV12 e encerrar; ID obsoleto é recusado sem selecionar outra câmera.
+- [x] Inventariar passivamente dimensões, pixel format fourcc e faixas de FPS anunciadas por AVFoundation; neste Mac, a C920 reportou 33 modos e a câmera integrada 7, sem iniciar captura nem solicitar permissão.
 - [x] Capturar câmera autorizada e encaminhar frames por fila limitada; testes físicos verificaram backpressure e liberação dos frames.
 - [x] Importar planos NV12 com `CVMetalTextureCache` e processar frames reais em compute Metal, sem readback no caminho validado.
 - [x] Manter preview AppKit + `CAMetalLayer` como prova visual opt-in; a execução registrada apresentou 271 frames reais durante 10 segundos. A engine e o novo benchmark não dependem dessa janela.
-- [ ] **Parcial** Validar formatos alternativos, câmera ocupada/ausente, hotplug, desconexão, troca de câmera e liberação depois de falha parcial.
+- [x] Selecionar modo AVFoundation por dimensões + FOURCC, confirmar `640×480 420v` no CVPixelBuffer entregue e restaurar o modo ativo anterior `1920×1080 420v`; teste físico opt-in em `tests/macos/camera_format_capture.rs`.
+- [x] Selecionar modo AVFoundation `640×480 yuvs`, confirmar frames `PixelFormat::Yuyv`, importar como `GBGR422`, compor duas tiles por compute em BGRA8 e restaurar o modo anterior `1920×1080 420v`; teste físico opt-in em `tests/macos/camera_yuyv_capture.rs` ([evidência física](evidence/macos/camera-format-capture/2026-12-02/run-02.json)). `tests/macos/yuyv_core_video_import.rs` cobre metadados/stride/ownership, conversão limitada sintética e composição sintética de duas tiles ([evidência](evidence/macos/camera-format-capture/2026-12-02/run-03.json)).
+- [x] Repetir três vezes o benchmark headless C920 `640×480 yuvs` no build release (3 s warmup, 10 s por rodada); 300 frames/rodada (~30 FPS), zero drops/rejeições/backpressure e p95 GPU de 0,086–0,093 ms. Relatórios em [`evidence/macos/camera-yuyv-benchmark/2026-12-02/`](evidence/macos/camera-yuyv-benchmark/2026-12-02/).
+- [x] Repetir em release a composição física multi-tile YUYV três vezes, com 5 warmups e 100 amostras por rodada. Cada composição usou um novo par de frames AVFoundation `640×480 yuvs` em saída `640×360`; p95 GPU ficou entre 0,094 e 0,1127 ms, sem drops/rejeições, e cada rodada restaurou `1920×1080 420v`. Isso cobre composição contínua de uma fonte, não sincronização de câmeras independentes nem apresentação. Evidências em [`evidence/macos/camera-yuyv-continuous-composition-benchmark/2026-12-02/`](evidence/macos/camera-yuyv-continuous-composition-benchmark/2026-12-02/).
+- [x] Compor fontes CoreVideo sintéticas NV12, P010 e YUYV simultaneamente em uma saída BGRA privada por teste headless; três tiles usaram quatro dispatches compute (incluindo clear), sem blit/readback. Teste: `native-media-engine/tests/macos/mixed_format_metal_composition.rs` ([evidência](evidence/macos/mixed-format-metal-composition/2026-12-02/run-01.json)).
+- [ ] **Parcial** Cobrir outros modos/FPS e validar câmera ocupada/ausente, hotplug, desconexão, troca de câmera e liberação depois de falha parcial.
 - [ ] **Parcial** Validar resize, HiDPI, mudança de monitor, oclusão e execução prolongada; o preview atual implementa aspect fit, mas estes cenários não foram comprovados manualmente.
 - [ ] **Pendente** Validar metadata de cor/HDR, PQ/HLG e tone mapping; seleção por attachments/fourcc e fallback já existem, mas cobertura física ainda falta.
 
@@ -40,7 +46,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 
 - [x] Capturar display selecionado pelo ScreenCaptureKit e processar frames NV12 via Metal; a execução física registrada recebeu 56 frames em 2 segundos.
 - [x] Capturar janela selecionada por `window_id` com AppKit inicializado na thread principal; execução física recebeu frame NV12 e encerrou corretamente.
-- [ ] **Implementado; execução real pendente** Validar `SCContentSharingPicker` (`--pick`): abrir o seletor do sistema, selecionar display/app/janela, receber primeiro frame e encerrar a stream. O runner aguarda seleção manual; abrir apenas a janela host não conclui o teste.
+- [x] Validar o fluxo real do `SCContentSharingPicker`: o teste opt-in selecionou a janela host de teste, recebeu primeiro frame NV12 560×152 e encerrou a stream. A seleção explícita de display/app ainda está pendente.
 - [ ] **Parcial** Validar primeiro consentimento, cancelamento, negação/revogação de Screen Recording e recuperação de stream interrompida. Captura direta exige autorização já concedida.
 - [ ] **Pendente** Sincronizar/capturar áudio associado à tela quando o caso de uso exigir; hoje a captura do áudio do sistema é uma rota separada.
 
@@ -57,24 +63,29 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 ### GPU, composição e codecs
 
 - [x] Compor fontes NV12 em uma textura BGRA privada Metal limitada a 256 MiB, até nove tiles físicos, retendo CVPixelBuffers até a conclusão.
+- [x] Converter texturas NV12 sintéticas e P010 sintéticas full/limited para BGRA8 por compute Metal; `tests/macos/p010_metal_compute.rs` passou neste Mac. P010 não recebe transformação de transferência nem tone mapping HDR; o readback de 8 bytes por diagnóstico não pertence ao caminho realtime.
+- [x] Validar dois tiles P010 sintéticos escritos diretamente na textura BGRA final por compute Metal, sem superfície intermediária ou blit; `tests/macos/p010_metal_compositor.rs` passou neste Mac.
+- [x] Importar um fixture P010 alocado por CoreVideo/IOSurface nas duas faixas, manter ownership nativo, criar texturas R16/RG16 pelo `CVMetalTextureCache` e executar o compute Metal; `tests/macos/p010_core_video_import.rs` passou neste Mac.
+- [ ] **Pendente** Validar P010 realmente produzido por AVFoundation ou VideoToolbox neste Mac. O fixture acima usa pixels sintéticos dentro de um `CVPixelBuffer`; ele valida a integração das APIs, não a disponibilidade de uma fonte P010 de hardware/decoder.
 - [x] Validar composição física de dois CVPixelBuffers da câmera em saída 640×360: três dispatches compute, sem blits e sem readback naquele caminho.
 - [ ] **Parcial** Completar composição visual para fontes simultâneas independentes, layouts de reunião, coordenadas lógicas/HiDPI, crop/espelhamento, overlays, cantos arredondados, resize e sincronização de apresentação.
 - [x] Fazer roundtrip VideoToolbox H.264 e HEVC Main de 24 frames por codec; encoder e decoder confirmaram aceleração por hardware neste Mac, sem perdas registradas.
 - [ ] **Parcial** Validar sessões longas, renegociação, perfis e formatos adicionais, fallback software e estabilidade/desempenho do pipeline contínuo.
 - [x] Registrar tempo GPU por command buffer concluído; o teste físico de composição confirmou 0,089 ms nesta amostra de dois frames NV12 (um command buffer, 3 dispatches), e `camera-benchmark` coletou 450 timings no pipeline câmera→Metal. Uma execução única continua exploratória, não baseline.
-- [ ] **Pendente** Publicar baseline reproduzível para captura/import/compute/preview, encode/decode, áudio e memória, incluindo CPU/GPU, throughput, latência, drops e ambiente. Energia e análise detalhada por Instruments devem ser identificadas como não medidas até haver coleta real.
+- [x] Caracterizar o cenário headless webcam C920 NV12 1920×1080 em build release com três medições equivalentes; CPU/GPU, throughput, memória, drops e ambiente estão registrados em [`PERFORMANCE_BASELINE.md`](PERFORMANCE_BASELINE.md) e nos JSONs de evidência.
+- [ ] **Parcial** Publicar a baseline abrangente de captura/import/compute/preview, encode/decode, áudio e memória. Ainda faltam preview/capture→present, outras resoluções/formats, latência, energia e Instruments; métricas device-wide e RSS high-water têm as limitações descritas no relatório.
 
 ### Qualidade e integração macOS
 
 - [x] Manter testes de plataforma em arquivos externos sob `native-media-engine/tests/macos/`; testes físicos/permissões são opt-in e ignorados pela suíte padrão.
-- [x] Manter uma política de retry limitado e testada para cenários físicos transientes de câmera, com cleanup entre tentativas; permissão negada ou seleção cancelada não deve virar retry infinito. Auditar a adoção dessa política nos demais testes físicos.
-- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 14 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, Metal, compositor e VideoToolbox têm evidência física registrada; o picker aguarda seleção real, e os cenários parciais acima continuam abertos.
+- [x] Manter uma política de retry limitado e testada para indisponibilidade transitória de câmera, microfone, saída e system tap; cada tentativa tem limite e cleanup, e falhas definitivas de permissão/configuração não entram em retry. A adoção foi auditada nos testes físicos atuais.
+- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 15 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
+- [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, Metal, compositor, VideoToolbox e seleção do picker para janela host têm evidência física registrada; seleção explícita de display/app e os cenários parciais acima continuam abertos.
 
-### Próximas validações macOS após o foco Linux atual
+### Próximas validações macOS
 
-1. Repetir `camera-benchmark` em várias execuções equivalentes e cenários de resolução/formato; completar CPU/RSS/GPU/per-stage e energia/Instruments quando disponível.
-2. Concluir a seleção real do `SCContentSharingPicker` e registrar primeiro frame/stop quando for possível fazer a seleção assistida.
+1. Medir captura/import/compute em outros modos e resoluções da C920; exercitar fontes simultâneas independentes e completar captura→present, energia e Instruments. A descoberta passiva encontrou 33 modos; NV12 `640×480 420v` e YUYV `640×480 yuvs` foram entregues por AVFoundation com restauração do modo anterior. A composição física YUYV de duas tiles já consome frames novos em três rodadas de 100 amostras GPU; a repetição NV12 `1920×1080` e o benchmark YUYV `640×480` também têm três execuções registradas.
+2. Validar a seleção explícita de display/app pelo `SCContentSharingPicker`; a seleção da janela host já entregou primeiro frame e stop limpo.
 3. Avançar lifecycle de permissões, desconexão/hotplug, formatos/cor, HiDPI e sessões longas.
 4. Fechar playout contínuo/sincronização e os gates standalone restantes antes de considerar integração futura.
 

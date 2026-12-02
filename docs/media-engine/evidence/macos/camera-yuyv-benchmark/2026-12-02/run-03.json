@@ -1,0 +1,115 @@
+{
+  "camera": {
+    "bit_depth": 8,
+    "colorimetry": "Colorimetry { primaries: Bt709, transfer: Smpte240M, matrix: Bt709, range: Limited }",
+    "input_height_pixels": 480,
+    "input_width_pixels": 640,
+    "name": "HD Pro Webcam C920",
+    "permission_policy": "uses existing AVFoundation permission; does not request or reset TCC",
+    "pixel_format": "Yuyv",
+    "previous_active_format": {
+      "height": 1080,
+      "pixel_format_fourcc": "420v",
+      "width": 1920
+    },
+    "requested_format": {
+      "height": 480,
+      "pixel_format_fourcc": "yuvs",
+      "width": 640
+    },
+    "requested_index": 0,
+    "startup_attempts": 1,
+    "unique_id": "0x141200046d082d"
+  },
+  "capture": {
+    "callback_fps": 29.998355841113554,
+    "consumed_fps": 29.998355841113554,
+    "deferred_release_overflows": 0,
+    "frames_consumed": 300,
+    "frames_received_callbacks": 300,
+    "frames_rejected_by_adapter": 0,
+    "presentation_timestamps": {
+      "estimated_fps_from_presentation_timestamps": 29.998896359665746,
+      "inter_frame_interval": {
+        "max_milliseconds": 34.033333999999996,
+        "mean_milliseconds": 33.334559645485115,
+        "p50_milliseconds": 33.0,
+        "p95_milliseconds": 34.0,
+        "sample_count": 299,
+        "sum_milliseconds": 9967.033334000049
+      },
+      "invalid_or_non_monotonic": 0
+    },
+    "queue_dropped_oldest": 0,
+    "queued_frames_at_measurement_end": 0
+  },
+  "captured_at_unix_seconds": 1796236658,
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "architecture": "aarch64",
+    "cpu": "Apple M4",
+    "macos_version": "27.2.1",
+    "metal_device": "Apple M4",
+    "metal_recommended_max_working_set_bytes": 19069665280,
+    "model": "Mac16,1",
+    "operating_system": "macOS",
+    "physical_memory_bytes": 25769803776
+  },
+  "interpretation": "one hardware run is exploratory evidence, not a performance baseline; use matching settings and repeated runs before comparing implementations",
+  "metal": {
+    "commands_completed": 300,
+    "commands_submitted": 300,
+    "commands_without_gpu_timing": 0,
+    "compute_dispatches_encoded": 300,
+    "device": "Apple M4",
+    "frames_imported": 300,
+    "gpu_backpressure": 0,
+    "gpu_execution_time": {
+      "max_milliseconds": 0.10299996938556433,
+      "mean_milliseconds": 0.06844472295294206,
+      "p50_milliseconds": 0.06954168202355504,
+      "p95_milliseconds": 0.08637504652142525,
+      "sample_count": 300,
+      "sum_milliseconds": 20.533416885882616
+    },
+    "max_frames_in_flight_observed": 1,
+    "max_pending_submissions_observed": 1,
+    "output_texture_bytes_estimate_for_last_format": 1228800,
+    "reported_device_allocation_bytes": {
+      "after_gpu_drain": 8798208,
+      "measurement_start": 80003072,
+      "recommended_max_working_set": 19069665280,
+      "sampled_peak": 85049344,
+      "scope": "Metal device-wide allocation; may include allocations outside this engine process"
+    }
+  },
+  "not_measured": [
+    "energy consumption and thermal throttling",
+    "Instruments GPU pipeline stalls or per-stage GPU counters",
+    "camera capture-to-present latency; this headless scenario has no presentation stage",
+    "other camera formats, codecs, resolutions and long-duration soak behavior"
+  ],
+  "process": {
+    "percent_of_one_cpu_core": 6.515932872796328,
+    "rss_high_water_bytes_after": 122880000,
+    "rss_high_water_bytes_before": 122880000,
+    "rss_high_water_delta_bytes": 0,
+    "rss_scope": "process high-water mark, not interval peak working set",
+    "system_cpu_seconds": 0.29764999999999997,
+    "total_cpu_seconds": 0.651629,
+    "user_cpu_seconds": 0.35397900000000004
+  },
+  "scenario": {
+    "actual_measurement_seconds": 10.000548083,
+    "format_changes_during_measurement": 0,
+    "measured_frames": 300,
+    "pipeline": "AVFoundation CVPixelBuffer Yuyv -> CVMetalTextureCache import -> Metal compute -> private BGRA texture",
+    "requested_measurement_seconds": 10,
+    "warmup_frames_consumed": 93,
+    "warmup_seconds": 3
+  },
+  "schema": "superiorteams.native-media-engine.camera-benchmark.v1"
+}

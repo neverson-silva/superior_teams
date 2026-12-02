@@ -78,7 +78,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
         (
             ResourceKind::Compositor,
             "metal-renderer",
-            "Metal composition accepts imported NV12 frames and writes physical-pixel tiles into one bounded BGRA texture; passive inventory does not allocate pipelines or start composition",
+            "Metal composition accepts imported NV12, P010, and YUYV frames and writes physical-pixel tiles into one bounded BGRA texture; passive inventory does not allocate pipelines or start composition",
         ),
     ] {
         report.push(CapabilityRecord::new(
@@ -111,9 +111,12 @@ pub use audio::{
 };
 pub use camera::{
     MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraDeviceInfo,
-    discover_cameras, request_camera_access,
+    MacCameraFormatInfo, MacCameraFormatRequest, MacCameraFrameRateRange, discover_cameras,
+    request_camera_access,
 };
-pub use core_video::MacCoreVideoPixelBuffer;
+pub use core_video::{
+    MacCoreVideoFrameError, MacCoreVideoPixelBuffer, wrap_core_video_pixel_buffer,
+};
 pub use metal_import::{
     ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImportError,
     MacMetalFrameImporter,
@@ -198,25 +201,56 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
                 device.position().0,
             )
         };
-        records.push(
-            CapabilityRecord::new(
-                ResourceKind::Camera,
-                "avfoundation",
-                EvidenceLevel::Probed,
-                None::<String>,
-            )
-            .with_fact("index", index.to_string())
-            .with_fact("name", name)
-            .with_fact("unique_id", unique_id)
-            .with_fact("manufacturer", manufacturer)
-            .with_fact("connected", connected.to_string())
-            .with_fact("in_use_by_another_application", in_use.to_string())
-            .with_fact("suspended", suspended.to_string())
-            .with_fact("position", position.to_string())
-            .with_fact("authorization", authorization)
-            .with_fact("capture_started", "false")
-            .with_fact("permission_requested", "false"),
-        );
+        let formats = camera::describe_camera_formats(device);
+        let mut record = CapabilityRecord::new(
+            ResourceKind::Camera,
+            "avfoundation",
+            EvidenceLevel::Probed,
+            None::<String>,
+        )
+        .with_fact("index", index.to_string())
+        .with_fact("name", name)
+        .with_fact("unique_id", unique_id)
+        .with_fact("manufacturer", manufacturer)
+        .with_fact("connected", connected.to_string())
+        .with_fact("in_use_by_another_application", in_use.to_string())
+        .with_fact("suspended", suspended.to_string())
+        .with_fact("position", position.to_string())
+        .with_fact("supported_format_count", formats.len().to_string())
+        .with_fact("authorization", authorization)
+        .with_fact("capture_started", "false")
+        .with_fact("permission_requested", "false");
+        for format in formats {
+            let format_key = format.format_index;
+            let frame_rate_ranges = format
+                .frame_rate_ranges
+                .iter()
+                .map(|range| format!("{}-{}", range.minimum_fps, range.maximum_fps))
+                .collect::<Vec<_>>()
+                .join(",");
+            record = record
+                .with_fact(
+                    format!("format.{format_key}.width"),
+                    format.width.to_string(),
+                )
+                .with_fact(
+                    format!("format.{format_key}.height"),
+                    format.height.to_string(),
+                )
+                .with_fact(
+                    format!("format.{format_key}.media_subtype"),
+                    format.media_subtype.to_string(),
+                )
+                .with_fact(
+                    format!("format.{format_key}.pixel_format_fourcc"),
+                    format.pixel_format_fourcc,
+                )
+                .with_fact(
+                    format!("format.{format_key}.frame_rate_ranges_fps"),
+                    frame_rate_ranges,
+                );
+        }
+        records.push(record);
     }
     records
 }

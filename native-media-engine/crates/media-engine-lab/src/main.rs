@@ -106,15 +106,25 @@ fn main() {
             }
         };
         #[cfg(target_os = "macos")]
-        if let Err(error) = macos_benchmark::run_camera_benchmark(
-            device_index,
-            device_id.as_deref(),
-            warmup_seconds,
-            seconds,
-            output_path.as_deref(),
-        ) {
-            eprintln!("camera benchmark failed: {error}");
-            std::process::exit(1);
+        {
+            let format_request = match macos_benchmark::camera_format_request(&args) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) = macos_benchmark::run_camera_benchmark(
+                device_index,
+                device_id.as_deref(),
+                format_request,
+                warmup_seconds,
+                seconds,
+                output_path.as_deref(),
+            ) {
+                eprintln!("camera benchmark failed: {error}");
+                std::process::exit(1);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -501,6 +511,9 @@ fn print_help() {
     println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
     println!("    camera-benchmark accepts --warmup-seconds N (default: 3)");
     println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
+    println!(
+        "    camera-benchmark accepts --pixel-format FOURCC --width N --height N to request an exact macOS camera mode"
+    );
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
     println!("    --display N macOS display index from capabilities (default: 0)");
     println!(

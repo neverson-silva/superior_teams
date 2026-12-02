@@ -32,7 +32,8 @@ pub use macos::{
     MacAudioPlaybackBuffer, MacAudioPlaybackBufferUnavailable, MacAudioPlaybackConfig,
     MacAudioPlaybackConfigError, MacAudioPlaybackError, MacAudioPlaybackMetrics,
     MacAudioPlaybackSubmitError, MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics,
-    MacCameraDeviceInfo, MacCoreVideoPixelBuffer, MacMetalCompositionDiagnosticReport,
+    MacCameraDeviceInfo, MacCameraFormatInfo, MacCameraFormatRequest, MacCameraFrameRateRange,
+    MacCoreVideoFrameError, MacCoreVideoPixelBuffer, MacMetalCompositionDiagnosticReport,
     MacMetalCompositionMetrics, MacMetalCompositionRect, MacMetalCompositionSubmission,
     MacMetalCompositionTile, MacMetalDiagnosticReport, MacMetalDrawable, MacMetalFrameImportError,
     MacMetalFrameImporter, MacMetalGpuTiming, MacMetalLayerPresenter, MacMetalOutputStorage,
@@ -47,7 +48,7 @@ pub use macos::{
     MacVideoEncoderMetrics, discover_audio_devices, discover_cameras, discover_screen_displays,
     discover_screen_windows, request_camera_access, request_microphone_access,
     request_screen_capture_access, screen_capture_access_granted,
-    screen_content_picker_is_supported,
+    screen_content_picker_is_supported, wrap_core_video_pixel_buffer,
 };
 
 /// Query the current host without requesting capture permissions or opening a

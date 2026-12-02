@@ -7,10 +7,11 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use superiorteams_media_core::frame::{VideoFormat, VideoFrame};
+use superiorteams_media_core::frame::{PixelFormat, VideoFormat, VideoFrame};
 use superiorteams_media_platform::{
-    MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacMetalFrameImporter,
-    MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion, discover_cameras,
+    MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacCameraFormatRequest,
+    MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
+    discover_cameras,
 };
 
 const CAMERA_QUEUE_CAPACITY: usize = 4;
@@ -54,11 +55,12 @@ struct ProcessUsage {
 pub fn run_camera_benchmark(
     device_index: usize,
     device_id: Option<&str>,
+    format_request: Option<MacCameraFormatRequest>,
     warmup_seconds: u64,
     measurement_seconds: u64,
     output_path: Option<&str>,
 ) -> Result<(), String> {
-    let camera = start_camera_with_retry(device_index, device_id)?;
+    let camera = start_camera_with_retry(device_index, device_id, format_request)?;
     let importer = MacMetalFrameImporter::new()
         .map_err(|error| format!("could not initialize Metal import: {error}"))?;
     let processor = MacMetalVideoProcessor::new()
@@ -174,6 +176,16 @@ pub fn run_camera_benchmark(
             "unique_id": camera.device.unique_id,
             "requested_index": camera.requested_index,
             "startup_attempts": camera.attempts,
+            "requested_format": format_request.map(|format| json!({
+                "width": format.width,
+                "height": format.height,
+                "pixel_format_fourcc": String::from_utf8_lossy(&format.media_subtype.to_be_bytes()),
+            })),
+            "previous_active_format": camera.device.active_format.as_ref().map(|format| json!({
+                "width": format.width,
+                "height": format.height,
+                "pixel_format_fourcc": format.pixel_format_fourcc,
+            })),
             "permission_policy": "uses existing AVFoundation permission; does not request or reset TCC",
             "input_width_pixels": frame_format.width,
             "input_height_pixels": frame_format.height,
@@ -182,7 +194,10 @@ pub fn run_camera_benchmark(
             "colorimetry": format!("{:?}", frame_format.colorimetry),
         },
         "scenario": {
-            "pipeline": "AVFoundation CVPixelBuffer NV12 -> CVMetalTextureCache import -> Metal compute -> private BGRA texture",
+            "pipeline": format!(
+                "AVFoundation CVPixelBuffer {:?} -> CVMetalTextureCache import -> Metal compute -> private BGRA texture",
+                frame_format.pixel_format
+            ),
             "warmup_seconds": warmup_seconds,
             "requested_measurement_seconds": measurement_seconds,
             "actual_measurement_seconds": measurement_elapsed_seconds,
@@ -261,6 +276,7 @@ pub fn run_camera_benchmark(
 fn start_camera_with_retry(
     device_index: usize,
     device_id: Option<&str>,
+    format_request: Option<MacCameraFormatRequest>,
 ) -> Result<CameraStart, String> {
     let mut last_failure = String::from("camera did not become available");
     for attempt in 1..=MAX_CAMERA_ATTEMPTS {
@@ -302,10 +318,33 @@ fn start_camera_with_retry(
                 )
             })?,
         };
-        let start_result = MacCameraCapture::start_with_unique_id(
-            selected.unique_id.clone(),
-            CAMERA_QUEUE_CAPACITY,
-        );
+        if let Some(request) = format_request {
+            let available = selected.formats.iter().any(|format| {
+                format.width == request.width
+                    && format.height == request.height
+                    && format.media_subtype == request.media_subtype
+            });
+            if !available {
+                return Err(format!(
+                    "camera {:?} does not advertise the requested {}x{} {} format",
+                    selected.name,
+                    request.width,
+                    request.height,
+                    fourcc_string(request.media_subtype)
+                ));
+            }
+        }
+        let start_result = match format_request {
+            Some(request) => MacCameraCapture::start_with_unique_id_and_format(
+                selected.unique_id.clone(),
+                request,
+                CAMERA_QUEUE_CAPACITY,
+            ),
+            None => MacCameraCapture::start_with_unique_id(
+                selected.unique_id.clone(),
+                CAMERA_QUEUE_CAPACITY,
+            ),
+        };
         let mut capture = match start_result {
             Ok(capture) => capture,
             Err(error) if !is_retryable_start_error(&error) => {
@@ -437,7 +476,18 @@ fn process_frame(
         .import_frame(&frame)
         .map_err(|error| format!("Metal frame import failed: {error}"))?;
     samples.frames_imported += 1;
-    match processor.submit_imported_nv12_to_bgra(imported, conversion) {
+    let submission = match format.pixel_format {
+        PixelFormat::Nv12 => processor.submit_imported_nv12_to_bgra(imported, conversion),
+        PixelFormat::P010 => processor.submit_imported_p010_to_bgra(imported, conversion),
+        PixelFormat::Yuyv => processor.submit_imported_yuyv_to_bgra(imported, conversion),
+        unsupported => {
+            return Err(format!(
+                "camera benchmark does not support {:?} input frames",
+                unsupported
+            ));
+        }
+    };
+    match submission {
         Ok(submission) => {
             pending.push_back(submission);
             samples.commands_submitted += 1;
@@ -453,6 +503,67 @@ fn process_frame(
         }
         Err(error) => Err(format!("Metal compute submission failed: {error}")),
     }
+}
+
+fn fourcc_string(value: u32) -> String {
+    let bytes = value.to_be_bytes();
+    if bytes.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        format!("0x{value:08x}")
+    }
+}
+
+pub fn camera_format_request(args: &[String]) -> Result<Option<MacCameraFormatRequest>, String> {
+    let pixel_format = option_string(args, "--pixel-format")?;
+    let width = option_u32(args, "--width")?;
+    let height = option_u32(args, "--height")?;
+    match (pixel_format, width, height) {
+        (None, None, None) => Ok(None),
+        (Some(pixel_format), Some(width), Some(height)) => {
+            if width == 0 || height == 0 {
+                return Err("--width and --height must be greater than zero".into());
+            }
+            let bytes = pixel_format.as_bytes();
+            if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii) {
+                return Err("--pixel-format must be a four-character ASCII FOURCC".into());
+            }
+            let media_subtype =
+                u32::from_be_bytes(bytes.try_into().expect("FOURCC length checked"));
+            Ok(Some(MacCameraFormatRequest {
+                width,
+                height,
+                media_subtype,
+            }))
+        }
+        _ => Err("--pixel-format, --width, and --height must be supplied together".into()),
+    }
+}
+
+fn option_string(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{name} requires a value"))?;
+    if value.trim().is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(Some(value.clone()))
+}
+
+fn option_u32(args: &[String], name: &str) -> Result<Option<u32>, String> {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{name} requires a value"))?;
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("invalid value for {name}: {value}"))
 }
 
 fn retire_submissions(

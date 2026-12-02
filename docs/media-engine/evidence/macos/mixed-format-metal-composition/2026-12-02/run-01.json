@@ -1,0 +1,51 @@
+{
+  "recorded_at_utc": "2026-12-02T19:02:48Z",
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "aarch64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "name": "metal_composes_new_nv12_p010_and_yuyv_sources_in_one_headless_layout",
+    "path": "native-media-engine/tests/macos/mixed_format_metal_composition.rs",
+    "profile": "debug",
+    "status": "passed",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_mixed_format_metal_composition -- --nocapture",
+    "physical_devices_or_permissions": false
+  },
+  "inputs": [
+    {
+      "pixel_format": "NV12",
+      "source": "CoreVideo synthetic IOSurface",
+      "dimensions": "2x2"
+    },
+    {
+      "pixel_format": "P010",
+      "source": "CoreVideo synthetic IOSurface",
+      "dimensions": "2x2"
+    },
+    {
+      "pixel_format": "YUYV/yuvs",
+      "source": "CoreVideo synthetic IOSurface",
+      "dimensions": "2x2"
+    }
+  ],
+  "composition": {
+    "output": {
+      "pixel_format": "BGRA8 private Metal texture",
+      "dimensions": "6x2"
+    },
+    "tiles": 3,
+    "compute_dispatches": 4,
+    "gpu_blits": 0,
+    "cpu_readback_bytes": 0,
+    "frames_in_flight_after_completion": 0
+  },
+  "scope": "Headless integration validates one Metal submission containing three imported CoreVideo formats and their resource lifetimes. Per-format shader pixel values are validated by separate tests; no physical camera, display, performance timing, or presentation is covered here."
+}

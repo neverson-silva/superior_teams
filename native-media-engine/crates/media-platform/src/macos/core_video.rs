@@ -21,7 +21,7 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8_yuvs,
 };
 // Core Video marks this legacy transfer constant deprecated, but buffers
 // produced by older media pipelines may still carry it.
@@ -29,8 +29,8 @@ use objc2_core_video::{
 use objc2_core_video::kCVImageBufferTransferFunction_EBU_3213;
 use superiorteams_media_core::frame::{
     ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource,
-    NativeStorageKind, PixelFormat, TransferFunction, VideoFormat, VideoFrameMetadata,
-    VideoPlaneLayout,
+    NativeStorageKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
+    VideoFrameMetadata, VideoPlaneLayout,
 };
 
 /// Read-only retained Core Video surface carried by a native video frame.
@@ -42,6 +42,39 @@ pub struct MacCoreVideoPixelBuffer {
     pixel_buffer: CFRetained<CVPixelBuffer>,
     source_name: String,
     device_identity: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacCoreVideoFrameError {
+    UnsupportedOrInvalidPixelBuffer,
+    InvalidFrameMetadata(VideoFrameError),
+}
+
+/// Wrap an owned Core Video pixel buffer as an engine frame without mapping
+/// or copying its pixel planes to CPU memory.
+pub fn wrap_core_video_pixel_buffer(
+    pixel_buffer: CFRetained<CVPixelBuffer>,
+    source_name: &str,
+    device_identity: &str,
+    sequence: u64,
+    timestamp_ns: u64,
+) -> Result<VideoFrame, MacCoreVideoFrameError> {
+    // This API receives an already-resolved monotonic timestamp, so use an
+    // invalid CMTime and let the existing metadata path preserve timestamp_ns
+    // through its arrival-time fallback.
+    // SAFETY: kCMTimeInvalid is an immutable Core Media constant.
+    let presentation_time = unsafe { objc2_core_media::kCMTimeInvalid };
+    let (metadata, resource) = frame_from_pixel_buffer(
+        pixel_buffer,
+        source_name,
+        device_identity,
+        sequence,
+        presentation_time,
+        u128::from(timestamp_ns),
+    )
+    .map_err(|()| MacCoreVideoFrameError::UnsupportedOrInvalidPixelBuffer)?;
+    VideoFrame::from_native(metadata, resource)
+        .map_err(MacCoreVideoFrameError::InvalidFrameMetadata)
 }
 
 // SAFETY: Core Video buffers are immutable after delivery. The only access API
@@ -104,6 +137,7 @@ pub(super) fn frame_from_pixel_buffer(
         kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => {
             (PixelFormat::P010, 10, ColorRange::Full)
         }
+        kCVPixelFormatType_422YpCbCr8_yuvs => (PixelFormat::Yuyv, 8, ColorRange::Limited),
         _ => return Err(()),
     };
     let plane_count = CVPixelBufferGetPlaneCount(&pixel_buffer);

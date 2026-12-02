@@ -44,7 +44,7 @@ fn metal_compositor_places_synthetic_nv12_tiles_and_clears_uncovered_pixels() {
 fn metal_compositor_rejects_an_empty_layout() {
     let processor =
         MacMetalVideoProcessor::new().expect("the Mac test host must expose a system Metal device");
-    let error = match processor.submit_nv12_composition(640, 360, Vec::new()) {
+    let error = match processor.submit_yuv420_composition(640, 360, Vec::new()) {
         Err(error) => error,
         Ok(_) => panic!("an empty layout must fail before any command buffer is submitted"),
     };
@@ -121,7 +121,7 @@ fn run_camera_compositor_assertions() {
         .expect("second camera frame should import into Metal");
 
     let submission = processor
-        .submit_nv12_composition(
+        .submit_yuv420_composition(
             640,
             360,
             vec![
