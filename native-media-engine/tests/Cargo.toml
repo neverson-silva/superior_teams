@@ -9,6 +9,8 @@ build = "build.rs"
 
 [dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
+
+[dev-dependencies]
 superiorteams-media-platform = { path = "../crates/media-platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -70,6 +72,14 @@ name = "linux_live_runtime_probe"
 path = "linux/live_runtime_probe.rs"
 
 [[test]]
+name = "linux_kde_wayland_pipewire_session_probe"
+path = "linux/kde_wayland_pipewire/session_probe.rs"
+
+[[test]]
+name = "linux_kde_wayland_pipewire_portal_backend"
+path = "linux/kde_wayland_pipewire/portal_backend.rs"
+
+[[test]]
 name = "linux_gpu_vendor_detection"
 path = "linux/gpu_vendor_detection.rs"
 
@@ -87,39 +97,39 @@ path = "linux/screen_capture_route.rs"
 
 [[test]]
 name = "linux_portal_screen_capture"
-path = "linux/portal_screen_capture.rs"
+path = "linux/kde_wayland_pipewire/portal_screen_capture.rs"
 
 [[test]]
 name = "linux_pipewire_buffer_memory"
-path = "linux/pipewire_buffer_memory.rs"
+path = "linux/kde_wayland_pipewire/pipewire_buffer_memory.rs"
 
 [[test]]
 name = "linux_pipewire_video_frames"
-path = "linux/pipewire_video_frames.rs"
+path = "linux/kde_wayland_pipewire/pipewire_video_frames.rs"
 
 [[test]]
 name = "linux_pipewire_video_capture"
-path = "linux/pipewire_video_capture.rs"
+path = "linux/kde_wayland_pipewire/pipewire_video_capture.rs"
 
 [[test]]
 name = "linux_pipewire_stream_recovery"
-path = "linux/pipewire_stream_recovery.rs"
+path = "linux/kde_wayland_pipewire/pipewire_stream_recovery.rs"
 
 [[test]]
 name = "linux_pipewire_stream_target"
-path = "linux/pipewire_stream_target.rs"
+path = "linux/kde_wayland_pipewire/pipewire_stream_target.rs"
 
 [[test]]
 name = "linux_pipewire_audio_capture"
-path = "linux/pipewire_audio_capture.rs"
+path = "linux/kde_wayland_pipewire/pipewire_audio_capture.rs"
 
 [[test]]
 name = "linux_pipewire_audio_playback"
-path = "linux/pipewire_audio_playback.rs"
+path = "linux/kde_wayland_pipewire/pipewire_audio_playback.rs"
 
 [[test]]
 name = "linux_pipewire_audio_recovery"
-path = "linux/pipewire_audio_recovery.rs"
+path = "linux/kde_wayland_pipewire/pipewire_audio_recovery.rs"
 
 [[test]]
 name = "macos_gpu_inventory"

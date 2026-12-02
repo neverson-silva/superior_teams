@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
-    env,
+    env, fs,
+    path::PathBuf,
     rc::Rc,
     sync::Once,
     thread,
@@ -13,7 +14,8 @@ use superiorteams_media_core::{
     capability::{CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind},
     linux::{
         AudioProbe, AudioServer, CompositorProbe, GpuProbe, LinuxRuntimeSnapshot, PipeWireNode,
-        Probe, build_report, classify_linux_compositor,
+        PipeWireServerIdentity, PortalBackend, PortalBackendCandidate, Probe, build_report,
+        classify_linux_compositor, select_screencast_portal_backend,
     },
 };
 use v4l::{Device as V4lDevice, capability::Flags as V4lFlags, video::Capture as _};
@@ -44,7 +46,8 @@ pub use audio_playback::{
 pub use screencast::{
     LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, PipeWireBufferDataCounts,
     PipeWireMemoryType, PipeWireVideoFrameError, capture_portal_screencast,
-    classify_pipewire_memory_type, copy_pipewire_packed_video_frame,
+    capture_portal_screencast_with_wayland_parent, classify_pipewire_memory_type,
+    copy_pipewire_packed_video_frame,
 };
 pub use v4l2_capture::{
     LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass,
@@ -74,9 +77,10 @@ pub(super) fn collect_host_report() -> CapabilityReport {
     let (wayland_connection, wayland_protocols) = probe_wayland();
     let (x11_connection, xwayland_server_marker, x11_extensions) = probe_x11();
     let desktop_hint = super::linux_desktop_hint(env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
-    let (portal_service, portal_screencast_interface, compositor_probe) =
+    let (portal_service, portal_screencast_interface, portal_screencast_backend, compositor_probe) =
         probe_session_bus(&wayland_protocols);
-    let (pipewire_server, pipewire_nodes, pipewire_stream) = probe_pipewire();
+    let (pipewire_server, pipewire_server_identity, pipewire_nodes, pipewire_stream) =
+        probe_pipewire();
     let audio_nodes_available = pipewire_nodes
         .iter()
         .any(|node| node.media_class == "Audio/Source" || node.media_class == "Audio/Sink");
@@ -143,17 +147,29 @@ pub(super) fn collect_host_report() -> CapabilityReport {
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_TYPE",
             "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
             "DISPLAY",
         ]
         .into_iter()
-        .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
+        .filter_map(|key| {
+            env::var_os(key).map(|value| {
+                let value = if key == "WAYLAND_SOCKET" {
+                    "set".to_owned()
+                } else {
+                    value.to_string_lossy().into_owned()
+                };
+                (key.to_owned(), value)
+            })
+        })
         .collect(),
         x11_extensions,
         compositor_probe,
         wayland_protocols,
         portal_service,
         portal_screencast_interface,
+        portal_screencast_backend,
         pipewire_server: pipewire_server.clone(),
+        pipewire_server_identity,
         pipewire_nodes,
         pipewire_stream,
         audio: AudioProbe {
@@ -682,12 +698,15 @@ fn probe_v4l2_cameras() -> (Probe<()>, Vec<superiorteams_media_core::linux::Came
     (Probe::Connected(()), cameras)
 }
 
-fn probe_session_bus(protocols: &[String]) -> (Probe<()>, Probe<u32>, CompositorProbe) {
+fn probe_session_bus(
+    protocols: &[String],
+) -> (Probe<()>, Probe<u32>, Probe<PortalBackend>, CompositorProbe) {
     let connection = match BusConnection::session() {
         Ok(connection) => connection,
         Err(error) => {
             let reason = format!("session D-Bus unavailable: {error}");
             return (
+                Probe::Failed(reason.clone()),
                 Probe::Failed(reason.clone()),
                 Probe::Failed(reason.clone()),
                 Probe::Failed(reason),
@@ -707,6 +726,7 @@ fn probe_session_bus(protocols: &[String]) -> (Probe<()>, Probe<u32>, Compositor
             return (
                 Probe::Failed(reason.clone()),
                 Probe::Failed(reason.clone()),
+                Probe::Failed(reason.clone()),
                 Probe::Failed(reason),
             );
         }
@@ -717,6 +737,7 @@ fn probe_session_bus(protocols: &[String]) -> (Probe<()>, Probe<u32>, Compositor
         Err(error) => {
             let reason = format!("portal service owner query failed: {error}");
             return (
+                Probe::Failed(reason.clone()),
                 Probe::Failed(reason.clone()),
                 Probe::Failed(reason.clone()),
                 probe_compositor(&dbus, protocols),
@@ -750,8 +771,201 @@ fn probe_session_bus(protocols: &[String]) -> (Probe<()>, Probe<u32>, Compositor
         }
     };
 
+    let portal_backend = if portal_owned {
+        probe_screencast_portal_backend(&dbus)
+    } else {
+        Probe::Unavailable("Portal backend cannot be selected without the Portal service".into())
+    };
+
     let compositor = probe_compositor(&dbus, protocols);
-    (portal_service, portal_interface, compositor)
+    (portal_service, portal_interface, portal_backend, compositor)
+}
+
+const SCREENCAST_IMPL_INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
+
+fn probe_screencast_portal_backend(dbus: &Proxy<'_>) -> Probe<PortalBackend> {
+    let config = match read_effective_portal_config() {
+        Ok(config) => config,
+        Err(error) => return Probe::Failed(format!("cannot read Portal backend config: {error}")),
+    };
+    let Some(config) = config else {
+        return Probe::NotAttempted;
+    };
+    let candidates = match read_portal_backend_candidates() {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            return Probe::Failed(format!("cannot read Portal backend metadata: {error}"));
+        }
+    };
+    let selected = select_screencast_portal_backend(Some(&config), &candidates, &[]);
+    let Probe::Advertised(backend) = selected else {
+        return selected;
+    };
+    match name_has_owner(dbus, &backend.service_name) {
+        Ok(true) => Probe::Connected(backend),
+        Ok(false) => Probe::Advertised(backend),
+        Err(error) => Probe::Failed(format!(
+            "Portal backend owner query for {} failed: {error}",
+            backend.service_name
+        )),
+    }
+}
+
+/// Follow the XDG portal configuration search order, keeping environment
+/// values as selection hints rather than treating them as runtime evidence.
+fn read_effective_portal_config() -> Result<Option<String>, String> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".config")));
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".local/share")));
+    let mut roots = Vec::new();
+    if let Some(path) = config_home {
+        roots.push(path);
+    }
+    roots.extend(env_path_list("XDG_CONFIG_DIRS", &["/etc/xdg"]));
+    roots.push(PathBuf::from("/etc"));
+    if let Some(path) = data_home {
+        roots.push(path);
+    }
+    roots.extend(env_path_list(
+        "XDG_DATA_DIRS",
+        &["/usr/local/share", "/usr/share"],
+    ));
+    roots.push(PathBuf::from("/usr/share"));
+    deduplicate_paths(&mut roots);
+
+    let desktops = env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .map(str::trim)
+        .filter(|desktop| !desktop.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    for root in roots {
+        let directory = root.join("xdg-desktop-portal");
+        for desktop in &desktops {
+            let path = directory.join(format!("{desktop}-portals.conf"));
+            if path.is_file() {
+                return fs::read_to_string(&path)
+                    .map(Some)
+                    .map_err(|error| format!("{}: {error}", path.display()));
+            }
+        }
+        let path = directory.join("portals.conf");
+        if path.is_file() {
+            return fs::read_to_string(&path)
+                .map(Some)
+                .map_err(|error| format!("{}: {error}", path.display()));
+        }
+    }
+    Ok(None)
+}
+
+fn read_portal_backend_candidates() -> Result<Vec<PortalBackendCandidate>, String> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".local/share")));
+    let mut roots = Vec::new();
+    if let Some(path) = data_home {
+        roots.push(path);
+    }
+    roots.extend(env_path_list(
+        "XDG_DATA_DIRS",
+        &["/usr/local/share", "/usr/share"],
+    ));
+    roots.push(PathBuf::from("/usr/share"));
+    deduplicate_paths(&mut roots);
+
+    let mut candidates = std::collections::BTreeMap::new();
+    for root in roots {
+        let directory = root.join("xdg-desktop-portal/portals");
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", directory.display())),
+        };
+        let mut paths = entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        paths.sort();
+        for path in paths.into_iter().filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "portal")
+        }) {
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if candidates.contains_key(id) {
+                continue;
+            }
+            let contents = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if let Some((service_name, interfaces)) = portal_metadata(&contents) {
+                candidates.insert(
+                    id.to_owned(),
+                    PortalBackendCandidate {
+                        backend: PortalBackend {
+                            id: id.to_owned(),
+                            service_name,
+                        },
+                        supports_screencast: interfaces
+                            .split(';')
+                            .any(|interface| interface.trim() == SCREENCAST_IMPL_INTERFACE),
+                    },
+                );
+            }
+        }
+    }
+    Ok(candidates.into_values().collect())
+}
+
+fn env_path_list(variable: &str, defaults: &[&str]) -> Vec<PathBuf> {
+    match env::var_os(variable) {
+        Some(value) if !value.is_empty() => env::split_paths(&value).collect(),
+        _ => defaults.iter().map(PathBuf::from).collect(),
+    }
+}
+
+fn deduplicate_paths(paths: &mut Vec<PathBuf>) {
+    let mut unique = Vec::with_capacity(paths.len());
+    for path in paths.drain(..) {
+        if !unique.contains(&path) {
+            unique.push(path);
+        }
+    }
+    *paths = unique;
+}
+
+fn portal_metadata(contents: &str) -> Option<(String, String)> {
+    let mut in_portal_section = false;
+    let mut service_name = None;
+    let mut interfaces = None;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_portal_section = line[1..line.len() - 1].trim() == "portal";
+            continue;
+        }
+        if !in_portal_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "DBusName" => service_name = Some(value.trim().to_owned()),
+            "Interfaces" => interfaces = Some(value.trim().to_owned()),
+            _ => {}
+        }
+    }
+    Some((service_name?, interfaces?))
 }
 
 fn name_has_owner(proxy: &Proxy<'_>, name: &str) -> zbus::Result<bool> {
@@ -774,14 +988,21 @@ fn probe_compositor(dbus: &Proxy<'_>, protocols: &[String]) -> CompositorProbe {
     classify_linux_compositor(mutter_owner, gnome_shell_owner, kwin_owner, protocols)
 }
 
-fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
+fn probe_pipewire() -> (
+    Probe<()>,
+    Probe<PipeWireServerIdentity>,
+    Vec<PipeWireNode>,
+    Probe<()>,
+) {
     PIPEWIRE_INIT.call_once(pw::init);
 
     let mainloop = match pw::main_loop::MainLoopBox::new(None) {
         Ok(mainloop) => mainloop,
         Err(error) => {
+            let reason = format!("PipeWire main loop creation failed: {error}");
             return (
-                Probe::Failed(format!("PipeWire main loop creation failed: {error}")),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
                 Vec::new(),
                 Probe::NotAttempted,
             );
@@ -790,8 +1011,10 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
     let context = match pw::context::ContextBox::new(mainloop.loop_(), None) {
         Ok(context) => context,
         Err(error) => {
+            let reason = format!("PipeWire context creation failed: {error}");
             return (
-                Probe::Failed(format!("PipeWire context creation failed: {error}")),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
                 Vec::new(),
                 Probe::NotAttempted,
             );
@@ -800,8 +1023,10 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
     let core = match context.connect(None) {
         Ok(core) => core,
         Err(error) => {
+            let reason = format!("PipeWire server connection failed: {error}");
             return (
-                Probe::Unavailable(format!("PipeWire server connection failed: {error}")),
+                Probe::Unavailable(reason.clone()),
+                Probe::Unavailable(reason),
                 Vec::new(),
                 Probe::NotAttempted,
             );
@@ -810,8 +1035,10 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
     let registry = match core.get_registry() {
         Ok(registry) => registry,
         Err(error) => {
+            let reason = format!("PipeWire registry request failed: {error}");
             return (
-                Probe::Failed(format!("PipeWire registry request failed: {error}")),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
                 Vec::new(),
                 Probe::NotAttempted,
             );
@@ -847,11 +1074,15 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
 
     let done = Rc::new(Cell::new(false));
     let done_for_listener = Rc::clone(&done);
+    let server_identity = Rc::new(RefCell::new(None));
+    let identity_for_listener = Rc::clone(&server_identity);
     let pending = match core.sync(0) {
         Ok(pending) => pending,
         Err(error) => {
+            let reason = format!("PipeWire registry sync failed: {error}");
             return (
-                Probe::Failed(format!("PipeWire registry sync failed: {error}")),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
                 Vec::new(),
                 Probe::NotAttempted,
             );
@@ -859,6 +1090,12 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
     };
     let _core_listener = core
         .add_listener_local()
+        .info(move |info| {
+            *identity_for_listener.borrow_mut() = Some(PipeWireServerIdentity {
+                name: info.name().to_owned(),
+                version: info.version().to_owned(),
+            });
+        })
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && seq == pending {
                 done_for_listener.set(true);
@@ -872,8 +1109,10 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
             .loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(25)));
         if result < 0 {
+            let reason = "PipeWire main loop iteration failed".to_owned();
             return (
-                Probe::Failed("PipeWire main loop iteration failed".to_owned()),
+                Probe::Failed(reason.clone()),
+                Probe::Failed(reason),
                 nodes.borrow().clone(),
                 Probe::NotAttempted,
             );
@@ -881,15 +1120,24 @@ fn probe_pipewire() -> (Probe<()>, Vec<PipeWireNode>, Probe<()>) {
     }
 
     if !done.get() {
+        let reason = "PipeWire registry did not answer within 500 ms".to_owned();
         return (
-            Probe::Failed("PipeWire registry did not answer within 500 ms".to_owned()),
+            Probe::Failed(reason.clone()),
+            Probe::Failed(reason),
             nodes.borrow().clone(),
             Probe::NotAttempted,
         );
     }
 
+    let server_identity = match server_identity.borrow().clone() {
+        Some(identity) if !identity.name.is_empty() && !identity.version.is_empty() => {
+            Probe::Connected(identity)
+        }
+        _ => Probe::Failed("PipeWire core did not provide server identity".to_owned()),
+    };
     (
         Probe::Connected(()),
+        server_identity,
         nodes.borrow().clone(),
         Probe::NotAttempted,
     )

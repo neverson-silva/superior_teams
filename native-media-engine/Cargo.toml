@@ -3,7 +3,7 @@ members = [
     "crates/media-core",
     "crates/media-platform",
     "crates/media-engine-lab",
-    "test",
+    "tests",
 ]
 resolver = "3"
 

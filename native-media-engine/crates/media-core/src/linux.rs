@@ -54,6 +54,7 @@ pub enum LinuxSession {
     Wayland,
     X11,
     XWayland,
+    Mixed,
     Headless,
     Unknown,
 }
@@ -83,6 +84,7 @@ pub enum PortalCaptureFailureStage {
     ConnectPipeWire,
     CreateStream,
     ReceiveFrame,
+    Timeout,
 }
 
 /// Outcome of an explicit XDG ScreenCast flow. Service/interface discovery is
@@ -275,6 +277,107 @@ pub struct PipeWireNode {
     pub active: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PipeWireServerIdentity {
+    pub name: String,
+    pub version: String,
+}
+
+/// Identity of an installed backend selected for a specific XDG Portal
+/// interface. `Probe::Connected` additionally means its D-Bus name currently
+/// has an owner; this does not imply that a capture stream is active.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PortalBackend {
+    pub id: String,
+    pub service_name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortalBackendCandidate {
+    pub backend: PortalBackend,
+    pub supports_screencast: bool,
+}
+
+/// Resolve the configured ScreenCast provider from portals.conf and installed
+/// backend metadata. A live D-Bus owner upgrades the result from Advertised to
+/// Connected without starting a backend as a side effect.
+pub fn select_screencast_portal_backend(
+    config: Option<&str>,
+    candidates: &[PortalBackendCandidate],
+    active_services: &[String],
+) -> Probe<PortalBackend> {
+    let Some(config) = config else {
+        return Probe::NotAttempted;
+    };
+    let Some(preferences) =
+        portal_preferred_value(config, "org.freedesktop.impl.portal.ScreenCast")
+            .or_else(|| portal_preferred_value(config, "default"))
+    else {
+        return Probe::NotAttempted;
+    };
+
+    let preferences = preferences
+        .split(';')
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    for preference in preferences {
+        if preference == "none" {
+            return Probe::Unavailable("portals.conf disables the ScreenCast backend".to_owned());
+        }
+
+        let candidate = if preference == "*" {
+            let mut matching: Vec<_> = candidates
+                .iter()
+                .filter(|candidate| candidate.supports_screencast)
+                .collect();
+            matching.sort_by(|left, right| left.backend.id.cmp(&right.backend.id));
+            matching.into_iter().next()
+        } else {
+            candidates.iter().find(|candidate| {
+                candidate.backend.id == preference && candidate.supports_screencast
+            })
+        };
+
+        if let Some(candidate) = candidate {
+            return if active_services
+                .iter()
+                .any(|service| service == &candidate.backend.service_name)
+            {
+                Probe::Connected(candidate.backend.clone())
+            } else {
+                Probe::Advertised(candidate.backend.clone())
+            };
+        }
+    }
+
+    Probe::Unavailable(
+        "no configured Portal backend advertises the ScreenCast interface".to_owned(),
+    )
+}
+
+fn portal_preferred_value(config: &str, key: &str) -> Option<String> {
+    let mut in_preferred_section = false;
+    for line in config.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_preferred_section = line[1..line.len() - 1].trim() == "preferred";
+            continue;
+        }
+        if !in_preferred_section {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() == key {
+            return Some(value.trim().to_owned());
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioServer {
@@ -405,8 +508,11 @@ pub struct LinuxRuntimeSnapshot {
     pub wayland_protocols: Vec<String>,
     pub portal_service: Probe<()>,
     pub portal_screencast_interface: Probe<u32>,
+    #[serde(default)]
+    pub portal_screencast_backend: Probe<PortalBackend>,
     pub portal_capture: PortalCaptureOutcome,
     pub pipewire_server: Probe<()>,
+    pub pipewire_server_identity: Probe<PipeWireServerIdentity>,
     pub pipewire_nodes: Vec<PipeWireNode>,
     pub pipewire_stream: Probe<()>,
     pub audio: AudioProbe,
@@ -431,8 +537,10 @@ impl Default for LinuxRuntimeSnapshot {
             wayland_protocols: Vec::new(),
             portal_service: Probe::NotAttempted,
             portal_screencast_interface: Probe::NotAttempted,
+            portal_screencast_backend: Probe::NotAttempted,
             portal_capture: PortalCaptureOutcome::NotAttempted,
             pipewire_server: Probe::NotAttempted,
+            pipewire_server_identity: Probe::NotAttempted,
             pipewire_nodes: Vec::new(),
             pipewire_stream: Probe::NotAttempted,
             audio: AudioProbe {
@@ -459,11 +567,13 @@ pub fn classify_session(snapshot: &LinuxRuntimeSnapshot) -> LinuxSession {
     let wayland = matches!(&snapshot.wayland_connection, Probe::Connected(()));
     let x11 = matches!(&snapshot.x11_connection, Probe::Connected(()));
     let xwayland = snapshot.xwayland_server_marker.connected() == Some(&true);
+    let native_x11 = snapshot.xwayland_server_marker.connected() == Some(&false);
 
     match (wayland, x11, xwayland) {
         (true, true, true) => LinuxSession::XWayland,
-        (true, _, _) => LinuxSession::Wayland,
-        (false, true, false) => LinuxSession::X11,
+        (true, true, false) if native_x11 => LinuxSession::Mixed,
+        (true, false, _) => LinuxSession::Wayland,
+        (false, true, false) if native_x11 => LinuxSession::X11,
         (false, false, false)
             if matches!(&snapshot.wayland_connection, Probe::Unavailable(_))
                 && matches!(&snapshot.x11_connection, Probe::Unavailable(_)) =>
@@ -472,6 +582,110 @@ pub fn classify_session(snapshot: &LinuxRuntimeSnapshot) -> LinuxSession {
         }
         _ => LinuxSession::Unknown,
     }
+}
+
+/// Compare session environment hints with live connection and compositor probes.
+/// Environment variables remain advisory: they cannot turn an unavailable or
+/// ambiguous native probe into proof of a session.
+pub fn session_environment_diagnostics(
+    snapshot: &LinuxRuntimeSnapshot,
+) -> BTreeMap<String, String> {
+    let mut diagnostics = BTreeMap::new();
+    let wayland_connected = matches!(&snapshot.wayland_connection, Probe::Connected(()));
+    let x11_connected = matches!(&snapshot.x11_connection, Probe::Connected(()));
+    let xwayland = snapshot.xwayland_server_marker.connected().copied();
+
+    let session_type = snapshot
+        .environment_hints
+        .get("XDG_SESSION_TYPE")
+        .map(|value| value.trim().to_ascii_lowercase());
+    let session_type_status = match session_type.as_deref() {
+        Some("wayland") if wayland_connected => "matches_live_probe",
+        Some("wayland")
+            if matches!(
+                &snapshot.wayland_connection,
+                Probe::Unavailable(_) | Probe::Failed(_)
+            ) =>
+        {
+            "mismatch_unreachable"
+        }
+        Some("x11" | "xorg") if wayland_connected && x11_connected => "mixed_or_nested",
+        Some("x11" | "xorg") if !wayland_connected && x11_connected && xwayland == Some(false) => {
+            "matches_live_probe"
+        }
+        Some("x11" | "xorg")
+            if wayland_connected
+                || matches!(
+                    snapshot.x11_connection,
+                    Probe::Unavailable(_) | Probe::Failed(_)
+                ) =>
+        {
+            "mismatch_live_probe"
+        }
+        Some("wayland" | "x11" | "xorg") => "probe_incomplete",
+        Some(_) => "unrecognized",
+        None => "not_set",
+    };
+    diagnostics.insert("XDG_SESSION_TYPE".into(), session_type_status.into());
+
+    let wayland_hint = snapshot.environment_hints.contains_key("WAYLAND_DISPLAY");
+    let wayland_socket_hint = snapshot.environment_hints.contains_key("WAYLAND_SOCKET");
+    let wayland_status = match (wayland_hint, wayland_socket_hint, wayland_connected) {
+        (true, _, true) => "matches_live_probe",
+        (false, true, true) => "connected_via_wayland_socket",
+        (false, false, true) => "connected_without_explicit_hint",
+        (true, _, false)
+            if matches!(
+                &snapshot.wayland_connection,
+                Probe::Unavailable(_) | Probe::Failed(_)
+            ) =>
+        {
+            "mismatch_unreachable"
+        }
+        (true, _, false) => "probe_incomplete",
+        (false, true, false)
+            if matches!(
+                snapshot.wayland_connection,
+                Probe::Unavailable(_) | Probe::Failed(_)
+            ) =>
+        {
+            "mismatch_unreachable"
+        }
+        (false, true, false) => "probe_incomplete",
+        (false, false, false) => "not_set",
+    };
+    diagnostics.insert("WAYLAND_DISPLAY_OR_SOCKET".into(), wayland_status.into());
+
+    let display_hint = snapshot.environment_hints.contains_key("DISPLAY");
+    let display_status = match (display_hint, x11_connected) {
+        (true, true) => "matches_live_probe",
+        (true, false)
+            if matches!(
+                &snapshot.x11_connection,
+                Probe::Unavailable(_) | Probe::Failed(_)
+            ) =>
+        {
+            "mismatch_unreachable"
+        }
+        (true, false) => "probe_incomplete",
+        (false, true) => "connected_without_explicit_hint",
+        (false, false) => "not_set",
+    };
+    diagnostics.insert("DISPLAY".into(), display_status.into());
+
+    let desktop_status = match snapshot.environment_hints.get("XDG_CURRENT_DESKTOP") {
+        Some(_) => match &snapshot.compositor_probe {
+            Probe::Connected(desktop) if *desktop == snapshot.desktop_hint => "matches_live_probe",
+            Probe::Connected(_) if snapshot.desktop_hint != Desktop::Unknown => {
+                "mismatch_live_probe"
+            }
+            Probe::Advertised(_) => "probe_incomplete",
+            _ => "unverified",
+        },
+        None => "not_set",
+    };
+    diagnostics.insert("XDG_CURRENT_DESKTOP".into(), desktop_status.into());
+    diagnostics
 }
 
 /// Resolve the Linux compositor family from live D-Bus owner checks and
@@ -507,7 +721,7 @@ pub fn select_linux_screen_capture_route(
     let portal_available = portal_available(snapshot);
 
     match session {
-        LinuxSession::Wayland | LinuxSession::XWayland => {
+        LinuxSession::Wayland | LinuxSession::XWayland | LinuxSession::Mixed => {
             if portal_available {
                 portal_route(&snapshot.portal_capture)
             } else {
@@ -745,7 +959,10 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
     let mut report = CapabilityReport::new("linux", architecture);
     let session = classify_session(snapshot);
     let session_evidence = match session {
-        LinuxSession::Wayland | LinuxSession::X11 | LinuxSession::XWayland => EvidenceLevel::Probed,
+        LinuxSession::Wayland
+        | LinuxSession::X11
+        | LinuxSession::XWayland
+        | LinuxSession::Mixed => EvidenceLevel::Probed,
         LinuxSession::Headless => EvidenceLevel::Failed,
         LinuxSession::Unknown => EvidenceLevel::Unknown,
     };
@@ -762,6 +979,36 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
         "xwayland_extension",
         probe_description(&snapshot.xwayland_server_marker),
     );
+    let environment_diagnostics = session_environment_diagnostics(snapshot);
+    let inconsistent_hints = environment_diagnostics
+        .iter()
+        .filter(|(_, status)| status.starts_with("mismatch"))
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>();
+    let mixed_hints = environment_diagnostics
+        .values()
+        .any(|status| *status == "mixed_or_nested");
+    let has_unverified_hints = environment_diagnostics
+        .values()
+        .any(|status| matches!(status.as_str(), "probe_incomplete" | "unverified"));
+    let environment_consistency = if !inconsistent_hints.is_empty() {
+        format!("inconsistent:{}", inconsistent_hints.join(","))
+    } else if mixed_hints {
+        "mixed_or_nested".to_owned()
+    } else if has_unverified_hints {
+        "incomplete".to_owned()
+    } else if environment_diagnostics
+        .values()
+        .all(|status| *status == "not_set")
+    {
+        "not_reported".to_owned()
+    } else {
+        "consistent".to_owned()
+    };
+    session_record = session_record.with_fact("environment_consistency", environment_consistency);
+    for (key, status) in environment_diagnostics {
+        session_record = session_record.with_fact(format!("env_status_{key}"), status);
+    }
     for (key, value) in &snapshot.environment_hints {
         session_record = session_record.with_fact(format!("env_{key}"), value.clone());
     }
@@ -901,12 +1148,12 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
     for gpu in &snapshot.gpus {
         let gpu_evidence = if gpu.active_in_pipeline {
             EvidenceLevel::Active
-        } else if matches!(&gpu.physical_device, Probe::Denied(_) | Probe::Failed(_)) {
-            EvidenceLevel::Failed
-        } else if matches!(
-            &gpu.logical_device_creation,
-            Probe::Denied(_) | Probe::Failed(_)
-        ) {
+        } else if matches!(&gpu.physical_device, Probe::Denied(_) | Probe::Failed(_))
+            || matches!(
+                &gpu.logical_device_creation,
+                Probe::Denied(_) | Probe::Failed(_)
+            )
+        {
             EvidenceLevel::Failed
         } else if gpu.logical_device_created
             || gpu.logical_device_creation.connected().is_some()
@@ -1088,7 +1335,12 @@ fn portal_record(snapshot: &LinuxRuntimeSnapshot) -> CapabilityRecord {
         ),
     };
     let evidence = outcome_evidence.unwrap_or_else(|| {
-        if unsupported_version {
+        if unsupported_version
+            || matches!(
+                &snapshot.portal_screencast_backend,
+                Probe::Unavailable(_) | Probe::Denied(_) | Probe::Failed(_)
+            )
+        {
             EvidenceLevel::Failed
         } else if snapshot.portal_screencast_interface.advertised().is_some() {
             EvidenceLevel::Advertised
@@ -1122,6 +1374,35 @@ fn portal_record(snapshot: &LinuxRuntimeSnapshot) -> CapabilityRecord {
     );
     if let Some(version) = snapshot.portal_screencast_interface.advertised() {
         record = record.with_fact("screencast_interface_version", version.to_string());
+    }
+    match &snapshot.portal_screencast_backend {
+        Probe::Connected(backend) => {
+            record = record
+                .with_fact("configured_screencast_backend", backend.id.clone())
+                .with_fact("screencast_backend_service", backend.service_name.clone())
+                .with_fact("screencast_backend_service_state", "present");
+        }
+        Probe::Advertised(backend) => {
+            record = record
+                .with_fact("configured_screencast_backend", backend.id.clone())
+                .with_fact("screencast_backend_service", backend.service_name.clone())
+                .with_fact("screencast_backend_service_state", "not_running");
+        }
+        Probe::Unavailable(reason) => {
+            record = record.with_fact("screencast_backend_probe", format!("unavailable:{reason}"));
+        }
+        Probe::Denied(reason) => {
+            record = record.with_fact("screencast_backend_probe", format!("denied:{reason}"));
+        }
+        Probe::Failed(reason) => {
+            record = record.with_fact("screencast_backend_probe", format!("failed:{reason}"));
+        }
+        Probe::Cancelled => {
+            record = record.with_fact("screencast_backend_probe", "cancelled");
+        }
+        Probe::NotAttempted => {
+            record = record.with_fact("screencast_backend_probe", "not_attempted");
+        }
     }
     if let PortalCaptureOutcome::StreamStarted {
         pipewire_node_id, ..
@@ -1211,6 +1492,13 @@ fn pipewire_record(snapshot: &LinuxRuntimeSnapshot) -> CapabilityRecord {
             format!("node_{}", node.id),
             format!("{}:{}:{}", node.media_class, node.name, node.active),
         );
+    }
+    if let Some(identity) = snapshot.pipewire_server_identity.connected() {
+        record = record
+            .with_fact("server_name", identity.name.clone())
+            .with_fact("server_version", identity.version.clone());
+    } else if let Some(reason) = snapshot.pipewire_server_identity.failure_reason() {
+        record = record.with_fact("server_identity", format!("unavailable:{reason}"));
     }
     record
 }

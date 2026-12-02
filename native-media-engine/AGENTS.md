@@ -60,7 +60,7 @@ native-media-engine/
         macos.rs, macos/             # implementação nativa macOS
         windows.rs, windows/         # criar aqui quando Windows começar
     media-engine-lab/                # CLI/harness standalone
-  test/                              # todos os testes do workspace
+  tests/                              # todos os testes do workspace
     common/                          # contratos compartilhados
     linux/                           # testes e cenários Linux
     macos/                           # testes e cenários macOS
@@ -73,7 +73,7 @@ O layout é uma fronteira de propriedade, não uma sugestão estética:
 - `media-core/src/linux.rs` pode conter enumerações, cenários e decisões Linux puros que são úteis para testar a política no Mac. I/O, FFI, probes de sessão e chamadas Linux pertencem a `media-platform/src/linux.rs` ou `media-platform/src/linux/`.
 - `media-platform` traduz API nativa para contratos comuns. Deve manter detalhes específicos dentro do adapter correspondente.
 - `media-engine-lab` orquestra recursos e imprime/expõe diagnósticos. Não duplica política de backend nem contém API de aplicação.
-- `test/` é o único local permitido para arquivos de teste. O package `test/Cargo.toml` registra os arquivos externos ao código de produção.
+- `tests/` é o único local permitido para arquivos de teste. O package `tests/Cargo.toml` registra os arquivos externos ao código de produção.
 
 Os nomes conceituais de crates adicionais em `docs/media-engine/ARCHITECTURE.md` não obrigam a criar crates prematuramente. Prefira módulos dentro dos crates existentes até haver uma fronteira de dependência/API estável que justifique extração.
 
@@ -81,13 +81,13 @@ Os nomes conceituais de crates adicionais em `docs/media-engine/ARCHITECTURE.md`
 
 ### Regra padrão
 
-Uma mudança específica de macOS deve afetar somente o adapter macOS, suas dependências condicionadas ao target, seus testes `test/macos/` e a documentação diretamente relacionada. Uma mudança específica de Linux ou Windows segue a mesma regra. **Não altere outro adapter para acomodar a implementação de um SO.**
+Uma mudança específica de macOS deve afetar somente o adapter macOS, suas dependências condicionadas ao target, seus testes `tests/macos/` e a documentação diretamente relacionada. Uma mudança específica de Linux ou Windows segue a mesma regra. **Não altere outro adapter para acomodar a implementação de um SO.**
 
 ```text
-macOS-only  → media-platform/src/macos/**  + test/macos/**
-Linux-only  → media-platform/src/linux/**  + test/linux/**
-Windows-only→ media-platform/src/windows/**+ test/windows/**
-Common      → media-core/**                + test/common/**
+macOS-only  → media-platform/src/macos/**  + tests/macos/**
+Linux-only  → media-platform/src/linux/**  + tests/linux/**
+Windows-only→ media-platform/src/windows/**+ tests/windows/**
+Common      → media-core/**                + tests/common/**
 ```
 
 A fachada em `media-platform/src/lib.rs` e os manifests podem receber a pequena alteração de ligação necessária para expor um módulo ou dependência condicionada por target. Isso não autoriza espalhar a implementação por outros SOs.
@@ -100,7 +100,7 @@ Se uma necessidade específica revelar que falta um contrato comum:
 
 1. documente o problema em termos neutros de plataforma;
 2. mude o menor contrato comum possível;
-3. acrescente ou atualize o cenário em `test/common/`;
+3. acrescente ou atualize o cenário em `tests/common/`;
 4. adapte cada consumidor sem apagar capacidades ou semânticas próprias do OS;
 5. compile e rode os contratos comuns para macOS, Linux e Windows pela matriz disponível;
 6. atualize as documentações de arquitetura, matriz e limitações.
@@ -129,6 +129,13 @@ Os nomes abaixo são direções arquiteturais e não declarações de suporte j�
 | Linux | Detectar V4L2 e PipeWire como fontes de câmera; XDG Desktop Portal + PipeWire para captura consentida de tela em Wayland/XWayland; X11 Portal preferido e fallback XComposite/XDamage/XShm/readback somente quando permitido e comprovado; PipeWire/pipewire-pulse/PulseAudio/ALSA por capacidades reais; JACK opcional; Vulkan como caminho de composição e EGL/OpenGL como fallback avaliado; VA-API/NVENC/NVDEC segundo device/runtime. | Preservar DMA-BUF/DRM PRIME, planos, modifier, device, descritores e fences quando a negociação real permitir. MMAP V4L2 com cópia CPU é fallback medido e deve ser contabilizado, não chamado de GPU/zero-copy. |
 
 ### Linux requer detecção por sessão e capability
+
+#### Ferramentas de automação do desktop
+
+- Use o MCP `kde-mcp-wayland` somente quando a sessão ativa for KDE Plasma 6 sobre Wayland: confirme `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP` contendo `KDE` e disponibilidade de KWin na sessão. Ele é a ferramenta preferida para observar e automatizar KDE nesse perfil; não o use em X11/Xorg ou em outro desktop/compositor.
+- Use o MCP `linux-computer-use-xorg` somente quando a sessão ativa for X11/Xorg: confirme `XDG_SESSION_TYPE=x11` e `DISPLAY` definido. Essa ferramenta é exclusiva de Xorg; nunca a use em Wayland/XWayland e nunca execute `setup-wayland` ou configure input virtual para contornar essa restrição.
+- Escolha pela sessão real do desktop, não apenas por variável herdada por uma shell ou IDE. Se a sessão não puder ser confirmada, limite-se a inspeção sem automação até confirmar o tipo de sessão.
+- REA é destinado à investigação e engenharia reversa; não o trate como ferramenta de controle do desktop.
 
 Linux não é um backend homogêneo. A implementação deve detectar a combinação efetiva de sessão, compositor, serviços, devices, permissões, GPU e drivers. Considere, no mínimo:
 
@@ -190,10 +197,10 @@ Não infira `Active` a partir de `cfg`, enumeração, extensão Vulkan, nome do 
 
 ## 8. Organização obrigatória dos testes
 
-Todos os testes devem estar em arquivos separados sob `native-media-engine/test/`, organizados por alcance. **Não crie testes em `src/`, `crates/*/tests/`, nem módulos `#[cfg(test)]` ou `mod tests` no código de produção.** Isso inclui testes unitários: a preferência do projeto é mantê-los externos e visíveis na árvore `test/`.
+Todos os testes devem estar em arquivos separados sob `native-media-engine/tests/`, organizados por alcance. **Não crie testes em `src/`, `crates/*/tests/`, nem módulos `#[cfg(test)]` ou `mod tests` no código de produção.** Isso inclui testes unitários: a preferência do projeto é mantê-los externos e visíveis na árvore `tests/`.
 
 ```text
-test/
+tests/
   Cargo.toml                       # package agregador/registro dos testes
   common/                           # contratos neutros obrigatórios em todos os SOs
   linux/                            # detecção, política e adapters Linux
@@ -203,9 +210,9 @@ test/
 ```
 
 - Um arquivo de teste por tema/contrato; use nomes que descrevam comportamento, por exemplo `audio_contracts.rs`, `runtime_detection.rs`, `camera_capture_lifecycle.rs`.
-- Registre cada arquivo explicitamente em `test/Cargo.toml`; não esconda testes em glob implícito, `build.rs` ou código de produção.
-- Testes de contrato neutro ficam em `test/common/` e devem rodar nos três alvos.
-- Testes sem chamadas nativas mas focados em uma política Linux ficam em `test/linux/` e podem ser executados no Mac contra fixtures/modelos; o resultado prova a política, não o runtime Linux.
+- Registre cada arquivo explicitamente em `tests/Cargo.toml`; não esconda testes em glob implícito, `build.rs` ou código de produção.
+- Testes de contrato neutro ficam em `tests/common/` e devem rodar nos três alvos.
+- Testes sem chamadas nativas mas focados em uma política Linux ficam em `tests/linux/` e podem ser executados no Mac contra fixtures/modelos; o resultado prova a política, não o runtime Linux.
 - Testes que chamam APIs nativas ficam na pasta do SO correspondente e usam `cfg(target_os)`/alvos corretos. Nunca rotule teste compilado no Mac como integração Linux/Windows.
 - Prefira providers/adapters fake injetáveis para enumerar combinações e falhas. Não dependa de câmera, microfone, rede, D-Bus, Portal, compositor, GPU ou ordem de execução nos contratos comuns.
 - Teste tanto sucesso quanto indisponibilidade, permissão, timeout, overflow, stop, falha parcial e recuperação. Verifique métricas, causa e backend escolhido, não apenas `is_ok()`.
@@ -288,7 +295,7 @@ Mantenha CI com uma matriz real de macOS, Windows e Linux. Em cada runner execut
 Uma fatia só está concluída quando:
 
 - A implementação reside no core neutro ou no adapter correto e preserva a separação entre SOs.
-- O contrato e os erros são testáveis sem hardware; os testes vivem exclusivamente em `test/` e cobrem sucesso, limites e falhas relevantes.
+- O contrato e os erros são testáveis sem hardware; os testes vivem exclusivamente em `tests/` e cobrem sucesso, limites e falhas relevantes.
 - Os alvos afetados compilam e suas suítes disponíveis passam. Se outro OS não pôde ser validado, isso aparece como limitação e não como suporte confirmado.
 - Ownership, memória limitada, sincronização, lifecycle, permissões e recuperação estão definidos; nenhum callback depende de operação sem limite.
 - Capabilities/relatórios mostram a evidência real e distinguem API anunciada, probe e backend ativo.

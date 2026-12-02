@@ -1,7 +1,9 @@
+use ashpd::WindowIdentifier;
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
     os::fd::OwnedFd,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -21,7 +23,7 @@ use superiorteams_media_core::frame::{
 };
 use superiorteams_media_core::linux::{
     PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
-    PipeWireStreamTarget, choose_pipewire_recovery, choose_pipewire_stream_target,
+    PortalCaptureFailureStage, choose_pipewire_recovery,
 };
 use superiorteams_media_core::video_queue::VideoFrameQueue;
 
@@ -39,6 +41,7 @@ pub enum PipeWireVideoFrameError {
 
 /// Copy one mapped, packed raw PipeWire video chunk into an owned core frame.
 /// DMA-BUF and planar formats deliberately require a different import/copy path.
+#[allow(clippy::too_many_arguments)] // These are the independent fields of one SPA chunk and its frame metadata.
 pub fn copy_pipewire_packed_video_frame(
     sequence: u64,
     timestamp_ns: u64,
@@ -115,7 +118,7 @@ pub fn copy_pipewire_packed_video_frame(
             }
         }
     }
-    Ok(VideoFrame::from_cpu(
+    VideoFrame::from_cpu(
         VideoFrameMetadata {
             sequence,
             timestamp_ns,
@@ -123,7 +126,7 @@ pub fn copy_pipewire_packed_video_frame(
         },
         std::sync::Arc::from(owned_bytes),
     )
-    .map_err(PipeWireVideoFrameError::InvalidFrame)?)
+    .map_err(PipeWireVideoFrameError::InvalidFrame)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,6 +225,7 @@ struct CaptureStats {
     buffer_data: AtomicPipeWireBufferDataCounts,
     stream_interrupted: AtomicBool,
     startup_failed: AtomicBool,
+    startup_error: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -303,6 +307,41 @@ impl From<&str> for PipeWireReceiveError {
 /// remain unimported and are reported by storage type; no CPU mapping is
 /// requested from PipeWire.
 pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptureResult, String> {
+    capture_portal_screencast_inner(duration, None)
+}
+
+/// Open the Portal picker parented to a native Wayland window. This is used by
+/// the opt-in visual lab harness so the compositor can place the system dialog
+/// over the application that requested it.
+pub fn capture_portal_screencast_with_wayland_parent<W>(
+    duration: Duration,
+    parent: &W,
+) -> Result<LinuxScreenCaptureResult, String>
+where
+    W: HasWindowHandle + HasDisplayHandle,
+{
+    let window_handle = parent
+        .window_handle()
+        .map_err(|error| format!("could not read Portal parent window handle: {error}"))?;
+    let display_handle = parent
+        .display_handle()
+        .map_err(|error| format!("could not read Portal parent display handle: {error}"))?;
+    let (RawWindowHandle::Wayland(window_handle), RawDisplayHandle::Wayland(display_handle)) =
+        (window_handle.as_raw(), display_handle.as_raw())
+    else {
+        return Err("Portal picker parent must be a native Wayland surface".into());
+    };
+
+    capture_portal_screencast_inner(duration, Some((window_handle, display_handle)))
+}
+
+fn capture_portal_screencast_inner(
+    duration: Duration,
+    parent_handles: Option<(
+        raw_window_handle::WaylandWindowHandle,
+        raw_window_handle::WaylandDisplayHandle,
+    )>,
+) -> Result<LinuxScreenCaptureResult, String> {
     if duration.is_zero() {
         return Err("screen capture duration must be greater than zero".into());
     }
@@ -315,9 +354,28 @@ pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptur
     let mut capture_time_remaining = duration;
     loop {
         let (proxy, session, stream, remote_fd) = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(120), open_portal_session())
+            let parent = if let Some((window, display)) = parent_handles {
+                let identifier = WindowIdentifier::from_raw_handle(
+                    &RawWindowHandle::Wayland(window),
+                    Some(&RawDisplayHandle::Wayland(display)),
+                )
                 .await
-                .map_err(|_| "timed out waiting for the system ScreenCast picker".to_owned())?
+                .ok_or_else(|| "could not export the Wayland Portal parent surface".to_owned())?;
+                Some(identifier)
+            } else {
+                None
+            };
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                open_portal_session(parent.as_ref()),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Portal {:?} failed: timed out waiting for the system ScreenCast picker",
+                    PortalCaptureFailureStage::Timeout
+                )
+            })?
         })?;
 
         match receive_pipewire_stream(stream, remote_fd, capture_time_remaining) {
@@ -357,8 +415,9 @@ pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptur
     }
 }
 
-async fn open_portal_session()
--> Result<(Screencast, Session<Screencast>, ScreenCastStream, OwnedFd), String> {
+async fn open_portal_session(
+    parent: Option<&WindowIdentifier>,
+) -> Result<(Screencast, Session<Screencast>, ScreenCastStream, OwnedFd), String> {
     let proxy = Screencast::new()
         .await
         .map_err(|error| format!("XDG ScreenCast portal is unavailable: {error}"))?;
@@ -380,7 +439,7 @@ async fn open_portal_session()
         .map_err(|error| format!("could not configure Portal sources: {error}"))?;
 
     let response = proxy
-        .start(&session, None, Default::default())
+        .start(&session, parent, Default::default())
         .await
         .map_err(|error| format!("ScreenCast picker failed or was cancelled: {error}"))?
         .response()
@@ -406,11 +465,10 @@ fn receive_pipewire_stream(
     remote_fd: OwnedFd,
     duration: Duration,
 ) -> Result<LinuxScreenCaptureResult, PipeWireReceiveError> {
-    let target = choose_pipewire_stream_target(
-        portal_stream.pipe_wire_node_id(),
-        portal_stream.pipewire_serial(),
-    )
-    .map_err(str::to_owned)?;
+    let pipewire_node_id = portal_stream.pipe_wire_node_id();
+    if pipewire_node_id == 0 {
+        return Err("Portal returned an invalid PipeWire node id (0)".into());
+    }
     pw::init();
     let mainloop = pw::main_loop::MainLoopBox::new(None)
         .map_err(|error| format!("could not create PipeWire main loop: {error}"))?;
@@ -432,14 +490,11 @@ fn receive_pipewire_stream(
         capture_started,
         stream_lifecycle: PipeWireStreamLifecycle::default(),
     };
-    let mut stream_properties = properties! {
+    let stream_properties = properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
     };
-    if let PipeWireStreamTarget::ObjectSerial(serial) = target {
-        stream_properties.insert(*pw::keys::TARGET_OBJECT, serial.to_string());
-    }
     let stream = pw::stream::StreamBox::new(
         &core,
         "SuperiorTeams Native Media Engine screen capture",
@@ -455,7 +510,12 @@ fn receive_pipewire_stream(
                 pw::stream::StreamState::Connecting => PipeWireStreamState::Connecting,
                 pw::stream::StreamState::Paused => PipeWireStreamState::Paused,
                 pw::stream::StreamState::Streaming => PipeWireStreamState::Streaming,
-                pw::stream::StreamState::Error(_) => PipeWireStreamState::Failed,
+                pw::stream::StreamState::Error(error) => {
+                    if let Ok(mut startup_error) = user_data.stats.startup_error.lock() {
+                        *startup_error = Some(error.clone());
+                    }
+                    PipeWireStreamState::Failed
+                }
             };
             user_data.stream_lifecycle.observe(state);
             if user_data.stream_lifecycle.was_interrupted() {
@@ -581,11 +641,8 @@ fn receive_pipewire_stream(
     stream
         .connect(
             spa::utils::Direction::Input,
-            match target {
-                PipeWireStreamTarget::NodeId(node_id) => Some(node_id),
-                PipeWireStreamTarget::ObjectSerial(_) => None,
-            },
-            pw::stream::StreamFlags::AUTOCONNECT,
+            Some(pipewire_node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
         .map_err(|error| format!("could not connect to Portal PipeWire node: {error}"))?;
@@ -606,9 +663,7 @@ fn receive_pipewire_stream(
             });
         }
         if stats.startup_failed.load(Ordering::Relaxed) {
-            return Err(PipeWireReceiveError::Failed(
-                "PipeWire stream entered an error state before becoming active".into(),
-            ));
+            return Err(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
         }
     }
     if stats.stream_interrupted.load(Ordering::Relaxed) {
@@ -618,9 +673,7 @@ fn receive_pipewire_stream(
         });
     }
     if stats.startup_failed.load(Ordering::Relaxed) {
-        return Err(PipeWireReceiveError::Failed(
-            "PipeWire stream entered an error state before becoming active".into(),
-        ));
+        return Err(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
     }
 
     let metrics = LinuxScreenCaptureMetrics {
@@ -653,6 +706,20 @@ fn receive_pipewire_stream(
     })
 }
 
+fn startup_failure_reason(stats: &CaptureStats) -> String {
+    let detail = stats
+        .startup_error
+        .lock()
+        .ok()
+        .and_then(|error| error.clone());
+    match detail {
+        Some(detail) if !detail.is_empty() => {
+            format!("PipeWire stream entered an error state before becoming active: {detail}")
+        }
+        _ => "PipeWire stream entered an error state before becoming active".to_owned(),
+    }
+}
+
 fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
     let object = spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
@@ -672,14 +739,13 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
             Choice,
             Enum,
             Id,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRA,
-            spa::param::video::VideoFormat::RGBx,
+            spa::param::video::VideoFormat::RGB,
+            spa::param::video::VideoFormat::RGB,
             spa::param::video::VideoFormat::RGBA,
-            spa::param::video::VideoFormat::NV12,
-            spa::param::video::VideoFormat::I420,
+            spa::param::video::VideoFormat::RGBx,
+            spa::param::video::VideoFormat::BGRx,
             spa::param::video::VideoFormat::YUY2,
+            spa::param::video::VideoFormat::I420,
         ),
         spa::pod::property!(
             spa::param::format::FormatProperties::VideoSize,
@@ -695,8 +761,8 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
                 height: 1
             },
             spa::utils::Rectangle {
-                width: 8192,
-                height: 8192
+                width: 4096,
+                height: 4096
             }
         ),
         spa::pod::property!(
@@ -704,9 +770,12 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
             Choice,
             Range,
             Fraction,
-            spa::utils::Fraction { num: 30, denom: 1 },
-            spa::utils::Fraction { num: 1, denom: 1 },
-            spa::utils::Fraction { num: 120, denom: 1 }
+            spa::utils::Fraction { num: 25, denom: 1 },
+            spa::utils::Fraction { num: 0, denom: 1 },
+            spa::utils::Fraction {
+                num: 1000,
+                denom: 1
+            }
         ),
     );
     let bytes = spa::pod::serialize::PodSerializer::serialize(

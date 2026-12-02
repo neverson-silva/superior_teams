@@ -4,6 +4,8 @@ use superiorteams_media_core::capability::CapabilityReport;
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
 
+#[cfg(target_os = "linux")]
+mod linux_screen_picker;
 #[cfg(target_os = "macos")]
 mod macos_benchmark;
 #[cfg(target_os = "macos")]
@@ -22,6 +24,7 @@ fn main() {
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         print_help();
+
         return;
     }
     let json = args.iter().any(|arg| arg == "--json");
@@ -61,6 +64,7 @@ fn main() {
             eprintln!("camera capture failed: {error}");
             std::process::exit(1);
         }
+
         return;
     }
 
@@ -124,6 +128,7 @@ fn main() {
             eprintln!("camera-benchmark is currently implemented for macOS only");
             std::process::exit(1);
         }
+        #[cfg(target_os = "macos")]
         return;
     }
 
@@ -154,6 +159,7 @@ fn main() {
             eprintln!("PipeWire video capture failed: {error}");
             std::process::exit(1);
         }
+
         return;
     }
 
@@ -185,6 +191,7 @@ fn main() {
             eprintln!("camera-preview is currently implemented for macOS only");
             std::process::exit(1);
         }
+        #[cfg(target_os = "macos")]
         return;
     }
 
@@ -277,6 +284,7 @@ fn main() {
             eprintln!("audio-system-capture is currently implemented for macOS only");
             std::process::exit(1);
         }
+        #[cfg(target_os = "macos")]
         return;
     }
 
@@ -291,6 +299,7 @@ fn main() {
             eprintln!("metal-self-test is currently implemented for macOS only");
             std::process::exit(1);
         }
+        #[cfg(target_os = "macos")]
         return;
     }
 
@@ -360,9 +369,13 @@ fn main() {
         }
         #[cfg(target_os = "linux")]
         {
-            match superiorteams_media_platform::capture_portal_screencast(
-                std::time::Duration::from_secs(seconds),
-            ) {
+            let duration = std::time::Duration::from_secs(seconds);
+            let result = if args.iter().any(|arg| arg == "--pick") {
+                linux_screen_picker::select_source_and_capture(duration)
+            } else {
+                superiorteams_media_platform::capture_portal_screencast(duration)
+            };
+            match result {
                 Ok(result) => {
                     let metrics = result.metrics;
                     println!("Portal PipeWire node: {}", metrics.pipewire_node_id);

@@ -54,6 +54,7 @@ fn wayland_never_uses_direct_x11_even_if_x11_extensions_are_available() {
     snapshot.portal_screencast_interface =
         Probe::Unavailable("ScreenCast interface unavailable".into());
     snapshot.x11_connection = Probe::Connected(());
+    snapshot.xwayland_server_marker = Probe::Connected(true);
     snapshot.x11_extensions = [
         extension("Composite", true),
         extension("MIT-SHM", true),
@@ -73,6 +74,19 @@ fn xwayland_is_treated_as_wayland_for_capture_privacy() {
     let mut snapshot = wayland_with_portal();
     snapshot.x11_connection = Probe::Connected(());
     snapshot.xwayland_server_marker = Probe::Connected(true);
+    snapshot.portal_service = Probe::Unavailable("portal missing".into());
+    snapshot.portal_screencast_interface = Probe::Unavailable("ScreenCast missing".into());
+
+    let route = select_linux_screen_capture_route(&snapshot);
+    assert_eq!(route.backend, None);
+    assert!(route.reason.unwrap().contains("Portal is required"));
+}
+
+#[test]
+fn mixed_wayland_and_native_x11_still_requires_portal_capture() {
+    let mut snapshot = wayland_with_portal();
+    snapshot.x11_connection = Probe::Connected(());
+    snapshot.xwayland_server_marker = Probe::Connected(false);
     snapshot.portal_service = Probe::Unavailable("portal missing".into());
     snapshot.portal_screencast_interface = Probe::Unavailable("ScreenCast missing".into());
 

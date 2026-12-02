@@ -1,8 +1,8 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_core::linux::{
     AudioProbe, AudioServer, CameraProbe, CodecProbe, Desktop, DmaBufProbe, GpuProbe,
-    LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PortalCaptureOutcome, Probe, build_report,
-    classify_session,
+    LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PipeWireServerIdentity, PortalCaptureOutcome,
+    Probe, build_report, classify_session, session_environment_diagnostics,
 };
 
 fn connected() -> Probe<()> {
@@ -50,6 +50,64 @@ fn classifies_xwayland_only_after_server_and_wayland_probes() {
         ..Default::default()
     };
     assert_eq!(classify_session(&snapshot), LinuxSession::XWayland);
+}
+
+#[test]
+fn classifies_mixed_native_wayland_and_x11_sessions_without_xwayland() {
+    let snapshot = LinuxRuntimeSnapshot {
+        wayland_connection: connected(),
+        x11_connection: connected(),
+        xwayland_server_marker: Probe::Connected(false),
+        ..Default::default()
+    };
+    assert_eq!(classify_session(&snapshot), LinuxSession::Mixed);
+}
+
+#[test]
+fn reports_environment_hints_against_live_session_probes() {
+    let matching = LinuxRuntimeSnapshot {
+        wayland_connection: connected(),
+        x11_connection: connected(),
+        xwayland_server_marker: Probe::Connected(true),
+        desktop_hint: Desktop::Kde,
+        compositor_probe: Probe::Connected(Desktop::Kde),
+        environment_hints: [
+            ("XDG_SESSION_TYPE".into(), "wayland".into()),
+            ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-1".into()),
+            ("DISPLAY".into(), ":0".into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let diagnostics = session_environment_diagnostics(&matching);
+    assert_eq!(diagnostics["XDG_SESSION_TYPE"], "matches_live_probe");
+    assert_eq!(
+        diagnostics["WAYLAND_DISPLAY_OR_SOCKET"],
+        "matches_live_probe"
+    );
+    assert_eq!(diagnostics["DISPLAY"], "matches_live_probe");
+    assert_eq!(diagnostics["XDG_CURRENT_DESKTOP"], "matches_live_probe");
+
+    let inconsistent = LinuxRuntimeSnapshot {
+        wayland_connection: Probe::Unavailable("socket missing".into()),
+        x11_connection: connected(),
+        xwayland_server_marker: Probe::Connected(false),
+        environment_hints: [
+            ("XDG_SESSION_TYPE".into(), "wayland".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-1".into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let diagnostics = session_environment_diagnostics(&inconsistent);
+    assert_eq!(diagnostics["XDG_SESSION_TYPE"], "mismatch_unreachable");
+    assert_eq!(
+        diagnostics["WAYLAND_DISPLAY_OR_SOCKET"],
+        "mismatch_unreachable"
+    );
 }
 
 #[test]
@@ -254,6 +312,10 @@ fn portal_denial_cancel_missing_service_and_failure_are_distinguishable() {
 fn pipewire_connection_is_probed_and_nodes_keep_their_media_class() {
     let snapshot = LinuxRuntimeSnapshot {
         pipewire_server: connected(),
+        pipewire_server_identity: Probe::Connected(PipeWireServerIdentity {
+            name: "pipewire-0".into(),
+            version: "1.6.12".into(),
+        }),
         pipewire_nodes: vec![PipeWireNode {
             id: 10,
             media_class: "Video/Source".into(),
@@ -265,6 +327,8 @@ fn pipewire_connection_is_probed_and_nodes_keep_their_media_class() {
     let report = build_report(&snapshot, "x86_64");
     let pipewire = record(&report, ResourceKind::MediaServer, "pipewire");
     assert_eq!(pipewire.evidence, EvidenceLevel::Probed);
+    assert_eq!(pipewire.facts["server_name"], "pipewire-0");
+    assert_eq!(pipewire.facts["server_version"], "1.6.12");
     assert_eq!(pipewire.facts["node_10"], "Video/Source:camera:true");
 }
 

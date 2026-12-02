@@ -56,6 +56,6 @@ fn live_probe_is_non_interactive_and_reports_linux_host() {
         .unwrap();
     assert!(matches!(
         session.as_str(),
-        "Wayland" | "X11" | "XWayland" | "Headless" | "Unknown"
+        "Wayland" | "X11" | "XWayland" | "Mixed" | "Headless" | "Unknown"
     ));
 }

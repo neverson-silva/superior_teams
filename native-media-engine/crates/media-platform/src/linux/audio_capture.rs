@@ -2,7 +2,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -135,9 +135,11 @@ struct CaptureStats {
     timestamp_fallbacks: AtomicU64,
     recovery_attempts: AtomicU64,
     sequence: AtomicU64,
+    stream_active_this_attempt: AtomicBool,
     stream_ever_active: AtomicBool,
     stream_failed: AtomicBool,
     worker_failed: AtomicBool,
+    worker_error: Mutex<Option<String>>,
 }
 
 struct AudioStreamUserData {
@@ -306,7 +308,15 @@ impl LinuxPipeWireAudioCapture {
                 return Ok(None);
             }
             if self.stats.worker_failed.load(Ordering::Acquire) {
-                return Err("PipeWire audio stream entered an error state".into());
+                let detail = self
+                    .stats
+                    .worker_error
+                    .lock()
+                    .ok()
+                    .and_then(|error| error.clone());
+                return Err(
+                    detail.unwrap_or_else(|| "PipeWire audio stream entered an error state".into())
+                );
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Ok(None);
@@ -397,6 +407,7 @@ impl Drop for LinuxPipeWireAudioCapture {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Worker state is split by ownership and atomic update channel.
 fn run_pipewire_audio_worker(
     target_object: &str,
     captures_sink_monitor: bool,
@@ -430,6 +441,11 @@ fn run_pipewire_audio_worker(
                 recovery_attempts,
             ) {
                 PipeWireAudioRecoveryAction::Stop => {
+                    if let Ok(mut worker_error) = stats.worker_error.lock() {
+                        if worker_error.is_none() {
+                            *worker_error = Some(error.clone());
+                        }
+                    }
                     stats.worker_failed.store(true, Ordering::Release);
                     consumer_thread.unpark();
                     return Err(error);
@@ -439,11 +455,17 @@ fn run_pipewire_audio_worker(
                     stats.recovery_attempts.fetch_add(1, Ordering::Relaxed);
                     stats.stream_failed.store(false, Ordering::Release);
                     stats.stream_state.store(0, Ordering::Release);
-                    for _ in 0..5 {
+                    stats
+                        .stream_active_this_attempt
+                        .store(false, Ordering::Release);
+                    if let Ok(mut worker_error) = stats.worker_error.lock() {
+                        *worker_error = None;
+                    }
+                    for _ in 0..20 {
                         if stop_requested.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        thread::sleep(Duration::from_millis(50));
+                        thread::sleep(Duration::from_millis(100));
                     }
                 }
             },
@@ -451,6 +473,7 @@ fn run_pipewire_audio_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the PipeWire worker resources explicit at this boundary.
 fn run_pipewire_audio_worker_once(
     target_object: &str,
     captures_sink_monitor: bool,
@@ -537,14 +560,34 @@ fn run_pipewire_audio_worker_once(
                 .stats
                 .stream_state
                 .store(state_code, Ordering::Release);
-            if state_code == 4 {
-                user_data.stats.stream_failed.store(true, Ordering::Release);
+            if let pw::stream::StreamState::Error(error) = &state
+                && let Ok(mut worker_error) = user_data.stats.worker_error.lock()
+            {
+                *worker_error = Some(format!("PipeWire stream error: {error}"));
             }
             if state_code == 3 {
                 user_data
                     .stats
+                    .stream_active_this_attempt
+                    .store(true, Ordering::Release);
+                user_data
+                    .stats
                     .stream_ever_active
                     .store(true, Ordering::Release);
+            } else if state_code == 4
+                || user_data
+                    .stats
+                    .stream_active_this_attempt
+                    .load(Ordering::Acquire)
+            {
+                if let Ok(mut worker_error) = user_data.stats.worker_error.lock()
+                    && worker_error.is_none()
+                {
+                    *worker_error = Some(format!(
+                        "PipeWire stream transitioned to state {state_code} after becoming active"
+                    ));
+                }
+                user_data.stats.stream_failed.store(true, Ordering::Release);
             }
         })
         .param_changed(|_, user_data, id, param| {
