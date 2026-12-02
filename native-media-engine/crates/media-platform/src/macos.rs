@@ -47,26 +47,18 @@ pub(super) fn collect_host_report() -> CapabilityReport {
         report.push(record);
     }
 
+    for record in audio::audio_inventory_report() {
+        report.push(record);
+    }
+    for record in screen_capture::screen_capture_inventory_report() {
+        report.push(record);
+    }
+
     for (resource, backend, detail) in [
-        (
-            ResourceKind::Microphone,
-            "core-audio",
-            "audio device enumeration is not implemented yet",
-        ),
-        (
-            ResourceKind::AudioPlayback,
-            "core-audio",
-            "audio device enumeration is not implemented yet",
-        ),
         (
             ResourceKind::SystemAudio,
             "core-audio",
             "system audio capture is not implemented yet",
-        ),
-        (
-            ResourceKind::ScreenCapture,
-            "screen-capture-kit",
-            "capture session is not implemented yet",
         ),
         (
             ResourceKind::VideoEncoder,
@@ -99,9 +91,18 @@ pub(super) fn collect_host_report() -> CapabilityReport {
     report
 }
 
+mod audio;
 mod camera;
 mod metal_import;
+mod metal_process;
+mod render;
+mod screen_capture;
 
+pub use audio::{
+    MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
+    MacAudioCaptureError, MacAudioCaptureMetrics, MacAudioDevice, MacAudioDirection,
+    discover_audio_devices,
+};
 pub use camera::{
     MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer,
     request_camera_access,
@@ -109,6 +110,18 @@ pub use camera::{
 pub use metal_import::{
     ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImportError,
     MacMetalFrameImporter,
+};
+pub use metal_process::{
+    MacMetalDiagnosticReport, MacMetalOutputStorage, MacMetalOutputTexture,
+    MacMetalPresentationSubmission, MacMetalResizeDiagnosticReport, MacMetalVideoMetrics,
+    MacMetalVideoProcessError, MacMetalVideoProcessor, MacMetalVideoSubmission,
+    MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
+};
+pub use render::{MacMetalDrawable, MacMetalLayerPresenter, MacMetalRenderError};
+pub use screen_capture::{
+    MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureError,
+    MacScreenCaptureMetrics, MacScreenDisplay, discover_screen_displays,
+    request_screen_capture_access, screen_capture_access_granted,
 };
 
 /// Enumerate currently available camera devices and read the app's existing

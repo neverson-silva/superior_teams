@@ -2,7 +2,7 @@
 
 ## Meta
 
-O `media-engine-lab` renderiza vídeo em surface nativa sem WebView. No futuro, a aplicação pode incorporar o compositor à área de reunião; essa integração não é parte do primeiro milestone da engine.
+O `media-engine-lab` renderiza vídeo em surface nativa sem WebView. No macOS, `camera-preview` abre uma janela AppKit do laboratório e apresenta a câmera diretamente em `CAMetalLayer`. A integração dessa surface à área de reunião da aplicação é uma fase posterior.
 
 ## Princípios de frame
 
@@ -17,7 +17,13 @@ O `media-engine-lab` renderiza vídeo em surface nativa sem WebView. No futuro, 
 
 ### Estado validado no macOS
 
-`MacMetalFrameImporter` importa `CVPixelBuffer` de AVFoundation em texturas `MTLTexture` por plano via `CVMetalTextureCache`. O smoke test executado neste Mac importou 68 frames NV12 1920×1080, cada um com dois planos. O wrapper mantém retido o `CVMetalTexture` junto ao frame. Isso valida criação e lifetime das texturas nesse dispositivo; ainda não há command buffer, shader, blit, composição ou preview, e não é uma medição nem prova de zero-copy.
+`MacMetalFrameImporter` importa `CVPixelBuffer` de AVFoundation em texturas `MTLTexture` por plano via `CVMetalTextureCache`. O smoke test executado neste Mac importou 68 frames NV12 1920×1080, cada um com dois planos. O wrapper mantém retido o `CVMetalTexture` junto ao frame. Isso valida criação e lifetime das texturas nesse dispositivo, mas não prova ausência de cópias nem desempenho.
+
+`MacMetalVideoProcessor` compila um compute shader NV12→BGRA e codifica dispatches assíncronos em command buffers Metal. `MacMetalVideoSubmission` mantém os planos Core Video importados vivos até a conclusão e limita a três as saídas simultâneas; quando o limite está cheio, retorna backpressure em vez de reter frames sem limite. A conversão aceita matrizes BT.601/709/2020 e range full/limited; a textura BGRA de saída usa storage privado por padrão para permanecer na GPU.
+
+O `media-engine-lab camera-capture --metal-process` percorre câmera AVFoundation → `CVPixelBuffer` → `CVMetalTextureCache` → compute Metal NV12→BGRA em textura privada. Uma execução real no Mac processou 47 frames 1920×1080, sem descartes ou backpressure.
+
+O comando `media-engine-lab camera-preview` anexa `CAMetalLayer` à view AppKit da janela nativa do laboratório e converte os planos NV12 diretamente para o drawable Metal. Não cria uma textura BGRA intermediária nem faz readback CPU; resize preserva a proporção e usa barras pretas por compute GPU. A execução real por 10 segundos neste Mac recebeu 273 callbacks AVFoundation, apresentou e concluiu 271 frames 1920×1080, sem rejeições, descartes ou backpressure. Isso valida captura→import→compute→present neste dispositivo, não é benchmark nem prova de ausência de cópia interna do driver. O teste externo `test/macos/camera_metal_pipeline.rs` também exercita três submissões simultâneas e recusa do quarto frame. `metal-self-test` e `test/macos/metal_compute.rs` verificam pixels sintéticos, com readback diagnóstico de 8 bytes. HiDPI, troca de monitor, resize manual, oclusão prolongada, screen capture e performance medida continuam pendentes.
 
 Classificar operações por trecho:
 
@@ -37,9 +43,9 @@ A câmera V4L2 Linux usa quatro buffers MMAP single-planar; o slice de cada buff
 
 ## Superfícies por plataforma
 
-| Plataforma | Preview standalone planejado | Recurso a preservar |
+| Plataforma | Preview standalone | Recurso a preservar |
 |---|---|---|
-| macOS | View/layer Metal em janela do `media-engine-lab`; VideoToolbox e compositor importam CVPixelBuffer via CVMetalTextureCache quando compatível. | IOSurface/CVPixelBuffer, colorimetria e sincronização. |
+| macOS | `camera-preview` usa uma view AppKit criada pelo laboratório e `CAMetalLayer`; compute NV12→BGRA escreve diretamente no drawable. Execução real validada por 10 segundos neste Mac. | IOSurface/CVPixelBuffer, colorimetria e sincronização. |
 | Windows | Swap chain/surface D3D11 na janela do laboratório; testar MF hardware MFT e compartilhamento DXGI. D3D12 só se demonstrado vantajoso. | ID3D11Texture2D, keyed mutex/fence quando requerido, device LUID e lifecycle da swap chain. |
 | Linux | Surface Vulkan em janela X11/Wayland do laboratório; importar DMA-BUF por external memory/EGL quando modifer/device/sync forem compatíveis. | File descriptors duplicados com ownership, planos, DRM modifier, fence e device matching. |
 

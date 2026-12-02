@@ -1,0 +1,319 @@
+use std::time::{Duration, Instant};
+
+use superiorteams_media_platform::{
+    MacCameraCapture, MacCameraCaptureMetrics, MacMetalFrameImporter, MacMetalLayerPresenter,
+    MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
+    MacMetalYuvConversion, request_camera_access,
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    window::{Window, WindowId},
+};
+
+const MAX_PENDING_PRESENTATIONS: usize = 3;
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+pub fn run_camera_preview(device_index: usize, seconds: u64) -> Result<(), String> {
+    let permission = request_camera_access()
+        .map_err(|error| format!("could not request camera access: {error}"))?;
+    let authorized = permission
+        .recv_timeout(Duration::from_secs(120))
+        .map_err(|error| format!("waiting for macOS camera authorization failed: {error}"))?;
+    if !authorized {
+        return Err("macOS camera access was denied; allow access in System Settings".into());
+    }
+
+    let event_loop =
+        EventLoop::new().map_err(|error| format!("could not create window event loop: {error}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let mut app = CameraPreviewApp::new(device_index, seconds);
+    let event_loop_result = event_loop
+        .run_app(&mut app)
+        .map_err(|error| format!("camera preview event loop failed: {error}"));
+    let shutdown_result = app.shutdown();
+
+    if let Some(error) = app.error.take() {
+        return Err(error);
+    }
+    event_loop_result?;
+    shutdown_result?;
+
+    let metrics = app
+        .capture_metrics
+        .ok_or_else(|| "camera preview exited before capture was initialized".to_owned())?;
+    println!(
+        "AVFoundation camera frames received: {}",
+        metrics.frames_received
+    );
+    println!(
+        "Frames rejected by AVFoundation: {}",
+        metrics.frames_rejected
+    );
+    println!(
+        "Camera queue replaced oldest: {}",
+        metrics.queue.dropped_oldest
+    );
+    println!(
+        "Metal presentations submitted: {}",
+        app.presentations_submitted
+    );
+    println!(
+        "Metal presentations completed: {}",
+        app.presentations_completed
+    );
+    println!(
+        "Frames skipped at the Metal in-flight limit: {}",
+        app.backpressured
+    );
+    if let Some((width, height)) = app.last_frame_size {
+        println!("Last camera frame: {width}x{height}");
+    }
+    Ok(())
+}
+
+struct CameraPreviewApp {
+    device_index: usize,
+    deadline: Option<Instant>,
+    window: Option<Window>,
+    presenter: Option<MacMetalLayerPresenter>,
+    importer: Option<MacMetalFrameImporter>,
+    processor: Option<MacMetalVideoProcessor>,
+    capture: Option<MacCameraCapture>,
+    capture_metrics: Option<MacCameraCaptureMetrics>,
+    pending: Vec<MacMetalPresentationSubmission>,
+    presentations_submitted: u64,
+    presentations_completed: u64,
+    backpressured: u64,
+    last_frame_size: Option<(u32, u32)>,
+    occluded: bool,
+    error: Option<String>,
+}
+
+impl CameraPreviewApp {
+    fn new(device_index: usize, seconds: u64) -> Self {
+        Self {
+            device_index,
+            deadline: (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds)),
+            window: None,
+            presenter: None,
+            importer: None,
+            processor: None,
+            capture: None,
+            capture_metrics: None,
+            pending: Vec::with_capacity(MAX_PENDING_PRESENTATIONS),
+            presentations_submitted: 0,
+            presentations_completed: 0,
+            backpressured: 0,
+            last_frame_size: None,
+            occluded: false,
+            error: None,
+        }
+    }
+
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let window = event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_title("SuperiorTeams Native Media Engine — Camera Preview")
+                    .with_inner_size(PhysicalSize::new(1280, 720))
+                    .with_visible(false),
+            )
+            .map_err(|error| format!("could not create preview window: {error}"))?;
+        let handle = window
+            .window_handle()
+            .map_err(|error| format!("could not get AppKit view handle: {error}"))?;
+        let ns_view = match handle.as_raw() {
+            RawWindowHandle::AppKit(handle) => handle.ns_view.as_ptr(),
+            other => {
+                return Err(format!(
+                    "winit returned a non-AppKit window handle: {other:?}"
+                ));
+            }
+        };
+
+        let processor = MacMetalVideoProcessor::new()
+            .map_err(|error| format!("could not initialize Metal presentation: {error}"))?;
+        let importer = MacMetalFrameImporter::new()
+            .map_err(|error| format!("could not initialize Core Video to Metal import: {error}"))?;
+        let size = window.inner_size();
+        // SAFETY: winit supplies a live AppKit NSView on this event-loop main
+        // thread. The window is retained by this app until after the presenter
+        // is dropped in `shutdown`.
+        let presenter = unsafe {
+            MacMetalLayerPresenter::attach_to_ns_view(
+                ns_view,
+                processor.device(),
+                size.width,
+                size.height,
+                window.scale_factor(),
+            )
+        }
+        .map_err(|error| format!("could not attach CAMetalLayer: {error}"))?;
+        let capture = MacCameraCapture::start(self.device_index, 4)
+            .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
+
+        window.set_visible(true);
+        self.window = Some(window);
+        self.presenter = Some(presenter);
+        self.importer = Some(importer);
+        self.processor = Some(processor);
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    fn present_latest_frame(&mut self) -> Result<(), String> {
+        self.retire_completed()?;
+        if self.occluded || self.pending.len() >= MAX_PENDING_PRESENTATIONS {
+            return Ok(());
+        }
+        let Some(capture) = self.capture.as_ref() else {
+            return Ok(());
+        };
+
+        // Consume every queued frame and keep only the newest one. This keeps
+        // preview latency bounded if the window or GPU briefly falls behind.
+        let mut latest = None;
+        while let Some(frame) = capture.try_next_frame() {
+            latest = Some(frame);
+        }
+        let Some(frame) = latest else {
+            return Ok(());
+        };
+        let format = frame.metadata().format.clone();
+        self.last_frame_size = Some((format.width, format.height));
+
+        let presenter = self
+            .presenter
+            .as_ref()
+            .ok_or_else(|| "CAMetalLayer presenter is not initialized".to_owned())?;
+        let Some(drawable) = presenter.next_drawable() else {
+            return Ok(());
+        };
+        let imported = self
+            .importer
+            .as_ref()
+            .ok_or_else(|| "Metal frame importer is not initialized".to_owned())?
+            .import_frame(&frame)
+            .map_err(|error| format!("Core Video to Metal import failed: {error}"))?;
+        let processor = self
+            .processor
+            .as_ref()
+            .ok_or_else(|| "Metal video processor is not initialized".to_owned())?;
+
+        match processor.submit_imported_nv12_to_drawable(
+            imported,
+            drawable,
+            MacMetalYuvConversion::bt709_limited(),
+        ) {
+            Ok(submission) => {
+                self.pending.push(submission);
+                self.presentations_submitted += 1;
+            }
+            Err(MacMetalVideoProcessError::FrameInFlightLimitReached) => {
+                self.backpressured += 1;
+            }
+            Err(error) => return Err(format!("Metal camera presentation failed: {error}")),
+        }
+        Ok(())
+    }
+
+    fn retire_completed(&mut self) -> Result<(), String> {
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self.pending[index].is_complete() {
+                self.pending
+                    .swap_remove(index)
+                    .wait()
+                    .map_err(|error| format!("Metal presentation failed: {error}"))?;
+                self.presentations_completed += 1;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        if let Some(mut capture) = self.capture.take() {
+            capture
+                .stop()
+                .map_err(|error| format!("could not stop AVFoundation camera capture: {error}"))?;
+            self.capture_metrics = Some(capture.metrics());
+        }
+        while let Some(submission) = self.pending.pop() {
+            submission
+                .wait()
+                .map_err(|error| format!("Metal presentation did not finish cleanly: {error}"))?;
+            self.presentations_completed += 1;
+        }
+        self.presenter.take();
+        self.window.take();
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for CameraPreviewApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() || self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.initialize(event_loop) {
+            self.error = Some(error);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.window.as_ref().map(Window::id) != Some(window_id) {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let (Some(presenter), Some(window)) = (&self.presenter, &self.window) {
+                    presenter.resize(size.width, size.height, window.scale_factor());
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(presenter), Some(window)) = (&self.presenter, &self.window) {
+                    let size = window.inner_size();
+                    presenter.resize(size.width, size.height, window.scale_factor());
+                }
+            }
+            WindowEvent::Occluded(occluded) => self.occluded = occluded,
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            event_loop.exit();
+            return;
+        }
+        if let Err(error) = self.present_latest_frame() {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + EVENT_POLL_INTERVAL));
+    }
+}
+
+impl Drop for CameraPreviewApp {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}

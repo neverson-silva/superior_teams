@@ -9,16 +9,24 @@ rust-version.workspace = true
 superiorteams-media-core = { path = "../media-core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+crossbeam-queue.workspace = true
+core-graphics-types = "0.2.0"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc", "objc2"] }
 metal = "0.33.0"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "HostTime", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGWindow", "objc2"] }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoDataOutput", "AVMediaFormat", "block2", "dispatch2", "objc2-core-media", "objc2-core-video"] }
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["objc2"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMSampleBuffer", "CMTime", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice", "MTLPixelFormat", "MTLTexture", "MTLTypes"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSObject"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screencast"] }

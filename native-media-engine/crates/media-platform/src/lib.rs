@@ -19,9 +19,18 @@ pub use linux::{
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacCameraCapture,
-    MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer, MacMetalFrameImportError,
-    MacMetalFrameImporter, request_camera_access,
+    ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacAudioBlock,
+    MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError, MacAudioCaptureError,
+    MacAudioCaptureMetrics, MacAudioDevice, MacAudioDirection, MacCameraCapture,
+    MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraPixelBuffer, MacMetalDiagnosticReport,
+    MacMetalDrawable, MacMetalFrameImportError, MacMetalFrameImporter, MacMetalLayerPresenter,
+    MacMetalOutputStorage, MacMetalOutputTexture, MacMetalPresentationSubmission,
+    MacMetalRenderError, MacMetalResizeDiagnosticReport, MacMetalVideoMetrics,
+    MacMetalVideoProcessError, MacMetalVideoProcessor, MacMetalVideoSubmission,
+    MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange, MacScreenCapture,
+    MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureError,
+    MacScreenCaptureMetrics, MacScreenDisplay, discover_audio_devices, discover_screen_displays,
+    request_camera_access, request_screen_capture_access, screen_capture_access_granted,
 };
 
 /// Query the current host without requesting capture permissions or opening a

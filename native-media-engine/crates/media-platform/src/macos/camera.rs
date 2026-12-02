@@ -527,7 +527,7 @@ impl NativeFrameResource for MacCameraPixelBuffer {
     }
 }
 
-fn frame_from_pixel_buffer(
+pub(super) fn frame_from_pixel_buffer(
     pixel_buffer: CFRetained<CVPixelBuffer>,
     camera_name: &str,
     device_identity: &str,

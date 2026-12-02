@@ -1,11 +1,12 @@
 use std::{fmt, ptr::NonNull};
 
+use metal::foreign_types::ForeignType;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, kCVReturnSuccess,
 };
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLTexture};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat};
 use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat, VideoFrame};
 
 use super::camera::MacCameraPixelBuffer;
@@ -20,7 +21,7 @@ pub struct MacMetalFrameImporter {
 /// buffer alive while GPU work may still reference it.
 pub struct ImportedMetalPlane {
     _cv_texture: CFRetained<CVMetalTexture>,
-    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    texture: metal::Texture,
     format: ImportedMetalPixelFormat,
 }
 
@@ -154,6 +155,12 @@ impl MacMetalFrameImporter {
                 let cv_texture = unsafe { CFRetained::from_raw(texture_ptr) };
                 let texture = CVMetalTextureGetTexture(&cv_texture)
                     .ok_or(MacMetalFrameImportError::MissingMetalTexture { plane: plane_index })?;
+                let texture_ptr = Retained::into_raw(texture).cast::<metal::MTLTexture>();
+                // SAFETY: CVMetalTextureGetTexture returned an owned +1 MTLTexture
+                // reference. The Metal crate wrapper releases exactly that
+                // reference when dropped; CVMetalTexture is retained separately
+                // for the lifetime of the imported plane.
+                let texture = unsafe { metal::Texture::from_ptr(texture_ptr) };
                 planes.push(ImportedMetalPlane {
                     _cv_texture: cv_texture,
                     texture,
@@ -173,15 +180,19 @@ impl ImportedMetalFrame {
 
 impl ImportedMetalPlane {
     pub fn width(&self) -> usize {
-        self.texture.width()
+        self.texture.width() as usize
     }
 
     pub fn height(&self) -> usize {
-        self.texture.height()
+        self.texture.height() as usize
     }
 
     pub fn pixel_format(&self) -> ImportedMetalPixelFormat {
         self.format
+    }
+
+    pub fn texture(&self) -> &metal::TextureRef {
+        &self.texture
     }
 }
 
