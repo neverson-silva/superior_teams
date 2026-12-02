@@ -9,7 +9,21 @@ use std::{
 #[test]
 #[ignore = "requires macOS 14+, visible system picker interaction, and selecting a source"]
 fn system_picker_selection_starts_native_capture_and_stops_cleanly() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_macos-screen-picker-capture"))
+    run_picker_runner(None);
+}
+
+#[test]
+#[ignore = "requires macOS 14+, the application-style system picker, and selecting an app"]
+fn system_picker_application_selection_starts_native_capture_and_stops_cleanly() {
+    run_picker_runner(Some("--application"));
+}
+
+fn run_picker_runner(argument: Option<&str>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_macos-screen-picker-capture"));
+    if let Some(argument) = argument {
+        command.arg(argument);
+    }
+    let mut child = command
         .spawn()
         .expect("macOS screen-picker integration runner should start");
     let deadline = Instant::now() + Duration::from_secs(150);

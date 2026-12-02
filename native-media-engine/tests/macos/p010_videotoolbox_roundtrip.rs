@@ -19,8 +19,8 @@ use superiorteams_media_core::{
 };
 use superiorteams_media_platform::{
     ImportedMetalPixelFormat, MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalYuvConversion,
-    MacMetalYuvMatrix, MacMetalYuvRange, MacVideoDecoder, MacVideoEncoder,
-    wrap_core_video_pixel_buffer,
+    MacMetalYuvMatrix, MacMetalYuvRange, MacVideoDecoder, MacVideoDecoderOutputPixelFormat,
+    MacVideoEncoder, wrap_core_video_pixel_buffer,
 };
 
 const WIDTH: usize = 64;
@@ -73,16 +73,16 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
         .expect("the encoded HEVC Main10 packet should be queued");
     assert!(encoder.try_next_packet().is_none());
 
-    let mut decoder = MacVideoDecoder::new(
+    let mut decoder = MacVideoDecoder::new_with_output_pixel_format(
         Arc::clone(&stream_config),
         HardwareAccelerationPolicy::PreferHardware,
         2,
+        Some(MacVideoDecoderOutputPixelFormat::P010VideoRange),
     )
     .expect("VideoToolbox should create a decoder for the Main10 stream");
     decoder
         .decode(&packet)
         .expect("VideoToolbox should decode the HEVC Main10 packet");
-    eprintln!("decoder metrics after synchronous decode: {:?}", decoder.metrics());
     decoder.finish();
     let decoded = decoder.try_next_frame().unwrap_or_else(|| {
         panic!(

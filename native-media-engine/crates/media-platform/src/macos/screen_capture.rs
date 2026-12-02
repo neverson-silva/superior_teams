@@ -404,6 +404,18 @@ impl MacScreenCapturePicker {
     /// Present Apple's picker for one display, app, or window selection.
     /// User selection is the authorization boundary for this capture path.
     pub fn present(&mut self) -> Result<(), MacScreenCaptureError> {
+        self.present_using_style(None)
+    }
+
+    /// Present Apple's picker directly in application-selection mode.
+    pub fn present_application(&mut self) -> Result<(), MacScreenCaptureError> {
+        self.present_using_style(Some(SCShareableContentStyle::Application))
+    }
+
+    fn present_using_style(
+        &mut self,
+        content_style: Option<SCShareableContentStyle>,
+    ) -> Result<(), MacScreenCaptureError> {
         if !NSThread::isMainThread_class() {
             return Err(MacScreenCaptureError::PickerMustRunOnMainThread);
         }
@@ -413,9 +425,13 @@ impl MacScreenCapturePicker {
         // SAFETY: construction is available on macOS 14+ and this picker is
         // used only on the main thread.
         let configuration = unsafe { SCContentSharingPickerConfiguration::new() };
-        let modes = SCContentSharingPickerMode::SingleDisplay
-            | SCContentSharingPickerMode::SingleApplication
-            | SCContentSharingPickerMode::SingleWindow;
+        let modes = if content_style == Some(SCShareableContentStyle::Application) {
+            SCContentSharingPickerMode::SingleApplication
+        } else {
+            SCContentSharingPickerMode::SingleDisplay
+                | SCContentSharingPickerMode::SingleApplication
+                | SCContentSharingPickerMode::SingleWindow
+        };
         let observer: &ProtocolObject<dyn SCContentSharingPickerObserver> =
             ProtocolObject::from_ref(&*self.observer);
         // SAFETY: configuration and observer remain retained by this object;
@@ -427,7 +443,11 @@ impl MacScreenCapturePicker {
             self.registered = true;
             self.picker.setActive(true);
             self.active = true;
-            self.picker.present();
+            if let Some(content_style) = content_style {
+                self.picker.presentPickerUsingContentStyle(content_style);
+            } else {
+                self.picker.present();
+            }
         }
         Ok(())
     }
@@ -499,9 +519,69 @@ impl Drop for MacScreenCapturePicker {
 fn screen_target_from_picker_filter(
     filter: &SCContentFilter,
 ) -> Result<MacScreenCaptureTarget, MacScreenCaptureError> {
-    match unsafe { filter.style() } {
+    let style = unsafe { filter.style() };
+    let displays = unsafe { filter.includedDisplays() };
+    let applications = unsafe { filter.includedApplications() };
+    let windows = unsafe { filter.includedWindows() };
+
+    // ScreenCaptureKit can express an application selection as a display
+    // filter constrained to that application's windows. Preserve the actual
+    // content scope instead of labeling it as a full-display capture.
+    if style == SCShareableContentStyle::Application
+        || (style == SCShareableContentStyle::Display
+            && applications.count() > 0
+            && windows.count() == 0)
+    {
+        if applications.count() != 1 {
+            return Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+                "application filter must include exactly one application, got {}",
+                applications.count()
+            )));
+        }
+        if windows.count() != 0 {
+            return Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+                "application filter must not include individual window exceptions, got {}",
+                windows.count()
+            )));
+        }
+        if style == SCShareableContentStyle::Display && displays.count() != 1 {
+            return Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+                "application filter must target exactly one display, got {}",
+                displays.count()
+            )));
+        }
+        let application = applications.objectAtIndex(0);
+        let content_rect = unsafe { filter.contentRect() };
+        let scale = f64::from(unsafe { filter.pointPixelScale() });
+        let (width_pixels, height_pixels) =
+            picked_content_dimensions(content_rect.size.width, content_rect.size.height, scale)?;
+        return Ok(MacScreenCaptureTarget::Application(MacScreenApplication {
+            application_name: unsafe { application.applicationName() }.to_string(),
+            bundle_identifier: unsafe { application.bundleIdentifier() }.to_string(),
+            width_pixels,
+            height_pixels,
+        }));
+    }
+
+    match style {
         SCShareableContentStyle::Display => {
-            let displays = unsafe { filter.includedDisplays() };
+            if windows.count() == 1 {
+                let window = windows.objectAtIndex(0);
+                let content_rect = unsafe { filter.contentRect() };
+                let target = screen_window(
+                    &window,
+                    content_rect.size.width,
+                    content_rect.size.height,
+                    f64::from(unsafe { filter.pointPixelScale() }),
+                )?;
+                return Ok(MacScreenCaptureTarget::Window(target));
+            }
+            if windows.count() > 1 {
+                return Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+                    "display filter includes {} individual windows; this adapter supports one selected window",
+                    windows.count()
+                )));
+            }
             if displays.count() == 0 {
                 return Err(MacScreenCaptureError::PickerSelectionInvalid(
                     "the picker returned a display filter without a display".into(),
@@ -517,11 +597,11 @@ fn screen_target_from_picker_filter(
             Ok(MacScreenCaptureTarget::Display(display))
         }
         SCShareableContentStyle::Window => {
-            let windows = unsafe { filter.includedWindows() };
-            if windows.count() == 0 {
-                return Err(MacScreenCaptureError::PickerSelectionInvalid(
-                    "the picker returned a window filter without a window".into(),
-                ));
+            if windows.count() != 1 {
+                return Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
+                    "the picker must return exactly one window filter, got {}",
+                    windows.count()
+                )));
             }
             let window = windows.objectAtIndex(0);
             let content_rect = unsafe { filter.contentRect() };
@@ -533,28 +613,9 @@ fn screen_target_from_picker_filter(
             )?;
             Ok(MacScreenCaptureTarget::Window(target))
         }
-        SCShareableContentStyle::Application => {
-            let applications = unsafe { filter.includedApplications() };
-            if applications.count() == 0 {
-                return Err(MacScreenCaptureError::PickerSelectionInvalid(
-                    "the picker returned an application filter without an application".into(),
-                ));
-            }
-            let application = applications.objectAtIndex(0);
-            let content_rect = unsafe { filter.contentRect() };
-            let scale = f64::from(unsafe { filter.pointPixelScale() });
-            let (width_pixels, height_pixels) = picked_content_dimensions(
-                content_rect.size.width,
-                content_rect.size.height,
-                scale,
-            )?;
-            Ok(MacScreenCaptureTarget::Application(MacScreenApplication {
-                application_name: unsafe { application.applicationName() }.to_string(),
-                bundle_identifier: unsafe { application.bundleIdentifier() }.to_string(),
-                width_pixels,
-                height_pixels,
-            }))
-        }
+        SCShareableContentStyle::Application => unreachable!(
+            "application filters are handled using their included application list above"
+        ),
         style => Err(MacScreenCaptureError::PickerSelectionInvalid(format!(
             "unsupported ScreenCaptureKit content style {style:?}"
         ))),

@@ -1,0 +1,51 @@
+{
+  "recorded_at_utc": "2026-12-02T21:18:49Z",
+  "git": {
+    "commit": "8eb1ae2",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "name": "videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal",
+    "path": "native-media-engine/tests/macos/p010_videotoolbox_roundtrip.rs",
+    "profile": "debug",
+    "status": "passed",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_p010_videotoolbox_roundtrip -- --nocapture",
+    "camera_or_permission_required": false
+  },
+  "input": {
+    "codec": "HEVC",
+    "profile": "Main10",
+    "source": "synthetic CoreVideo P010 IOSurface",
+    "pixel_format": "P010 video range (x420)",
+    "dimensions": "64x64"
+  },
+  "video_toolbox": {
+    "encoded_packets": 1,
+    "encoded_packet_bytes": 97,
+    "encoder_hardware_accelerated": true,
+    "decoder_hardware_accelerated": true,
+    "requested_output_pixel_format": "P010 video range (x420)",
+    "decoded_frames": 1,
+    "decoded_pixel_format": "P010",
+    "decoded_dimensions": "64x64",
+    "frames_dropped": 0,
+    "callback_errors": 0
+  },
+  "metal": {
+    "imported_planes": [
+      "R16Unorm",
+      "Rg16Unorm"
+    ],
+    "compute_conversion": "P010 to BGRA8",
+    "output_dimensions": "64x64",
+    "cpu_readback_bytes": 0
+  },
+  "scope": "The encoder input is synthetic; VideoToolbox hardware encoding and decoding ran on the Mac and the decoder produced native P010 output that was imported into Metal and processed by the production compute path. This does not validate a P010 camera, HDR transfer-function processing, tone mapping, long sessions, or performance baselines."
+}

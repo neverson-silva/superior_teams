@@ -46,7 +46,8 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 
 - [x] Capturar display selecionado pelo ScreenCaptureKit e processar frames NV12 via Metal; a execução física registrada recebeu 56 frames em 2 segundos.
 - [x] Capturar janela selecionada por `window_id` com AppKit inicializado na thread principal; execução física recebeu frame NV12 e encerrou corretamente.
-- [x] Validar o fluxo real do `SCContentSharingPicker`: o teste opt-in selecionou a janela host de teste, recebeu primeiro frame NV12 560×152 e encerrou a stream. A seleção explícita de display/app ainda está pendente.
+- [x] Validar o fluxo real do `SCContentSharingPicker` para janela host (NV12 560×152) e display inteiro (NV12 1512×982, display_id 1); ambos entregaram primeiro frame e encerraram a stream. [Evidência do display](evidence/macos/screen-picker-display/2026-12-02/run-01.json).
+- [x] Abrir o picker em modo de seleção de aplicativo (`present_application`) e iniciar a stream a partir do aplicativo escolhido. O picker retornou filtro ScreenCaptureKit de estilo `Display` com um único aplicativo incluído; o adapter preservou o escopo como `Application`. O teste físico opt-in capturou um frame NV12 3024×1964 de `Code` (`com.microsoft.VSCode`) e encerrou corretamente ([evidência](evidence/macos/screen-picker-application/2026-12-02/run-03.json)).
 - [ ] **Parcial** Validar primeiro consentimento, cancelamento, negação/revogação de Screen Recording e recuperação de stream interrompida. Captura direta exige autorização já concedida.
 - [ ] **Pendente** Sincronizar/capturar áudio associado à tela quando o caso de uso exigir; hoje a captura do áudio do sistema é uma rota separada.
 
@@ -66,7 +67,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 - [x] Converter texturas NV12 sintéticas e P010 sintéticas full/limited para BGRA8 por compute Metal; `tests/macos/p010_metal_compute.rs` passou neste Mac. P010 não recebe transformação de transferência nem tone mapping HDR; o readback de 8 bytes por diagnóstico não pertence ao caminho realtime.
 - [x] Validar dois tiles P010 sintéticos escritos diretamente na textura BGRA final por compute Metal, sem superfície intermediária ou blit; `tests/macos/p010_metal_compositor.rs` passou neste Mac.
 - [x] Importar um fixture P010 alocado por CoreVideo/IOSurface nas duas faixas, manter ownership nativo, criar texturas R16/RG16 pelo `CVMetalTextureCache` e executar o compute Metal; `tests/macos/p010_core_video_import.rs` passou neste Mac.
-- [ ] **Pendente** Validar P010 realmente produzido por AVFoundation ou VideoToolbox neste Mac. O fixture acima usa pixels sintéticos dentro de um `CVPixelBuffer`; ele valida a integração das APIs, não a disponibilidade de uma fonte P010 de hardware/decoder.
+- [x] Validar P010 produzido pelo decoder VideoToolbox neste Mac: HEVC Main10 foi decodificado por hardware para `CVPixelBuffer` P010 (`x420` solicitado), importado como planos R16/RG16 no Metal e processado por compute. A entrada do encoder é um fixture CoreVideo sintético; isso valida o output real do decoder, mas não uma câmera P010 nem metadata HDR/tone mapping. Evidência: [`p010-videotoolbox-roundtrip`](evidence/macos/p010-videotoolbox-roundtrip/2026-12-02/run-01.json).
 - [x] Validar composição física de dois CVPixelBuffers da câmera em saída 640×360: três dispatches compute, sem blits e sem readback naquele caminho.
 - [ ] **Parcial** Completar composição visual para fontes simultâneas independentes, layouts de reunião, coordenadas lógicas/HiDPI, crop/espelhamento, overlays, cantos arredondados, resize e sincronização de apresentação.
 - [x] Fazer roundtrip VideoToolbox H.264 e HEVC Main de 24 frames por codec; encoder e decoder confirmaram aceleração por hardware neste Mac, sem perdas registradas.
@@ -79,13 +80,13 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 
 - [x] Manter testes de plataforma em arquivos externos sob `native-media-engine/tests/macos/`; testes físicos/permissões são opt-in e ignorados pela suíte padrão.
 - [x] Manter uma política de retry limitado e testada para indisponibilidade transitória de câmera, microfone, saída e system tap; cada tentativa tem limite e cleanup, e falhas definitivas de permissão/configuração não entram em retry. A adoção foi auditada nos testes físicos atuais.
-- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 15 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, Metal, compositor, VideoToolbox e seleção do picker para janela host têm evidência física registrada; seleção explícita de display/app e os cenários parciais acima continuam abertos.
+- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 19 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
+- [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, app, Metal, compositor e VideoToolbox têm evidência física registrada; continuam abertos apenas os cenários parciais descritos acima e abaixo.
 
 ### Próximas validações macOS
 
 1. Medir captura/import/compute em outros modos e resoluções da C920; exercitar fontes simultâneas independentes e completar captura→present, energia e Instruments. A descoberta passiva encontrou 33 modos; NV12 `640×480 420v` e YUYV `640×480 yuvs` foram entregues por AVFoundation com restauração do modo anterior. A composição física YUYV de duas tiles já consome frames novos em três rodadas de 100 amostras GPU; a repetição NV12 `1920×1080` e o benchmark YUYV `640×480` também têm três execuções registradas.
-2. Validar a seleção explícita de display/app pelo `SCContentSharingPicker`; a seleção da janela host já entregou primeiro frame e stop limpo.
+2. Validar primeiro consentimento, cancelamento, negação/revogação e recuperação de captura interrompida; seleção de display, janela e app pelo `SCContentSharingPicker` já entregou frame e encerrou corretamente.
 3. Avançar lifecycle de permissões, desconexão/hotplug, formatos/cor, HiDPI e sessões longas.
 4. Fechar playout contínuo/sincronização e os gates standalone restantes antes de considerar integração futura.
 
