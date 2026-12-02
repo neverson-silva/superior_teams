@@ -93,6 +93,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
 
 mod audio;
 mod camera;
+mod core_video;
 mod metal_import;
 mod metal_process;
 mod render;
@@ -103,12 +104,15 @@ mod video_toolbox_decoder;
 pub use audio::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
     MacAudioCaptureError, MacAudioCaptureMetrics, MacAudioDevice, MacAudioDirection,
-    discover_audio_devices,
+    MacAudioPlayback, MacAudioPlaybackBuffer, MacAudioPlaybackBufferUnavailable,
+    MacAudioPlaybackConfig, MacAudioPlaybackConfigError, MacAudioPlaybackError,
+    MacAudioPlaybackMetrics, MacAudioPlaybackSubmitError, discover_audio_devices,
 };
 pub use camera::{
     MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraDeviceInfo,
-    MacCameraPixelBuffer, discover_cameras, request_camera_access,
+    discover_cameras, request_camera_access,
 };
+pub use core_video::MacCoreVideoPixelBuffer;
 pub use metal_import::{
     ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImportError,
     MacMetalFrameImporter,
@@ -117,7 +121,7 @@ pub use metal_process::{
     MacMetalDiagnosticReport, MacMetalOutputStorage, MacMetalOutputTexture,
     MacMetalPresentationSubmission, MacMetalResizeDiagnosticReport, MacMetalVideoMetrics,
     MacMetalVideoProcessError, MacMetalVideoProcessor, MacMetalVideoSubmission,
-    MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
+    MacMetalYuvConversion, MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange,
 };
 pub use render::{MacMetalDrawable, MacMetalLayerPresenter, MacMetalRenderError};
 pub use screen_capture::{

@@ -27,12 +27,12 @@ fn authorized_camera_nv12_frames_run_through_bounded_metal_compute() {
                 "this integration case requires an NV12 camera mode"
             );
             expected_size = Some((format.width, format.height));
+            let conversion =
+                MacMetalYuvConversion::resolve_colorimetry(format.colorimetry).conversion;
             let imported = importer
                 .import_frame(&frame)
                 .expect("AVFoundation CVPixelBuffer planes should import into Metal");
-            match processor
-                .submit_imported_nv12_to_bgra(imported, MacMetalYuvConversion::bt709_limited())
-            {
+            match processor.submit_imported_nv12_to_bgra(imported, conversion) {
                 Ok(submission) => {
                     submissions.push(submission);
                     assert_eq!(processor.metrics().frames_in_flight, submissions.len());

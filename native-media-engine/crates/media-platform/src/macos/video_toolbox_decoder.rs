@@ -31,7 +31,7 @@ use superiorteams_media_core::{
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
-use super::camera::frame_from_pixel_buffer;
+use super::core_video::frame_from_pixel_buffer;
 
 const NANOSECONDS_TIMESCALE: i32 = 1_000_000_000;
 const MAX_ENCODED_PACKET_BYTES: usize = 16 * 1024 * 1024;

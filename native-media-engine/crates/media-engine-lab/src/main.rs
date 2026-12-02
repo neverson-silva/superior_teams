@@ -5,6 +5,8 @@ use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
 
 #[cfg(target_os = "macos")]
+mod macos_playback;
+#[cfg(target_os = "macos")]
 mod macos_preview;
 
 fn main() {
@@ -106,6 +108,32 @@ fn main() {
         return;
     }
 
+    if command == Some("audio-playback") {
+        let seconds = match option_u64(&args, "--seconds", 3) {
+            Ok(0) => {
+                eprintln!("--seconds must be greater than zero");
+                std::process::exit(2);
+            }
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        #[cfg(target_os = "macos")]
+        if let Err(error) = macos_playback::run_audio_playback(seconds) {
+            eprintln!("audio playback failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = seconds;
+            eprintln!("audio-playback is currently implemented for macOS only");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if command == Some("metal-self-test") {
         #[cfg(target_os = "macos")]
         if let Err(error) = run_metal_self_test() {
@@ -142,7 +170,13 @@ fn main() {
                 }
             };
             let metal_import = args.iter().any(|arg| arg == "--metal");
-            if let Err(error) = run_macos_screen_capture(display_index, seconds, metal_import) {
+            let metal_process = args.iter().any(|arg| arg == "--metal-process");
+            if let Err(error) = run_macos_screen_capture(
+                display_index,
+                seconds,
+                metal_import || metal_process,
+                metal_process,
+            ) {
                 eprintln!("screen capture failed: {error}");
                 std::process::exit(1);
             }
@@ -244,13 +278,14 @@ fn print_report(report: &CapabilityReport) {
 
 fn print_help() {
     println!(
-        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-preview|audio-capture|screen-capture|metal-self-test] [options]"
+        "Usage: media-engine-lab [capabilities|linux-model|camera-capture|camera-preview|audio-capture|audio-playback|screen-capture|metal-self-test] [options]"
     );
     println!("  capabilities  probe the current host without opening media permissions");
     println!("  linux-model   report the Linux evidence model without probing Linux APIs");
     println!("  camera-capture open a local camera stream and report received frames");
     println!("  camera-preview show the macOS camera as a native Metal window");
     println!("  audio-capture open the default macOS microphone and report audio blocks");
+    println!("  audio-playback play a quiet 440 Hz tone through the default Mac output");
     println!("  screen-capture capture a macOS display or Linux Portal stream");
     println!("  metal-self-test run an NV12-to-BGRA Metal compute diagnostic on synthetic pixels");
     println!("    --device N  camera index from the host capability report (default: 0)");
@@ -260,11 +295,12 @@ fn print_help() {
     println!("    --seconds N capture duration in seconds (default: 5)");
     println!("    --metal     import each consumed frame into native Metal textures");
     println!("    --metal-process submit NV12 camera frames to bounded Metal compute");
-    println!("    screen-capture accepts --display N and --metal on macOS");
+    println!("    screen-capture accepts --display N and --metal/--metal-process on macOS");
     println!("    camera-capture requests macOS camera authorization when needed");
     println!(
         "    audio-capture requires existing microphone authorization; it does not request access"
     );
+    println!("    audio-playback generates a diagnostic tone; stop it with Ctrl-C");
     println!(
         "    macOS screen-capture requires existing Screen Recording authorization; it does not request access or show the content picker"
     );
@@ -375,16 +411,25 @@ fn run_macos_screen_capture(
     display_index: usize,
     seconds: u64,
     metal_import: bool,
+    metal_process: bool,
 ) -> Result<(), String> {
     use std::time::{Duration, Instant};
     use superiorteams_media_platform::{
-        MacMetalFrameImporter, MacScreenCapture, MacScreenCaptureConfig,
+        MacMetalFrameImporter, MacMetalVideoProcessor, MacScreenCapture, MacScreenCaptureConfig,
     };
 
     let importer = if metal_import {
         Some(
             MacMetalFrameImporter::new()
                 .map_err(|error| format!("could not initialize Metal import: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let processor = if metal_process {
+        Some(
+            MacMetalVideoProcessor::new()
+                .map_err(|error| format!("could not initialize Metal compute: {error}"))?,
         )
     } else {
         None
@@ -398,10 +443,18 @@ fn run_macos_screen_capture(
     let mut last_format = None;
     let mut imported = 0_u64;
     let mut last_plane_count = None;
+    let mut pending_submissions = Vec::with_capacity(3);
+    let mut pipeline_metrics = MetalPipelineLabMetrics::default();
 
     while Instant::now() < deadline {
-        let (received, format, imports, plane_count) =
-            consume_screen_frames(&capture, importer.as_ref())?;
+        retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, false)?;
+        let (received, format, imports, plane_count) = consume_screen_frames(
+            &capture,
+            importer.as_ref(),
+            processor.as_ref(),
+            &mut pending_submissions,
+            &mut pipeline_metrics,
+        )?;
         frames += received;
         if format.is_some() {
             last_format = format;
@@ -413,8 +466,14 @@ fn run_macos_screen_capture(
         std::thread::sleep(Duration::from_millis(5));
     }
     capture.stop().map_err(|error| error.to_string())?;
-    let (received, format, imports, plane_count) =
-        consume_screen_frames(&capture, importer.as_ref())?;
+    retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, false)?;
+    let (received, format, imports, plane_count) = consume_screen_frames(
+        &capture,
+        importer.as_ref(),
+        processor.as_ref(),
+        &mut pending_submissions,
+        &mut pipeline_metrics,
+    )?;
     frames += received;
     if format.is_some() {
         last_format = format;
@@ -431,6 +490,18 @@ fn run_macos_screen_capture(
     );
     println!("Screen frames consumed: {frames}");
     println!("ScreenCaptureKit callbacks: {}", metrics.frames_received);
+    println!(
+        "ScreenCaptureKit non-complete callbacks: {}",
+        metrics.frames_non_complete
+    );
+    println!(
+        "ScreenCaptureKit callbacks missing status: {}",
+        metrics.frames_missing_status
+    );
+    println!(
+        "ScreenCaptureKit callbacks with unknown status: {}",
+        metrics.frames_unknown_status
+    );
     println!("Rejected screen frames: {}", metrics.frames_rejected);
     println!(
         "Frame queue replaced oldest: {}",
@@ -453,10 +524,29 @@ fn run_macos_screen_capture(
             println!("Last Metal frame planes: {plane_count}");
         }
     }
+    if let Some(processor) = processor.as_ref() {
+        retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, true)?;
+        let metrics = processor.metrics();
+        println!(
+            "Metal compute dispatches encoded: {}",
+            metrics.compute_dispatches_encoded
+        );
+        println!("Metal frames submitted: {}", pipeline_metrics.submitted);
+        println!("Metal GPU outputs retired: {}", pipeline_metrics.retired);
+        println!(
+            "Frames rejected by Metal in-flight limit: {}",
+            pipeline_metrics.backpressured
+        );
+        println!("Metal frames still in flight: {}", metrics.frames_in_flight);
+        print_color_conversion_resolution(&pipeline_metrics);
+        if let Some((width, height)) = pipeline_metrics.last_output_size {
+            println!("Last Metal output: {width}x{height} BGRA8 (GPU resident)");
+        }
+    }
     if let Some(format) = last_format {
         println!(
-            "Last frame: {}x{} {:?}, {} bit",
-            format.width, format.height, format.pixel_format, format.bit_depth
+            "Last frame: {}x{} {:?}, {} bit, colorimetry {:?}",
+            format.width, format.height, format.pixel_format, format.bit_depth, format.colorimetry
         );
     }
     if frames == 0 {
@@ -469,6 +559,9 @@ fn run_macos_screen_capture(
 fn consume_screen_frames(
     capture: &superiorteams_media_platform::MacScreenCapture,
     importer: Option<&superiorteams_media_platform::MacMetalFrameImporter>,
+    processor: Option<&superiorteams_media_platform::MacMetalVideoProcessor>,
+    pending_submissions: &mut Vec<superiorteams_media_platform::MacMetalVideoSubmission>,
+    pipeline_metrics: &mut MetalPipelineLabMetrics,
 ) -> Result<
     (
         u64,
@@ -485,12 +578,33 @@ fn consume_screen_frames(
     while let Some(frame) = capture.try_next_frame() {
         received += 1;
         last_format = Some(frame.metadata().format.clone());
+        let conversion = superiorteams_media_platform::MacMetalYuvConversion::resolve_colorimetry(
+            frame.metadata().format.colorimetry,
+        );
         if let Some(importer) = importer {
             let metal_frame = importer
                 .import_frame(&frame)
                 .map_err(|error| format!("Metal screen-frame import failed: {error}"))?;
             imported += 1;
             last_plane_count = Some(metal_frame.planes().len());
+            if let Some(processor) = processor {
+                pipeline_metrics.record_color_conversion(conversion);
+                match processor.submit_imported_nv12_to_bgra(
+                    metal_frame,
+                    conversion.conversion,
+                ) {
+                    Ok(submission) => {
+                        pending_submissions.push(submission);
+                        pipeline_metrics.submitted += 1;
+                    }
+                    Err(
+                        superiorteams_media_platform::MacMetalVideoProcessError::FrameInFlightLimitReached,
+                    ) => pipeline_metrics.backpressured += 1,
+                    Err(error) => {
+                        return Err(format!("Metal screen-frame processing failed: {error}"));
+                    }
+                }
+            }
         }
     }
     Ok((received, last_format, imported, last_plane_count))
@@ -657,14 +771,19 @@ fn run_camera_capture(
                 pipeline_metrics.backpressured
             );
             println!("Metal frames still in flight: {}", metrics.frames_in_flight);
+            print_color_conversion_resolution(&pipeline_metrics);
             if let Some((width, height)) = pipeline_metrics.last_output_size {
                 println!("Last Metal output: {width}x{height} BGRA8 (GPU resident)");
             }
         }
         if let Some(format) = last_format {
             println!(
-                "Last frame: {}x{} {:?}, {} bit",
-                format.width, format.height, format.pixel_format, format.bit_depth
+                "Last frame: {}x{} {:?}, {} bit, colorimetry {:?}",
+                format.width,
+                format.height,
+                format.pixel_format,
+                format.bit_depth,
+                format.colorimetry
             );
         }
         if consumed == 0 {
@@ -778,6 +897,9 @@ fn consume_camera_frames(
     while let Some(frame) = capture.try_next_frame() {
         consumed += 1;
         last_format = Some(frame.metadata().format.clone());
+        let conversion = superiorteams_media_platform::MacMetalYuvConversion::resolve_colorimetry(
+            frame.metadata().format.colorimetry,
+        );
         if let Some(importer) = importer {
             let metal_frame = importer
                 .import_frame(&frame)
@@ -785,9 +907,10 @@ fn consume_camera_frames(
             imported += 1;
             last_plane_count = Some(metal_frame.planes().len());
             if let Some(processor) = processor {
+                pipeline_metrics.record_color_conversion(conversion);
                 match processor.submit_imported_nv12_to_bgra(
                     metal_frame,
-                    superiorteams_media_platform::MacMetalYuvConversion::bt709_limited(),
+                    conversion.conversion,
                 ) {
                     Ok(submission) => {
                         pending_submissions.push(submission);
@@ -813,6 +936,38 @@ struct MetalPipelineLabMetrics {
     retired: u64,
     backpressured: u64,
     last_output_size: Option<(u32, u32)>,
+    matrix_fallback_frames: u64,
+    range_fallback_frames: u64,
+    last_color_conversion: Option<superiorteams_media_platform::MacMetalYuvConversionResolution>,
+}
+
+#[cfg(target_os = "macos")]
+impl MetalPipelineLabMetrics {
+    fn record_color_conversion(
+        &mut self,
+        resolution: superiorteams_media_platform::MacMetalYuvConversionResolution,
+    ) {
+        self.matrix_fallback_frames += u64::from(resolution.used_matrix_fallback);
+        self.range_fallback_frames += u64::from(resolution.used_range_fallback);
+        self.last_color_conversion = Some(resolution);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_color_conversion_resolution(metrics: &MetalPipelineLabMetrics) {
+    println!(
+        "YUV conversion metadata fallback decisions: matrix={}, range={}",
+        metrics.matrix_fallback_frames, metrics.range_fallback_frames
+    );
+    if let Some(resolution) = metrics.last_color_conversion {
+        println!(
+            "Last YUV conversion: {:?}/{:?}; inferred matrix={}, inferred range={}",
+            resolution.conversion.matrix,
+            resolution.conversion.range,
+            resolution.used_matrix_fallback,
+            resolution.used_range_fallback
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

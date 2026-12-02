@@ -20,26 +20,14 @@ use objc2_av_foundation::{
     AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
 };
-use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMSampleBuffer;
-use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-};
 use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSString};
 use superiorteams_media_core::{
-    frame::{
-        ColorRange, Colorimetry, NativeFrameResource, NativeStorageKind, PixelFormat, VideoFormat,
-        VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
-    },
+    frame::VideoFrame,
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
+use super::core_video::frame_from_pixel_buffer;
 use super::{camera_authorization_status, discover_camera_devices};
 
 /// Read-only identity returned by AVFoundation camera discovery.
@@ -543,130 +531,4 @@ impl CameraFrameDelegate {
         // SAFETY: NSObject's init method is valid for this NSObject subclass.
         unsafe { msg_send![super(this), init] }
     }
-}
-
-/// Retained native buffer carried by a camera `VideoFrame`.
-///
-/// Use [`with_pixel_buffer`](Self::with_pixel_buffer) only for read-only native
-/// import/encode operations while the callback is running. CPU access requires
-/// Core Video's explicit lock/unlock API and is intentionally not exposed here.
-pub struct MacCameraPixelBuffer {
-    pixel_buffer: CFRetained<CVPixelBuffer>,
-    camera_name: String,
-    device_identity: String,
-}
-
-// SAFETY: AVFoundation delivers completed sample buffers. This adapter retains
-// each pixel buffer and treats it as immutable after delivery; its only safe
-// access API lends a reference for a native read/import operation. It never
-// maps CPU memory or mutates the surface. The retained CF object can be dropped
-// from any consumer thread without tying session control to that thread.
-unsafe impl Send for MacCameraPixelBuffer {}
-
-// SAFETY: Same immutability and ownership invariant as `Send`. Consumers must
-// synchronize any GPU/codec work they submit against their own command queues.
-unsafe impl Sync for MacCameraPixelBuffer {}
-
-impl MacCameraPixelBuffer {
-    /// Borrow the retained Core Video buffer for a native operation. The
-    /// callback cannot return a borrow tied to the internal handle.
-    #[allow(clippy::needless_lifetimes)]
-    pub fn with_pixel_buffer<R>(
-        &self,
-        operation: impl for<'a> FnOnce(&'a CVPixelBuffer) -> R,
-    ) -> R {
-        operation(&self.pixel_buffer)
-    }
-}
-
-impl NativeFrameResource for MacCameraPixelBuffer {
-    fn storage_kind(&self) -> NativeStorageKind {
-        NativeStorageKind::CoreVideoPixelBuffer
-    }
-
-    fn device_identity(&self) -> Option<&str> {
-        Some(&self.device_identity)
-    }
-
-    fn debug_label(&self) -> &str {
-        &self.camera_name
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-pub(super) fn frame_from_pixel_buffer(
-    pixel_buffer: CFRetained<CVPixelBuffer>,
-    camera_name: &str,
-    device_identity: &str,
-    sequence: u64,
-    presentation_time: objc2_core_media::CMTime,
-    arrival_time_ns: u128,
-) -> Result<(VideoFrameMetadata, Arc<dyn NativeFrameResource>), ()> {
-    let width = u32::try_from(CVPixelBufferGetWidth(&pixel_buffer)).map_err(|_| ())?;
-    let height = u32::try_from(CVPixelBufferGetHeight(&pixel_buffer)).map_err(|_| ())?;
-    let raw_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
-    #[allow(non_upper_case_globals)]
-    let (pixel_format, bit_depth, range) = match raw_pixel_format {
-        kCVPixelFormatType_32BGRA => (PixelFormat::Bgra8, 8, ColorRange::Full),
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => {
-            (PixelFormat::Nv12, 8, ColorRange::Limited)
-        }
-        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => (PixelFormat::Nv12, 8, ColorRange::Full),
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange => {
-            (PixelFormat::P010, 10, ColorRange::Limited)
-        }
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => {
-            (PixelFormat::P010, 10, ColorRange::Full)
-        }
-        _ => return Err(()),
-    };
-    let plane_count = CVPixelBufferGetPlaneCount(&pixel_buffer);
-    let planes = if plane_count == 0 {
-        vec![VideoPlaneLayout {
-            offset: None,
-            row_stride: CVPixelBufferGetBytesPerRow(&pixel_buffer),
-            rows: height as usize,
-        }]
-    } else {
-        (0..plane_count)
-            .map(|index| VideoPlaneLayout {
-                offset: None,
-                row_stride: CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, index),
-                rows: CVPixelBufferGetHeightOfPlane(&pixel_buffer, index),
-            })
-            .collect()
-    };
-    let timestamp_ns = if presentation_time.timescale > 0 && presentation_time.value >= 0 {
-        (i128::from(presentation_time.value)
-            .saturating_mul(1_000_000_000)
-            .checked_div(i128::from(presentation_time.timescale)))
-        .and_then(|value| u64::try_from(value).ok())
-        .unwrap_or_else(|| u64::try_from(arrival_time_ns).unwrap_or(u64::MAX))
-    } else {
-        u64::try_from(arrival_time_ns).unwrap_or(u64::MAX)
-    };
-    let metadata = VideoFrameMetadata {
-        sequence,
-        timestamp_ns,
-        format: VideoFormat {
-            pixel_format,
-            width,
-            height,
-            planes,
-            colorimetry: Colorimetry {
-                range,
-                ..Colorimetry::default()
-            },
-            bit_depth,
-        },
-    };
-    let resource = Arc::new(MacCameraPixelBuffer {
-        pixel_buffer,
-        camera_name: camera_name.to_owned(),
-        device_identity: device_identity.to_owned(),
-    });
-    Ok((metadata, resource))
 }

@@ -11,6 +11,7 @@ use metal::{
     TextureRef,
 };
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
+use superiorteams_media_core::frame::{ColorRange, Colorimetry, MatrixCoefficients};
 
 use super::metal_import::{ImportedMetalFrame, ImportedMetalPixelFormat};
 use super::render::MacMetalDrawable;
@@ -106,6 +107,38 @@ impl MacMetalYuvConversion {
             range: MacMetalYuvRange::Full,
         }
     }
+
+    /// Resolve the Core Video frame tags for the Metal YUV conversion. When a
+    /// producer omits a matrix or range tag, this returns the explicit
+    /// BT.709/limited fallback and records which values were inferred.
+    pub fn resolve_colorimetry(colorimetry: Colorimetry) -> MacMetalYuvConversionResolution {
+        let (matrix, used_matrix_fallback) = match colorimetry.matrix {
+            MatrixCoefficients::Bt601 => (MacMetalYuvMatrix::Bt601, false),
+            MatrixCoefficients::Bt709 => (MacMetalYuvMatrix::Bt709, false),
+            MatrixCoefficients::Bt2020 => (MacMetalYuvMatrix::Bt2020, false),
+            MatrixCoefficients::Identity | MatrixCoefficients::Unknown => {
+                (MacMetalYuvMatrix::Bt709, true)
+            }
+        };
+        let (range, used_range_fallback) = match colorimetry.range {
+            ColorRange::Full => (MacMetalYuvRange::Full, false),
+            ColorRange::Limited => (MacMetalYuvRange::Limited, false),
+            ColorRange::Unknown => (MacMetalYuvRange::Limited, true),
+        };
+
+        MacMetalYuvConversionResolution {
+            conversion: Self { matrix, range },
+            used_matrix_fallback,
+            used_range_fallback,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MacMetalYuvConversionResolution {
+    pub conversion: MacMetalYuvConversion,
+    pub used_matrix_fallback: bool,
+    pub used_range_fallback: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

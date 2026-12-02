@@ -63,7 +63,7 @@ fn authorized_camera_delivers_native_frames_and_stops() {
                     .native_resource()
                     .expect("camera frame has a retained native resource")
                     .as_any()
-                    .is::<superiorteams_media_platform::MacCameraPixelBuffer>()
+                    .is::<superiorteams_media_platform::MacCoreVideoPixelBuffer>()
             );
             assert_eq!(
                 frame

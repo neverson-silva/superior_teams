@@ -5,6 +5,7 @@
 //! already granted. Frames retain ScreenCaptureKit's native CVPixelBuffer.
 
 use std::{
+    ffi::c_void,
     fmt,
     sync::{
         Arc, Mutex,
@@ -20,6 +21,7 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
+use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType};
 use objc2_core_graphics::{
     CGDisplayPixelsHigh, CGDisplayPixelsWide, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess,
@@ -28,8 +30,8 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 use superiorteams_media_core::{
     capability::{CapabilityRecord, EvidenceLevel, ResourceKind},
@@ -37,7 +39,7 @@ use superiorteams_media_core::{
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
-use super::camera::frame_from_pixel_buffer;
+use super::core_video::frame_from_pixel_buffer;
 
 const MAX_QUEUE_CAPACITY: usize = 8;
 const MAX_CAPTURE_FPS: u32 = 60;
@@ -138,6 +140,12 @@ impl std::error::Error for MacScreenCaptureConfigError {}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MacScreenCaptureMetrics {
     pub frames_received: u64,
+    /// Samples whose status does not represent newly generated content.
+    pub frames_non_complete: u64,
+    /// Samples without the ScreenCaptureKit status attachment.
+    pub frames_missing_status: u64,
+    /// Samples with an unknown status value; these fail closed and are skipped.
+    pub frames_unknown_status: u64,
     pub frames_rejected: u64,
     pub deferred_release_overflows: u64,
     pub stream_failures: u64,
@@ -148,6 +156,9 @@ pub struct MacScreenCaptureMetrics {
 #[derive(Default)]
 struct CaptureStats {
     received: AtomicU64,
+    non_complete: AtomicU64,
+    missing_status: AtomicU64,
+    unknown_status: AtomicU64,
     rejected: AtomicU64,
     release_overflows: AtomicU64,
     stream_failures: AtomicU64,
@@ -438,6 +449,9 @@ impl MacScreenCapture {
     pub fn metrics(&self) -> MacScreenCaptureMetrics {
         MacScreenCaptureMetrics {
             frames_received: self.stats.received.load(Ordering::Relaxed),
+            frames_non_complete: self.stats.non_complete.load(Ordering::Relaxed),
+            frames_missing_status: self.stats.missing_status.load(Ordering::Relaxed),
+            frames_unknown_status: self.stats.unknown_status.load(Ordering::Relaxed),
             frames_rejected: self.stats.rejected.load(Ordering::Relaxed),
             deferred_release_overflows: self.stats.release_overflows.load(Ordering::Relaxed),
             stream_failures: self.stats.stream_failures.load(Ordering::Relaxed),
@@ -584,6 +598,36 @@ define_class!(
                 return;
             }
             self.ivars().stats.received.fetch_add(1, Ordering::Relaxed);
+            match screen_sample_status(sample_buffer) {
+                Some(SCFrameStatus::Complete) => {}
+                Some(
+                    SCFrameStatus::Idle
+                    | SCFrameStatus::Blank
+                    | SCFrameStatus::Suspended
+                    | SCFrameStatus::Started
+                    | SCFrameStatus::Stopped,
+                ) => {
+                    self.ivars()
+                        .stats
+                        .non_complete
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Some(_) => {
+                    self.ivars()
+                        .stats
+                        .unknown_status
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                None => {
+                    self.ivars()
+                        .stats
+                        .missing_status
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
             let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -642,6 +686,39 @@ define_class!(
         }
     }
 );
+
+/// Read ScreenCaptureKit's per-sample status while the sample buffer is alive.
+fn screen_sample_status(sample_buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    // SAFETY: This returns a retained view of existing attachments; `false`
+    // ensures the capture callback does not create or mutate attachment data.
+    let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
+    if attachments.count() == 0 {
+        return None;
+    }
+    // SAFETY: ScreenCaptureKit stores one CFDictionary per sample. The pointer
+    // remains valid for the lifetime of the retained attachment array.
+    let dictionary = unsafe {
+        attachments
+            .value_at_index(0)
+            .cast::<CFDictionary>()
+            .as_ref()?
+    };
+    // SAFETY: ScreenCaptureKit owns this process-lifetime status-key object.
+    let key = unsafe { std::ptr::from_ref(SCStreamFrameInfoStatus).cast::<c_void>() };
+    // SAFETY: The key is ScreenCaptureKit's documented status key and the
+    // dictionary uses Core Foundation string equality.
+    let number = unsafe { dictionary.value(key) }.cast::<CFNumber>();
+    let number = unsafe { number.as_ref()? };
+    let mut raw_status = 0_i32;
+    // SAFETY: `raw_status` is writable storage matching the requested SInt32.
+    let converted = unsafe {
+        number.value(
+            CFNumberType::SInt32Type,
+            (&mut raw_status as *mut i32).cast::<c_void>(),
+        )
+    };
+    converted.then_some(SCFrameStatus(raw_status as _))
+}
 
 impl ScreenStreamOutput {
     fn new(ivars: ScreenStreamOutputIvars) -> Retained<Self> {

@@ -31,5 +31,8 @@ fn authorized_screen_capture_delivers_native_frames_and_stops() {
     );
     assert_eq!(frame.metadata().sequence, 1);
     assert!(metrics.frames_received > 0);
+    assert!(metrics.frames_non_complete <= metrics.frames_received);
+    assert_eq!(metrics.frames_missing_status, 0);
+    assert_eq!(metrics.frames_unknown_status, 0);
     assert_eq!(metrics.frames_rejected, 0);
 }

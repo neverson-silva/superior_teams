@@ -40,7 +40,7 @@ use superiorteams_media_core::{
     frame::VideoFrame,
 };
 
-use super::camera::MacCameraPixelBuffer;
+use super::core_video::MacCoreVideoPixelBuffer;
 
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 const NANOSECONDS_TIMESCALE: i32 = 1_000_000_000;
@@ -201,7 +201,7 @@ impl MacVideoEncoder {
             .map_err(|_| MacVideoEncoderError::SequenceOutOfRange)?;
         let Some(resource) = frame
             .native_resource()
-            .and_then(|resource| resource.as_any().downcast_ref::<MacCameraPixelBuffer>())
+            .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
         else {
             return Err(MacVideoEncoderError::UnsupportedFrameStorage);
         };

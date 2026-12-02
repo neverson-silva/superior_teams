@@ -61,6 +61,9 @@ pub enum ColorPrimaries {
     Bt601,
     Bt709,
     Bt2020,
+    Ebu3213,
+    SmpteC,
+    DciP3,
     DisplayP3,
     Unknown,
 }
@@ -68,7 +71,13 @@ pub enum ColorPrimaries {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TransferFunction {
     Srgb,
+    Bt709,
+    Bt2020,
     Bt1886,
+    Smpte240M,
+    Ebu3213,
+    Smpte428,
+    Linear,
     Pq,
     Hlg,
     Unknown,

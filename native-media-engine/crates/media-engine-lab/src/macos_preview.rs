@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureMetrics, MacMetalFrameImporter, MacMetalLayerPresenter,
     MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
-    MacMetalYuvConversion, request_camera_access,
+    MacMetalYuvConversion, MacMetalYuvConversionResolution, request_camera_access,
 };
 use winit::{
     application::ApplicationHandler,
@@ -74,6 +74,19 @@ pub fn run_camera_preview(
         "Frames skipped at the Metal in-flight limit: {}",
         app.backpressured
     );
+    println!(
+        "YUV conversion metadata fallback decisions: matrix={}, range={}",
+        app.matrix_fallback_frames, app.range_fallback_frames
+    );
+    if let Some(resolution) = app.last_color_conversion {
+        println!(
+            "Last YUV conversion: {:?}/{:?}; inferred matrix={}, inferred range={}",
+            resolution.conversion.matrix,
+            resolution.conversion.range,
+            resolution.used_matrix_fallback,
+            resolution.used_range_fallback
+        );
+    }
     if let Some((width, height)) = app.last_frame_size {
         println!("Last camera frame: {width}x{height}");
     }
@@ -94,6 +107,9 @@ struct CameraPreviewApp {
     presentations_submitted: u64,
     presentations_completed: u64,
     backpressured: u64,
+    matrix_fallback_frames: u64,
+    range_fallback_frames: u64,
+    last_color_conversion: Option<MacMetalYuvConversionResolution>,
     last_frame_size: Option<(u32, u32)>,
     occluded: bool,
     error: Option<String>,
@@ -115,6 +131,9 @@ impl CameraPreviewApp {
             presentations_submitted: 0,
             presentations_completed: 0,
             backpressured: 0,
+            matrix_fallback_frames: 0,
+            range_fallback_frames: 0,
+            last_color_conversion: None,
             last_frame_size: None,
             occluded: false,
             error: None,
@@ -213,11 +232,15 @@ impl CameraPreviewApp {
             .processor
             .as_ref()
             .ok_or_else(|| "Metal video processor is not initialized".to_owned())?;
+        let color_conversion = MacMetalYuvConversion::resolve_colorimetry(format.colorimetry);
+        self.matrix_fallback_frames += u64::from(color_conversion.used_matrix_fallback);
+        self.range_fallback_frames += u64::from(color_conversion.used_range_fallback);
+        self.last_color_conversion = Some(color_conversion);
 
         match processor.submit_imported_nv12_to_drawable(
             imported,
             drawable,
-            MacMetalYuvConversion::bt709_limited(),
+            color_conversion.conversion,
         ) {
             Ok(submission) => {
                 self.pending.push(submission);

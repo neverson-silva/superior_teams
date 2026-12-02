@@ -1,13 +1,19 @@
-//! Read-only CoreAudio device discovery for the macOS adapter.
+//! CoreAudio device inventory, capture and playback for the macOS adapter.
 //!
 //! Enumeration reads HAL properties and the existing TCC microphone status. It
 //! does not open an Audio Unit, start an IOProc, or request microphone access.
 
 mod capture;
+mod playback;
 
 pub use capture::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
     MacAudioCaptureError, MacAudioCaptureMetrics,
+};
+pub use playback::{
+    MacAudioPlayback, MacAudioPlaybackBuffer, MacAudioPlaybackBufferUnavailable,
+    MacAudioPlaybackConfig, MacAudioPlaybackConfigError, MacAudioPlaybackError,
+    MacAudioPlaybackMetrics, MacAudioPlaybackSubmitError,
 };
 
 use coreaudio::audio_unit::{Scope, macos_helpers};

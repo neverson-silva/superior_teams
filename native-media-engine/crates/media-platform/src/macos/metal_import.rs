@@ -9,9 +9,9 @@ use objc2_core_video::{
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat};
 use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat, VideoFrame};
 
-use super::camera::MacCameraPixelBuffer;
+use super::core_video::MacCoreVideoPixelBuffer;
 
-/// Imports retained AVFoundation pixel buffers into Metal plane textures.
+/// Imports retained Core Video pixel buffers into Metal plane textures.
 pub struct MacMetalFrameImporter {
     _device: Retained<ProtocolObject<dyn MTLDevice>>,
     cache: CFRetained<CVMetalTextureCache>,
@@ -71,8 +71,8 @@ impl MacMetalFrameImporter {
         }
         let resource = frame
             .native_resource()
-            .and_then(|resource| resource.as_any().downcast_ref::<MacCameraPixelBuffer>())
-            .ok_or(MacMetalFrameImportError::MissingCameraPixelBuffer)?;
+            .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+            .ok_or(MacMetalFrameImportError::MissingCoreVideoPixelBuffer)?;
         resource.with_pixel_buffer(|pixel_buffer| {
             let format = &frame.metadata().format;
             let width = usize::try_from(format.width)
@@ -202,7 +202,7 @@ pub enum MacMetalFrameImportError {
     TextureCacheCreation(i32),
     MissingTextureCache,
     NotCoreVideoFrame,
-    MissingCameraPixelBuffer,
+    MissingCoreVideoPixelBuffer,
     InvalidDimensions,
     UnsupportedPixelFormat(PixelFormat),
     TextureCreation { plane: usize, status: i32 },
@@ -226,8 +226,8 @@ impl fmt::Display for MacMetalFrameImportError {
             Self::NotCoreVideoFrame => {
                 formatter.write_str("frame storage is not a Core Video pixel buffer")
             }
-            Self::MissingCameraPixelBuffer => {
-                formatter.write_str("frame does not contain the Mac camera buffer wrapper")
+            Self::MissingCoreVideoPixelBuffer => {
+                formatter.write_str("frame does not contain the Mac Core Video buffer wrapper")
             }
             Self::InvalidDimensions => {
                 formatter.write_str("frame dimensions do not fit this platform")
