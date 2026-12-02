@@ -228,6 +228,10 @@ name = "macos_p010_core_video_import"
 path = "macos/p010_core_video_import.rs"
 
 [[test]]
+name = "macos_p010_videotoolbox_roundtrip"
+path = "macos/p010_videotoolbox_roundtrip.rs"
+
+[[test]]
 name = "macos_p010_metal_compositor"
 path = "macos/p010_metal_compositor.rs"
 

@@ -17,7 +17,10 @@ use objc2_core_media::{
     CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMBlockBufferAssureMemoryNowFlag,
     kCMTimeInvalid,
 };
-use objc2_core_video::{CVImageBuffer, CVPixelBuffer};
+use objc2_core_video::{
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth,
+};
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
     VTDecompressionSession, VTSessionCopyProperty, kVTDecompressionPropertyKey_RealTime,
@@ -409,14 +412,26 @@ unsafe extern "C-unwind" fn decompression_output_callback(
     let pixel_buffer = unsafe { CFRetained::retain(image_buffer) };
     let sequence = u64::try_from(source_frame_refcon.addr()).unwrap_or(u64::MAX);
     let fallback_timestamp = monotonic_arrival_time_ns();
-    let Ok((metadata, resource)) = frame_from_pixel_buffer(
+    let output_dimensions = (
+        CVPixelBufferGetWidth(&pixel_buffer),
+        CVPixelBufferGetHeight(&pixel_buffer),
+    );
+    let output_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
+    let frame_result = frame_from_pixel_buffer(
         pixel_buffer,
         "VideoToolbox decoded frame",
         "videotoolbox",
         sequence,
         presentation_time,
         u128::from(fallback_timestamp),
-    ) else {
+    );
+    if frame_result.is_err() {
+        eprintln!(
+            "temporary VT output probe: {}x{} fourcc={:#010x}",
+            output_dimensions.0, output_dimensions.1, output_pixel_format
+        );
+    }
+    let Ok((metadata, resource)) = frame_result else {
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     };
