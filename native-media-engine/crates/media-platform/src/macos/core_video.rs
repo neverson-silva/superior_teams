@@ -17,7 +17,7 @@ use objc2_core_video::{
     kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_sRGB,
     kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32BGRA,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
@@ -126,6 +126,9 @@ pub(super) fn frame_from_pixel_buffer(
     let raw_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
     #[allow(non_upper_case_globals)]
     let (pixel_format, bit_depth, range) = match raw_pixel_format {
+        // AVFoundation's macOS RGB output format is 32ARGB. On little-endian
+        // Macs its packed bytes are BGRA, the layout consumed by Metal import.
+        kCVPixelFormatType_32ARGB => (PixelFormat::Bgra8, 8, ColorRange::Full),
         kCVPixelFormatType_32BGRA => (PixelFormat::Bgra8, 8, ColorRange::Full),
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => {
             (PixelFormat::Nv12, 8, ColorRange::Limited)

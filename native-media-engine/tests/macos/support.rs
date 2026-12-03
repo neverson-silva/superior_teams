@@ -25,13 +25,22 @@ pub fn is_supervised_test_child(child_marker: &str) -> bool {
 /// device and first-signal retries.
 #[allow(dead_code)]
 pub fn run_ignored_hardware_test(test_name: &str, child_marker: &str) {
+    run_ignored_hardware_test_with_timeout(test_name, child_marker, HARDWARE_TEST_CHILD_TIMEOUT);
+}
+
+#[allow(dead_code)]
+pub fn run_ignored_hardware_test_with_timeout(
+    test_name: &str,
+    child_marker: &str,
+    child_timeout: Duration,
+) {
     let test_binary = std::env::current_exe().expect("test executable path should be available");
     let show_successful_output =
         std::env::var_os("SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT").is_some();
     let mut last_failure = String::new();
 
     for attempt in 1..=HARDWARE_TEST_MAX_ATTEMPTS {
-        match run_hardware_test_child(&test_binary, test_name, child_marker) {
+        match run_hardware_test_child(&test_binary, test_name, child_marker, child_timeout) {
             Ok(output) if output.status.success() => {
                 if show_successful_output {
                     eprint!("{}", child_output(&output));
@@ -49,7 +58,7 @@ pub fn run_ignored_hardware_test(test_name: &str, child_marker: &str) {
             }
             Err(ChildAttemptFailure::TimedOut(output)) => {
                 last_failure = format!(
-                    "attempt {attempt}/{HARDWARE_TEST_MAX_ATTEMPTS} exceeded the {HARDWARE_TEST_CHILD_TIMEOUT:?} native-call deadline; subprocess was terminated. Partial output:\n{}",
+                    "attempt {attempt}/{HARDWARE_TEST_MAX_ATTEMPTS} exceeded the {child_timeout:?} native-call deadline; subprocess was terminated. Partial output:\n{}",
                     child_output(&output)
                 );
             }
@@ -73,6 +82,7 @@ fn run_hardware_test_child(
     test_binary: &Path,
     test_name: &str,
     child_marker: &str,
+    child_timeout: Duration,
 ) -> Result<Output, ChildAttemptFailure> {
     let mut child = Command::new(test_binary)
         .args(["--exact", test_name, "--ignored", "--nocapture"])
@@ -82,7 +92,7 @@ fn run_hardware_test_child(
         .spawn()
         .map_err(ChildAttemptFailure::Io)?;
 
-    let deadline = Instant::now() + HARDWARE_TEST_CHILD_TIMEOUT;
+    let deadline = Instant::now() + child_timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output().map_err(ChildAttemptFailure::Io),

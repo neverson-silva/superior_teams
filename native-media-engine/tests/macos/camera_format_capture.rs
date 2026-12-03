@@ -11,11 +11,10 @@ use superiorteams_media_platform::{
 #[path = "support.rs"]
 mod support;
 
-const CAMERA_NAME: &str = "HD Pro Webcam C920";
 const TEST_CHILD_MARKER: &str = "SUPERIORTEAMS_CAMERA_FORMAT_TEST_CHILD";
 
 #[test]
-#[ignore = "requires the authorized HD Pro Webcam C920 or a camera presenting the same AVFoundation device name"]
+#[ignore = "requires an authorized camera with an alternate advertised NV12 mode"]
 fn selected_native_camera_format_reaches_frames_and_restores_previous_mode() {
     if support::is_supervised_test_child(TEST_CHILD_MARKER) {
         run_camera_format_assertions();
@@ -29,13 +28,15 @@ fn selected_native_camera_format_reaches_frames_and_restores_previous_mode() {
 
 fn run_camera_format_assertions() {
     let (camera, baseline, request) = support::retry_device(
-        "C920 camera and alternate AVFoundation format",
+        "camera and alternate AVFoundation format",
         || {
             let camera = discover_cameras()
                 .map_err(|error| error.to_string())?
                 .into_iter()
-                .find(|camera| camera.name == CAMERA_NAME)
-                .ok_or_else(|| format!("{CAMERA_NAME} is not currently available"))?;
+                .find(|camera| !camera.formats.is_empty())
+                .ok_or_else(|| {
+                    "no camera with advertised formats is currently available".to_owned()
+                })?;
             let baseline = camera.active_format.clone().ok_or_else(|| {
                 "AVFoundation did not identify the active camera format".to_owned()
             })?;
@@ -45,7 +46,7 @@ fn run_camera_format_assertions() {
         },
         |_: &String| true,
     )
-    .expect("connect or enable the authorized C920; device discovery retries for five seconds");
+    .expect("connect or enable an authorized camera; device discovery retries for five seconds");
 
     let desired_format = camera
         .formats
@@ -83,7 +84,7 @@ fn run_camera_format_assertions() {
             )
         },
     )
-    .expect("grant camera access and reconnect the C920; startup and first-frame acquisition retry for five seconds");
+    .expect("grant camera access and reconnect the camera; startup and first-frame acquisition retry for five seconds");
 
     let metadata = &frame.metadata().format;
     assert_eq!(
@@ -125,7 +126,7 @@ fn run_camera_format_assertions() {
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .find(|current| current.unique_id == camera.unique_id)
-                .ok_or_else(|| "selected C920 disappeared after capture".to_owned())?;
+                .ok_or_else(|| "selected camera disappeared after capture".to_owned())?;
             let active = current.active_format.ok_or_else(|| {
                 "AVFoundation did not report the restored active format".to_owned()
             })?;
@@ -179,6 +180,7 @@ fn choose_alternate_nv12_format(
             width: format.width,
             height: format.height,
             media_subtype: format.media_subtype,
+            frame_rate_fps: None,
         })
 }
 
