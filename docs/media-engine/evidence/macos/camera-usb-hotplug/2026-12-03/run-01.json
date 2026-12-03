@@ -1,0 +1,48 @@
+{
+  "recorded_at_utc": "2026-12-03T14:59:26Z",
+  "git": {
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS",
+    "architecture": "arm64",
+    "camera": "Logitech HD Pro Webcam C920"
+  },
+  "adapter": {
+    "usb_registry": "IOKit IOUSBHostDevice matching by AVFoundation unique ID components: locationID, idVendor, idProduct",
+    "scope": "macOS-only; test code remains in native-media-engine/tests/macos/"
+  },
+  "hotplug_test": {
+    "command": "SUPERIORTEAMS_CAMERA_HOTPLUG_TEST_CHILD=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_disconnect_hotplug camera_disconnect_stops_capture_and_reconnect_restores_discovery -- --ignored --exact --nocapture",
+    "test_file": "native-media-engine/tests/macos/camera_disconnect_hotplug.rs",
+    "overall_status": "partial; disconnect assertions passed, reconnect first-frame assertion failed at the original 30-second retry",
+    "disconnect_stage": {
+      "status": "passed",
+      "frames_received_before_stop": 485,
+      "stop_error": "DeviceDisconnected(\"0x141200046d082d\")",
+      "camera_present_in_filtered_discovery_after_unplug": false
+    },
+    "reconnect_stage": {
+      "status": "failed in the combined test at 30 seconds",
+      "note": "After increasing the retry to 90 seconds, a later run timed out before the user unplugged the camera; the 90-second combined reconnect retry has not been physically exercised yet."
+    }
+  },
+  "separate_absent_device_open": {
+    "command": "cargo run -p superiorteams-media-engine-lab -- camera-capture --device-id 0x141200046d082d --seconds 1",
+    "status": "passed; expected DeviceIdNotFound while the USB camera was physically absent; no fallback device opened"
+  },
+  "separate_reopen_capture": {
+    "command": "cargo run -p superiorteams-media-engine-lab -- camera-capture --device-id 0x141200046d082d --seconds 5",
+    "status": "passed after physical reconnection",
+    "frames_consumed": 105,
+    "avfoundation_callbacks": 105,
+    "frames_rejected": 0,
+    "format": "1920x1080 NV12",
+    "duration_seconds": 5
+  },
+  "still_pending": [
+    "The combined physical test must complete the first frame after reconnection with the current 90-second retry.",
+    "Exclusive DeviceBusy behavior has not been reproduced.",
+    "A startup failure after the camera format lease is applied has not been induced and verified."
+  ]
+}

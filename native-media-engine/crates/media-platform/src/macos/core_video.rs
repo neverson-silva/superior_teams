@@ -28,9 +28,9 @@ use objc2_core_video::{
 #[allow(deprecated)]
 use objc2_core_video::kCVImageBufferTransferFunction_EBU_3213;
 use superiorteams_media_core::frame::{
-    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource,
-    NativeResourceKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
-    VideoFrameMetadata, VideoPlaneLayout,
+    ColorPrimaries, ColorRange, Colorimetry, FrameTransform, MatrixCoefficients,
+    NativeFrameResource, NativeResourceKind, PixelFormat, TransferFunction, VideoFormat,
+    VideoFrame, VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
 };
 
 /// Read-only retained Core Video surface carried by a native video frame.
@@ -43,6 +43,7 @@ pub struct MacCoreVideoPixelBuffer {
     source_name: String,
     device_identity: String,
     iosurface_backed: bool,
+    frame_transform: Option<FrameTransform>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,6 +117,10 @@ impl NativeFrameResource for MacCoreVideoPixelBuffer {
         &self.source_name
     }
 
+    fn frame_transform(&self) -> Option<FrameTransform> {
+        self.frame_transform
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -128,6 +133,26 @@ pub(super) fn frame_from_pixel_buffer(
     sequence: u64,
     presentation_time: CMTime,
     arrival_time_ns: u128,
+) -> Result<(VideoFrameMetadata, Arc<dyn NativeFrameResource>), ()> {
+    frame_from_pixel_buffer_with_transform(
+        pixel_buffer,
+        source_name,
+        device_identity,
+        sequence,
+        presentation_time,
+        arrival_time_ns,
+        None,
+    )
+}
+
+pub(super) fn frame_from_pixel_buffer_with_transform(
+    pixel_buffer: CFRetained<CVPixelBuffer>,
+    source_name: &str,
+    device_identity: &str,
+    sequence: u64,
+    presentation_time: CMTime,
+    arrival_time_ns: u128,
+    frame_transform: Option<FrameTransform>,
 ) -> Result<(VideoFrameMetadata, Arc<dyn NativeFrameResource>), ()> {
     let width = u32::try_from(CVPixelBufferGetWidth(&pixel_buffer)).map_err(|_| ())?;
     let height = u32::try_from(CVPixelBufferGetHeight(&pixel_buffer)).map_err(|_| ())?;
@@ -194,6 +219,7 @@ pub(super) fn frame_from_pixel_buffer(
         source_name: source_name.to_owned(),
         device_identity: device_identity.to_owned(),
         iosurface_backed,
+        frame_transform,
     });
     Ok((metadata, resource))
 }

@@ -1,0 +1,69 @@
+{
+  "recorded_at_utc": "2026-12-03T13:28:26Z",
+  "git": {
+    "commit": "978b396",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_compute_videotoolbox_pool camera_nv12_frames_encode_directly_without_pixel_conversion -- --ignored --nocapture",
+    "test_name": "camera_nv12_frames_encode_directly_without_pixel_conversion",
+    "status": "passed",
+    "execution_seconds": 3.45,
+    "test_file": "native-media-engine/tests/macos/compute_videotoolbox_pool.rs",
+    "architecture_path": [
+      "NativeMediaEngine::for_host",
+      "DeviceService::discover_devices",
+      "CameraService::start_capture",
+      "VideoService::open_encoder",
+      "VideoService::submit_encoder_frame",
+      "VideoService::finish_encoder"
+    ]
+  },
+  "pipeline": {
+    "source": "physical AVFoundation camera already authorized on this Mac",
+    "camera_name": "HD Pro Webcam C920",
+    "camera_external": true,
+    "source_pixel_format": "NV12",
+    "dimensions": "1920x1080",
+    "source_colorimetry": "primaries=SmpteC, transfer=Bt709, matrix=Bt601, range=Limited",
+    "pixel_conversion_or_metal_compute": false,
+    "pixel_format_constraint_on_encoder_session": "NV12",
+    "encoder": "VideoToolbox H.264 Main",
+    "hardware_accelerated": true,
+    "frames_submitted": 6,
+    "frames_encoded": 6,
+    "native_encoded_packets": 6,
+    "frames_dropped": 0,
+    "callback_errors": 0,
+    "input_storage": "retained IOSurface-backed CVPixelBuffer accepted by the strict VideoToolbox adapter",
+    "native_packet_bytes_wrapped": 223223,
+    "native_packet_bytes_metric_semantics": "Bytes represented by retained native CoreMedia segments in the adapter; not copied bytes and not a measurement of internal framework/driver transfers.",
+    "cpu_pixel_readback": false,
+    "description": "Six external C920 AVFoundation NV12 IOSurface-backed CVPixelBuffers were submitted directly to hardware VideoToolbox; six output packets retained native CoreMedia segments.",
+    "native_packet_bytes_match_drained_packets": true
+  },
+  "hexagonal_boundary": {
+    "application_services_used_for_pipeline": true,
+    "macos_specific_request_types_exposed_via": "superiorteams_media_engine::host (cfg(target_os = \"macos\"))",
+    "media_core_knows_about_corevideo_or_videotoolbox": false,
+    "linux_or_windows_code_changed": false
+  },
+  "interpretation": {
+    "proven": [
+      "On this M4, six external Logitech C920 NV12 1920x1080 frames were submitted directly to hardware VideoToolbox without pixel conversion or CPU pixel readback.",
+      "All six submitted frames produced native encoded packets; the adapter reported zero encoder drops and callback errors.",
+      "The public composition/application-service path was used for camera discovery and start, encoder setup, frame submission, packet drain, and finish."
+    ],
+    "not_proven": [
+      "The test cannot observe transfers internal to AVFoundation, Core Video, VideoToolbox, the driver, or hardware.",
+      "This result is specific to this Mac, external C920 camera mode, H.264 Main session, and six-frame run; Linux and Windows are not validated by it.",
+      "The camera reported SMPTE-C primaries with BT.709 transfer and BT.601 matrix; this capture does not validate HDR or PQ/HLG handling."
+    ]
+  }
+}

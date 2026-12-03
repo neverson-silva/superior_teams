@@ -199,6 +199,7 @@ tests/
 - Prefira providers/adapters fake injetáveis para enumerar combinações e falhas. Não dependa de câmera, microfone, rede, D-Bus, Portal, compositor, GPU ou ordem de execução nos contratos comuns.
 - Teste tanto sucesso quanto indisponibilidade, permissão, timeout, overflow, stop, falha parcial e recuperação. Verifique métricas, causa e backend escolhido, não apenas `is_ok()`.
 - Não aumente a API de produção apenas para facilitar fixture/teste; qualquer API exposta deve ser justificável ao usuário da engine.
+- Se uma falha nativa pós-aquisição de recurso não puder ser reproduzida sem corrida de hardware, pode existir fault injection de integração sob feature Cargo explicitamente test-only. Mantenha a feature desativada por padrão, habilite-a apenas na dependência do package `tests`, use o ponto de falha real do adapter e não exporte setter/API ao Lab ou aos crates de produto. O caminho normal deve compilar sem a feature e nunca consultar os gatilhos de fault injection.
 - Um teste físico pode ser `#[ignore]` com mensagem exata do que exige. Registre separado: compilado, executado com mock, API iniciada, hardware real, manual e não executado.
 
 ### Matriz Linux obrigatória

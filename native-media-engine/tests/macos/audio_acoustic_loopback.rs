@@ -51,6 +51,8 @@ fn default_output_tone_is_detected_by_the_microphone() {
 }
 
 fn run_acoustic_loopback_assertions() {
+    let input_device_id = configured_device_id("SUPERIORTEAMS_ACOUSTIC_INPUT_DEVICE_ID");
+    let output_device_id = configured_device_id("SUPERIORTEAMS_ACOUSTIC_OUTPUT_DEVICE_ID");
     let (input_device, output_device) = support::retry_resource_with_policy(
         "CoreAudio default microphone and output inventory",
         support::DEVICE_RETRY_TIMEOUT,
@@ -59,14 +61,26 @@ fn run_acoustic_loopback_assertions() {
             let devices = discover_audio_devices()?;
             let input = devices
                 .iter()
-                .find(|device| device.direction == MacAudioDirection::Input && device.is_default)
+                .find(|device| {
+                    device.direction == MacAudioDirection::Input
+                        && input_device_id.map_or(device.is_default, |id| device.device_id == id)
+                })
                 .cloned()
-                .ok_or_else(|| "no default microphone input device".to_owned())?;
+                .ok_or_else(|| match input_device_id {
+                    Some(id) => format!("microphone input device {id} is absent"),
+                    None => "no default microphone input device".to_owned(),
+                })?;
             let output = devices
                 .iter()
-                .find(|device| device.direction == MacAudioDirection::Output && device.is_default)
+                .find(|device| {
+                    device.direction == MacAudioDirection::Output
+                        && output_device_id.map_or(device.is_default, |id| device.device_id == id)
+                })
                 .cloned()
-                .ok_or_else(|| "no default audio output device".to_owned())?;
+                .ok_or_else(|| match output_device_id {
+                    Some(id) => format!("audio output device {id} is absent"),
+                    None => "no default audio output device".to_owned(),
+                })?;
             Ok::<_, String>((input, output))
         },
         |_| true,
@@ -247,6 +261,14 @@ fn run_acoustic_loopback_assertions() {
     assert!(capture_metrics.callbacks > 0);
     assert_eq!(capture_metrics.render_failures, 0);
     assert_eq!(capture_metrics.oversized_callbacks, 0);
+}
+
+fn configured_device_id(variable_name: &str) -> Option<u32> {
+    std::env::var(variable_name).ok().map(|value| {
+        value.parse::<u32>().unwrap_or_else(|error| {
+            panic!("{variable_name} must be a CoreAudio device ID: {error}")
+        })
+    })
 }
 
 fn tone_amplitude(samples: &[f32], channels: usize, sample_rate_hz: u32, frequency_hz: f64) -> f64 {

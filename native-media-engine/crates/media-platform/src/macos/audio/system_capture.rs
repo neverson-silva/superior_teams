@@ -31,6 +31,7 @@ use objc2_core_foundation::{
 };
 use objc2_foundation::{NSArray, NSNumber, NSString};
 
+use super::super::clock::MacTimestampClockDomain;
 use super::capture::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureError,
     MacAudioCaptureMetrics,
@@ -68,6 +69,10 @@ impl MacSystemAudioCapture {
 
     pub fn format(&self) -> AudioFormat {
         self.capture.format()
+    }
+
+    pub fn timestamp_clock_domain(&self) -> MacTimestampClockDomain {
+        MacTimestampClockDomain::HostClockNanoseconds
     }
 
     pub fn try_next_block(&self) -> Option<MacAudioBlock> {

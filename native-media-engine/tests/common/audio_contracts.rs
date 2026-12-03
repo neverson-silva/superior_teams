@@ -1,6 +1,6 @@
 use superiorteams_media_core::audio::{
     AudioBlock, AudioBlockError, AudioBlockQueue, AudioBlockQueueError,
-    AudioBlockQueuePushErrorKind, AudioFormat,
+    AudioBlockQueuePushErrorKind, AudioFormat, AudioFormatConverter,
 };
 
 fn format(channels: u16) -> AudioFormat {
@@ -113,4 +113,66 @@ fn queue_and_audio_blocks_are_send_sync_for_platform_workers() {
 
     assert_send_sync::<AudioBlockQueue>();
     assert_send_sync::<AudioBlock>();
+}
+
+#[test]
+fn format_converter_resamples_and_downmixes_into_caller_storage() {
+    let source = format(2);
+    let target = AudioFormat::new(16_000, 1).unwrap();
+    let converter = AudioFormatConverter::new(source, target);
+    let input = [
+        1.0, -1.0, 0.25, 0.75, 0.5, -0.5, 0.75, -0.25, 0.0, 0.5, -0.5, 0.0,
+    ];
+    let required_frames = converter.output_frames(6).unwrap();
+    assert_eq!(required_frames, 2);
+    let mut output = [f32::NAN; 2];
+
+    let converted_frames = converter.convert_interleaved(&input, &mut output).unwrap();
+
+    assert_eq!(converted_frames, 2);
+    assert_eq!(output, [0.0, 0.25]);
+}
+
+#[test]
+fn format_converter_replicates_mono_when_upsampling_and_upmixing() {
+    let source = AudioFormat::new(16_000, 1).unwrap();
+    let target = AudioFormat::new(48_000, 2).unwrap();
+    let converter = AudioFormatConverter::new(source, target);
+    let mut output = [0.0; 12];
+
+    let converted_frames = converter
+        .convert_interleaved(&[0.0, 1.0], &mut output)
+        .unwrap();
+
+    assert_eq!(converted_frames, 6);
+    assert_eq!(
+        output,
+        [
+            0.0,
+            0.0,
+            1.0 / 3.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            2.0 / 3.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        ]
+    );
+}
+
+#[test]
+fn format_converter_reports_misaligned_input_and_bounded_output() {
+    let converter = AudioFormatConverter::new(format(2), AudioFormat::new(16_000, 1).unwrap());
+    assert!(matches!(
+        converter.convert_interleaved(&[0.0], &mut [0.0; 2]),
+        Err(superiorteams_media_core::audio::AudioFormatConversionError::IncompleteInterleavedFrame { .. })
+    ));
+    assert!(matches!(
+        converter.convert_interleaved(&[0.0; 12], &mut [0.0; 1]),
+        Err(superiorteams_media_core::audio::AudioFormatConversionError::OutputTooSmall { .. })
+    ));
 }

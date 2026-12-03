@@ -90,6 +90,15 @@ pub fn discover_audio_devices() -> Result<Vec<MacAudioDevice>, String> {
 pub fn request_microphone_access() -> Result<Receiver<bool>, MacAudioCaptureError> {
     let (sender, receiver) = mpsc::sync_channel(1);
 
+    #[cfg(feature = "test-fault-injection")]
+    if matches!(
+        injected_microphone_authorization(),
+        Some("denied" | "restricted")
+    ) {
+        let _ = sender.send(false);
+        return Ok(receiver);
+    }
+
     let os_version = NSProcessInfo::processInfo().operatingSystemVersion();
     if os_version.majorVersion >= 14 {
         // SAFETY: AVAudioApplication is available from macOS 14; the runtime
@@ -266,6 +275,11 @@ fn discover_direction(
 }
 
 fn microphone_authorization_label() -> &'static str {
+    #[cfg(feature = "test-fault-injection")]
+    if let Some(status) = injected_microphone_authorization() {
+        return status;
+    }
+
     // SAFETY: AVMediaTypeAudio is an immutable AVFoundation media type. This
     // reads TCC state only and never requests permission or opens a stream.
     let Some(media_type) = (unsafe { AVMediaTypeAudio }) else {
@@ -278,5 +292,19 @@ fn microphone_authorization_label() -> &'static str {
         AVAuthorizationStatus::Denied => "denied",
         AVAuthorizationStatus::Authorized => "authorized",
         _ => "unknown",
+    }
+}
+
+#[cfg(feature = "test-fault-injection")]
+fn injected_microphone_authorization() -> Option<&'static str> {
+    match std::env::var("SUPERIORTEAMS_TEST_MACOS_MICROPHONE_AUTHORIZATION")
+        .ok()?
+        .as_str()
+    {
+        "not_determined" => Some("not_determined"),
+        "restricted" => Some("restricted"),
+        "denied" => Some("denied"),
+        "authorized" => Some("authorized"),
+        _ => None,
     }
 }

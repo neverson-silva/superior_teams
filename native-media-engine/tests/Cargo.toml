@@ -9,7 +9,7 @@ build = "build.rs"
 
 [dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
-superiorteams-media-platform = { path = "../crates/media-platform" }
+superiorteams-media-platform = { path = "../crates/media-platform", features = ["test-fault-injection"] }
 
 [dev-dependencies]
 superiorteams-media-engine = { path = "../crates/media-engine" }
@@ -21,6 +21,7 @@ pipewire = "0.10.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "objc2"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
@@ -41,6 +42,14 @@ path = "common/codec_contracts.rs"
 [[test]]
 name = "lifecycle_contracts"
 path = "common/lifecycle_contracts.rs"
+
+[[test]]
+name = "screen_capture_pause_resume_contracts"
+path = "common/screen_capture_pause_resume.rs"
+
+[[test]]
+name = "screen_audio_capture_contracts"
+path = "common/screen_audio_capture.rs"
 
 [[test]]
 name = "selection_and_transfer_contracts"
@@ -151,12 +160,20 @@ name = "macos_audio_inventory"
 path = "macos/audio_inventory.rs"
 
 [[test]]
+name = "macos_permission_denial"
+path = "macos/permission_denial.rs"
+
+[[test]]
 name = "macos_audio_capture_lifecycle"
 path = "macos/audio_capture_lifecycle.rs"
 
 [[test]]
 name = "macos_system_audio_capture"
 path = "macos/system_audio_capture.rs"
+
+[[test]]
+name = "macos_screen_share_system_audio"
+path = "macos/screen_share_system_audio.rs"
 
 [[test]]
 name = "macos_audio_playback_lifecycle"
@@ -205,6 +222,27 @@ name = "macos_screen_capture_metal_pipeline"
 path = "macos/screen_capture_metal_pipeline.rs"
 
 [[test]]
+name = "macos_multi_display_capture"
+path = "macos/multi_display_capture.rs"
+
+[[test]]
+name = "macos_screen_capture_pause_resume"
+path = "macos/screen_capture_pause_resume.rs"
+
+[[test]]
+name = "macos_screen_display_hotplug"
+path = "macos/screen_display_hotplug.rs"
+
+[[test]]
+name = "macos_screen_window_lifecycle"
+path = "macos/screen_window_lifecycle.rs"
+
+[[bin]]
+name = "macos-screen-window-lifecycle"
+path = "macos/screen_window_lifecycle_runner.rs"
+test = false
+
+[[test]]
 name = "macos_camera_capture_lifecycle"
 path = "macos/camera_capture_lifecycle.rs"
 
@@ -227,6 +265,14 @@ path = "macos/camera_device_switch.rs"
 [[test]]
 name = "macos_camera_disconnect_hotplug"
 path = "macos/camera_disconnect_hotplug.rs"
+
+[[test]]
+name = "macos_camera_partial_startup_failure"
+path = "macos/camera_partial_startup_failure.rs"
+
+[[test]]
+name = "macos_camera_frame_transform"
+path = "macos/camera_frame_transform.rs"
 
 [[test]]
 name = "macos_camera_format_capture"
@@ -291,6 +337,10 @@ path = "macos/colorimetry_selection.rs"
 [[test]]
 name = "macos_color_metadata"
 path = "macos/color_metadata.rs"
+
+[[test]]
+name = "macos_hdr_screen_capture"
+path = "macos/hdr_screen_capture.rs"
 
 [[test]]
 name = "macos_video_toolbox_encoder"

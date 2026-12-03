@@ -6,6 +6,7 @@ pub enum SessionState {
     Created,
     Starting,
     Running,
+    Paused,
     Stopping,
     Stopped,
     Failed,
@@ -56,7 +57,10 @@ impl MediaSession {
                 SessionState::Running | SessionState::Stopping | SessionState::Failed
             ) | (
                 SessionState::Running,
-                SessionState::Stopping | SessionState::Failed
+                SessionState::Paused | SessionState::Stopping | SessionState::Failed
+            ) | (
+                SessionState::Paused,
+                SessionState::Running | SessionState::Stopping | SessionState::Failed
             ) | (
                 SessionState::Stopping,
                 SessionState::Stopped | SessionState::Failed

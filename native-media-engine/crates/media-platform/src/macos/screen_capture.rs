@@ -27,15 +27,19 @@ use objc2_core_graphics::{
     CGRequestScreenCaptureAccess,
 };
 use objc2_core_media::{CMClock, CMSampleBuffer, CMTime};
-use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+use objc2_core_video::{
+    CVPixelBufferGetPixelFormatType, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+};
 use objc2_foundation::{
     NSArray, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSThread,
 };
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCContentSharingPicker, SCContentSharingPickerConfiguration,
-    SCContentSharingPickerMode, SCContentSharingPickerObserver, SCDisplay, SCFrameStatus,
-    SCShareableContent, SCShareableContentStyle, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCCaptureDynamicRange, SCContentFilter, SCContentSharingPicker,
+    SCContentSharingPickerConfiguration, SCContentSharingPickerMode,
+    SCContentSharingPickerObserver, SCDisplay, SCFrameStatus, SCShareableContent,
+    SCShareableContentStyle, SCStream, SCStreamConfiguration, SCStreamConfigurationPreset,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use superiorteams_media_core::{
     capability::{CapabilityRecord, EvidenceLevel, ResourceKind},
@@ -43,6 +47,7 @@ use superiorteams_media_core::{
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
+use super::clock::MacTimestampClockDomain;
 use super::clock::{host_clock_now_ns, to_host_clock_time};
 use super::core_video::frame_from_pixel_buffer;
 
@@ -135,6 +140,17 @@ impl MacScreenCaptureTarget {
 pub struct MacScreenCaptureConfig {
     queue_capacity: usize,
     frames_per_second: u32,
+    dynamic_range: MacScreenCaptureDynamicRange,
+    shows_cursor: bool,
+}
+
+/// ScreenCaptureKit output range. HDR modes require macOS 15+ on Apple Silicon.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MacScreenCaptureDynamicRange {
+    #[default]
+    Sdr,
+    HdrLocalDisplay,
+    HdrCanonicalDisplay,
 }
 
 impl MacScreenCaptureConfig {
@@ -163,7 +179,21 @@ impl MacScreenCaptureConfig {
         Ok(Self {
             queue_capacity,
             frames_per_second,
+            dynamic_range: MacScreenCaptureDynamicRange::Sdr,
+            shows_cursor: true,
         })
+    }
+
+    /// Select the ScreenCaptureKit transfer range. SDR remains the default.
+    pub fn with_dynamic_range(mut self, dynamic_range: MacScreenCaptureDynamicRange) -> Self {
+        self.dynamic_range = dynamic_range;
+        self
+    }
+
+    /// Include the system cursor in captured frames. Defaults to `true`.
+    pub fn with_cursor_visible(mut self, shows_cursor: bool) -> Self {
+        self.shows_cursor = shows_cursor;
+        self
     }
 
     pub fn queue_capacity(self) -> usize {
@@ -173,6 +203,14 @@ impl MacScreenCaptureConfig {
     pub fn frames_per_second(self) -> u32 {
         self.frames_per_second
     }
+
+    pub fn dynamic_range(self) -> MacScreenCaptureDynamicRange {
+        self.dynamic_range
+    }
+
+    pub fn cursor_visible(self) -> bool {
+        self.shows_cursor
+    }
 }
 
 impl Default for MacScreenCaptureConfig {
@@ -180,6 +218,8 @@ impl Default for MacScreenCaptureConfig {
         Self {
             queue_capacity: 3,
             frames_per_second: 30,
+            dynamic_range: MacScreenCaptureDynamicRange::Sdr,
+            shows_cursor: true,
         }
     }
 }
@@ -215,7 +255,12 @@ impl std::error::Error for MacScreenCaptureConfigError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MacScreenCaptureMetrics {
+    pub is_capturing: bool,
+    /// Cursor visibility value read back from the SCStreamConfiguration.
+    pub shows_cursor: bool,
     pub frames_received: u64,
+    /// Frames with complete new screen content; excludes lifecycle/idle samples.
+    pub frames_complete: u64,
     /// Samples whose status does not represent newly generated content.
     pub frames_non_complete: u64,
     /// Samples without the ScreenCaptureKit status attachment.
@@ -223,6 +268,8 @@ pub struct MacScreenCaptureMetrics {
     /// Samples with an unknown status value; these fail closed and are skipped.
     pub frames_unknown_status: u64,
     pub frames_rejected: u64,
+    /// Last Core Video pixel format rejected by the frame wrapper, if any.
+    pub last_rejected_pixel_format: Option<u32>,
     pub synchronization_clock_available: bool,
     /// Frames whose ScreenCaptureKit timestamp was invalid or could not be
     /// converted to the host clock and therefore used host-clock arrival time.
@@ -236,10 +283,12 @@ pub struct MacScreenCaptureMetrics {
 #[derive(Default)]
 struct CaptureStats {
     received: AtomicU64,
+    complete: AtomicU64,
     non_complete: AtomicU64,
     missing_status: AtomicU64,
     unknown_status: AtomicU64,
     rejected: AtomicU64,
+    last_rejected_pixel_format: AtomicU64,
     synchronization_clock_available: AtomicBool,
     timestamp_fallbacks: AtomicU64,
     release_overflows: AtomicU64,
@@ -249,6 +298,13 @@ struct CaptureStats {
 
 /// Check the existing Screen Recording privacy decision without prompting.
 pub fn screen_capture_access_granted() -> bool {
+    #[cfg(feature = "test-fault-injection")]
+    if std::env::var("SUPERIORTEAMS_TEST_MACOS_SCREEN_AUTHORIZATION")
+        .is_ok_and(|status| matches!(status.as_str(), "denied" | "restricted"))
+    {
+        return false;
+    }
+
     CGPreflightScreenCaptureAccess()
 }
 
@@ -265,6 +321,17 @@ pub fn screen_content_picker_is_supported() -> bool {
         minorVersion: 0,
         patchVersion: 0,
     })
+}
+
+/// Report whether this host can request ScreenCaptureKit HDR output.
+/// Apple only supports this capture mode on Apple Silicon and macOS 15+.
+pub fn screen_capture_hdr_is_supported() -> bool {
+    cfg!(target_arch = "aarch64")
+        && NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+            majorVersion: 15,
+            minorVersion: 0,
+            patchVersion: 0,
+        })
 }
 
 enum PickerResult {
@@ -971,11 +1038,20 @@ pub struct MacScreenCapture {
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
     target: MacScreenCaptureTarget,
+    shows_cursor: bool,
     release_sender: Option<SyncSender<VideoFrame>>,
     release_worker: Option<JoinHandle<()>>,
+    is_capturing: bool,
+    capture_state_uncertain: bool,
 }
 
 impl MacScreenCapture {
+    /// Clock domain used for `VideoFrameMetadata::timestamp_ns` produced by
+    /// this ScreenCaptureKit stream.
+    pub fn timestamp_clock_domain(&self) -> MacTimestampClockDomain {
+        MacTimestampClockDomain::HostClockNanoseconds
+    }
+
     /// Start a display stream using existing Screen Recording authorization.
     /// This explicit method never requests permission or shows the system picker.
     pub fn start_display(
@@ -1060,14 +1136,52 @@ impl MacScreenCapture {
         target: MacScreenCaptureTarget,
         config: MacScreenCaptureConfig,
     ) -> Result<Self, MacScreenCaptureError> {
-        // SAFETY: SCStreamConfiguration is initialized by its documented
-        // Objective-C initializer before its properties are configured.
-        let stream_configuration = unsafe { SCStreamConfiguration::new() };
+        if config.dynamic_range != MacScreenCaptureDynamicRange::Sdr
+            && !screen_capture_hdr_is_supported()
+        {
+            return Err(MacScreenCaptureError::HdrCaptureUnavailable);
+        }
+        // SAFETY: HDR presets are reached only after checking the documented
+        // Apple-Silicon/macOS-15 availability; SDR uses the stable initializer.
+        let stream_configuration = unsafe {
+            match config.dynamic_range {
+                MacScreenCaptureDynamicRange::Sdr => SCStreamConfiguration::new(),
+                MacScreenCaptureDynamicRange::HdrLocalDisplay => {
+                    SCStreamConfiguration::streamConfigurationWithPreset(
+                        SCStreamConfigurationPreset::CaptureHDRStreamLocalDisplay,
+                    )
+                }
+                MacScreenCaptureDynamicRange::HdrCanonicalDisplay => {
+                    SCStreamConfiguration::streamConfigurationWithPreset(
+                        SCStreamConfigurationPreset::CaptureHDRStreamCanonicalDisplay,
+                    )
+                }
+            }
+        };
         unsafe {
             stream_configuration.setWidth(target.width_pixels());
             stream_configuration.setHeight(target.height_pixels());
-            stream_configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            match config.dynamic_range {
+                MacScreenCaptureDynamicRange::Sdr => {
+                    stream_configuration
+                        .setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                    stream_configuration.setCaptureDynamicRange(SCCaptureDynamicRange::SDR);
+                }
+                MacScreenCaptureDynamicRange::HdrLocalDisplay => {
+                    stream_configuration
+                        .setCaptureDynamicRange(SCCaptureDynamicRange::HDRLocalDisplay);
+                    stream_configuration
+                        .setPixelFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+                }
+                MacScreenCaptureDynamicRange::HdrCanonicalDisplay => {
+                    stream_configuration
+                        .setCaptureDynamicRange(SCCaptureDynamicRange::HDRCanonicalDisplay);
+                    stream_configuration
+                        .setPixelFormat(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+                }
+            }
             stream_configuration.setQueueDepth(3);
+            stream_configuration.setShowsCursor(config.shows_cursor);
             stream_configuration.setMinimumFrameInterval(CMTime::new(
                 1,
                 i32::try_from(config.frames_per_second)
@@ -1133,6 +1247,9 @@ impl MacScreenCapture {
                     MacScreenCaptureError::StreamSetup(error.localizedDescription().to_string())
                 })?;
         }
+        // The cursor is a separate SCStreamConfiguration property (not part
+        // of the pixel-format preset). Report the native configuration value.
+        let shows_cursor = unsafe { stream_configuration.showsCursor() };
 
         let mut capture = Self {
             stream: Some(stream),
@@ -1141,10 +1258,13 @@ impl MacScreenCapture {
             frames,
             stats,
             target,
+            shows_cursor,
             release_sender: Some(release_sender),
             release_worker: Some(release_worker),
+            is_capturing: false,
+            capture_state_uncertain: false,
         };
-        if let Err(error) = capture.start_stream() {
+        if let Err(error) = capture.resume() {
             let _ = capture.stop();
             return Err(error);
         }
@@ -1182,11 +1302,23 @@ impl MacScreenCapture {
 
     pub fn metrics(&self) -> MacScreenCaptureMetrics {
         MacScreenCaptureMetrics {
+            is_capturing: self.is_capturing
+                && self.stats.stream_failures.load(Ordering::Relaxed) == 0,
+            shows_cursor: self.shows_cursor,
             frames_received: self.stats.received.load(Ordering::Relaxed),
+            frames_complete: self.stats.complete.load(Ordering::Relaxed),
             frames_non_complete: self.stats.non_complete.load(Ordering::Relaxed),
             frames_missing_status: self.stats.missing_status.load(Ordering::Relaxed),
             frames_unknown_status: self.stats.unknown_status.load(Ordering::Relaxed),
             frames_rejected: self.stats.rejected.load(Ordering::Relaxed),
+            last_rejected_pixel_format: match self
+                .stats
+                .last_rejected_pixel_format
+                .load(Ordering::Relaxed)
+            {
+                0 => None,
+                pixel_format => u32::try_from(pixel_format).ok(),
+            },
             synchronization_clock_available: self
                 .stats
                 .synchronization_clock_available
@@ -1204,12 +1336,85 @@ impl MacScreenCapture {
         }
     }
 
+    pub fn is_capturing(&self) -> bool {
+        self.is_capturing && self.stats.stream_failures.load(Ordering::Relaxed) == 0
+    }
+
+    /// Stop the native ScreenCaptureKit stream while retaining its filter,
+    /// output callback, synchronization clock and bounded queues for resume.
+    pub fn pause(&mut self) -> Result<(), MacScreenCaptureError> {
+        if !self.is_capturing && !self.capture_state_uncertain {
+            return Ok(());
+        }
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("capturing screen session owns its ScreenCaptureKit stream");
+        stop_stream(stream)?;
+        if let Some(callback_queue) = self.callback_queue.as_ref() {
+            callback_queue.exec_sync(|| {});
+        }
+        self.is_capturing = false;
+        self.capture_state_uncertain = false;
+        self.release_queued_frames();
+        Ok(())
+    }
+
+    /// Restart the retained ScreenCaptureKit stream after a pause.
+    pub fn resume(&mut self) -> Result<(), MacScreenCaptureError> {
+        if self.is_capturing {
+            return Ok(());
+        }
+        if self.capture_state_uncertain {
+            let stream = self
+                .stream
+                .as_ref()
+                .expect("uncertain screen session owns its ScreenCaptureKit stream");
+            stop_stream(stream)?;
+            if let Some(callback_queue) = self.callback_queue.as_ref() {
+                callback_queue.exec_sync(|| {});
+            }
+            self.capture_state_uncertain = false;
+        }
+        match self.start_stream() {
+            Ok(()) => {
+                self.is_capturing = true;
+                Ok(())
+            }
+            Err(error) => {
+                // A start timeout can leave the native state uncertain. A
+                // later bounded retry first confirms stop before starting it.
+                self.capture_state_uncertain = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn release_queued_frames(&self) {
+        while let Some(frame) = self.frames.try_pop() {
+            let Some(sender) = self.release_sender.as_ref() else {
+                drop(frame);
+                continue;
+            };
+            if let Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) =
+                sender.try_send(frame)
+            {
+                self.stats.release_overflows.fetch_add(1, Ordering::Relaxed);
+                drop(frame);
+            }
+        }
+    }
+
     pub fn stop(&mut self) -> Result<(), MacScreenCaptureError> {
         let mut first_error = None;
         if let Some(stream) = self.stream.take() {
-            if let Err(error) = stop_stream(&stream) {
-                first_error = Some(error);
+            if self.is_capturing || self.capture_state_uncertain {
+                if let Err(error) = stop_stream(&stream) {
+                    first_error = Some(error);
+                }
             }
+            self.is_capturing = false;
+            self.capture_state_uncertain = false;
             if let (Some(output), Some(callback_queue)) =
                 (self.output.as_ref(), self.callback_queue.as_ref())
             {
@@ -1338,7 +1543,9 @@ define_class!(
             }
             self.ivars().stats.received.fetch_add(1, Ordering::Relaxed);
             match screen_sample_status(sample_buffer) {
-                Some(SCFrameStatus::Complete) => {}
+                Some(SCFrameStatus::Complete) => {
+                    self.ivars().stats.complete.fetch_add(1, Ordering::Relaxed);
+                }
                 Some(
                     SCFrameStatus::Idle
                     | SCFrameStatus::Blank
@@ -1400,6 +1607,7 @@ define_class!(
             // unavailable.
             let invalid_timestamp = unsafe { objc2_core_media::kCMTimeInvalid };
             let presentation_time = presentation_time.unwrap_or(invalid_timestamp);
+            let input_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
             let result = frame_from_pixel_buffer(
                 pixel_buffer,
                 &self.ivars().source_name,
@@ -1412,6 +1620,10 @@ define_class!(
                 u128::from(arrival_time_ns),
             );
             let Ok((metadata, resource)) = result else {
+                self.ivars()
+                    .stats
+                    .last_rejected_pixel_format
+                    .store(u64::from(input_pixel_format), Ordering::Relaxed);
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
@@ -1498,6 +1710,7 @@ impl ScreenStreamOutput {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MacScreenCaptureError {
     PermissionNotGranted,
+    HdrCaptureUnavailable,
     PickerUnavailable,
     PickerMustRunOnMainThread,
     PickerAlreadyPresented,
@@ -1548,6 +1761,9 @@ impl fmt::Display for MacScreenCaptureError {
         match self {
             Self::PermissionNotGranted => formatter.write_str(
                 "Screen Recording access is not granted; enable it for media-engine-lab in System Settings, then restart the lab",
+            ),
+            Self::HdrCaptureUnavailable => formatter.write_str(
+                "ScreenCaptureKit HDR capture requires Apple Silicon and macOS 15 or later",
             ),
             Self::PickerUnavailable => formatter.write_str("the macOS system content-sharing picker requires macOS 14 or later"),
             Self::PickerMustRunOnMainThread => formatter.write_str("the macOS system content-sharing picker must run on the AppKit main thread"),

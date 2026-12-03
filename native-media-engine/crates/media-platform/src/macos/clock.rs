@@ -12,6 +12,15 @@ use objc2_core_media::{CMClock, CMClockOrTimebase, CMSyncConvertTime, CMTime, CM
 
 const NANOSECONDS_TIMESCALE: i32 = 1_000_000_000;
 
+/// Timebase used by captured Mac media metadata after native clock
+/// normalization. ScreenCaptureKit timestamps are converted into this
+/// Core Media host clock; CoreAudio host ticks are converted to the same
+/// nanosecond domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacTimestampClockDomain {
+    HostClockNanoseconds,
+}
+
 fn host_clock() -> &'static CMClock {
     static HOST_CLOCK: OnceLock<Retained<CMClock>> = OnceLock::new();
     HOST_CLOCK.get_or_init(|| {

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::{NSApplication, NSView, NSWindowOcclusionState};
+use objc2_foundation::MainThreadMarker;
 use superiorteams_media_engine::host::{
     MacCameraCapture, MacCameraCaptureMetrics, MacMetalFrameImporter, MacMetalLayerPresenter,
     MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
@@ -10,7 +12,7 @@ use superiorteams_media_engine::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
+    dpi::{PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -101,6 +103,7 @@ pub fn run_camera_preview(
         "Preview backing-scale changes: {}",
         app.backing_scale_changes
     );
+    println!("Preview display changes: {}", app.display_changes);
     println!(
         "Preview occlusion transitions: {}; frames captured while occluded: {}",
         app.occlusion_transitions, app.frames_captured_while_occluded
@@ -265,6 +268,9 @@ struct CameraPreviewApp {
     last_frame_size: Option<(u32, u32)>,
     resize_events: u64,
     backing_scale_changes: u64,
+    display_changes: u64,
+    current_monitor_origin: Option<PhysicalPosition<i32>>,
+    window_validation_target_origin: Option<PhysicalPosition<i32>>,
     occlusion_transitions: u64,
     frames_captured_while_occluded: u64,
     frames_at_occlusion_start: Option<u64>,
@@ -272,6 +278,9 @@ struct CameraPreviewApp {
     window_validation: bool,
     window_validation_started_at: Option<Instant>,
     window_validation_stage: u8,
+    appkit_app_active: bool,
+    appkit_window_visible: bool,
+    appkit_window_key: bool,
     occluded: bool,
     error: Option<String>,
 }
@@ -304,6 +313,9 @@ impl CameraPreviewApp {
             last_frame_size: None,
             resize_events: 0,
             backing_scale_changes: 0,
+            display_changes: 0,
+            current_monitor_origin: None,
+            window_validation_target_origin: None,
             occlusion_transitions: 0,
             frames_captured_while_occluded: 0,
             frames_at_occlusion_start: None,
@@ -311,6 +323,9 @@ impl CameraPreviewApp {
             window_validation,
             window_validation_started_at: None,
             window_validation_stage: 0,
+            appkit_app_active: false,
+            appkit_window_visible: false,
+            appkit_window_key: false,
             occluded: false,
             error: None,
         }
@@ -372,6 +387,15 @@ impl CameraPreviewApp {
             .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
 
         window.set_visible(true);
+        if self.window_validation {
+            let mtm = MainThreadMarker::new()
+                .ok_or_else(|| "window validation must run on the AppKit main thread".to_owned())?;
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+            window.focus_window();
+            eprintln!("window-validation: requested preview focus");
+        }
+        self.current_monitor_origin = window.current_monitor().map(|monitor| monitor.position());
         self.window = Some(window);
         self.presenter = Some(presenter);
         self.importer = Some(importer);
@@ -411,18 +435,121 @@ impl CameraPreviewApp {
                 eprintln!("window-validation: restored windowed mode at 1100x650");
             }
             (3, 15..) => {
-                window.set_minimized(true);
+                window.set_visible(false);
                 self.window_validation_stage = 4;
-                eprintln!("window-validation: minimized preview for occlusion");
+                eprintln!("window-validation: hid preview to trigger AppKit occlusion");
             }
             (4, 20..) => {
-                window.set_minimized(false);
                 window.set_visible(true);
                 self.window_validation_stage = 5;
                 eprintln!("window-validation: restored preview after occlusion");
             }
+            (5, 25..) => {
+                let current_origin = window.current_monitor().map(|monitor| monitor.position());
+                let current_scale = window.scale_factor();
+                let monitors = window.available_monitors().collect::<Vec<_>>();
+                let target = monitors
+                    .iter()
+                    .find(|monitor| {
+                        Some(monitor.position()) != current_origin
+                            && (monitor.scale_factor() - current_scale).abs() > 0.1
+                    })
+                    .or_else(|| {
+                        monitors
+                            .iter()
+                            .find(|monitor| Some(monitor.position()) != current_origin)
+                    });
+                if let Some(target) = target {
+                    let origin = target.position();
+                    let target_scale = target.scale_factor();
+                    self.current_monitor_origin = current_origin;
+                    self.window_validation_target_origin = Some(origin);
+                    window.set_fullscreen(Some(Fullscreen::Borderless(Some(target.clone()))));
+                    self.window_validation_stage = 6;
+                    eprintln!(
+                        "window-validation: moved preview fullscreen to another display at {:?}; scale {:.2}x -> {:.2}x",
+                        origin, current_scale, target_scale
+                    );
+                } else {
+                    self.error =
+                        Some("window validation requires at least two active displays".to_owned());
+                    self.window_validation_stage = 6;
+                }
+            }
+            (6, 28..) => {
+                window.set_fullscreen(None);
+                if let Some(origin) = self.window_validation_target_origin {
+                    window.set_outer_position(PhysicalPosition::new(origin.x + 96, origin.y + 96));
+                    let _ = window.request_inner_size(PhysicalSize::new(1100, 650));
+                    eprintln!(
+                        "window-validation: restored preview windowed on the other display at {:?}",
+                        origin
+                    );
+                }
+                self.window_validation_stage = 7;
+            }
             _ => {}
         }
+
+        if let Some(origin) = window.current_monitor().map(|monitor| monitor.position()) {
+            if self
+                .current_monitor_origin
+                .is_some_and(|previous| previous != origin)
+            {
+                self.display_changes += 1;
+            }
+            self.current_monitor_origin = Some(origin);
+        }
+    }
+
+    fn update_native_occlusion(&mut self) -> Result<(), String> {
+        if !self.window_validation {
+            return Ok(());
+        }
+        let Some(window) = self.window.as_ref() else {
+            return Ok(());
+        };
+        let handle = window.window_handle().map_err(|error| {
+            format!("could not get AppKit window handle for occlusion probe: {error}")
+        })?;
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return Err("camera preview occlusion probe requires an AppKit window".into());
+        };
+        // SAFETY: winit owns this live AppKit NSView and this callback runs on
+        // the event-loop thread. The view's window is retained by `window`.
+        let view = unsafe { &*handle.ns_view.as_ptr().cast::<NSView>() };
+        let native_window = view
+            .window()
+            .ok_or_else(|| "AppKit preview view is not attached to a window".to_owned())?;
+        let mtm = MainThreadMarker::new()
+            .ok_or_else(|| "window validation must run on the AppKit main thread".to_owned())?;
+        self.appkit_app_active = NSApplication::sharedApplication(mtm).isActive();
+        self.appkit_window_visible = native_window.isVisible();
+        self.appkit_window_key = native_window.isKeyWindow();
+        let occluded = !native_window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        self.record_occlusion_state(occluded);
+        Ok(())
+    }
+
+    fn record_occlusion_state(&mut self, occluded: bool) {
+        if self.occluded == occluded {
+            return;
+        }
+        self.occlusion_transitions += 1;
+        if occluded {
+            self.frames_at_occlusion_start = self
+                .capture
+                .as_ref()
+                .map(|capture| capture.metrics().frames_received);
+        } else if let (Some(start), Some(capture)) =
+            (self.frames_at_occlusion_start.take(), self.capture.as_ref())
+        {
+            self.frames_captured_while_occluded +=
+                capture.metrics().frames_received.saturating_sub(start);
+        }
+        self.occluded = occluded;
     }
 
     fn present_latest_frame(&mut self) -> Result<(), String> {
@@ -563,27 +690,25 @@ impl ApplicationHandler for CameraPreviewApp {
                     self.last_drawable_geometry = Some((size.width, size.height, scale));
                 }
             }
-            WindowEvent::Occluded(occluded) if self.occluded != occluded => {
-                self.occlusion_transitions += 1;
-                if occluded {
-                    self.frames_at_occlusion_start = self
-                        .capture
-                        .as_ref()
-                        .map(|capture| capture.metrics().frames_received);
-                } else if let (Some(start), Some(capture)) =
-                    (self.frames_at_occlusion_start.take(), self.capture.as_ref())
-                {
-                    self.frames_captured_while_occluded +=
-                        capture.metrics().frames_received.saturating_sub(start);
+            WindowEvent::Moved(_) => {
+                if let Some(window) = &self.window {
+                    let new_origin = window.current_monitor().map(|monitor| monitor.position());
+                    if new_origin.is_some() && new_origin != self.current_monitor_origin {
+                        self.display_changes += 1;
+                        self.current_monitor_origin = new_origin;
+                    }
                 }
-                self.occluded = occluded;
             }
-            WindowEvent::Occluded(_) => {}
+            WindowEvent::Occluded(occluded) => self.record_occlusion_state(occluded),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -591,7 +716,33 @@ impl ApplicationHandler for CameraPreviewApp {
             event_loop.exit();
             return;
         }
+        if let Err(error) = self.update_native_occlusion() {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        if self.window_validation && self.window_validation_stage == 0 && self.occluded {
+            if self
+                .window_validation_started_at
+                .is_some_and(|started_at| started_at.elapsed() >= Duration::from_secs(8))
+            {
+                self.error = Some(format!(
+                    "preview remained AppKit-occluded after focus request; cannot validate window lifecycle (app_active={}, window_visible={}, window_key={})",
+                    self.appkit_app_active, self.appkit_window_visible, self.appkit_window_key
+                ));
+                event_loop.exit();
+                return;
+            }
+            event_loop
+                .set_control_flow(ControlFlow::WaitUntil(Instant::now() + EVENT_POLL_INTERVAL));
+            return;
+        }
         self.advance_window_validation();
+        if let Err(error) = self.update_native_occlusion() {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
         if let Err(error) = self.present_latest_frame() {
             self.error = Some(error);
             event_loop.exit();

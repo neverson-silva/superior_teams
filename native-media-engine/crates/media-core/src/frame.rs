@@ -245,6 +245,34 @@ pub struct VideoFrameMetadata {
     pub format: VideoFormat,
 }
 
+/// Physical rotation reported by the capture connection for an image frame.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FrameRotation {
+    Degrees0,
+    Degrees90,
+    Degrees180,
+    Degrees270,
+}
+
+impl FrameRotation {
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Degrees0 => 0,
+            Self::Degrees90 => 90,
+            Self::Degrees180 => 180,
+            Self::Degrees270 => 270,
+        }
+    }
+}
+
+/// Transform that the source has already applied to the frame's pixels.
+/// A renderer can use this to avoid guessing about rotation or selfie mirroring.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FrameTransform {
+    pub rotation: FrameRotation,
+    pub mirrored: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum NativeResourceKind {
     /// A retained native surface available to a GPU processing path.
@@ -262,6 +290,11 @@ pub trait NativeFrameResource: Any + Send + Sync {
     fn resource_kind(&self) -> NativeResourceKind;
     fn device_identity(&self) -> Option<&str>;
     fn debug_label(&self) -> &str;
+    /// Optional image transform applied by the native capture connection.
+    /// Adapters that do not expose a native orientation keep the default.
+    fn frame_transform(&self) -> Option<FrameTransform> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -335,6 +368,12 @@ impl VideoFrame {
             FrameStorage::Cpu(_) => None,
             FrameStorage::Native(resource) => Some(resource.as_ref()),
         }
+    }
+
+    /// Transform metadata supplied by the native resource that owns this
+    /// frame. CPU frames and adapters without such metadata return `None`.
+    pub fn frame_transform(&self) -> Option<FrameTransform> {
+        self.native_resource()?.frame_transform()
     }
 
     pub fn cpu_bytes(&self) -> Option<&[u8]> {

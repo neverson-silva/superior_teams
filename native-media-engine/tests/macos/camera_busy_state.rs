@@ -24,14 +24,32 @@ fn another_application_camera_use_is_reported_or_concurrent_capture_is_proven() 
 }
 
 fn run_busy_camera_assertions() {
+    let requested_unique_id = std::env::var("SUPERIORTEAMS_TEST_BUSY_CAMERA_ID").ok();
     let camera = support::retry_device(
         "authorized AVFoundation camera for busy-state validation",
         || {
-            discover_cameras()
+            let mut cameras = discover_cameras()
                 .map_err(|error| error.to_string())?
                 .into_iter()
-                .find(|camera| camera.connected && !camera.suspended)
-                .ok_or_else(|| "no connected AVFoundation camera is currently available".to_owned())
+                .filter(|camera| camera.connected && !camera.suspended)
+                .collect::<Vec<_>>();
+            cameras.sort_by_key(|camera| {
+                let name = camera.name.to_ascii_lowercase();
+                (name.contains("iriun"), !camera.external)
+            });
+            cameras
+                .into_iter()
+                .find(|camera| {
+                    requested_unique_id
+                        .as_deref()
+                        .is_none_or(|unique_id| camera.unique_id == unique_id)
+                })
+                .ok_or_else(|| {
+                    requested_unique_id.as_ref().map_or_else(
+                        || "no connected AVFoundation camera is currently available".to_owned(),
+                        |unique_id| format!("camera {unique_id:?} is not currently available"),
+                    )
+                })
         },
         |_| true,
     )

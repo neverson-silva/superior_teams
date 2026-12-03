@@ -1,0 +1,36 @@
+{
+  "schema": "superiorteams.native-media-engine.screen-capture-pause-resume.v1",
+  "captured_at": "2026-12-03",
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "reported_cpu": "Apple M4"
+  },
+  "execution": {
+    "scenario": "Pause and resume the same native ScreenCaptureKit display stream; verify no complete frames arrive while paused, then verify monotonic frame delivery and clean stop",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_screen_capture_pause_resume screen_capture_pauses_and_resumes_the_native_stream -- --ignored --exact --nocapture",
+    "result": "passed",
+    "display": {
+      "display_id": 3,
+      "width_pixels": 3440,
+      "height_pixels": 1440
+    },
+    "capture": {
+      "same_native_stream_resumed": true,
+      "pause_was_idempotent": true,
+      "complete_frames_before_pause": 1,
+      "pause_observation_ms": 500,
+      "complete_frames_after_pause": 1,
+      "complete_frames_after_resume": 2,
+      "resumed_frame_sequence_and_timestamp_advanced": true,
+      "rejected_frames": 0,
+      "stream_failures": 0,
+      "stop": "clean"
+    }
+  },
+  "scope_and_limits": [
+    "This validates pause/resume and stop for one shareable display on this Mac. It does not validate sustained FPS, cursor inclusion, display hotplug, target/window closure, source loss, audio synchronized with screen capture, or behavior on other macOS versions and hardware."
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "schema": "superiorteams.native-media-engine.audio-acoustic-loopback.v1",
+  "captured_at_utc": "2026-12-03T17:02:28Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "architecture": "arm64",
+    "machine": "MacBook Pro Apple M4 Pro"
+  },
+  "test": {
+    "path": "native-media-engine/tests/macos/audio_acoustic_loopback.rs",
+    "command": "SUPERIORTEAMS_ACOUSTIC_INPUT_DEVICE_ID=83 SUPERIORTEAMS_ACOUSTIC_OUTPUT_DEVICE_ID=76 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_audio_acoustic_loopback default_output_tone_is_detected_by_the_microphone -- --ignored --exact --nocapture",
+    "result": "passed",
+    "test_cases_passed": 1,
+    "retry_policy": "Supervised hardware-test subprocess; up to three bounded attempts with a 12-second child timeout. The selected built-in pair passed on the first attempt.",
+    "permission": "Microphone authorization was already granted; no TCC prompt appeared."
+  },
+  "route": {
+    "output_device": "Alto-falantes (MacBook Pro)",
+    "output_device_id": 76,
+    "output_sample_rate_hz": 48000,
+    "output_channels": 2,
+    "input_device": "Microfone (MacBook Pro)",
+    "input_device_id": 83,
+    "input_sample_rate_hz": 48000,
+    "input_channels": 1
+  },
+  "signal": {
+    "waveform": "sine",
+    "frequency_hz": 440,
+    "playback_amplitude": 0.08,
+    "duration_ms": 500,
+    "frames_submitted_and_played": 24000,
+    "frames_captured": 46592,
+    "ambient_440hz_amplitude": 0.0,
+    "microphone_440hz_amplitude": 0.00492,
+    "minimum_required_amplitude": 0.002,
+    "threshold_passed": true
+  },
+  "lifecycle": {
+    "playback_stop_succeeded": true,
+    "capture_stop_succeeded": true,
+    "capture_render_failures": 0,
+    "oversized_callbacks": 0
+  },
+  "routing_note": "The default output/input were HUAWEI FreeBuds Pro 5 and produced only 0.00032 at 440 Hz in the initial attempt. The successful rerun explicitly selected the MacBook Pro built-in speaker and microphone without changing macOS default audio routing."
+}

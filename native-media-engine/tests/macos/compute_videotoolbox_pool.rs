@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::{
-    sync::Arc,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -42,17 +42,32 @@ fn run_direct_encode_assertions() {
     let camera = support::retry_device(
         "AVFoundation camera inventory",
         || {
-            engine
+            let mut cameras = engine
                 .devices()
                 .discover_devices(CameraAccess)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            cameras.sort_by_key(|camera| {
+                (
+                    camera.name.to_ascii_lowercase().contains("iriun"),
+                    !camera.external,
+                )
+            });
+            cameras
                 .into_iter()
-                .find(|camera| camera.connected)
+                .find(|camera| {
+                    camera.connected
+                        && !camera.suspended
+                        && !camera.name.to_ascii_lowercase().contains("iriun")
+                })
                 .ok_or_else(|| "no connected camera is currently available".to_owned())
         },
         |_| true,
     )
     .expect("connect or enable a camera; inventory retries for five seconds");
+    eprintln!(
+        "selected camera for direct VideoToolbox path: name={:?}; external={}",
+        camera.name, camera.external
+    );
     let camera_id = camera.unique_id;
 
     let (mut capture, first_frame) = support::retry_device_until_signal(
@@ -210,17 +225,32 @@ fn run_native_pipeline_assertions() {
     let camera = support::retry_device(
         "AVFoundation camera inventory",
         || {
-            engine
+            let mut cameras = engine
                 .devices()
                 .discover_devices(CameraAccess)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            cameras.sort_by_key(|camera| {
+                (
+                    camera.name.to_ascii_lowercase().contains("iriun"),
+                    !camera.external,
+                )
+            });
+            cameras
                 .into_iter()
-                .find(|camera| camera.connected)
+                .find(|camera| {
+                    camera.connected
+                        && !camera.suspended
+                        && !camera.name.to_ascii_lowercase().contains("iriun")
+                })
                 .ok_or_else(|| "no connected camera is currently available".to_owned())
         },
         |_| true,
     )
     .expect("connect or enable a camera; inventory retries for five seconds");
+    eprintln!(
+        "selected camera for Metal→VideoToolbox pool path: name={:?}; external={}",
+        camera.name, camera.external
+    );
     let camera_id = camera.unique_id;
 
     let (mut capture, first_frame) = support::retry_device_until_signal(
@@ -290,7 +320,7 @@ fn run_native_pipeline_assertions() {
 
     // This is the encoder session's own source pool: Metal writes the compute
     // result into the exact IOSurface-backed buffer handed to VideoToolbox.
-    let output_pool = Arc::new(
+    let output_pool = Rc::new(
         engine
             .video()
             .create_encoder_frame_pool(&encoder, 8)
@@ -338,7 +368,7 @@ fn run_native_pipeline_assertions() {
                 MacMetalCoreVideoOutputRequest {
                     frame: imported,
                     conversion,
-                    output_pool: Arc::clone(&output_pool),
+                    output_pool: Rc::clone(&output_pool),
                 },
             )
             .expect("Metal compute should target the VideoToolbox source pool");

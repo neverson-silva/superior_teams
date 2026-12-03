@@ -1,0 +1,51 @@
+{
+  "schema": "superiorteams.native-media-engine.media-clock-synchronization.v1",
+  "captured_at": "2026-12-03",
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "reported_cpu": "Apple M4"
+  },
+  "execution": {
+    "scenario": "AVFoundation camera and CoreAudio microphone timestamp stability over a 10-second concurrent capture",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_media_clock_synchronization camera_and_microphone_timestamps_share_the_host_clock -- --ignored --exact --nocapture",
+    "result": "passed",
+    "camera_selection": {
+      "method": "probe each connected camera for delivered frames, then select the highest observed rate",
+      "probes": [
+        { "name": "Iriun Camera", "frames_in_2_seconds": 3 },
+        { "name": "HD Pro Webcam C920", "frames_in_2_seconds": 25 },
+        { "name": "Câmera do MacBook Pro", "frames_in_2_seconds": 63 }
+      ],
+      "selected": "Câmera do MacBook Pro"
+    },
+    "measurement": {
+      "window_seconds": 10,
+      "camera_frames": 303,
+      "microphone_blocks": 492,
+      "paired_skew_samples": 200,
+      "skew_sign_convention": "microphone timestamp minus camera timestamp",
+      "skew_p05_ms": 30,
+      "skew_median_ms": 36,
+      "skew_p95_ms": 63,
+      "skew_p95_minus_p05_ms": 33,
+      "skew_max_absolute_ms": 111,
+      "skew_drift_first_to_last_ms": -49,
+      "final_absolute_skew_ms": 36,
+      "camera_dropped_oldest_frames": 1,
+      "audio_queue_overflows": 0,
+      "audio_buffer_starvations": 0,
+      "camera_timestamp_fallbacks": 0,
+      "audio_timestamp_fallbacks": 0,
+      "camera_stop": "clean",
+      "microphone_stop": "clean"
+    }
+  },
+  "scope_and_limits": [
+    "All three enumerated cameras were probed because the virtual Iriun source advertised 30-60 FPS but delivered only 3 frames in the 2-second probe; the selected integrated camera delivered 63 frames.",
+    "The skew distribution measures normalized source timestamp offsets. It is not acoustic or end-to-end capture-to-playout latency.",
+    "The 10-second measurement is not a long-duration drift/soak or device reconnect test; AUD-008 remains partial."
+  ]
+}

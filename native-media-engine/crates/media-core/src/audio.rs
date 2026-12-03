@@ -37,6 +37,169 @@ impl AudioFormat {
     }
 }
 
+/// Allocation-free converter for a format boundary chosen by the caller.
+/// Native buffers should stay untouched when `source_format() == target_format()`;
+/// this helper is for the cases where a downstream mixer or codec requires a
+/// different sample rate or channel layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioFormatConverter {
+    source: AudioFormat,
+    target: AudioFormat,
+}
+
+impl AudioFormatConverter {
+    pub const fn new(source: AudioFormat, target: AudioFormat) -> Self {
+        Self { source, target }
+    }
+
+    pub const fn source_format(self) -> AudioFormat {
+        self.source
+    }
+
+    pub const fn target_format(self) -> AudioFormat {
+        self.target
+    }
+
+    /// Calculate the bounded output frame count without allocating storage.
+    pub fn output_frames(&self, input_frames: usize) -> Result<usize, AudioFormatConversionError> {
+        let numerator = (input_frames as u128)
+            .checked_mul(u128::from(self.target.sample_rate_hz))
+            .ok_or(AudioFormatConversionError::SizeOverflow)?;
+        let source_rate = u128::from(self.source.sample_rate_hz);
+        let frames = numerator
+            .checked_add(source_rate - 1)
+            .ok_or(AudioFormatConversionError::SizeOverflow)?
+            / source_rate;
+        usize::try_from(frames).map_err(|_| AudioFormatConversionError::SizeOverflow)
+    }
+
+    /// Convert interleaved f32 samples into caller-owned bounded storage.
+    /// Linear interpolation handles sample-rate changes; channel conversion
+    /// averages channels when downmixing to mono and duplicates mono when
+    /// upmixing. No heap allocation occurs inside this method.
+    pub fn convert_interleaved(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<usize, AudioFormatConversionError> {
+        let source_channels = usize::from(self.source.channels);
+        if !input.len().is_multiple_of(source_channels) {
+            return Err(AudioFormatConversionError::IncompleteInterleavedFrame {
+                sample_count: input.len(),
+                channels: self.source.channels,
+            });
+        }
+        let input_frames = input.len() / source_channels;
+        if input_frames == 0 {
+            return Ok(0);
+        }
+
+        let target_channels = usize::from(self.target.channels);
+        let output_frames = self.output_frames(input_frames)?;
+        let required_samples = output_frames
+            .checked_mul(target_channels)
+            .ok_or(AudioFormatConversionError::SizeOverflow)?;
+        if output.len() < required_samples {
+            return Err(AudioFormatConversionError::OutputTooSmall {
+                required_samples,
+                available_samples: output.len(),
+            });
+        }
+
+        if self.source == self.target {
+            output[..required_samples].copy_from_slice(&input[..required_samples]);
+            return Ok(output_frames);
+        }
+
+        let sample_step =
+            f64::from(self.source.sample_rate_hz) / f64::from(self.target.sample_rate_hz);
+        for output_frame in 0..output_frames {
+            let source_position =
+                (output_frame as f64 * sample_step).min((input_frames - 1) as f64);
+            let first_frame = source_position.floor() as usize;
+            let second_frame = (first_frame + 1).min(input_frames - 1);
+            let fraction = (source_position - first_frame as f64) as f32;
+            let output_start = output_frame * target_channels;
+
+            if target_channels == 1 && source_channels > 1 {
+                let first = average_interpolated_frame(
+                    input,
+                    source_channels,
+                    first_frame,
+                    second_frame,
+                    fraction,
+                );
+                output[output_start] = first;
+                continue;
+            }
+
+            for channel in 0..target_channels {
+                let source_channel = channel.min(source_channels - 1);
+                let first = input[first_frame * source_channels + source_channel];
+                let second = input[second_frame * source_channels + source_channel];
+                output[output_start + channel] = first + (second - first) * fraction;
+            }
+        }
+
+        Ok(output_frames)
+    }
+}
+
+fn average_interpolated_frame(
+    input: &[f32],
+    channels: usize,
+    first_frame: usize,
+    second_frame: usize,
+    fraction: f32,
+) -> f32 {
+    let first_start = first_frame * channels;
+    let second_start = second_frame * channels;
+    let mut sum = 0.0_f32;
+    for channel in 0..channels {
+        let first = input[first_start + channel];
+        let second = input[second_start + channel];
+        sum += first + (second - first) * fraction;
+    }
+    sum / channels as f32
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioFormatConversionError {
+    IncompleteInterleavedFrame {
+        sample_count: usize,
+        channels: u16,
+    },
+    OutputTooSmall {
+        required_samples: usize,
+        available_samples: usize,
+    },
+    SizeOverflow,
+}
+
+impl std::fmt::Display for AudioFormatConversionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IncompleteInterleavedFrame {
+                sample_count,
+                channels,
+            } => write!(
+                formatter,
+                "interleaved sample count {sample_count} is not divisible by channel count {channels}"
+            ),
+            Self::OutputTooSmall {
+                required_samples,
+                available_samples,
+            } => write!(
+                formatter,
+                "audio conversion needs {required_samples} output samples, buffer has {available_samples}"
+            ),
+            Self::SizeOverflow => formatter.write_str("audio conversion size overflow"),
+        }
+    }
+}
+
+impl std::error::Error for AudioFormatConversionError {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AudioBlockMetadata {
     pub sequence: u64,

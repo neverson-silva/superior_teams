@@ -7,7 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use superiorteams_media_platform::{MacCameraCapture, MacCameraCaptureError, discover_cameras};
+use superiorteams_media_platform::{
+    MacCameraCapture, MacCameraCaptureError, discover_cameras, discover_screen_displays,
+};
 
 #[path = "support.rs"]
 #[allow(dead_code)]
@@ -17,20 +19,38 @@ const PREVIEW_DURATION_SECONDS: u64 = 45;
 const CHILD_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[test]
-#[ignore = "opens the opt-in AppKit diagnostic preview; requires an authorized camera and media-engine-lab binary"]
+#[ignore = "opens the opt-in AppKit diagnostic preview; requires an authorized camera, two displays and media-engine-lab"]
 fn camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore() {
     let camera = support::retry_device(
         "authorized AVFoundation camera for window lifecycle validation",
         || {
-            discover_cameras()
-                .map_err(|error| error.to_string())?
+            let mut cameras = discover_cameras().map_err(|error| error.to_string())?;
+            cameras.retain(|camera| camera.connected && !camera.suspended);
+            cameras.sort_by_key(|camera| {
+                let name = camera.name.to_ascii_lowercase();
+                (name.contains("iriun"), !camera.external)
+            });
+            cameras
                 .into_iter()
-                .find(|camera| camera.connected && !camera.suspended)
+                .next()
                 .ok_or_else(|| "no connected AVFoundation camera is currently available".to_owned())
         },
         |_| true,
     )
     .expect("connect an authorized camera; inventory retries for five seconds");
+    support::retry_device(
+        "two active displays for preview migration validation",
+        || {
+            let displays = discover_screen_displays().map_err(|error| error.to_string())?;
+            if displays.len() < 2 {
+                Err(format!("expected two displays, found {}", displays.len()))
+            } else {
+                Ok(displays)
+            }
+        },
+        |_| true,
+    )
+    .expect("connect a second display; display inventory retries for five seconds");
     let (mut capture, _) = support::retry_device_until_signal(
         "AVFoundation camera first frame before window lifecycle validation",
         support::SignalRetryPolicy::for_device(Duration::from_secs(1)),
@@ -70,23 +90,33 @@ fn camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore() {
         "diagnostic camera preview failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(stderr.contains("window-validation: requested 960x540 physical-pixel resize"));
+    assert!(stderr.contains("window-validation: requested preview focus"));
     assert!(stderr.contains("window-validation: entered borderless fullscreen"));
     assert!(stderr.contains("window-validation: restored windowed mode at 1100x650"));
-    assert!(stderr.contains("window-validation: minimized preview for occlusion"));
+    assert!(stderr.contains("window-validation: hid preview to trigger AppKit occlusion"));
     assert!(stderr.contains("window-validation: restored preview after occlusion"));
+    assert!(stderr.contains("window-validation: moved preview fullscreen to another display"));
+    assert!(stderr.contains("window-validation: restored preview windowed on the other display"));
 
     assert!(
         metric(&stdout, "AVFoundation camera frames received:") >= 600,
         "{stdout}"
     );
+    let camera_frames = metric(&stdout, "AVFoundation camera frames received:");
+    let completed_presentations = metric(&stdout, "Metal presentations completed:");
     assert!(
-        metric(&stdout, "Metal presentations completed:") >= 500,
-        "{stdout}"
+        completed_presentations >= camera_frames / 3,
+        "preview should present at least one third of captured frames across both display scales; {stdout}"
     );
     assert!(
         metric(&stdout, "Preview window resize events:") >= 2,
         "{stdout}"
     );
+    assert!(
+        metric(&stdout, "Preview backing-scale changes:") >= 1,
+        "{stdout}"
+    );
+    assert!(metric(&stdout, "Preview display changes:") >= 1, "{stdout}");
     assert!(
         metric(&stdout, "Preview occlusion transitions:") >= 2,
         "{stdout}"

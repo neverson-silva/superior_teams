@@ -9,8 +9,9 @@ use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_2020,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey,
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
@@ -168,6 +169,96 @@ fn p010_bt2020_pq_and_hlg_metadata_drive_metal_hdr_to_sdr_tone_mapping() {
         );
     }
 
+    assert_eq!(processor.metrics().compute_dispatches_encoded, 2);
+}
+
+#[test]
+fn p010_display_p3_pq_and_hlg_metadata_drive_metal_hdr_to_sdr_tone_mapping() {
+    let importer = MacMetalFrameImporter::new().expect("a Metal device should be available");
+    let processor = MacMetalVideoProcessor::new().expect("a Metal device should be available");
+    // SAFETY: These are documented Core Video attachment values for P3-D65,
+    // the HDR transfer functions, and the BT.709 YCbCr matrix used by the
+    // ScreenCaptureKit canonical-HDR preset on this Mac.
+    let transfers = unsafe {
+        [
+            (
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                TransferFunction::Pq,
+            ),
+            (
+                kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+                TransferFunction::Hlg,
+            ),
+        ]
+    };
+
+    for (transfer_attachment, expected_transfer) in transfers {
+        let pixel_buffer = synthetic_p010_pixel_buffer(Some([64, 509, 700, 940]));
+        // SAFETY: The Core Video constants are immutable process-lifetime
+        // strings and the pixel buffer is retained for each attachment call.
+        unsafe {
+            pixel_buffer.set_attachment(
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_P3_D65,
+                CVAttachmentMode::ShouldPropagate,
+            );
+            pixel_buffer.set_attachment(
+                kCVImageBufferTransferFunctionKey,
+                transfer_attachment,
+                CVAttachmentMode::ShouldPropagate,
+            );
+            pixel_buffer.set_attachment(
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+        let frame = wrap_core_video_pixel_buffer(pixel_buffer, "synthetic-p3-hdr", "test", 1, 1)
+            .expect("Core Video should wrap synthetic P3 P010");
+        let colorimetry = frame.metadata().format.colorimetry;
+        assert_eq!(colorimetry.primaries, ColorPrimaries::DisplayP3);
+        assert_eq!(colorimetry.matrix, MatrixCoefficients::Bt709);
+        assert_eq!(colorimetry.transfer, expected_transfer);
+
+        let imported = importer
+            .import_frame(&frame)
+            .expect("Core Video P010 planes should import into Metal");
+        let output = processor
+            .submit_imported_p010_to_sdr_bgra_with_colorimetry(
+                imported,
+                colorimetry,
+                MacMetalOutputStorage::SharedForDiagnostics,
+            )
+            .expect("explicit Display P3 PQ/HLG metadata should select HDR tone mapping")
+            .wait()
+            .expect("Metal should convert Display P3 HDR into SDR");
+        let samples: Vec<u8> = (0..4)
+            .map(|x| {
+                let [blue, green, red, alpha] = *output
+                    .diagnostic_bgra_pixel(x, 0)
+                    .expect("shared diagnostic output exposes its backing pixel");
+                assert!(
+                    blue.abs_diff(green) <= 2 && green.abs_diff(red) <= 2,
+                    "neutral P3 HDR input should remain neutral: {blue}/{green}/{red}"
+                );
+                assert_eq!(alpha, 255);
+                red
+            })
+            .collect();
+        assert!(
+            samples[0] <= 4,
+            "HDR black should remain black: {samples:?}"
+        );
+        assert!(
+            samples.windows(2).all(|pair| pair[0] < pair[1]),
+            "P3 HDR tone mapping should preserve luminance order: {samples:?}"
+        );
+        assert!(
+            samples[3] >= 245,
+            "HDR peak should approach white: {samples:?}"
+        );
+        eprintln!("{expected_transfer:?} Display P3 P010 → sRGB samples: {samples:?}");
+    }
     assert_eq!(processor.metrics().compute_dispatches_encoded, 2);
 }
 

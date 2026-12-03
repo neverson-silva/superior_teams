@@ -9,7 +9,7 @@ use superiorteams_media_core::codec::{
 use superiorteams_media_core::frame::VideoFrame;
 use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureError, MacCoreVideoPixelBuffer, MacMetalFrameImporter,
-    MacVideoDecoder, MacVideoEncoder,
+    MacVideoDecoder, MacVideoEncoder, discover_cameras,
 };
 #[path = "support.rs"]
 mod support;
@@ -28,18 +28,45 @@ fn avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox() {
     if support::is_supervised_test_child(CHILD_MARKER) {
         run_camera_videotoolbox_assertions();
     } else {
-        support::run_ignored_hardware_test(
+        support::run_ignored_hardware_test_with_timeout(
             "avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox",
             CHILD_MARKER,
+            Duration::from_secs(45),
         );
     }
 }
 
 fn run_camera_videotoolbox_assertions() {
+    let camera = support::retry_device(
+        "connected external AVFoundation camera",
+        || {
+            let mut cameras = discover_cameras()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|camera| {
+                    camera.connected
+                        && !camera.suspended
+                        && !camera.in_use_by_another_application
+                        && camera.external
+                })
+                .collect::<Vec<_>>();
+            cameras.sort_by_key(|camera| camera.name.to_ascii_lowercase().contains("iriun"));
+            cameras
+                .into_iter()
+                .next()
+                .ok_or_else(|| "no free, connected external camera is available".to_owned())
+        },
+        |_| true,
+    )
+    .expect("connect and authorize an external camera; discovery retries for five seconds");
+    eprintln!(
+        "VideoToolbox roundtrip camera: {:?} ({:?})",
+        camera.name, camera.unique_id
+    );
     let (mut capture, first_frame) = support::retry_device_until_signal(
         "AVFoundation camera frame",
         support::SignalRetryPolicy::for_device(std::time::Duration::from_secs(1)),
-        || MacCameraCapture::start(0, 3),
+        || MacCameraCapture::start_with_unique_id(camera.unique_id.clone(), 3),
         |capture, timeout| {
             let deadline = Instant::now() + timeout;
             loop {
@@ -63,6 +90,13 @@ fn run_camera_videotoolbox_assertions() {
         },
     )
     .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
+    assert_eq!(
+        first_frame
+            .native_resource()
+            .and_then(|resource| resource.device_identity()),
+        Some(camera.unique_id.as_str()),
+        "the VideoToolbox source frame must come from the selected external camera"
+    );
     let metal_importer =
         MacMetalFrameImporter::new().expect("Metal should be available on this Mac");
     let camera_storage = first_frame

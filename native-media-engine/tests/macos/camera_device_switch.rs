@@ -24,11 +24,12 @@ fn capture_releases_each_camera_before_switching_to_another_device() {
 }
 
 fn run_camera_switch_assertions() {
-    let cameras = discover_cameras()
+    let mut cameras = discover_cameras()
         .expect("AVFoundation camera inventory should succeed")
         .into_iter()
         .filter(|camera| camera.connected && !camera.suspended)
         .collect::<Vec<_>>();
+    cameras.sort_by_key(|camera| !camera.external);
     assert!(
         cameras.len() >= 2,
         "connect and authorize at least two cameras; found {}",
@@ -49,20 +50,33 @@ fn capture_and_verify_device(camera: &MacCameraDeviceInfo) {
         "close other applications using camera {:?} before the switch test",
         camera.name
     );
-    let mut capture = MacCameraCapture::start_with_unique_id(camera.unique_id.clone(), 3)
-        .unwrap_or_else(|error| panic!("could not select camera {:?}: {error}", camera.name));
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let frame = loop {
-        if let Some(frame) = capture.try_next_frame() {
-            break frame;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "camera {:?} did not deliver a frame",
-            camera.name
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let (mut capture, frame) = support::retry_device_until_signal(
+        &format!("AVFoundation camera {:?}", camera.name),
+        support::SignalRetryPolicy::for_device(Duration::from_secs(1)),
+        || MacCameraCapture::start_with_unique_id(camera.unique_id.clone(), 3),
+        |capture, timeout| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(frame) = capture.try_next_frame() {
+                    return Some(frame);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        },
+        MacCameraCapture::stop,
+        |error| {
+            !matches!(
+                error,
+                superiorteams_media_platform::MacCameraCaptureError::Queue(_)
+                    | superiorteams_media_platform::MacCameraCaptureError::CameraPermission(_)
+                    | superiorteams_media_platform::MacCameraCaptureError::EmptyDeviceId
+            )
+        },
+    )
+    .unwrap_or_else(|error| panic!("could not capture camera {:?}: {error}", camera.name));
     assert_eq!(
         frame
             .native_resource()

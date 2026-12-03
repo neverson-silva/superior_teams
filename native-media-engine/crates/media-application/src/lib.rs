@@ -20,7 +20,8 @@ pub use ports::gpu_video::{
     VideoProcessingPort,
 };
 pub use ports::screen_sharing::{
-    ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort, ScreenPickerCapturePort,
+    ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
+    ScreenPickerCapturePort,
 };
 pub use ports::session::ManagedMediaSessionPort;
 pub use ports::video_codec::{
@@ -33,7 +34,10 @@ pub use services::audio::{
 pub use services::camera::{CameraCaptureStartError, CameraService, ManagedCameraCapture};
 pub use services::foundation::{DeviceService, DiagnosticsService, PermissionService};
 pub use services::screen_sharing::{
-    ManagedScreenCapture, ScreenCaptureStartError, ScreenSharingService,
+    ManagedScreenAudioCapture, ManagedScreenCapture, ScreenAudioCaptureStartError,
+    ScreenAudioCaptureStopError, ScreenCaptureStartError, ScreenSharingService,
 };
-pub use services::session::{ManagedMediaSession, ManagedMediaSessionStopError};
+pub use services::session::{
+    ManagedMediaSession, ManagedMediaSessionControlError, ManagedMediaSessionStopError,
+};
 pub use services::video::VideoService;

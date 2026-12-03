@@ -6,7 +6,7 @@ use crate::ports::{
         InterleavedAudioPlaybackSessionPort, TimedAudioCaptureSessionPort, TonePlaybackSessionPort,
     },
     camera_video::{CameraCaptureSessionPort, VideoFrameCaptureSessionPort},
-    screen_sharing::ScreenCaptureSessionPort,
+    screen_sharing::{ScreenCapturePausePort, ScreenCaptureSessionPort},
     session::ManagedMediaSessionPort,
 };
 
@@ -47,10 +47,16 @@ impl<S: ManagedMediaSessionPort> ManagedMediaSession<S> {
         self.native.metrics()
     }
 
+    /// Read-only access to adapter-specific diagnostics. Lifecycle mutation
+    /// remains owned by this managed wrapper.
+    pub fn native(&self) -> &S {
+        &self.native
+    }
+
     pub fn stop(&mut self) -> Result<(), ManagedMediaSessionStopError<S::Error>> {
         match self.lifecycle.state {
             SessionState::Stopped => return Ok(()),
-            SessionState::Running | SessionState::Failed => {}
+            SessionState::Running | SessionState::Paused | SessionState::Failed => {}
             state => {
                 return Err(ManagedMediaSessionStopError::Lifecycle(
                     InvalidSessionTransition {
@@ -132,6 +138,25 @@ impl<E: std::fmt::Display> std::fmt::Display for ManagedMediaSessionStopError<E>
 
 impl<E: std::error::Error + 'static> std::error::Error for ManagedMediaSessionStopError<E> {}
 
+#[derive(Debug)]
+pub enum ManagedMediaSessionControlError<E> {
+    Adapter(E),
+    Lifecycle(InvalidSessionTransition),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for ManagedMediaSessionControlError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Adapter(error) => {
+                write!(formatter, "native media session control failed: {error}")
+            }
+            Self::Lifecycle(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ManagedMediaSessionControlError<E> {}
+
 impl<S: ScreenCaptureSessionPort> ManagedMediaSession<S> {
     pub fn screen_source(&self) -> &S::Source {
         self.native.source()
@@ -140,7 +165,62 @@ impl<S: ScreenCaptureSessionPort> ManagedMediaSession<S> {
     pub fn try_next_screen_frame(
         &mut self,
     ) -> Result<Option<superiorteams_media_core::frame::VideoFrame>, S::Error> {
-        self.native.try_next_screen_frame()
+        matches!(
+            self.lifecycle.state,
+            SessionState::Running | SessionState::Stopped
+        )
+        .then(|| self.native.try_next_screen_frame())
+        .transpose()
+        .map(Option::flatten)
+    }
+}
+
+impl<S: ScreenCapturePausePort> ManagedMediaSession<S> {
+    /// Pause an optional pause-capable native screen stream. Repeated pause
+    /// calls are idempotent; a failed adapter operation leaves the state
+    /// unchanged so the caller can retry or continue using the session.
+    pub fn pause(&mut self) -> Result<(), ManagedMediaSessionControlError<S::Error>> {
+        match self.lifecycle.state {
+            SessionState::Paused => return Ok(()),
+            SessionState::Running => {}
+            state => {
+                return Err(ManagedMediaSessionControlError::Lifecycle(
+                    InvalidSessionTransition {
+                        from: state,
+                        to: SessionState::Paused,
+                    },
+                ));
+            }
+        }
+        self.native
+            .pause()
+            .map_err(ManagedMediaSessionControlError::Adapter)?;
+        self.lifecycle
+            .transition(SessionState::Paused)
+            .map_err(ManagedMediaSessionControlError::Lifecycle)
+    }
+
+    /// Resume a paused native screen stream. Repeated resume calls are
+    /// idempotent; failed operations leave the session paused for bounded retry.
+    pub fn resume(&mut self) -> Result<(), ManagedMediaSessionControlError<S::Error>> {
+        match self.lifecycle.state {
+            SessionState::Running => return Ok(()),
+            SessionState::Paused => {}
+            state => {
+                return Err(ManagedMediaSessionControlError::Lifecycle(
+                    InvalidSessionTransition {
+                        from: state,
+                        to: SessionState::Running,
+                    },
+                ));
+            }
+        }
+        self.native
+            .resume()
+            .map_err(ManagedMediaSessionControlError::Adapter)?;
+        self.lifecycle
+            .transition(SessionState::Running)
+            .map_err(ManagedMediaSessionControlError::Lifecycle)
     }
 }
 

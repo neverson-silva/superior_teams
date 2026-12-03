@@ -34,11 +34,12 @@ pub use superiorteams_media_application::{
     AudioService, BufferedAudioPlaybackSessionPort, CameraCapturePort, CameraCaptureSessionPort,
     CameraCaptureStartError, CameraService, CapabilityDiscoveryPort, DeviceInventoryPort,
     DeviceService, DiagnosticsService, GpuVideoPort, InterleavedAudioPlaybackSessionPort,
-    ManagedAudioCapture, ManagedCameraCapture, ManagedMediaSession, ManagedMediaSessionPort,
-    ManagedMediaSessionStopError, ManagedScreenCapture, MicrophoneCapturePort,
-    NativeFrameImportPort, PermissionPort, PermissionService, ScreenCapturePort,
-    ScreenCaptureSessionPort, ScreenCaptureSnapshotPort, ScreenCaptureStartError,
-    ScreenPickerCapturePort, ScreenSharingService, SystemAudioCapturePort,
+    ManagedAudioCapture, ManagedCameraCapture, ManagedMediaSession,
+    ManagedMediaSessionControlError, ManagedMediaSessionPort, ManagedMediaSessionStopError,
+    ManagedScreenAudioCapture, ManagedScreenCapture, MicrophoneCapturePort, NativeFrameImportPort,
+    PermissionPort, PermissionService, ScreenAudioCaptureStartError, ScreenAudioCaptureStopError,
+    ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
+    ScreenCaptureStartError, ScreenPickerCapturePort, ScreenSharingService, SystemAudioCapturePort,
     TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
     VideoCompositorPort, VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort,
     VideoEncoderPort, VideoEncoderSessionPort, VideoFrameCaptureSessionPort, VideoPresentationPort,
@@ -52,7 +53,8 @@ pub use superiorteams_media_platform::{
 #[cfg(target_os = "macos")]
 pub use superiorteams_media_platform::{
     MacAudioCaptureConfig, MacAudioPlaybackConfig, MacCameraCaptureRequest, MacScreenCaptureConfig,
-    MacScreenCaptureRequest, MacVideoDecoderRequest, MacVideoEncoderRequest,
+    MacScreenCaptureDynamicRange, MacScreenCaptureRequest, MacVideoDecoderRequest,
+    MacVideoEncoderRequest,
 };
 
 /// Public engine handle. A caller may independently assemble each application

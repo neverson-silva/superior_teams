@@ -50,6 +50,7 @@ struct YuvToRgbParameters {
     uint viewport_width;
     uint viewport_height;
     uint hdr_transfer;
+    uint hdr_primaries;
 };
 
 float3 pq_to_relative_100_nits(float3 encoded) {
@@ -79,15 +80,21 @@ float3 hlg_to_relative_100_nits(float3 encoded) {
     return pow(scene_linear, 1.2) * 10.0;
 }
 
-float3 hdr_to_sdr_srgb(float3 encoded, uint transfer) {
-    const float3 linear_2020 = transfer == 1
+float3 hdr_to_sdr_srgb(float3 encoded, uint transfer, uint primaries) {
+    const float3 linear_source = transfer == 1
         ? pq_to_relative_100_nits(encoded)
         : hlg_to_relative_100_nits(encoded);
-    const float3 linear_709 = max(float3(
-        dot(linear_2020, float3( 1.660491, -0.587641, -0.072850)),
-        dot(linear_2020, float3(-0.124550,  1.132900, -0.008349)),
-        dot(linear_2020, float3(-0.018151, -0.100579,  1.118730))
-    ), 0.0);
+    const float3 linear_709 = primaries == 1
+        ? max(float3(
+            dot(linear_source, float3( 1.660491, -0.587641, -0.072850)),
+            dot(linear_source, float3(-0.124550,  1.132900, -0.008349)),
+            dot(linear_source, float3(-0.018151, -0.100579,  1.118730))
+        ), 0.0)
+        : max(float3(
+            dot(linear_source, float3( 1.224745, -0.224904,  0.000000)),
+            dot(linear_source, float3(-0.042058,  1.042081,  0.000000)),
+            dot(linear_source, float3(-0.019642, -0.078655,  1.098537))
+        ), 0.0);
     const float luminance = dot(linear_709, float3(0.2126, 0.7152, 0.0722));
     const float mapped_luminance = luminance <= 1.0
         ? luminance * 0.8
@@ -144,7 +151,7 @@ kernel void yuv420_to_bgra(
         y + parameters.blue_u * u
     ), 0.0, 1.0);
     if (parameters.hdr_transfer != 0) {
-        rgb = hdr_to_sdr_srgb(rgb, parameters.hdr_transfer);
+        rgb = hdr_to_sdr_srgb(rgb, parameters.hdr_transfer, parameters.hdr_primaries);
     }
     output.write(float4(rgb, 1.0), output_position);
 }
@@ -416,6 +423,7 @@ struct YuvToRgbParameters {
     viewport_width: u32,
     viewport_height: u32,
     hdr_transfer: u32,
+    hdr_primaries: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -428,16 +436,26 @@ enum YuvTextureFormat {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HdrTransfer {
     None,
-    Pq,
-    Hlg,
+    Bt2020Pq,
+    Bt2020Hlg,
+    DisplayP3Pq,
+    DisplayP3Hlg,
 }
 
 impl HdrTransfer {
     const fn shader_value(self) -> u32 {
         match self {
             Self::None => 0,
-            Self::Pq => 1,
-            Self::Hlg => 2,
+            Self::Bt2020Pq | Self::DisplayP3Pq => 1,
+            Self::Bt2020Hlg | Self::DisplayP3Hlg => 2,
+        }
+    }
+
+    const fn primaries_shader_value(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Bt2020Pq | Self::Bt2020Hlg => 1,
+            Self::DisplayP3Pq | Self::DisplayP3Hlg => 2,
         }
     }
 }
@@ -512,6 +530,7 @@ impl YuvToRgbParameters {
             viewport_width: viewport.width,
             viewport_height: viewport.height,
             hdr_transfer: hdr_transfer.shader_value(),
+            hdr_primaries: hdr_transfer.primaries_shader_value(),
         }
     }
 }
@@ -791,10 +810,10 @@ impl MacMetalVideoProcessor {
         )
     }
 
-    /// Convert BT.2020 P010 PQ/HLG into sRGB BGRA8 on Metal. The shader
-    /// linearizes the HDR transfer, converts BT.2020 primaries to BT.709,
-    /// applies a bounded shoulder with 80% linear SDR reference white, and
-    /// encodes sRGB. Shared output is intended only for direct-buffer diagnostics.
+    /// Convert BT.2020 or Display P3 P010 PQ/HLG into sRGB BGRA8 on Metal.
+    /// The shader linearizes the HDR transfer, converts source primaries to
+    /// BT.709, applies a bounded shoulder with 80% linear SDR reference white,
+    /// and encodes sRGB. Shared output is intended only for direct-buffer diagnostics.
     pub fn submit_imported_p010_to_sdr_bgra_with_colorimetry(
         &self,
         input: ImportedMetalFrame,
@@ -802,8 +821,12 @@ impl MacMetalVideoProcessor {
         output_storage: MacMetalOutputStorage,
     ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
         let conversion = MacMetalYuvConversion::resolve_colorimetry(colorimetry);
-        if colorimetry.primaries != ColorPrimaries::Bt2020
-            || colorimetry.matrix != MatrixCoefficients::Bt2020
+        let source_primaries = match (colorimetry.primaries, colorimetry.matrix) {
+            (ColorPrimaries::Bt2020, MatrixCoefficients::Bt2020) => ColorPrimaries::Bt2020,
+            (ColorPrimaries::DisplayP3, MatrixCoefficients::Bt709) => ColorPrimaries::DisplayP3,
+            _ => ColorPrimaries::Unknown,
+        };
+        if source_primaries == ColorPrimaries::Unknown
             || colorimetry.range == ColorRange::Unknown
             || conversion.used_matrix_fallback
             || conversion.used_range_fallback
@@ -812,9 +835,11 @@ impl MacMetalVideoProcessor {
                 colorimetry,
             ));
         }
-        let hdr_transfer = match colorimetry.transfer {
-            TransferFunction::Pq => HdrTransfer::Pq,
-            TransferFunction::Hlg => HdrTransfer::Hlg,
+        let hdr_transfer = match (source_primaries, colorimetry.transfer) {
+            (ColorPrimaries::Bt2020, TransferFunction::Pq) => HdrTransfer::Bt2020Pq,
+            (ColorPrimaries::Bt2020, TransferFunction::Hlg) => HdrTransfer::Bt2020Hlg,
+            (ColorPrimaries::DisplayP3, TransferFunction::Pq) => HdrTransfer::DisplayP3Pq,
+            (ColorPrimaries::DisplayP3, TransferFunction::Hlg) => HdrTransfer::DisplayP3Hlg,
             _ => {
                 return Err(MacMetalVideoProcessError::UnsupportedHdrColorimetry(
                     colorimetry,
@@ -1876,22 +1901,42 @@ fn output_colorimetry_for_processing(
     input_format: PixelFormat,
     input: Colorimetry,
 ) -> Result<(HdrTransfer, Colorimetry), MacMetalVideoProcessError> {
-    let hdr_transfer = match (input_format, input.transfer) {
-        (PixelFormat::P010, TransferFunction::Pq)
-            if input.primaries == ColorPrimaries::Bt2020
-                && input.matrix == MatrixCoefficients::Bt2020
-                && input.range != ColorRange::Unknown =>
-        {
-            HdrTransfer::Pq
-        }
-        (PixelFormat::P010, TransferFunction::Hlg)
-            if input.primaries == ColorPrimaries::Bt2020
-                && input.matrix == MatrixCoefficients::Bt2020
-                && input.range != ColorRange::Unknown =>
-        {
-            HdrTransfer::Hlg
-        }
-        (_, TransferFunction::Pq | TransferFunction::Hlg) => {
+    let hdr_transfer = match (
+        input_format,
+        input.primaries,
+        input.matrix,
+        input.range,
+        input.transfer,
+    ) {
+        (
+            PixelFormat::P010,
+            ColorPrimaries::Bt2020,
+            MatrixCoefficients::Bt2020,
+            range,
+            TransferFunction::Pq,
+        ) if range != ColorRange::Unknown => HdrTransfer::Bt2020Pq,
+        (
+            PixelFormat::P010,
+            ColorPrimaries::Bt2020,
+            MatrixCoefficients::Bt2020,
+            range,
+            TransferFunction::Hlg,
+        ) if range != ColorRange::Unknown => HdrTransfer::Bt2020Hlg,
+        (
+            PixelFormat::P010,
+            ColorPrimaries::DisplayP3,
+            MatrixCoefficients::Bt709,
+            range,
+            TransferFunction::Pq,
+        ) if range != ColorRange::Unknown => HdrTransfer::DisplayP3Pq,
+        (
+            PixelFormat::P010,
+            ColorPrimaries::DisplayP3,
+            MatrixCoefficients::Bt709,
+            range,
+            TransferFunction::Hlg,
+        ) if range != ColorRange::Unknown => HdrTransfer::DisplayP3Hlg,
+        (_, _, _, _, TransferFunction::Pq | TransferFunction::Hlg) => {
             return Err(MacMetalVideoProcessError::UnsupportedHdrColorimetry(input));
         }
         _ => HdrTransfer::None,
@@ -2404,7 +2449,7 @@ impl fmt::Display for MacMetalVideoProcessError {
             ),
             Self::UnsupportedHdrColorimetry(colorimetry) => write!(
                 formatter,
-                "HDR tone mapping requires explicit BT.2020 matrix/primaries and PQ or HLG transfer metadata; got {colorimetry:?}"
+                "HDR tone mapping requires a supported explicit BT.2020 or Display P3 matrix/primaries with PQ or HLG transfer metadata; got {colorimetry:?}"
             ),
             Self::UnexpectedTextureFormat => formatter.write_str(
                 "video conversion requires supported YUV planes or packed YUYV and BGRA8 output textures",

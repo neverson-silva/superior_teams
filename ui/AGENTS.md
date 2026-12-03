@@ -28,6 +28,12 @@ Estas regras se aplicam ao SuperiorTeams em todo o repositório. Preserve o comp
 - Não declare suporte real a um sistema operacional, backend de mídia ou captura de tela sem distinguir o que foi compilado do que foi executado e validado nesse ambiente.
 - Para câmera, áudio, efeitos, reuniões e compartilhamento, preserve inicialização rápida, liberação correta de recursos e comportamento claro quando permissões ou serviços do sistema não estiverem disponíveis.
 
+### Chamadas e reuniões pela rede
+
+- Use a Native Media Engine do projeto para captura de microfone, câmera e tela, processamento, codecs e reprodução. Integre a engine ao backend Rust do Tauri pela fachada `MediaEngine::for_host()`. Mantenha frames, PCM e superfícies no lado nativo e exponha comandos, estado e eventos à UI. [Checklist da engine](../docs/media-engine/PLATFORM_CHECKLIST_V2.md#chamadas-pela-rede-e-consumo-da-api)
+- Use o crate externo `rtc`, escrito em Rust, como implementação WebRTC para chamadas e reuniões. Mantenha a dependência no backend Tauri ou em um adapter pertencente ao aplicativo. Delegue ao crate os protocolos WebRTC, como ICE, DTLS e RTP/RTCP. [Documentação do crate rtc](https://docs.rs/rtc/latest/rtc/)
+- Conecte o `rtc` Sans-I/O aos sockets, ao loop de eventos e aos timers do host. O aplicativo fornece a sinalização, gerencia a sessão de chamada ou reunião e liga a mídia da engine às tracks do RTC. Valide a interoperabilidade nos fluxos reais do aplicativo. O aceite standalone da engine é feito no laboratório próprio por OS ou perfil. [Sinalização e loop de eventos de rtc](https://docs.rs/rtc/latest/rtc/#core-api-methods)
+
 ## APIs e engenharia reversa
 
 - Não invente endpoints, permissões, escopos, parâmetros ou comportamento de serviços. Confirme contratos no código e nas fontes disponíveis antes de alterar chamadas externas.

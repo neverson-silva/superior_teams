@@ -11,6 +11,20 @@ fn session_follows_create_start_run_stop_lifecycle() {
 }
 
 #[test]
+fn pause_and_resume_are_explicit_lifecycle_transitions() {
+    let mut session = MediaSession::new("screen-share");
+    session.transition(SessionState::Starting).unwrap();
+    session.transition(SessionState::Running).unwrap();
+    session.transition(SessionState::Paused).unwrap();
+    assert_eq!(session.state, SessionState::Paused);
+    session.transition(SessionState::Running).unwrap();
+    session.transition(SessionState::Paused).unwrap();
+    session.transition(SessionState::Stopping).unwrap();
+    session.transition(SessionState::Stopped).unwrap();
+    assert_eq!(session.state, SessionState::Stopped);
+}
+
+#[test]
 fn start_is_not_idempotently_allowed_twice() {
     let mut session = MediaSession::new("local-preview");
     session.transition(SessionState::Starting).unwrap();

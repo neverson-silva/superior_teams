@@ -1,8 +1,9 @@
+use std::ptr::NonNull;
 use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -16,18 +17,24 @@ use objc2::{
     runtime::{Bool, ProtocolObject},
 };
 use objc2_av_foundation::{
-    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
-    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput,
+    AVCaptureDeviceWasDisconnectedNotification, AVCaptureOutput, AVCaptureSession,
+    AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification, AVCaptureVideoDataOutput,
+    AVCaptureVideoDataOutputSampleBufferDelegate, AVError,
 };
 use objc2_core_media::{CMClock, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
-use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSDictionary, NSError, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSString,
+};
 use superiorteams_media_core::{
-    frame::VideoFrame,
+    frame::{FrameRotation, FrameTransform, VideoFrame},
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
 use super::clock::{host_clock_now_ns, to_host_clock_time};
-use super::core_video::frame_from_pixel_buffer;
+use super::core_video::frame_from_pixel_buffer_with_transform;
+use super::usb::usb_camera_is_present;
 use super::{camera_authorization_status, discover_camera_devices};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +79,10 @@ pub fn discover_cameras() -> Result<Vec<MacCameraDeviceInfo>, MacCameraCaptureEr
         .map(|devices| {
             devices
                 .into_iter()
+                .filter(|device| {
+                    let unique_id = unsafe { device.uniqueID().to_string() };
+                    usb_camera_is_present(&unique_id).unwrap_or(true)
+                })
                 .map(|device| unsafe {
                     let active_frame_duration = device.activeVideoMinFrameDuration();
                     let active_frame_rate_fps = active_frame_duration.seconds();
@@ -212,6 +223,8 @@ pub struct MacCameraCaptureMetrics {
     /// Last Core Video four-character pixel format reported by AVFoundation.
     pub last_pixel_format_fourcc: Option<u32>,
     pub synchronization_clock_available: bool,
+    /// Rotation and mirror applied by the AVFoundation data-output connection.
+    pub frame_transform: Option<FrameTransform>,
 
     pub timestamp_fallbacks: u64,
     pub deferred_release_overflows: u64,
@@ -223,6 +236,7 @@ pub struct MacCameraCapture {
     worker: Option<JoinHandle<Result<(), MacCameraCaptureError>>>,
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
+    frame_transform: Option<FrameTransform>,
 }
 
 impl MacCameraCapture {
@@ -293,11 +307,14 @@ impl MacCameraCapture {
     ) -> Result<Self, MacCameraCaptureError> {
         let frames = Arc::new(VideoFrameQueue::new(queue_capacity)?);
         let stats = Arc::new(CaptureStats::default());
-        let (command_tx, command_rx) = mpsc::sync_channel(1);
+        // A single bounded channel wakes the session worker for both stop
+        // requests and deferred frame releases. Keep one extra slot for the
+        // control message beyond the configured frame-queue capacity.
+        let (command_tx, command_rx) = mpsc::sync_channel(frames.capacity().saturating_add(1));
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(frames.capacity());
         let worker_frames = Arc::clone(&frames);
         let worker_stats = Arc::clone(&stats);
+        let release_tx = command_tx.clone();
         let worker = thread::Builder::new()
             .name("superiorteams-avfoundation-camera".into())
             .spawn(move || {
@@ -306,7 +323,6 @@ impl MacCameraCapture {
                     worker_frames,
                     worker_stats,
                     release_tx,
-                    release_rx,
                     command_rx,
                     ready_tx,
                 )
@@ -314,11 +330,12 @@ impl MacCameraCapture {
             .map_err(|error| MacCameraCaptureError::WorkerStart(error.to_string()))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(frame_transform)) => Ok(Self {
                 commands: Some(command_tx),
                 worker: Some(worker),
                 frames,
                 stats,
+                frame_transform,
             }),
             Ok(Err(error)) => {
                 let _ = worker.join();
@@ -352,6 +369,7 @@ impl MacCameraCapture {
                 .stats
                 .synchronization_clock_available
                 .load(Ordering::Relaxed),
+            frame_transform: self.frame_transform,
             timestamp_fallbacks: self.stats.timestamp_fallbacks.load(Ordering::Relaxed),
             deferred_release_overflows: self.stats.release_overflows.load(Ordering::Relaxed),
             queue: self.frames.metrics(),
@@ -507,6 +525,7 @@ struct CaptureStats {
 
 enum CameraCommand {
     Stop,
+    ReleaseFrame(VideoFrame),
 }
 
 enum CameraDeviceSelector {
@@ -518,10 +537,9 @@ fn run_camera_session(
     selector: CameraDeviceSelector,
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
-    release_tx: SyncSender<VideoFrame>,
-    release_rx: Receiver<VideoFrame>,
+    release_tx: SyncSender<CameraCommand>,
     commands: Receiver<CameraCommand>,
-    ready: SyncSender<Result<(), MacCameraCaptureError>>,
+    ready: SyncSender<Result<Option<FrameTransform>, MacCameraCaptureError>>,
 ) -> Result<(), MacCameraCaptureError> {
     let authorization =
         camera_authorization_status().map_err(MacCameraCaptureError::CameraDiscovery)?;
@@ -537,7 +555,14 @@ fn run_camera_session(
         return Err(MacCameraCaptureError::CameraPermission(label.into()));
     }
 
-    let devices = discover_camera_devices().map_err(MacCameraCaptureError::CameraDiscovery)?;
+    let devices = discover_camera_devices()
+        .map_err(MacCameraCaptureError::CameraDiscovery)?
+        .into_iter()
+        .filter(|candidate| {
+            let unique_id = unsafe { candidate.uniqueID().to_string() };
+            usb_camera_is_present(&unique_id).unwrap_or(true)
+        })
+        .collect::<Vec<_>>();
     if devices.is_empty() {
         let error = MacCameraCaptureError::NoCamera;
         let _ = ready.send(Err(error));
@@ -604,7 +629,10 @@ fn run_camera_session(
             device.uniqueID().to_string(),
         )
     };
-    if !unsafe { device.isConnected() } {
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let disconnect_observation =
+        CameraDisconnectionObservation::for_device(&device, Arc::clone(&disconnected));
+    if camera_was_disconnected(&device, &disconnected) {
         let error = MacCameraCaptureError::DeviceDisconnected(identity.clone());
         let _ = ready.send(Err(error));
         return Err(MacCameraCaptureError::DeviceDisconnected(identity));
@@ -623,6 +651,8 @@ fn run_camera_session(
             }
         })?;
     let session = unsafe { AVCaptureSession::new() };
+    let session_error_observation =
+        CameraRuntimeErrorObservation::for_session(&session, Arc::clone(&disconnected));
     if !unsafe { session.canAddInput(&input) } {
         let error = MacCameraCaptureError::SessionRejectedInput;
         let _ = ready.send(Err(error));
@@ -653,9 +683,6 @@ fn run_camera_session(
             Ok(lease) => Some(lease),
             Err(error) => {
                 unsafe { session.commitConfiguration() };
-                while let Ok(frame) = release_rx.try_recv() {
-                    drop(frame);
-                }
                 let message = match error {
                     MacCameraCaptureError::CameraFormatConfiguration(message) => message,
                     other => other.to_string(),
@@ -669,31 +696,38 @@ fn run_camera_session(
     } else {
         None
     };
-    unsafe {
-        session.commitConfiguration();
-        session.startRunning();
-    }
-    if !unsafe { session.isRunning() } {
-        unsafe { session.stopRunning() };
-        while let Ok(frame) = release_rx.try_recv() {
-            drop(frame);
-        }
+    unsafe { session.commitConfiguration() };
+    let frame_transform = camera_video_connection_transform(&output);
+    if format_lease.is_some() && inject_session_start_failure_after_format_lease() {
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
         let _ = ready.send(Err(MacCameraCaptureError::SessionDidNotStart));
         return Err(MacCameraCaptureError::SessionDidNotStart);
     }
+    unsafe { session.startRunning() };
+    if !unsafe { session.isRunning() } {
+        unsafe { session.stopRunning() };
+        if let Some(lease) = format_lease.as_mut() {
+            lease.restore()?;
+        }
+        if camera_was_disconnected(&device, &disconnected) {
+            let _ = ready.send(Err(MacCameraCaptureError::DeviceDisconnected(
+                identity.clone(),
+            )));
+            return Err(MacCameraCaptureError::DeviceDisconnected(identity));
+        } else {
+            let _ = ready.send(Err(MacCameraCaptureError::SessionDidNotStart));
+            return Err(MacCameraCaptureError::SessionDidNotStart);
+        }
+    }
     if let Some(lease) = format_lease.as_mut() {
         lease.release_configuration_lock();
     }
-    if !unsafe { device.isConnected() } {
+    if camera_was_disconnected(&device, &disconnected) {
         unsafe {
             session.stopRunning();
             output.setSampleBufferDelegate_queue(None, None);
-        }
-        while let Ok(frame) = release_rx.try_recv() {
-            drop(frame);
         }
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
@@ -711,12 +745,13 @@ fn run_camera_session(
         .store(synchronization_clock.is_some(), Ordering::Relaxed);
     let delegate = CameraFrameDelegate::new(CameraFrameDelegateIvars {
         frames,
-        stats,
+        stats: Arc::clone(&stats),
         release_frames: release_tx,
         sequence: AtomicU64::new(0),
         camera_name: name,
         device_identity: identity.clone(),
         synchronization_clock,
+        frame_transform,
     });
     let callback_queue = DispatchQueue::new(
         "com.superiorteams.media.avfoundation.video-output",
@@ -727,7 +762,7 @@ fn run_camera_session(
     unsafe {
         output.setSampleBufferDelegate_queue(Some(protocol_delegate), Some(&callback_queue));
     }
-    if ready.send(Ok(())).is_err() {
+    if ready.send(Ok(frame_transform)).is_err() {
         unsafe {
             session.stopRunning();
             output.setSampleBufferDelegate_queue(None, None);
@@ -735,9 +770,7 @@ fn run_camera_session(
         callback_queue.exec_sync(|| {});
         drop(delegate);
         drop(callback_queue);
-        while let Ok(frame) = release_rx.try_recv() {
-            drop(frame);
-        }
+        drain_camera_release_frames(&commands);
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
@@ -745,25 +778,43 @@ fn run_camera_session(
     }
 
     let mut termination_error = None;
+    let mut last_frame_count = stats.received.load(Ordering::Relaxed);
+    let mut last_frame_at = std::time::Instant::now();
+    let mut last_usb_presence_check = std::time::Instant::now();
     loop {
-        while let Ok(frame) = release_rx.try_recv() {
-            drop(frame);
+        let stop_requested = match commands.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(CameraCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Ok(CameraCommand::ReleaseFrame(frame)) => {
+                drop(frame);
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+        };
+
+        let frame_count = stats.received.load(Ordering::Relaxed);
+        if frame_count != last_frame_count {
+            last_frame_count = frame_count;
+            last_frame_at = std::time::Instant::now();
         }
-        match commands.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(CameraCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if !unsafe { device.isConnected() } {
-                    termination_error =
-                        Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
-                }
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !unsafe { device.isConnected() } {
-                    termination_error =
-                        Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
-                    break;
-                }
-            }
+
+        let avfoundation_reports_disconnect = camera_was_disconnected(&device, &disconnected);
+        let usb_registry_reports_disconnect = if stop_requested {
+            usb_camera_is_present(&identity) == Some(false)
+        } else if last_frame_at.elapsed() >= std::time::Duration::from_secs(2)
+            && last_usb_presence_check.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            last_usb_presence_check = std::time::Instant::now();
+            usb_camera_is_present(&identity) == Some(false)
+        } else {
+            false
+        };
+
+        if avfoundation_reports_disconnect || usb_registry_reports_disconnect {
+            termination_error = Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
+            break;
+        }
+        if stop_requested {
+            break;
         }
     }
     unsafe {
@@ -775,13 +826,154 @@ fn run_camera_session(
     callback_queue.exec_sync(|| {});
     drop(delegate);
     drop(callback_queue);
-    while let Ok(frame) = release_rx.try_recv() {
-        drop(frame);
+    drain_camera_release_frames(&commands);
+    // Some USB devices keep reporting `isConnected` while their active
+    // AVCaptureSession still owns the input. Recheck after stopping the graph
+    // and refreshing AVFoundation's device inventory so unplug events are not
+    // lost just because the session had not released the device yet.
+    let missing_from_inventory = discover_camera_devices()
+        .map(|devices| {
+            !devices
+                .iter()
+                .any(|candidate| unsafe { candidate.uniqueID().to_string() } == identity)
+        })
+        .unwrap_or(false);
+    let missing_from_usb_registry = usb_camera_is_present(&identity) == Some(false);
+    if termination_error.is_none()
+        && (camera_was_disconnected(&device, &disconnected)
+            || missing_from_inventory
+            || missing_from_usb_registry)
+    {
+        termination_error = Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
     }
+    drop(disconnect_observation);
+    drop(session_error_observation);
     if let Some(lease) = format_lease.as_mut() {
         lease.restore()?;
     }
     termination_error.map_or(Ok(()), Err)
+}
+
+fn inject_session_start_failure_after_format_lease() -> bool {
+    #[cfg(feature = "test-fault-injection")]
+    {
+        return std::env::var_os("SUPERIORTEAMS_TEST_CAMERA_FAIL_AFTER_FORMAT_LEASE").is_some();
+    }
+    #[cfg(not(feature = "test-fault-injection"))]
+    {
+        false
+    }
+}
+
+fn drain_camera_release_frames(commands: &Receiver<CameraCommand>) {
+    while let Ok(command) = commands.try_recv() {
+        if let CameraCommand::ReleaseFrame(frame) = command {
+            drop(frame);
+        }
+    }
+}
+
+fn camera_was_disconnected(device: &AVCaptureDevice, notification: &AtomicBool) -> bool {
+    notification.load(Ordering::Acquire) || !unsafe { device.isConnected() }
+}
+
+struct CameraDisconnectionObservation {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl CameraDisconnectionObservation {
+    fn for_device(device: &AVCaptureDevice, disconnected: Arc<AtomicBool>) -> Self {
+        let center = NSNotificationCenter::defaultCenter();
+        let expected_unique_id: Arc<str> = unsafe { device.uniqueID().to_string() }.into();
+        let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            // AVFoundation may post a different wrapper instance for the
+            // disconnected notification. Match its stable unique ID instead
+            // of filtering NSNotificationCenter by Objective-C object pointer.
+            let Some(object) = (unsafe { _notification.as_ref() }).object() else {
+                return;
+            };
+            let Ok(disconnected_device) = object.downcast::<AVCaptureDevice>() else {
+                return;
+            };
+            let unique_id = unsafe { disconnected_device.uniqueID().to_string() };
+            if unique_id == expected_unique_id.as_ref() {
+                disconnected.store(true, Ordering::Release);
+            }
+        });
+        // SAFETY: AVFoundation posts this notification with the device as its
+        // object. The callback is thread-safe and only flips an atomic flag;
+        // it performs no AVFoundation calls or blocking work.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(AVCaptureDeviceWasDisconnectedNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        Self { center, token }
+    }
+}
+
+impl Drop for CameraDisconnectionObservation {
+    fn drop(&mut self) {
+        let observer: Retained<objc2::runtime::AnyObject> = self.token.clone().into();
+        // SAFETY: `token` is the observer returned by this center and is still
+        // retained for the full registration lifetime.
+        unsafe { self.center.removeObserver(&observer) };
+    }
+}
+
+struct CameraRuntimeErrorObservation {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<objc2::runtime::ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl CameraRuntimeErrorObservation {
+    fn for_session(session: &AVCaptureSession, disconnected: Arc<AtomicBool>) -> Self {
+        let center = NSNotificationCenter::defaultCenter();
+        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            let Some(user_info) = (unsafe { notification.as_ref() }).userInfo() else {
+                return;
+            };
+            // AVCaptureSession documents this entry as an NSError.
+            let user_info: &NSDictionary<NSString, objc2::runtime::AnyObject> =
+                unsafe { user_info.cast_unchecked() };
+            let Some(error) = (unsafe { user_info.objectForKey(AVCaptureSessionErrorKey) }) else {
+                return;
+            };
+            let Ok(error) = error.downcast::<NSError>() else {
+                return;
+            };
+            if error.code() == AVError::DeviceWasDisconnected.0
+                || error.code() == AVError::DeviceNotConnected.0
+            {
+                disconnected.store(true, Ordering::Release);
+            }
+        });
+        // SAFETY: the notification object is this AVCaptureSession instance;
+        // the callback only reads its documented NSError payload and sets an
+        // atomic flag for the capture worker.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(AVCaptureSessionRuntimeErrorNotification),
+                Some(session),
+                None,
+                &block,
+            )
+        };
+        Self { center, token }
+    }
+}
+
+impl Drop for CameraRuntimeErrorObservation {
+    fn drop(&mut self) {
+        let observer: Retained<objc2::runtime::AnyObject> = self.token.clone().into();
+        // SAFETY: `token` is the observer returned by this center and is still
+        // retained for the full registration lifetime.
+        unsafe { self.center.removeObserver(&observer) };
+    }
 }
 
 fn find_native_camera_format(
@@ -902,14 +1094,45 @@ impl Drop for ActiveCameraFormatLease {
     }
 }
 
+/// Pin AVFoundation's video-data output to native sensor orientation and
+/// unmirrored pixels before the session starts. This transform is attached to
+/// each retained Core Video frame so consumers never infer selfie semantics.
+fn camera_video_connection_transform(output: &AVCaptureVideoDataOutput) -> Option<FrameTransform> {
+    let connection = unsafe { output.connections() }.firstObject()?;
+    unsafe {
+        if !connection.isVideoRotationAngleSupported(0.0) {
+            return None;
+        }
+        connection.setVideoRotationAngle(0.0);
+
+        if connection.isVideoMirroringSupported() {
+            connection.setAutomaticallyAdjustsVideoMirroring(false);
+            connection.setVideoMirrored(false);
+        }
+
+        let rotation = match connection.videoRotationAngle() {
+            0.0 => FrameRotation::Degrees0,
+            90.0 => FrameRotation::Degrees90,
+            180.0 => FrameRotation::Degrees180,
+            270.0 => FrameRotation::Degrees270,
+            _ => return None,
+        };
+        Some(FrameTransform {
+            rotation,
+            mirrored: connection.isVideoMirrored(),
+        })
+    }
+}
+
 struct CameraFrameDelegateIvars {
     frames: Arc<VideoFrameQueue>,
     stats: Arc<CaptureStats>,
-    release_frames: SyncSender<VideoFrame>,
+    release_frames: SyncSender<CameraCommand>,
     sequence: AtomicU64,
     camera_name: String,
     device_identity: String,
     synchronization_clock: Option<Retained<CMClock>>,
+    frame_transform: Option<FrameTransform>,
 }
 
 define_class!(
@@ -958,7 +1181,7 @@ define_class!(
             // time, when a source timestamp could not be normalized.
             let invalid_timestamp = unsafe { objc2_core_media::kCMTimeInvalid };
             let presentation_time = presentation_time.unwrap_or(invalid_timestamp);
-            let result = frame_from_pixel_buffer(
+            let result = frame_from_pixel_buffer_with_transform(
                 pixel_buffer,
                 &self.ivars().camera_name,
                 &self.ivars().device_identity,
@@ -968,6 +1191,7 @@ define_class!(
                     .saturating_add(1),
                 presentation_time,
                 u128::from(arrival_time_ns),
+                self.ivars().frame_transform,
             );
             let Ok((frame, resource)) = result else {
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -981,14 +1205,20 @@ define_class!(
                 }
             };
             if let Some(evicted) = self.ivars().frames.push_latest(frame) {
-                match self.ivars().release_frames.try_send(evicted) {
+                match self
+                    .ivars()
+                    .release_frames
+                    .try_send(CameraCommand::ReleaseFrame(evicted))
+                {
                     Ok(()) => {}
-                    Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => {
+                    Err(TrySendError::Full(command) | TrySendError::Disconnected(command)) => {
                         self.ivars()
                             .stats
                             .release_overflows
                             .fetch_add(1, Ordering::Relaxed);
-                        drop(frame);
+                        if let CameraCommand::ReleaseFrame(frame) = command {
+                            drop(frame);
+                        }
                     }
                 }
             }

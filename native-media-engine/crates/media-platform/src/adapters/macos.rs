@@ -8,8 +8,8 @@ use crate::{
 use crate::{
     MacCameraDeviceInfo, discover_cameras, request_camera_access, request_microphone_access,
 };
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::{rc::Rc, sync::Arc};
 use superiorteams_media_application::ports::foundation::{
     CameraAccess, DeviceInventoryPort, MicrophoneAccess, PermissionPort,
 };
@@ -46,7 +46,7 @@ use superiorteams_media_application::ports::camera_video::{
     CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
 };
 use superiorteams_media_application::ports::screen_sharing::{
-    ScreenCapturePort, ScreenCaptureSessionPort, ScreenPickerCapturePort,
+    ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenPickerCapturePort,
 };
 use superiorteams_media_application::ports::session::ManagedMediaSessionPort;
 use superiorteams_media_application::ports::video_codec::{
@@ -261,6 +261,16 @@ impl ScreenCaptureSessionPort for MacScreenCapture {
     }
 }
 
+impl ScreenCapturePausePort for MacScreenCapture {
+    fn pause(&mut self) -> Result<(), Self::Error> {
+        MacScreenCapture::pause(self)
+    }
+
+    fn resume(&mut self) -> Result<(), Self::Error> {
+        MacScreenCapture::resume(self)
+    }
+}
+
 impl AudioPlaybackPort for NativePlatformAdapters {
     type Request = MacAudioPlaybackConfig;
     type Session = MacAudioPlayback;
@@ -434,7 +444,7 @@ impl VideoProcessingPort<(ImportedMetalFrame, MacMetalYuvConversion)> for MacMet
 pub struct MacMetalCoreVideoOutputRequest {
     pub frame: ImportedMetalFrame,
     pub conversion: MacMetalYuvConversion,
-    pub output_pool: Arc<MacCoreVideoOutputPool>,
+    pub output_pool: Rc<MacCoreVideoOutputPool>,
 }
 
 impl VideoProcessingPort<MacMetalCoreVideoOutputRequest> for MacMetalVideoProcessor {

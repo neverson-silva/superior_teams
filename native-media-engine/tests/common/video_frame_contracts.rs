@@ -7,9 +7,9 @@ use std::{
 };
 
 use superiorteams_media_core::frame::{
-    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource,
-    NativeResourceKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
-    VideoFrameMetadata, VideoPlaneLayout,
+    ColorPrimaries, ColorRange, Colorimetry, FrameRotation, FrameTransform, MatrixCoefficients,
+    NativeFrameResource, NativeResourceKind, PixelFormat, TransferFunction, VideoFormat,
+    VideoFrame, VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
 };
 
 fn plane(offset: usize, row_stride: usize, rows: usize) -> VideoPlaneLayout {
@@ -62,6 +62,7 @@ fn accepts_bgra_cpu_frame_with_explicit_stride_and_colorimetry() {
     assert_eq!(frame.metadata().format.colorimetry.range, ColorRange::Full);
     assert_eq!(frame.cpu_bytes(), Some(bytes.as_ref()));
     assert_eq!(frame.native_resource_kind(), None);
+    assert_eq!(frame.frame_transform(), None);
 }
 
 #[test]
@@ -258,6 +259,7 @@ fn rejects_cpu_allocations_that_do_not_cover_every_plane() {
 struct FakeNativeResource {
     releases: Arc<AtomicUsize>,
     label: &'static str,
+    frame_transform: Option<FrameTransform>,
 }
 
 impl Drop for FakeNativeResource {
@@ -279,6 +281,10 @@ impl NativeFrameResource for FakeNativeResource {
         self.label
     }
 
+    fn frame_transform(&self) -> Option<FrameTransform> {
+        self.frame_transform
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -290,6 +296,10 @@ fn native_surface_is_retained_by_frame_clones_without_cpu_readback() {
     let resource = Arc::new(FakeNativeResource {
         releases: Arc::clone(&releases),
         label: "camera-frame",
+        frame_transform: Some(FrameTransform {
+            rotation: FrameRotation::Degrees90,
+            mirrored: true,
+        }),
     });
     let frame = VideoFrame::from_native(
         metadata(bgra_format(2, 2)),
@@ -305,6 +315,13 @@ fn native_surface_is_retained_by_frame_clones_without_cpu_readback() {
     assert_eq!(
         frame.native_resource().unwrap().device_identity(),
         Some("pci:0000:03:00.0")
+    );
+    assert_eq!(
+        frame.frame_transform(),
+        Some(FrameTransform {
+            rotation: FrameRotation::Degrees90,
+            mirrored: true,
+        })
     );
     assert!(frame.cpu_bytes().is_none());
 

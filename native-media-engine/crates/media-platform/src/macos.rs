@@ -99,9 +99,12 @@ mod metal_import;
 mod metal_process;
 mod render;
 mod screen_capture;
+mod usb;
 mod video_output_pool;
 mod video_toolbox;
 mod video_toolbox_decoder;
+
+pub use clock::MacTimestampClockDomain;
 
 pub use audio::{
     MacAudioBlock, MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureConfigError,
@@ -134,9 +137,10 @@ pub use metal_process::{
 pub use render::{MacMetalDrawable, MacMetalLayerPresenter, MacMetalRenderError};
 pub use screen_capture::{
     MacScreenApplication, MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError,
-    MacScreenCaptureError, MacScreenCaptureMetrics, MacScreenCapturePicker, MacScreenCaptureTarget,
-    MacScreenDisplay, MacScreenWindow, discover_screen_displays, discover_screen_windows,
-    request_screen_capture_access, screen_capture_access_granted,
+    MacScreenCaptureDynamicRange, MacScreenCaptureError, MacScreenCaptureMetrics,
+    MacScreenCapturePicker, MacScreenCaptureTarget, MacScreenDisplay, MacScreenWindow,
+    discover_screen_displays, discover_screen_windows, request_screen_capture_access,
+    screen_capture_access_granted, screen_capture_hdr_is_supported,
     screen_content_picker_is_supported,
 };
 pub use video_output_pool::{MacCoreVideoOutputPool, MacCoreVideoOutputPoolError};
@@ -149,18 +153,17 @@ pub use video_toolbox_decoder::{
 /// authorization state. This does not request authorization or create an
 /// AVCaptureSession/AVCaptureDeviceInput.
 fn camera_inventory() -> Vec<CapabilityRecord> {
-    // SAFETY: These are immutable AVFoundation framework constants.
-    let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
-        return vec![CapabilityRecord::new(
-            ResourceKind::Camera,
-            "avfoundation",
-            EvidenceLevel::Failed,
-            Some("AVMediaTypeVideo constant is unavailable"),
-        )];
+    let authorization = match camera_authorization_status() {
+        Ok(status) => authorization_label(status),
+        Err(error) => {
+            return vec![CapabilityRecord::new(
+                ResourceKind::Camera,
+                "avfoundation",
+                EvidenceLevel::Failed,
+                Some(error),
+            )];
+        }
     };
-
-    let authorization = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) };
-    let authorization = authorization_label(authorization);
     let devices = match discover_camera_devices() {
         Ok(devices) => devices,
         Err(error) => {
@@ -289,12 +292,31 @@ pub(super) fn discover_camera_devices() -> Result<Vec<Retained<AVCaptureDevice>>
 }
 
 pub(super) fn camera_authorization_status() -> Result<AVAuthorizationStatus, String> {
+    #[cfg(feature = "test-fault-injection")]
+    if let Some(status) = injected_camera_authorization_status() {
+        return Ok(status);
+    }
+
     // SAFETY: AVMediaTypeVideo is an immutable AVFoundation constant.
     let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
         return Err("AVMediaTypeVideo constant is unavailable".into());
     };
     // SAFETY: This reads the existing authorization status without requesting access.
     Ok(unsafe { AVCaptureDevice::authorizationStatusForMediaType(media_type) })
+}
+
+#[cfg(feature = "test-fault-injection")]
+fn injected_camera_authorization_status() -> Option<AVAuthorizationStatus> {
+    match std::env::var("SUPERIORTEAMS_TEST_MACOS_CAMERA_AUTHORIZATION")
+        .ok()?
+        .as_str()
+    {
+        "not_determined" => Some(AVAuthorizationStatus::NotDetermined),
+        "restricted" => Some(AVAuthorizationStatus::Restricted),
+        "denied" => Some(AVAuthorizationStatus::Denied),
+        "authorized" => Some(AVAuthorizationStatus::Authorized),
+        _ => None,
+    }
 }
 
 fn authorization_label(status: AVAuthorizationStatus) -> &'static str {

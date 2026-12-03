@@ -1,0 +1,35 @@
+{
+  "date": "2026-12-03",
+  "platform": {
+    "os": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "test": {
+    "name": "screen_capture_tracks_cursor_rate_and_rejects_a_closed_window_target",
+    "result": "passed",
+    "controlled_window": {
+      "visible": true,
+      "size": "640x360",
+      "title_updated_every_ms": 100,
+      "closed_automatically": true
+    }
+  },
+  "capture": {
+    "frames_complete": 170,
+    "frames_delivered": 170,
+    "observed_fps": 21.78,
+    "configured_cursor_visible": true,
+    "window_disappeared_from_inventory": true,
+    "restarting_closed_target": "WindowNotCapturable",
+    "complete_frames_after_close": 1,
+    "stream_failures": 0,
+    "cleanup": "clean"
+  },
+  "limitations": [
+    "ScreenCaptureKit did not invoke didStopWithError when the window closed; the caller stopped the stream explicitly after observing target removal.",
+    "This test does not validate physical monitor removal/reconnection or pixel-level cursor rendering."
+  ]
+}

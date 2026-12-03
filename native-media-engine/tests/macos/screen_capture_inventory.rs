@@ -2,8 +2,9 @@
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_platform::{
-    MacScreenCaptureConfig, MacScreenCaptureConfigError, collect_host_report,
-    discover_screen_displays, discover_screen_windows, screen_capture_access_granted,
+    MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureDynamicRange,
+    collect_host_report, discover_screen_displays, discover_screen_windows,
+    screen_capture_access_granted,
 };
 
 #[test]
@@ -86,4 +87,14 @@ fn screen_capture_configuration_bounds_queue_memory_and_frame_rate() {
         MacScreenCaptureConfig::new(3, 61),
         Err(MacScreenCaptureConfigError::FrameRateTooHigh { .. })
     ));
+    let default = MacScreenCaptureConfig::default();
+    assert_eq!(default.dynamic_range(), MacScreenCaptureDynamicRange::Sdr);
+    assert!(default.cursor_visible());
+    assert!(!default.with_cursor_visible(false).cursor_visible());
+    assert_eq!(
+        default
+            .with_dynamic_range(MacScreenCaptureDynamicRange::HdrCanonicalDisplay)
+            .dynamic_range(),
+        MacScreenCaptureDynamicRange::HdrCanonicalDisplay
+    );
 }

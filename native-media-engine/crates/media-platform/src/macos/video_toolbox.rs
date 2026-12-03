@@ -799,11 +799,11 @@ fn retain_parameter_sets(
     Ok((parameter_sets, nal_length_bytes))
 }
 
-fn native_parameter_set<'a>(
-    format_description: &'a CMFormatDescription,
+fn native_parameter_set(
+    format_description: &CMFormatDescription,
     codec: VideoCodec,
     index: usize,
-) -> Option<&'a [u8]> {
+) -> Option<&[u8]> {
     let mut parameter_set = ptr::null();
     let mut parameter_set_size = 0;
     // SAFETY: The caller retains format_description while this borrowed view

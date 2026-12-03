@@ -24,6 +24,14 @@ Em 02/12/2026 foram feitas três execuções equivalentes em build release, com 
 
 Os JSONs completos estão em [`evidence/macos/camera-benchmark/2026-12-02/`](evidence/macos/camera-benchmark/2026-12-02/). A repetição permite comparar esta configuração específica ao longo de mudanças futuras; ela não fecha uma baseline geral. Continua faltando medir preview/capture→present, perfis e resoluções adicionais, encode/decode, áudio, energia/termal, Instruments e sessões longas.
 
+### Repetição atual — C920 NV12 1920×1080
+
+Em 03/12/2026, duas rodadas release com warmup de 3 s e janela medida de 10 s usaram a C920 em 1920×1080 NV12, sem forçar FPS. A fonte entregou aproximadamente 24 FPS nas duas: 240 frames consumidos por rodada, PTS monotônicos, zero rejeições, drops, backpressure ou overflow de liberação. O p95 de execução GPU foi 0,592 e 0,634 ms (mediana entre as duas rodadas: 0,613 ms); CPU foi 6,16% e 5,24% de um core (mediana: 5,70%); RSS high-water foi 124.223.488 e 124.239.872 bytes. O pico amostrado Metal device-wide foi 307.216.384 bytes nas duas rodadas; isso pode incluir outros processos. Evidências: [`c920-1080p-default-run-01.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-01.json) e [`c920-1080p-default-run-02.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-02.json).
+
+Esta amostra ainda é exploratória: foram duas execuções equivalentes, não três, e não mede energia/termal, capture→present, memória ao longo de 30 min ou recuperação repetida. A terceira tentativa não iniciou: ao remover o monitor externo, a C920 também desapareceu do inventário AVFoundation, consistente com a webcam estar ligada pelo hub do monitor. Um pedido experimental de 30 FPS também não foi aceito com segurança; a faixa anunciada pela câmera contém `30.00003 FPS`, e o adapter exige correspondência exata do valor inteiro. Uma alteração temporária de tolerância permitiu chegar à configuração nativa, mas o processo terminou com exceção Objective-C não capturada; a alteração foi descartada. Não usar esse ensaio como validação de 30 FPS.
+
+Uma sessão de soak de 30 min foi iniciada depois com a câmera integrada em 1080p30, mas cancelada após 419 s: o display já estava desligado, o inventário AVFoundation marcou a câmera como suspensa e o processo ficou aguardando frames. Nenhum JSON final foi produzido; a tentativa é inconclusiva e **não conta** para `QA-005/006` ([registro](evidence/macos/engine-baseline/2026-12-03/macbook-camera-1080p30-soak-attempt-01.json), [amostras do processo](evidence/macos/engine-baseline/2026-12-03/macbook-camera-1080p30-soak-attempt-01-process-samples.csv)). Repetir com a sessão macOS desbloqueada e a câmera entregando frames continuamente.
+
 ### Câmera YUYV single-tile — repetição exploratória
 
 Três execuções release na C920 `640×480 yuvs`, com warmup de 3 s e janela de 10 s, processaram 300 frames cada (~30 FPS). Não houve rejeições, drops, backpressure ou PTS inválidos. O p95 GPU ficou entre 0,086 e 0,093 ms (mediana entre rodadas: 0,091 ms); CPU ficou entre 5,92% e 6,52% de um core (mediana: 6,19%). Esta configuração mede captura AVFoundation → importação `CVMetalTextureCache` → compute YUYV → textura BGRA privada, sem apresentação. Relatórios JSON: [`evidence/macos/camera-yuyv-benchmark/2026-12-02/`](evidence/macos/camera-yuyv-benchmark/2026-12-02/).
@@ -37,7 +45,7 @@ O teste físico opt-in `tests/macos/camera_yuyv_capture.rs` executou três rodad
 1. Câmera local: pipeline headless capture→import→compute; preview visual opcional; encode local loopback.
 2. Captura de tela/janela: fonte estática e movimento; áudio do sistema separado.
 3. Vídeo recebido sintético: 1, 3 e 6 tiles, 720p/1080p, layouts visíveis/ocultos.
-4. Sessão longa: pelo menos 30 min primeiro, depois soak prolongado definido pelo time.
+4. Sessão longa: pelo menos 30 min primeiro, depois soak prolongado definido pelo time. Existe um preview de 15 min ([evidência](evidence/macos/preview-window-lifecycle/2026-12-02/run-01.json)); ainda não satisfaz este critério.
 5. Dispositivo: iniciar/parar repetidamente, troca, hotplug, permissões revogadas e sleep/resume.
 
 Cada cenário registra configuração exata: Mac modelo/SoC, macOS, resolução/refresh, câmera, GPU, formato, codec/profile/bitrate, número de streams, energia, resolução e build/commit.

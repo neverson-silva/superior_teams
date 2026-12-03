@@ -33,6 +33,14 @@ pub trait ScreenCaptureSessionPort: ManagedMediaSessionPort {
     fn source(&self) -> &Self::Source;
 }
 
+/// Optional pause/resume capability for screen capture adapters. This separate
+/// port lets platforms without native pause support keep their existing
+/// capture-session contract unchanged.
+pub trait ScreenCapturePausePort: ScreenCaptureSessionPort {
+    fn pause(&mut self) -> Result<(), Self::Error>;
+    fn resume(&mut self) -> Result<(), Self::Error>;
+}
+
 /// Captures for a bounded interval and returns the most recent frames when
 /// the operation finishes.
 pub trait ScreenCaptureSnapshotPort<R> {

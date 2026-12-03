@@ -27,13 +27,26 @@ fn queue_overflow_releases_frames_and_restores_camera_configuration() {
 }
 
 fn run_queue_overflow_cleanup_assertions() {
-    let camera = discover_cameras()
-        .expect("AVFoundation camera inventory should succeed")
+    let mut cameras = discover_cameras().expect("AVFoundation camera inventory should succeed");
+    // Prefer a removable physical camera so this cleanup proof covers USB
+    // device configuration leases when one is attached. Keep the built-in
+    // camera as a deterministic fallback, and never treat a phone-fed virtual
+    // camera as hardware evidence.
+    cameras.sort_by_key(|camera| {
+        (
+            camera.name.to_ascii_lowercase().contains("iriun"),
+            !camera.external,
+        )
+    });
+    let camera = cameras
         .into_iter()
         .find(|camera| {
-            camera.connected && !camera.suspended && !camera.external && camera.formats.len() > 1
+            camera.connected
+                && !camera.suspended
+                && !camera.name.to_ascii_lowercase().contains("iriun")
+                && camera.formats.len() > 1
         })
-        .expect("a connected built-in camera with alternate modes is required");
+        .expect("a connected physical camera with alternate modes is required");
     let baseline_format = camera
         .active_format
         .clone()
@@ -80,6 +93,10 @@ fn run_queue_overflow_cleanup_assertions() {
     assert!(
         metrics.queue.dropped_oldest > 0,
         "the one-frame queue should replace frames while the consumer is paused"
+    );
+    assert_eq!(
+        metrics.deferred_release_overflows, 0,
+        "the session worker must release evicted native frames outside the AVFoundation callback"
     );
     let restored = camera_state(&camera.unique_id);
     assert!(
