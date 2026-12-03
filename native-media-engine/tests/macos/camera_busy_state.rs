@@ -24,11 +24,18 @@ fn another_application_camera_use_is_reported_or_concurrent_capture_is_proven() 
 }
 
 fn run_busy_camera_assertions() {
-    let camera = discover_cameras()
-        .expect("AVFoundation camera inventory should succeed")
-        .into_iter()
-        .find(|camera| camera.connected && !camera.suspended)
-        .expect("connect an authorized camera before this test");
+    let camera = support::retry_device(
+        "authorized AVFoundation camera for busy-state validation",
+        || {
+            discover_cameras()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|camera| camera.connected && !camera.suspended)
+                .ok_or_else(|| "no connected AVFoundation camera is currently available".to_owned())
+        },
+        |_| true,
+    )
+    .expect("connect an authorized camera; discovery retries for five seconds");
 
     let result = MacCameraCapture::start_with_unique_id(camera.unique_id.clone(), 3);
     if camera.in_use_by_another_application {

@@ -11,7 +11,9 @@ use metal::{
     TextureRef,
 };
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
-use superiorteams_media_core::frame::{ColorRange, Colorimetry, MatrixCoefficients};
+use superiorteams_media_core::frame::{
+    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, TransferFunction,
+};
 
 use super::metal_import::{ImportedMetalFrame, ImportedMetalPixelFormat};
 use super::render::MacMetalDrawable;
@@ -38,7 +40,57 @@ struct YuvToRgbParameters {
     uint viewport_y;
     uint viewport_width;
     uint viewport_height;
+    uint hdr_transfer;
 };
+
+float3 pq_to_relative_100_nits(float3 encoded) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    const float3 powered = pow(clamp(encoded, 0.0, 1.0), 1.0 / m2);
+    const float3 numerator = max(powered - c1, 0.0);
+    const float3 denominator = max(c2 - c3 * powered, 0.000001);
+    // SMPTE ST 2084 is absolute luminance in 10,000-nit units. Normalize to
+    // 100-nit SDR reference white before the shoulder.
+    return pow(numerator / denominator, 1.0 / m1) * 100.0;
+}
+
+float3 hlg_to_relative_100_nits(float3 encoded) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    const float3 signal = clamp(encoded, 0.0, 1.0);
+    const float3 low = signal * signal / 3.0;
+    const float3 high = (exp((signal - c) / a) + b) / 12.0;
+    const float3 scene_linear = select(low, high, signal > 0.5);
+    // Reference a 1,000-nit HLG display with the BT.2100 system gamma
+    // approximation, expressed relative to 100-nit SDR white.
+    return pow(scene_linear, 1.2) * 10.0;
+}
+
+float3 hdr_to_sdr_srgb(float3 encoded, uint transfer) {
+    const float3 linear_2020 = transfer == 1
+        ? pq_to_relative_100_nits(encoded)
+        : hlg_to_relative_100_nits(encoded);
+    const float3 linear_709 = max(float3(
+        dot(linear_2020, float3( 1.660491, -0.587641, -0.072850)),
+        dot(linear_2020, float3(-0.124550,  1.132900, -0.008349)),
+        dot(linear_2020, float3(-0.018151, -0.100579,  1.118730))
+    ), 0.0);
+    const float luminance = dot(linear_709, float3(0.2126, 0.7152, 0.0722));
+    const float mapped_luminance = luminance <= 1.0
+        ? luminance * 0.8
+        : 0.8 + 0.2 * (1.0 - exp(-(luminance - 1.0) * 0.5));
+    const float3 mapped_linear = luminance > 0.000001
+        ? linear_709 * (mapped_luminance / luminance)
+        : float3(0.0);
+    const float3 srgb_linear = clamp(mapped_linear, 0.0, 1.0);
+    const float3 srgb_low = srgb_linear * 12.92;
+    const float3 srgb_high = 1.055 * pow(srgb_linear, 1.0 / 2.4) - 0.055;
+    return select(srgb_low, srgb_high, srgb_linear > 0.0031308);
+}
 
 kernel void yuv420_to_bgra(
     texture2d<float, access::read> luma [[texture(0)]],
@@ -77,11 +129,14 @@ kernel void yuv420_to_bgra(
     const float u = (chroma_sample.x - parameters.chroma_offset) * parameters.chroma_scale;
     const float v = (chroma_sample.y - parameters.chroma_offset) * parameters.chroma_scale;
 
-    const float3 rgb = clamp(float3(
+    float3 rgb = clamp(float3(
         y + parameters.red_v * v,
         y - parameters.green_u * u - parameters.green_v * v,
         y + parameters.blue_u * u
     ), 0.0, 1.0);
+    if (parameters.hdr_transfer != 0) {
+        rgb = hdr_to_sdr_srgb(rgb, parameters.hdr_transfer);
+    }
     output.write(float4(rgb, 1.0), output_position);
 }
 
@@ -319,6 +374,7 @@ struct YuvToRgbParameters {
     viewport_y: u32,
     viewport_width: u32,
     viewport_height: u32,
+    hdr_transfer: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +382,23 @@ enum YuvTextureFormat {
     Nv12,
     P010,
     Yuyv,
+}
+
+#[derive(Clone, Copy)]
+enum HdrTransfer {
+    None,
+    Pq,
+    Hlg,
+}
+
+impl HdrTransfer {
+    const fn shader_value(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Pq => 1,
+            Self::Hlg => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -349,6 +422,7 @@ impl YuvToRgbParameters {
         conversion: MacMetalYuvConversion,
         viewport: MacMetalCompositionRect,
         format: YuvTextureFormat,
+        hdr_transfer: HdrTransfer,
     ) -> Self {
         let (y_offset, y_scale, chroma_offset, chroma_scale, sample_scale) = match format {
             YuvTextureFormat::Nv12 | YuvTextureFormat::Yuyv => match conversion.range {
@@ -396,6 +470,7 @@ impl YuvToRgbParameters {
             viewport_y: viewport.y,
             viewport_width: viewport.width,
             viewport_height: viewport.height,
+            hdr_transfer: hdr_transfer.shader_value(),
         }
     }
 }
@@ -560,17 +635,80 @@ impl MacMetalVideoProcessor {
         input: ImportedMetalFrame,
         conversion: MacMetalYuvConversion,
     ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
+        self.submit_imported_p010_with_pipeline(
+            input,
+            conversion,
+            MacMetalOutputStorage::Private,
+            HdrTransfer::None,
+        )
+    }
+
+    /// Convert BT.2020 P010 PQ/HLG into sRGB BGRA8 on Metal. The shader
+    /// linearizes the HDR transfer, converts BT.2020 primaries to BT.709,
+    /// applies a bounded shoulder with 80% linear SDR reference white, and
+    /// encodes sRGB. Shared output is intended only for diagnostics/readback.
+    pub fn submit_imported_p010_to_sdr_bgra_with_colorimetry(
+        &self,
+        input: ImportedMetalFrame,
+        colorimetry: Colorimetry,
+        output_storage: MacMetalOutputStorage,
+    ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
+        let conversion = MacMetalYuvConversion::resolve_colorimetry(colorimetry);
+        if colorimetry.primaries != ColorPrimaries::Bt2020
+            || colorimetry.matrix != MatrixCoefficients::Bt2020
+            || colorimetry.range == ColorRange::Unknown
+            || conversion.used_matrix_fallback
+            || conversion.used_range_fallback
+        {
+            return Err(MacMetalVideoProcessError::UnsupportedHdrColorimetry(
+                colorimetry,
+            ));
+        }
+        let hdr_transfer = match colorimetry.transfer {
+            TransferFunction::Pq => HdrTransfer::Pq,
+            TransferFunction::Hlg => HdrTransfer::Hlg,
+            _ => {
+                return Err(MacMetalVideoProcessError::UnsupportedHdrColorimetry(
+                    colorimetry,
+                ));
+            }
+        };
+        self.submit_imported_p010_with_pipeline(
+            input,
+            conversion.conversion,
+            output_storage,
+            hdr_transfer,
+        )
+    }
+
+    fn submit_imported_p010_with_pipeline(
+        &self,
+        input: ImportedMetalFrame,
+        conversion: MacMetalYuvConversion,
+        output_storage: MacMetalOutputStorage,
+        hdr_transfer: HdrTransfer,
+    ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
         let (width, height) = validate_imported_p010(&input)?;
         let planes = input.planes();
         let mut permit = self.acquire_in_flight_permit()?;
-        let output = self.create_output_texture(width, height, MacMetalOutputStorage::Private)?;
+        let output = self.create_output_texture(width, height, output_storage)?;
         let command_buffer = self.new_command_buffer();
-        self.encode_p010_to_bgra(
+        self.encode_yuv420_to_texture_with_hdr(
             planes[0].texture(),
             planes[1].texture(),
-            &output,
+            output.texture(),
             &command_buffer,
             conversion,
+            YuvTextureInput {
+                viewport: MacMetalCompositionRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                format: YuvTextureFormat::P010,
+            },
+            hdr_transfer,
         )?;
         command_buffer.commit();
         permit.submitted = true;
@@ -1105,7 +1243,12 @@ impl MacMetalVideoProcessor {
             return Err(MacMetalVideoProcessError::TextureUsageMismatch);
         }
 
-        let parameters = YuvToRgbParameters::new(conversion, viewport, YuvTextureFormat::Yuyv);
+        let parameters = YuvToRgbParameters::new(
+            conversion,
+            viewport,
+            YuvTextureFormat::Yuyv,
+            HdrTransfer::None,
+        );
         autoreleasepool(|_| {
             let encoder = command_buffer.new_compute_command_encoder();
             encoder.set_compute_pipeline_state(&self.yuyv_pipeline);
@@ -1134,6 +1277,27 @@ impl MacMetalVideoProcessor {
         command_buffer: &CommandBufferRef,
         conversion: MacMetalYuvConversion,
         input: YuvTextureInput,
+    ) -> Result<(), MacMetalVideoProcessError> {
+        self.encode_yuv420_to_texture_with_hdr(
+            luma,
+            chroma,
+            output,
+            command_buffer,
+            conversion,
+            input,
+            HdrTransfer::None,
+        )
+    }
+
+    fn encode_yuv420_to_texture_with_hdr(
+        &self,
+        luma: &TextureRef,
+        chroma: &TextureRef,
+        output: &TextureRef,
+        command_buffer: &CommandBufferRef,
+        conversion: MacMetalYuvConversion,
+        input: YuvTextureInput,
+        hdr_transfer: HdrTransfer,
     ) -> Result<(), MacMetalVideoProcessError> {
         let viewport = input.viewport;
         let format = input.format;
@@ -1192,7 +1356,10 @@ impl MacMetalVideoProcessor {
             return Err(MacMetalVideoProcessError::TextureUsageMismatch);
         }
 
-        let parameters = YuvToRgbParameters::new(conversion, viewport, format);
+        if !matches!(hdr_transfer, HdrTransfer::None) && !matches!(format, YuvTextureFormat::P010) {
+            return Err(MacMetalVideoProcessError::UnexpectedTextureFormat);
+        }
+        let parameters = YuvToRgbParameters::new(conversion, viewport, format, hdr_transfer);
         autoreleasepool(|_| {
             let encoder = command_buffer.new_compute_command_encoder();
             encoder.set_compute_pipeline_state(&self.pipeline);
@@ -1880,6 +2047,7 @@ pub enum MacMetalVideoProcessError {
     PipelineCreation(String),
     InvalidOutputDimensions,
     InputBufferSizeMismatch,
+    UnsupportedHdrColorimetry(Colorimetry),
     UnexpectedTextureFormat,
     InputDimensionsMismatch,
     DeviceMismatch,
@@ -1930,6 +2098,10 @@ impl fmt::Display for MacMetalVideoProcessError {
             ),
             Self::InputBufferSizeMismatch => formatter
                 .write_str("synthetic Metal input byte length does not match its texture layout"),
+            Self::UnsupportedHdrColorimetry(colorimetry) => write!(
+                formatter,
+                "HDR tone mapping requires explicit BT.2020 matrix/primaries and PQ or HLG transfer metadata; got {colorimetry:?}"
+            ),
             Self::UnexpectedTextureFormat => formatter.write_str(
                 "video conversion requires supported YUV planes or packed YUYV and BGRA8 output textures",
             ),

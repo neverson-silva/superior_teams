@@ -215,6 +215,10 @@ name = "macos_camera_queue_pressure_cleanup"
 path = "macos/camera_queue_pressure_cleanup.rs"
 
 [[test]]
+name = "macos_preview_window_lifecycle"
+path = "macos/preview_window_lifecycle.rs"
+
+[[test]]
 name = "macos_camera_device_switch"
 path = "macos/camera_device_switch.rs"
 
@@ -277,6 +281,10 @@ path = "macos/camera_metal_pipeline.rs"
 [[test]]
 name = "macos_colorimetry_selection"
 path = "macos/colorimetry_selection.rs"
+
+[[test]]
+name = "macos_color_metadata"
+path = "macos/color_metadata.rs"
 
 [[test]]
 name = "macos_video_toolbox_encoder"

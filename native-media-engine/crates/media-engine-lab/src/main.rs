@@ -188,16 +188,20 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        let window_validation = args.iter().any(|arg| arg == "--window-validation");
         #[cfg(target_os = "macos")]
-        if let Err(error) =
-            macos_preview::run_camera_preview(device_index, device_id.as_deref(), seconds)
-        {
+        if let Err(error) = macos_preview::run_camera_preview(
+            device_index,
+            device_id.as_deref(),
+            seconds,
+            window_validation,
+        ) {
             eprintln!("camera preview failed: {error}");
             std::process::exit(1);
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (device_index, device_id, seconds);
+            let _ = (device_index, device_id, seconds, window_validation);
             eprintln!("camera-preview is currently implemented for macOS only");
             std::process::exit(1);
         }
@@ -515,6 +519,9 @@ fn print_help() {
         "    camera-benchmark accepts --pixel-format FOURCC --width N --height N [--fps N] to request an exact macOS camera mode and optional fixed rate"
     );
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
+    println!(
+        "    --window-validation resize/fullscreen/minimize the diagnostic preview for lifecycle checks"
+    );
     println!("    --display N macOS display index from capabilities (default: 0)");
     println!(
         "    --window ID capture an on-screen macOS application window by ScreenCaptureKit ID"

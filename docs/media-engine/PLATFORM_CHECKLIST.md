@@ -2,11 +2,11 @@
 
 **Atualizado em:** 2026-12-02
 
-**Foco de implementação atual:** Windows 11 (D-018). As implementações, checklists e evidências Linux/macOS são preservadas integralmente; incrementos específicos dessas plataformas ficam adiados nesta fase.
+**Foco de implementação atual:** macOS (D-019). Os estados e evidências Windows/Linux já registrados são preservados; novos incrementos específicos desses adapters ficam adiados nesta fase.
 
 **Fonte de status por feature:** este documento
 
-Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-018 prioriza Windows 11 nesta fase. Os perfis Linux e macOS mantêm checklists independentes com o estado e as evidências já alcançados, sem receber novos incrementos específicos até o foco voltar a eles.
+Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão D-019 prioriza macOS nesta fase e usa o código do GStreamer como referência para os caminhos Apple que ele implementa. Os perfis Linux e Windows mantêm seus checklists independentes, com estado e evidências já alcançados, sem novos incrementos específicos durante este foco.
 
 ## Como atualizar o checklist
 
@@ -40,6 +40,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 - [x] Compor fontes CoreVideo sintéticas NV12, P010 e YUYV simultaneamente em uma saída BGRA privada por teste headless; três tiles usaram quatro dispatches compute (incluindo clear), sem blit/readback. Teste: `native-media-engine/tests/macos/mixed_format_metal_composition.rs` ([evidência](evidence/macos/mixed-format-metal-composition/2026-12-02/run-01.json)).
 - [x] Cobrir os modos e extremos de FPS anunciados pelas duas câmeras deste Mac: 28 pares modo/FPS. A câmera integrada entregou exatamente 15/30 FPS nos sete modos NV12; a Iriun aceitou os sete modos BGRA a 30/60 FPS, mas sua fonte limitou parte da cadência e redimensionou três combinações. Todas as sessões restauraram formato e FPS. Teste: `tests/macos/camera_modes_fps_and_recovery.rs` ([evidência](evidence/macos/camera-modes-fps-recovery/2026-12-02/run-02.json)).
 - [x] Recusar formato e FPS não suportados antes de alterar a configuração; após cada falha, confirmar formato/FPS originais e executar capturas válidas. O teste de ID obsoleto também confirmou `DeviceIdNotFound` sem fallback para outra câmera.
+- [x] Confirmar que ID obsoleto é tratado como câmera ausente (`DeviceIdNotFound`) e que não ocorre fallback silencioso para outra câmera (`tests/macos/camera_capture_lifecycle.rs`). A enumeração real com zero devices não pôde ser obtida neste Mac.
 - [x] Verificar uso concorrente com preview de outra aplicação: AVFoundation reportou `in_use_by_another_application=false`, permitiu uma segunda captura e entregou frame. O ramo exclusivo `DeviceBusy` não foi acionado.
 - [x] Interromper a fonte Samsung da Iriun e reconectar: enquanto o Mac exibia “No phone available”, o device AVFoundation permaneceu `connected=true`; houve 13 callbacks em 15 s e nenhum `DeviceDisconnected`. Depois da reconexão, a captura voltou a 252 frames em 10 s. Isso valida a retomada da fonte virtual, não o hotplug de um dispositivo físico ([evidência](evidence/macos/camera-modes-fps-recovery/2026-12-02/run-02.json)).
 - [x] Alternar capturas entre a Iriun e a câmera integrada nos dois sentidos, confirmar identidade e stop limpo ([teste](../native-media-engine/tests/macos/camera_device_switch.rs)).
@@ -47,8 +48,12 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 - [ ] Validar hotplug físico de câmera removível e o erro `DeviceDisconnected`, encerramento do worker e nova descoberta. Iriun é uma câmera virtual e continua registrada no AVFoundation quando o Samsung pausa.
 - [ ] Exercitar `DeviceBusy` com um dispositivo que AVFoundation marque realmente como exclusivo; as câmeras disponíveis permitem compartilhamento.
 - [ ] Provocar uma falha de inicialização depois da lease de formato/FPS aplicada. Requisições não suportadas falham antes da lease; a recuperação após sobrecarga da fila já passou.
-- [ ] Validar resize, HiDPI, mudança de monitor, oclusão e execução prolongada; o preview já implementa aspect fit, mas esses cenários ainda não foram exercitados.
-- [ ] Validar metadata de cor/HDR, PQ/HLG e tone mapping; seleção por attachments/fourcc e fallback já existem, mas falta cobertura física.
+- [x] Exercitar resize, fullscreen, minimizar/restaurar, aspect fit, oclusão real e HiDPI na tela Retina 2×. A prova opt-in automatizada registrou 893 frames, 756 apresentações Metal concluídas e 124 frames capturados enquanto a janela estava oculta; a geometria final foi 1100×650 pixels físicos a 2× ([evidência](evidence/macos/preview-window-lifecycle/2026-12-02/run-01.json)).
+- [x] Manter captura e apresentação Metal por 15 minutos na câmera integrada: 20.219 frames recebidos, 20.210 apresentações concluídas, zero rejeições e zero frames descartados pelo limite in-flight ([evidência](evidence/macos/preview-window-lifecycle/2026-12-02/run-01.json)).
+- [ ] Mover a janela entre monitores com escalas diferentes e validar hotplug externo; este Mac expõe apenas um display Retina.
+- [x] Ler attachments CoreVideo de primaries/matriz BT.2020 e transfer PQ/HLG em P010 sintético e comprovar que o wrapper mantém os metadados ([teste e evidência](evidence/macos/hdr-color-metadata-tone-map/2026-12-02/run-01.json)).
+- [x] Implementar e validar no Metal a conversão BT.2020 P010 PQ/HLG → sRGB BGRA8, incluindo EOTF/OETF, conversão de primaries e shoulder; amostras sintéticas monotônicas atingiram 0/231/254/255 (PQ) e 0/174/239/255 (HLG). O readback é somente do teste diagnóstico; a saída realtime permanece na GPU.
+- [ ] Validar propagação de metadata PQ/HLG de uma fonte física AVFoundation/ScreenCaptureKit e aparência em display HDR. Nenhuma das câmeras disponíveis anuncia P010/HDR; o teste Metal é sintético.
 
 ### Captura de display e janela
 
@@ -73,7 +78,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 ### GPU, composição e codecs
 
 - [x] Compor fontes NV12 em uma textura BGRA privada Metal limitada a 256 MiB, até nove tiles físicos, retendo CVPixelBuffers até a conclusão.
-- [x] Converter texturas NV12 sintéticas e P010 sintéticas full/limited para BGRA8 por compute Metal; `tests/macos/p010_metal_compute.rs` passou neste Mac. P010 não recebe transformação de transferência nem tone mapping HDR; o readback de 8 bytes por diagnóstico não pertence ao caminho realtime.
+- [x] Converter NV12 e P010 sintéticos full/limited para BGRA8 por compute Metal. A conversão genérica preserva a transferência P010; a nova rota `submit_imported_p010_to_sdr_bgra_with_colorimetry` faz tone mapping BT.2020 PQ/HLG→sRGB BGRA8 no Metal e passou com attachments CoreVideo sintéticos neste M4 ([teste/evidência](evidence/macos/hdr-color-metadata-tone-map/2026-12-02/run-01.json)). Readback só é usado pelo diagnóstico; saída realtime mantém-se na GPU.
 - [x] Validar dois tiles P010 sintéticos escritos diretamente na textura BGRA final por compute Metal, sem superfície intermediária ou blit; `tests/macos/p010_metal_compositor.rs` passou neste Mac.
 - [x] Importar um fixture P010 alocado por CoreVideo/IOSurface nas duas faixas, manter ownership nativo, criar texturas R16/RG16 pelo `CVMetalTextureCache` e executar o compute Metal; `tests/macos/p010_core_video_import.rs` passou neste Mac.
 - [x] Validar P010 produzido pelo decoder VideoToolbox neste Mac: HEVC Main10 foi decodificado por hardware para `CVPixelBuffer` P010 (`x420` solicitado), importado como planos R16/RG16 no Metal e processado por compute. A entrada do encoder é um fixture CoreVideo sintético; isso valida o output real do decoder, mas não uma câmera P010 nem metadata HDR/tone mapping. Evidência: [`p010-videotoolbox-roundtrip`](evidence/macos/p010-videotoolbox-roundtrip/2026-12-02/run-01.json).
@@ -89,7 +94,7 @@ Um mock, teste de política executado no Mac, cross-compilation, inventário pas
 
 - [x] Manter testes de plataforma em arquivos externos sob `native-media-engine/tests/macos/`; testes físicos/permissões são opt-in e ignorados pela suíte padrão.
 - [x] Manter uma política de retry limitado e testada para indisponibilidade transitória de câmera, microfone, saída e system tap; cada tentativa tem limite e cleanup, e falhas definitivas de permissão/configuração não entram em retry. A adoção foi auditada nos testes físicos atuais.
-- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 20 integrações físicas/permissão ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] Validar a árvore atual com `cargo test --workspace --all-targets --quiet` (sem falhas; 21 integrações físicas/permissão/janela ignoradas), `cargo fmt --all -- --check` e `cargo clippy --workspace --all-targets -- -D warnings`.
 - [ ] **Parcial** Fechar os testes manuais `#[ignore]` compatíveis com este Mac. Câmera, preview, áudio, display, janela, app, Metal, compositor e VideoToolbox têm evidência física registrada; continuam abertos apenas os cenários parciais descritos acima e abaixo.
 
 ### Próximas validações macOS
@@ -262,7 +267,7 @@ Alvo: sessão GNOME Shell/Mutter com PipeWire ativo como servidor/grafo nativo d
 
 ## Windows 11 — implementação e validações desta etapa
 
-Windows é o foco atual de implementação da engine. Cada item continua pendente até cumprir implementação e validação exigidas; build ou cross-compilation não comprova runtime, hardware ou driver.
+macOS é o foco atual de implementação da engine (D-019). Os itens Windows e Linux permanecem no checklist com o estado e a evidência já registrados; não iniciar incrementos nesses adapters nesta fase. Cada item continua pendente até cumprir implementação e validação exigidas; build ou cross-compilation não comprova runtime, hardware ou driver.
 
 ### APIs e adapters
 

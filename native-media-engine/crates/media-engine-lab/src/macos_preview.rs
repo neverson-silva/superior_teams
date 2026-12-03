@@ -12,7 +12,7 @@ use winit::{
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
 const MAX_PENDING_PRESENTATIONS: usize = 3;
@@ -22,6 +22,7 @@ pub fn run_camera_preview(
     device_index: usize,
     device_id: Option<&str>,
     seconds: u64,
+    window_validation: bool,
 ) -> Result<(), String> {
     let permission = request_camera_access()
         .map_err(|error| format!("could not request camera access: {error}"))?;
@@ -36,7 +37,7 @@ pub fn run_camera_preview(
         EventLoop::new().map_err(|error| format!("could not create window event loop: {error}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut app = CameraPreviewApp::new(device_index, device_id, seconds);
+    let mut app = CameraPreviewApp::new(device_index, device_id, seconds, window_validation);
     let event_loop_result = event_loop
         .run_app(&mut app)
         .map_err(|error| format!("camera preview event loop failed: {error}"));
@@ -90,6 +91,20 @@ pub fn run_camera_preview(
     }
     if let Some((width, height)) = app.last_frame_size {
         println!("Last camera frame: {width}x{height}");
+    }
+    println!("Preview window resize events: {}", app.resize_events);
+    println!(
+        "Preview backing-scale changes: {}",
+        app.backing_scale_changes
+    );
+    println!(
+        "Preview occlusion transitions: {}; frames captured while occluded: {}",
+        app.occlusion_transitions, app.frames_captured_while_occluded
+    );
+    if let Some((width, height, scale)) = app.last_drawable_geometry {
+        println!(
+            "Last CAMetalLayer drawable geometry: {width}x{height} physical pixels at {scale:.2}x backing scale"
+        );
     }
     Ok(())
 }
@@ -240,12 +255,26 @@ struct CameraPreviewApp {
     range_fallback_frames: u64,
     last_color_conversion: Option<MacMetalYuvConversionResolution>,
     last_frame_size: Option<(u32, u32)>,
+    resize_events: u64,
+    backing_scale_changes: u64,
+    occlusion_transitions: u64,
+    frames_captured_while_occluded: u64,
+    frames_at_occlusion_start: Option<u64>,
+    last_drawable_geometry: Option<(u32, u32, f64)>,
+    window_validation: bool,
+    window_validation_started_at: Option<Instant>,
+    window_validation_stage: u8,
     occluded: bool,
     error: Option<String>,
 }
 
 impl CameraPreviewApp {
-    fn new(device_index: usize, device_id: Option<&str>, seconds: u64) -> Self {
+    fn new(
+        device_index: usize,
+        device_id: Option<&str>,
+        seconds: u64,
+        window_validation: bool,
+    ) -> Self {
         Self {
             device_index,
             device_id: device_id.map(str::to_owned),
@@ -264,6 +293,15 @@ impl CameraPreviewApp {
             range_fallback_frames: 0,
             last_color_conversion: None,
             last_frame_size: None,
+            resize_events: 0,
+            backing_scale_changes: 0,
+            occlusion_transitions: 0,
+            frames_captured_while_occluded: 0,
+            frames_at_occlusion_start: None,
+            last_drawable_geometry: None,
+            window_validation,
+            window_validation_started_at: None,
+            window_validation_stage: 0,
             occluded: false,
             error: None,
         }
@@ -295,6 +333,7 @@ impl CameraPreviewApp {
         let importer = MacMetalFrameImporter::new()
             .map_err(|error| format!("could not initialize Core Video to Metal import: {error}"))?;
         let size = window.inner_size();
+        self.last_drawable_geometry = Some((size.width, size.height, window.scale_factor()));
         // SAFETY: winit supplies a live AppKit NSView on this event-loop main
         // thread. The window is retained by this app until after the presenter
         // is dropped in `shutdown`.
@@ -320,7 +359,52 @@ impl CameraPreviewApp {
         self.importer = Some(importer);
         self.processor = Some(processor);
         self.capture = Some(capture);
+        self.window_validation_started_at = Some(Instant::now());
         Ok(())
+    }
+
+    fn advance_window_validation(&mut self) {
+        if !self.window_validation {
+            return;
+        }
+        let Some(started_at) = self.window_validation_started_at else {
+            return;
+        };
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let elapsed = started_at.elapsed();
+
+        match (self.window_validation_stage, elapsed.as_secs()) {
+            (0, 2..) => {
+                let _ = window.request_inner_size(PhysicalSize::new(960, 540));
+                self.window_validation_stage = 1;
+                eprintln!("window-validation: requested 960x540 physical-pixel resize");
+            }
+            (1, 5..) => {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                self.window_validation_stage = 2;
+                eprintln!("window-validation: entered borderless fullscreen");
+            }
+            (2, 10..) => {
+                window.set_fullscreen(None);
+                let _ = window.request_inner_size(PhysicalSize::new(1100, 650));
+                self.window_validation_stage = 3;
+                eprintln!("window-validation: restored windowed mode at 1100x650");
+            }
+            (3, 15..) => {
+                window.set_minimized(true);
+                self.window_validation_stage = 4;
+                eprintln!("window-validation: minimized preview for occlusion");
+            }
+            (4, 20..) => {
+                window.set_minimized(false);
+                window.set_visible(true);
+                self.window_validation_stage = 5;
+                eprintln!("window-validation: restored preview after occlusion");
+            }
+            _ => {}
+        }
     }
 
     fn present_latest_frame(&mut self) -> Result<(), String> {
@@ -441,17 +525,38 @@ impl ApplicationHandler for CameraPreviewApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                self.resize_events += 1;
                 if let (Some(presenter), Some(window)) = (&self.presenter, &self.window) {
-                    presenter.resize(size.width, size.height, window.scale_factor());
+                    let scale = window.scale_factor();
+                    presenter.resize(size.width, size.height, scale);
+                    self.last_drawable_geometry = Some((size.width, size.height, scale));
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                self.backing_scale_changes += 1;
                 if let (Some(presenter), Some(window)) = (&self.presenter, &self.window) {
                     let size = window.inner_size();
-                    presenter.resize(size.width, size.height, window.scale_factor());
+                    let scale = window.scale_factor();
+                    presenter.resize(size.width, size.height, scale);
+                    self.last_drawable_geometry = Some((size.width, size.height, scale));
                 }
             }
-            WindowEvent::Occluded(occluded) => self.occluded = occluded,
+            WindowEvent::Occluded(occluded) if self.occluded != occluded => {
+                self.occlusion_transitions += 1;
+                if occluded {
+                    self.frames_at_occlusion_start = self
+                        .capture
+                        .as_ref()
+                        .map(|capture| capture.metrics().frames_received);
+                } else if let (Some(start), Some(capture)) =
+                    (self.frames_at_occlusion_start.take(), self.capture.as_ref())
+                {
+                    self.frames_captured_while_occluded +=
+                        capture.metrics().frames_received.saturating_sub(start);
+                }
+                self.occluded = occluded;
+            }
+            WindowEvent::Occluded(_) => {}
             _ => {}
         }
     }
@@ -464,6 +569,7 @@ impl ApplicationHandler for CameraPreviewApp {
             event_loop.exit();
             return;
         }
+        self.advance_window_validation();
         if let Err(error) = self.present_latest_frame() {
             self.error = Some(error);
             event_loop.exit();
