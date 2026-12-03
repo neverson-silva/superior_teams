@@ -204,8 +204,28 @@ name = "macos_camera_capture_lifecycle"
 path = "macos/camera_capture_lifecycle.rs"
 
 [[test]]
+name = "macos_camera_busy_state"
+path = "macos/camera_busy_state.rs"
+
+[[test]]
+name = "macos_camera_queue_pressure_cleanup"
+path = "macos/camera_queue_pressure_cleanup.rs"
+
+[[test]]
+name = "macos_camera_device_switch"
+path = "macos/camera_device_switch.rs"
+
+[[test]]
+name = "macos_camera_disconnect_hotplug"
+path = "macos/camera_disconnect_hotplug.rs"
+
+[[test]]
 name = "macos_camera_format_capture"
 path = "macos/camera_format_capture.rs"
+
+[[test]]
+name = "macos_camera_modes_fps_and_recovery"
+path = "macos/camera_modes_fps_and_recovery.rs"
 
 [[test]]
 name = "macos_camera_yuyv_capture"

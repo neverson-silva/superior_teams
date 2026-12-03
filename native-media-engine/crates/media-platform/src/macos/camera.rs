@@ -2,7 +2,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -19,7 +19,7 @@ use objc2_av_foundation::{
     AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSString};
 use superiorteams_media_core::{
     frame::VideoFrame,
@@ -30,18 +30,19 @@ use super::clock::{host_clock_now_ns, to_host_clock_time};
 use super::core_video::frame_from_pixel_buffer;
 use super::{camera_authorization_status, discover_camera_devices};
 
-/// Read-only identity returned by AVFoundation camera discovery.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MacCameraDeviceInfo {
     pub name: String,
     pub unique_id: String,
+    pub connected: bool,
+    pub in_use_by_another_application: bool,
+    pub suspended: bool,
+    pub external: bool,
     pub active_format: Option<MacCameraFormatInfo>,
+    pub active_frame_rate_fps: Option<f64>,
     pub formats: Vec<MacCameraFormatInfo>,
 }
 
-/// A native AVFoundation camera format advertised by a discovered device.
-/// `format_index` is only meaningful for this inventory snapshot; it is not a
-/// persistent identifier and is never used to select a capture mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MacCameraFormatInfo {
     pub format_index: usize,
@@ -58,26 +59,34 @@ pub struct MacCameraFrameRateRange {
     pub maximum_fps: f64,
 }
 
-/// Exact AVFoundation input mode to request for one capture session.
-/// `media_subtype` is the numeric Core Media FOURCC (for example `420v`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacCameraFormatRequest {
     pub width: u32,
     pub height: u32,
     pub media_subtype: u32,
+    pub frame_rate_fps: Option<u32>,
 }
 
-/// Enumerate cameras without requesting permission or starting a capture session.
 pub fn discover_cameras() -> Result<Vec<MacCameraDeviceInfo>, MacCameraCaptureError> {
     discover_camera_devices()
         .map(|devices| {
             devices
                 .into_iter()
                 .map(|device| unsafe {
+                    let active_frame_duration = device.activeVideoMinFrameDuration();
+                    let active_frame_rate_fps = active_frame_duration.seconds();
                     MacCameraDeviceInfo {
                         name: device.localizedName().to_string(),
                         unique_id: device.uniqueID().to_string(),
+                        connected: device.isConnected(),
+                        in_use_by_another_application: device.isInUseByAnotherApplication(),
+                        suspended: device.isSuspended(),
+                        external: device.deviceType().to_string()
+                            == objc2_av_foundation::AVCaptureDeviceTypeExternal.to_string(),
                         active_format: describe_active_camera_format(&device),
+                        active_frame_rate_fps: (active_frame_rate_fps.is_finite()
+                            && active_frame_rate_fps > 0.0)
+                            .then(|| 1.0 / active_frame_rate_fps),
                         formats: describe_camera_formats(&device),
                     }
                 })
@@ -87,9 +96,6 @@ pub fn discover_cameras() -> Result<Vec<MacCameraDeviceInfo>, MacCameraCaptureEr
 }
 
 pub(super) fn describe_camera_formats(device: &AVCaptureDevice) -> Vec<MacCameraFormatInfo> {
-    // SAFETY: AVFoundation returns immutable descriptions of formats supported
-    // by this discovered device; this does not change activeFormat or start a
-    // capture session.
     let formats = unsafe { device.formats() };
     (0..formats.count())
         .filter_map(|format_index| {
@@ -99,9 +105,6 @@ pub(super) fn describe_camera_formats(device: &AVCaptureDevice) -> Vec<MacCamera
 }
 
 fn describe_active_camera_format(device: &AVCaptureDevice) -> Option<MacCameraFormatInfo> {
-    // SAFETY: These are read-only AVFoundation properties. AVFoundation may
-    // return a different Objective-C wrapper for the active format than the
-    // one returned by `formats()`, so correlate by the immutable descriptors.
     let (formats, active) = unsafe { (device.formats(), device.activeFormat()) };
     let active = describe_camera_format(&active, usize::MAX)?;
     (0..formats.count()).find_map(|format_index| {
@@ -118,10 +121,7 @@ fn describe_camera_format(
     format: &objc2_av_foundation::AVCaptureDeviceFormat,
     format_index: usize,
 ) -> Option<MacCameraFormatInfo> {
-    // SAFETY: Each item came from the device's supported video formats.
     let description = unsafe { format.formatDescription() };
-    // SAFETY: This is a video description supplied by AVFoundation for the
-    // selected camera format.
     let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
     let (Ok(width), Ok(height)) = (
         u32::try_from(dimensions.width),
@@ -133,14 +133,11 @@ fn describe_camera_format(
         return None;
     }
 
-    // SAFETY: The format description and frame-rate objects are owned by
-    // AVFoundation and remain retained while their values are read.
     let media_subtype = unsafe { description.media_sub_type() };
     let native_ranges = unsafe { format.videoSupportedFrameRateRanges() };
     let mut frame_rate_ranges = Vec::with_capacity(native_ranges.count());
     for range_index in 0..native_ranges.count() {
         let range = native_ranges.objectAtIndex(range_index);
-        // SAFETY: This retained AVFrameRateRange is immutable.
         let (minimum_fps, maximum_fps) = unsafe { (range.minFrameRate(), range.maxFrameRate()) };
         if minimum_fps.is_finite()
             && maximum_fps.is_finite()
@@ -173,9 +170,6 @@ fn fourcc_string(code: u32) -> String {
     }
 }
 
-/// Request macOS camera authorization without blocking the calling thread.
-/// The receiver resolves immediately for an existing decision or when the
-/// system completes its permission prompt.
 pub fn request_camera_access() -> Result<Receiver<bool>, MacCameraCaptureError> {
     let status = camera_authorization_status().map_err(MacCameraCaptureError::CameraDiscovery)?;
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -188,7 +182,6 @@ pub fn request_camera_access() -> Result<Receiver<bool>, MacCameraCaptureError> 
             let _ = sender.send(false);
         }
         objc2_av_foundation::AVAuthorizationStatus::NotDetermined => {
-            // SAFETY: AVMediaTypeVideo is an immutable AVFoundation constant.
             let Some(media_type) = (unsafe { objc2_av_foundation::AVMediaTypeVideo }) else {
                 return Err(MacCameraCaptureError::CameraDiscovery(
                     "AVMediaTypeVideo constant is unavailable".into(),
@@ -197,8 +190,7 @@ pub fn request_camera_access() -> Result<Receiver<bool>, MacCameraCaptureError> 
             let completion = RcBlock::new(move |granted: Bool| {
                 let _ = sender.send(granted.as_bool());
             });
-            // SAFETY: AVFoundation may invoke this on an arbitrary dispatch
-            // queue. The block only sends through a thread-safe channel.
+
             unsafe {
                 AVCaptureDevice::requestAccessForMediaType_completionHandler(
                     media_type,
@@ -217,9 +209,10 @@ pub fn request_camera_access() -> Result<Receiver<bool>, MacCameraCaptureError> 
 pub struct MacCameraCaptureMetrics {
     pub frames_received: u64,
     pub frames_rejected: u64,
+    /// Last Core Video four-character pixel format reported by AVFoundation.
+    pub last_pixel_format_fourcc: Option<u32>,
     pub synchronization_clock_available: bool,
-    /// Frames whose native timestamp was invalid or could not be converted
-    /// to the host clock and therefore used host-clock arrival time.
+
     pub timestamp_fallbacks: u64,
     pub deferred_release_overflows: u64,
     pub queue: VideoFrameQueueMetrics,
@@ -347,6 +340,14 @@ impl MacCameraCapture {
         MacCameraCaptureMetrics {
             frames_received: self.stats.received.load(Ordering::Relaxed),
             frames_rejected: self.stats.rejected.load(Ordering::Relaxed),
+            last_pixel_format_fourcc: match self
+                .stats
+                .last_pixel_format_fourcc
+                .load(Ordering::Relaxed)
+            {
+                0 => None,
+                value => Some(value),
+            },
             synchronization_clock_available: self
                 .stats
                 .synchronization_clock_available
@@ -388,6 +389,12 @@ pub enum MacCameraCaptureError {
         height: u32,
         media_subtype: u32,
     },
+    UnsupportedCameraFrameRate {
+        width: u32,
+        height: u32,
+        media_subtype: u32,
+        frame_rate_fps: u32,
+    },
     CameraFormatConfiguration(String),
     CameraFormatRestore(String),
     NoCamera,
@@ -397,6 +404,8 @@ pub enum MacCameraCaptureError {
     },
     EmptyDeviceId,
     DeviceIdNotFound(String),
+    DeviceBusy(String),
+    DeviceDisconnected(String),
     DeviceInput(String),
     SessionRejectedInput,
     SessionRejectedOutput,
@@ -424,6 +433,16 @@ impl fmt::Display for MacCameraCaptureError {
                 "camera does not advertise exact format {width}x{height} {}",
                 fourcc_string(*media_subtype)
             ),
+            Self::UnsupportedCameraFrameRate {
+                width,
+                height,
+                media_subtype,
+                frame_rate_fps,
+            } => write!(
+                formatter,
+                "camera mode {width}x{height} {} does not support {frame_rate_fps} FPS",
+                fourcc_string(*media_subtype)
+            ),
             Self::CameraFormatConfiguration(error) => {
                 write!(formatter, "could not select camera format: {error}")
             }
@@ -442,6 +461,14 @@ impl fmt::Display for MacCameraCaptureError {
             Self::DeviceIdNotFound(unique_id) => write!(
                 formatter,
                 "AVFoundation camera with unique ID {unique_id:?} is no longer available"
+            ),
+            Self::DeviceBusy(name) => write!(
+                formatter,
+                "camera {name:?} is in use by another application"
+            ),
+            Self::DeviceDisconnected(unique_id) => write!(
+                formatter,
+                "AVFoundation camera {unique_id:?} disconnected during capture"
             ),
             Self::DeviceInput(error) => write!(formatter, "could not open camera input: {error}"),
             Self::SessionRejectedInput => {
@@ -472,6 +499,7 @@ impl From<VideoFrameQueueError> for MacCameraCaptureError {
 struct CaptureStats {
     received: AtomicU64,
     rejected: AtomicU64,
+    last_pixel_format_fourcc: AtomicU32,
     synchronization_clock_available: std::sync::atomic::AtomicBool,
     timestamp_fallbacks: AtomicU64,
     release_overflows: AtomicU64,
@@ -546,13 +574,27 @@ fn run_camera_session(
 
     let selected_format = format_request
         .map(|request| {
-            find_native_camera_format(&device, request).ok_or(
+            let format = find_native_camera_format(&device, request).ok_or(
                 MacCameraCaptureError::UnsupportedCameraFormat {
                     width: request.width,
                     height: request.height,
                     media_subtype: request.media_subtype,
                 },
-            )
+            )?;
+            if let Some(frame_rate_fps) = request.frame_rate_fps {
+                if frame_rate_fps == 0
+                    || frame_rate_fps > i32::MAX as u32
+                    || !native_camera_format_supports_fps(&format, frame_rate_fps)
+                {
+                    return Err(MacCameraCaptureError::UnsupportedCameraFrameRate {
+                        width: request.width,
+                        height: request.height,
+                        media_subtype: request.media_subtype,
+                        frame_rate_fps,
+                    });
+                }
+            }
+            Ok((format, request.frame_rate_fps))
         })
         .transpose()?;
 
@@ -562,9 +604,23 @@ fn run_camera_session(
             device.uniqueID().to_string(),
         )
     };
+    if !unsafe { device.isConnected() } {
+        let error = MacCameraCaptureError::DeviceDisconnected(identity.clone());
+        let _ = ready.send(Err(error));
+        return Err(MacCameraCaptureError::DeviceDisconnected(identity));
+    }
+    if unsafe { device.isInUseByAnotherApplication() } {
+        let error = MacCameraCaptureError::DeviceBusy(name.clone());
+        let _ = ready.send(Err(error));
+        return Err(MacCameraCaptureError::DeviceBusy(name));
+    }
     let input =
         unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(&device) }.map_err(|error| {
-            MacCameraCaptureError::DeviceInput(error.localizedDescription().to_string())
+            if unsafe { device.isInUseByAnotherApplication() } {
+                MacCameraCaptureError::DeviceBusy(name.clone())
+            } else {
+                MacCameraCaptureError::DeviceInput(error.localizedDescription().to_string())
+            }
         })?;
     let session = unsafe { AVCaptureSession::new() };
     if !unsafe { session.canAddInput(&input) } {
@@ -592,8 +648,8 @@ fn run_camera_session(
         session.addInput(&input);
         session.addOutput(&output);
     }
-    let mut format_lease = if let Some(format) = selected_format {
-        match ActiveCameraFormatLease::apply(device.clone(), &format) {
+    let mut format_lease = if let Some((format, frame_rate_fps)) = selected_format {
+        match ActiveCameraFormatLease::apply(device.clone(), &format, frame_rate_fps) {
             Ok(lease) => Some(lease),
             Err(error) => {
                 unsafe { session.commitConfiguration() };
@@ -613,7 +669,6 @@ fn run_camera_session(
     } else {
         None
     };
-    unsafe { session.commitConfiguration() };
     unsafe {
         session.commitConfiguration();
         session.startRunning();
@@ -629,6 +684,24 @@ fn run_camera_session(
         let _ = ready.send(Err(MacCameraCaptureError::SessionDidNotStart));
         return Err(MacCameraCaptureError::SessionDidNotStart);
     }
+    if let Some(lease) = format_lease.as_mut() {
+        lease.release_configuration_lock();
+    }
+    if !unsafe { device.isConnected() } {
+        unsafe {
+            session.stopRunning();
+            output.setSampleBufferDelegate_queue(None, None);
+        }
+        while let Ok(frame) = release_rx.try_recv() {
+            drop(frame);
+        }
+        if let Some(lease) = format_lease.as_mut() {
+            lease.restore()?;
+        }
+        let error = MacCameraCaptureError::DeviceDisconnected(identity.clone());
+        let _ = ready.send(Err(error));
+        return Err(MacCameraCaptureError::DeviceDisconnected(identity));
+    }
     // AVCaptureOutput timestamps use this session clock. Query it after the
     // session starts; some devices publish it only once the capture graph is
     // active. Normalize its PTS to Core Media's host clock for CoreAudio sync.
@@ -642,7 +715,7 @@ fn run_camera_session(
         release_frames: release_tx,
         sequence: AtomicU64::new(0),
         camera_name: name,
-        device_identity: identity,
+        device_identity: identity.clone(),
         synchronization_clock,
     });
     let callback_queue = DispatchQueue::new(
@@ -671,13 +744,26 @@ fn run_camera_session(
         return Ok(());
     }
 
+    let mut termination_error = None;
     loop {
         while let Ok(frame) = release_rx.try_recv() {
             drop(frame);
         }
-        match commands.recv_timeout(std::time::Duration::from_millis(5)) {
-            Ok(CameraCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        match commands.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(CameraCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !unsafe { device.isConnected() } {
+                    termination_error =
+                        Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
+                }
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !unsafe { device.isConnected() } {
+                    termination_error =
+                        Some(MacCameraCaptureError::DeviceDisconnected(identity.clone()));
+                    break;
+                }
+            }
         }
     }
     unsafe {
@@ -695,7 +781,7 @@ fn run_camera_session(
     if let Some(lease) = format_lease.as_mut() {
         lease.restore()?;
     }
-    Ok(())
+    termination_error.map_or(Ok(()), Err)
 }
 
 fn find_native_camera_format(
@@ -716,9 +802,23 @@ fn find_native_camera_format(
     })
 }
 
+fn native_camera_format_supports_fps(
+    format: &objc2_av_foundation::AVCaptureDeviceFormat,
+    frame_rate_fps: u32,
+) -> bool {
+    let ranges = unsafe { format.videoSupportedFrameRateRanges() };
+    (0..ranges.count()).any(|index| {
+        let range = ranges.objectAtIndex(index);
+        let (minimum, maximum) = unsafe { (range.minFrameRate(), range.maxFrameRate()) };
+        f64::from(frame_rate_fps) >= minimum && f64::from(frame_rate_fps) <= maximum
+    })
+}
+
 struct ActiveCameraFormatLease {
     device: Retained<AVCaptureDevice>,
     previous: Retained<objc2_av_foundation::AVCaptureDeviceFormat>,
+    previous_min_frame_duration: CMTime,
+    previous_max_frame_duration: CMTime,
     locked: bool,
     restored: bool,
 }
@@ -727,44 +827,67 @@ impl ActiveCameraFormatLease {
     fn apply(
         device: Retained<AVCaptureDevice>,
         selected: &objc2_av_foundation::AVCaptureDeviceFormat,
+        frame_rate_fps: Option<u32>,
     ) -> Result<Self, MacCameraCaptureError> {
-        // SAFETY: `activeFormat` is read before taking the exclusive
-        // configuration lock. The selected format came from this device.
-        let previous = unsafe { device.activeFormat() };
         unsafe { device.lockForConfiguration() }.map_err(|error| {
             MacCameraCaptureError::CameraFormatConfiguration(
                 error.localizedDescription().to_string(),
             )
         })?;
-        // On macOS, AVCaptureSession may otherwise choose a different active
-        // format as it starts. Keep the device locked for the capture lifetime
-        // because this API promises an exact delivered mode.
-        // SAFETY: The device is locked and `selected` is in its `formats` list.
-        unsafe { device.setActiveFormat(selected) };
-        Ok(Self {
+        let (previous, previous_min_frame_duration, previous_max_frame_duration) = unsafe {
+            (
+                device.activeFormat(),
+                device.activeVideoMinFrameDuration(),
+                device.activeVideoMaxFrameDuration(),
+            )
+        };
+        let lease = Self {
             device,
             previous,
+            previous_min_frame_duration,
+            previous_max_frame_duration,
             locked: true,
             restored: false,
-        })
+        };
+        unsafe {
+            lease.device.setActiveFormat(selected);
+            if let Some(frame_rate_fps) = frame_rate_fps {
+                let duration = CMTime::new(1, frame_rate_fps as i32);
+                lease.device.setActiveVideoMinFrameDuration(duration);
+                lease.device.setActiveVideoMaxFrameDuration(duration);
+            }
+        }
+        Ok(lease)
+    }
+
+    fn release_configuration_lock(&mut self) {
+        if self.locked {
+            unsafe { self.device.unlockForConfiguration() };
+            self.locked = false;
+        }
     }
 
     fn restore(&mut self) -> Result<(), MacCameraCaptureError> {
         if self.restored {
             return Ok(());
         }
+        if !unsafe { self.device.isConnected() } {
+            self.release_configuration_lock();
+            self.restored = true;
+            return Ok(());
+        }
         if !self.locked {
-            // SAFETY: The capture session has stopped; reacquire exclusive
-            // device configuration access if the original lock was released.
             unsafe { self.device.lockForConfiguration() }.map_err(|error| {
                 MacCameraCaptureError::CameraFormatRestore(error.localizedDescription().to_string())
             })?;
             self.locked = true;
         }
-        // SAFETY: Restore only runs after the associated capture session has
-        // stopped and uses the exclusive configuration lock.
         unsafe {
             self.device.setActiveFormat(&self.previous);
+            self.device
+                .setActiveVideoMinFrameDuration(self.previous_min_frame_duration);
+            self.device
+                .setActiveVideoMaxFrameDuration(self.previous_max_frame_duration);
             self.device.unlockForConfiguration();
         }
         self.locked = false;
@@ -810,6 +933,10 @@ define_class!(
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            self.ivars().stats.last_pixel_format_fourcc.store(
+                objc2_core_video::CVPixelBufferGetPixelFormatType(&pixel_buffer),
+                Ordering::Relaxed,
+            );
             let source_timestamp = unsafe { sample_buffer.presentation_time_stamp() };
             let presentation_time = self
                 .ivars()

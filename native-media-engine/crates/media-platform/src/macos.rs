@@ -193,7 +193,7 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
     for (index, device) in devices.iter().enumerate() {
         // SAFETY: These getters read metadata from devices owned by the
         // discovery session and do not start capture or change configuration.
-        let (name, unique_id, manufacturer, connected, in_use, suspended, position) = unsafe {
+        let (name, unique_id, manufacturer, connected, in_use, suspended, external, position) = unsafe {
             (
                 device.localizedName().to_string(),
                 device.uniqueID().to_string(),
@@ -201,6 +201,7 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
                 device.isConnected(),
                 device.isInUseByAnotherApplication(),
                 device.isSuspended(),
+                device.deviceType().to_string() == AVCaptureDeviceTypeExternal.to_string(),
                 device.position().0,
             )
         };
@@ -218,6 +219,7 @@ fn camera_inventory() -> Vec<CapabilityRecord> {
         .with_fact("connected", connected.to_string())
         .with_fact("in_use_by_another_application", in_use.to_string())
         .with_fact("suspended", suspended.to_string())
+        .with_fact("external", external.to_string())
         .with_fact("position", position.to_string())
         .with_fact("supported_format_count", formats.len().to_string())
         .with_fact("authorization", authorization)

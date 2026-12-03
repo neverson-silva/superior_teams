@@ -180,6 +180,7 @@ pub fn run_camera_benchmark(
                 "width": format.width,
                 "height": format.height,
                 "pixel_format_fourcc": String::from_utf8_lossy(&format.media_subtype.to_be_bytes()),
+                "frame_rate_fps": format.frame_rate_fps,
             })),
             "previous_active_format": camera.device.active_format.as_ref().map(|format| json!({
                 "width": format.width,
@@ -518,9 +519,10 @@ pub fn camera_format_request(args: &[String]) -> Result<Option<MacCameraFormatRe
     let pixel_format = option_string(args, "--pixel-format")?;
     let width = option_u32(args, "--width")?;
     let height = option_u32(args, "--height")?;
-    match (pixel_format, width, height) {
-        (None, None, None) => Ok(None),
-        (Some(pixel_format), Some(width), Some(height)) => {
+    let frame_rate_fps = option_u32(args, "--fps")?;
+    match (pixel_format, width, height, frame_rate_fps) {
+        (None, None, None, None) => Ok(None),
+        (Some(pixel_format), Some(width), Some(height), frame_rate_fps) => {
             if width == 0 || height == 0 {
                 return Err("--width and --height must be greater than zero".into());
             }
@@ -534,9 +536,10 @@ pub fn camera_format_request(args: &[String]) -> Result<Option<MacCameraFormatRe
                 width,
                 height,
                 media_subtype,
+                frame_rate_fps,
             }))
         }
-        _ => Err("--pixel-format, --width, and --height must be supplied together".into()),
+        _ => Err("--pixel-format, --width, and --height must be supplied together; --fps is optional but requires all three".into()),
     }
 }
 

@@ -512,7 +512,7 @@ fn print_help() {
     println!("    camera-benchmark accepts --warmup-seconds N (default: 3)");
     println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
     println!(
-        "    camera-benchmark accepts --pixel-format FOURCC --width N --height N to request an exact macOS camera mode"
+        "    camera-benchmark accepts --pixel-format FOURCC --width N --height N [--fps N] to request an exact macOS camera mode and optional fixed rate"
     );
     println!("    camera-preview accepts --seconds N (default: 0, until the window closes)");
     println!("    --display N macOS display index from capabilities (default: 0)");
@@ -1153,6 +1153,9 @@ fn run_camera_capture(
         println!("Captured frames consumed: {consumed}");
         println!("AVFoundation callbacks: {}", metrics.frames_received);
         println!("Rejected frames: {}", metrics.frames_rejected);
+        if let Some(fourcc) = metrics.last_pixel_format_fourcc {
+            println!("Last AVFoundation Core Video pixel format: 0x{fourcc:08X}");
+        }
         println!("Queue replaced oldest: {}", metrics.queue.dropped_oldest);
         println!(
             "Deferred release queue overflows: {}",

@@ -317,6 +317,7 @@ fn choose_alternate_yuvs_format(
             width: format.width,
             height: format.height,
             media_subtype: format.media_subtype,
+            frame_rate_fps: None,
         })
 }
 
