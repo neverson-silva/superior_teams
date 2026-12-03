@@ -1,10 +1,14 @@
 #![cfg(target_os = "macos")]
 
 use superiorteams_media_core::frame::PixelFormat;
-use superiorteams_media_platform::{
-    MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalYuvConversion, MacScreenCapture,
-    MacScreenCaptureConfig, screen_capture_access_granted,
+use superiorteams_media_engine::{
+    MacScreenCaptureConfig, MacScreenCaptureRequest, MediaEngine, NativeFrameImportPort,
+    VideoProcessingPort,
 };
+use superiorteams_media_platform::{MacMetalYuvConversion, screen_capture_access_granted};
+
+#[path = "../common/support/managed_session.rs"]
+mod managed_session;
 
 #[test]
 #[ignore = "requires Screen Recording authorization already granted and a shareable display; does not request permission"]
@@ -13,13 +17,28 @@ fn screencapturekit_frame_imports_and_runs_through_metal_compute() {
         screen_capture_access_granted(),
         "grant Screen Recording access to media-engine-lab in System Settings first"
     );
-    let importer = MacMetalFrameImporter::new().expect("Metal texture cache should initialize");
-    let processor = MacMetalVideoProcessor::new().expect("Metal compute should initialize");
-    let mut capture = MacScreenCapture::start_display(0, MacScreenCaptureConfig::default())
+    let engine = MediaEngine::for_host();
+    let importer = engine
+        .video()
+        .open_frame_importer()
+        .expect("Metal texture cache should initialize");
+    let processor = engine
+        .video()
+        .open_processor()
+        .expect("Metal compute should initialize");
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture(
+            "test-display",
+            MacScreenCaptureRequest::Display(0, MacScreenCaptureConfig::default()),
+        )
         .expect("authorized ScreenCaptureKit display should start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let frame = loop {
-        if let Some(frame) = capture.try_next_frame() {
+        if let Some(frame) = capture
+            .try_next_screen_frame()
+            .expect("poll native screen frames")
+        {
             break frame;
         }
         assert!(
@@ -33,11 +52,11 @@ fn screencapturekit_frame_imports_and_runs_through_metal_compute() {
     assert_eq!(metadata.format.pixel_format, PixelFormat::Nv12);
     let conversion = MacMetalYuvConversion::resolve_colorimetry(metadata.format.colorimetry);
     let imported = importer
-        .import_frame(&frame)
+        .import_native_frame(&frame)
         .expect("ScreenCaptureKit Core Video planes should import into Metal");
     assert_eq!(imported.planes().len(), 2);
     let submission = processor
-        .submit_imported_nv12_to_bgra(imported, conversion.conversion)
+        .submit_video_processing((imported, conversion.conversion))
         .expect("Metal should accept the native ScreenCaptureKit NV12 frame");
     let output = submission
         .wait()
@@ -53,7 +72,5 @@ fn screencapturekit_frame_imports_and_runs_through_metal_compute() {
     assert_eq!(capture_metrics.frames_missing_status, 0);
     assert_eq!(capture_metrics.frames_unknown_status, 0);
     assert_eq!(capture_metrics.frames_rejected, 0);
-    capture
-        .stop()
-        .expect("ScreenCaptureKit stream should stop after GPU completion");
+    managed_session::assert_stops_idempotently(&mut capture);
 }

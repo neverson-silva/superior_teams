@@ -1,32 +1,42 @@
-//! CoreAudio HAL playback with bounded, preallocated interleaved F32 buffers.
+//! CoreAudio AudioQueue playback with bounded, native interleaved F32 buffers.
 //!
-//! The render callback only copies samples from bounded queues, writes silence
-//! for underruns, and updates atomics. It never allocates, logs, waits, or
+//! Producers write directly into queue-owned output buffers. The completion
+//! callback returns buffers to a bounded pool and re-enqueues a dedicated
+//! pre-zeroed silence buffer on underruns. It never allocates, logs, waits, or
 //! releases a sample allocation.
 
 use std::{
-    cell::UnsafeCell,
     ffi::c_void,
     fmt, mem,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use coreaudio::audio_unit::{
-    AudioUnit, Element, Scope, StreamFormat,
+    Element, Scope, StreamFormat,
     audio_format::LinearPcmFlags,
     macos_helpers::{audio_unit_from_device_id_uninitialized, get_default_device_id},
     sample_format::SampleFormat,
 };
 use crossbeam_queue::ArrayQueue;
 use objc2_audio_toolbox::{
-    AURenderCallbackStruct, AudioUnitRenderActionFlags, kAudioUnitErr_TooManyFramesToProcess,
-    kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitProperty_SetRenderCallback,
+    AudioQueueAllocateBuffer, AudioQueueBuffer, AudioQueueBufferRef, AudioQueueDispose,
+    AudioQueueEnqueueBuffer, AudioQueueNewOutput, AudioQueueRef, AudioQueueSetProperty,
+    AudioQueueStart, AudioQueueStop, kAudioQueueProperty_CurrentDevice,
 };
-use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp, kAudio_ParamError};
+use objc2_core_audio::{
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
+    kAudioDevicePropertyDeviceUID, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal,
+};
+use objc2_core_audio_types::{
+    AudioStreamBasicDescription, kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked,
+    kAudioFormatLinearPCM,
+};
+use objc2_core_foundation::{CFRetained, CFString};
 use superiorteams_media_core::audio::AudioFormat;
 
 const DEFAULT_QUEUE_CAPACITY: usize = 8;
@@ -144,6 +154,7 @@ pub enum MacAudioPlaybackSubmitError {
     ZeroFrames,
     BufferTooLarge { requested: usize, maximum: usize },
     QueueFull,
+    AudioQueue(i32),
 }
 
 impl fmt::Display for MacAudioPlaybackSubmitError {
@@ -156,6 +167,12 @@ impl fmt::Display for MacAudioPlaybackSubmitError {
                 "playback buffer has {requested} frames; the maximum is {maximum}"
             ),
             Self::QueueFull => formatter.write_str("CoreAudio playback queue is full"),
+            Self::AudioQueue(status) => {
+                write!(
+                    formatter,
+                    "CoreAudio could not enqueue audio (OSStatus {status})"
+                )
+            }
         }
     }
 }
@@ -166,6 +183,10 @@ impl std::error::Error for MacAudioPlaybackSubmitError {}
 pub enum MacAudioPlaybackError {
     NoDefaultOutputDevice,
     AudioUnit(String),
+    AudioQueue {
+        operation: &'static str,
+        status: i32,
+    },
     UnsupportedChannelCount(u32),
     UnsupportedSampleRate(f64),
     UnsupportedStreamFormat {
@@ -190,6 +211,12 @@ impl fmt::Display for MacAudioPlaybackError {
                 formatter.write_str("CoreAudio has no default output device")
             }
             Self::AudioUnit(error) => write!(formatter, "CoreAudio Audio Unit failed: {error}"),
+            Self::AudioQueue { operation, status } => {
+                write!(
+                    formatter,
+                    "CoreAudio failed to {operation} (OSStatus {status})"
+                )
+            }
             Self::UnsupportedChannelCount(channels) => write!(
                 formatter,
                 "CoreAudio output channel count {channels} is unsupported"
@@ -247,6 +274,7 @@ struct PlaybackCounters {
     last_render_frame_count: AtomicU64,
     last_rendered_sequence: AtomicU64,
     next_sequence: AtomicU64,
+    queued_buffers: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,49 +301,44 @@ pub struct MacAudioPlaybackMetrics {
 }
 
 struct PlaybackBufferPool {
-    free: ArrayQueue<Vec<f32>>,
+    free: ArrayQueue<usize>,
+    accepting: std::sync::atomic::AtomicBool,
 }
 
 impl PlaybackBufferPool {
-    fn new(buffer_count: usize, samples_per_buffer: usize) -> Result<Self, MacAudioPlaybackError> {
-        let free = ArrayQueue::new(buffer_count);
-        for _ in 0..buffer_count {
-            let mut samples = Vec::new();
-            samples
-                .try_reserve_exact(samples_per_buffer)
-                .map_err(|error| MacAudioPlaybackError::BufferAllocation(error.to_string()))?;
-            samples.resize(samples_per_buffer, 0.0);
-            if let Err(samples) = free.push(samples) {
-                drop(samples);
-                return Err(MacAudioPlaybackError::BufferPoolInvariant);
-            }
-        }
-        Ok(Self { free })
-    }
-
-    fn recycle(&self, samples: Vec<f32>) {
-        if let Err(samples) = self.free.push(samples) {
-            // Never free an audio allocation from the realtime callback if an
-            // ownership invariant is violated.
-            mem::forget(samples);
+    fn new(buffer_count: usize) -> Self {
+        Self {
+            free: ArrayQueue::new(buffer_count),
+            accepting: std::sync::atomic::AtomicBool::new(true),
         }
     }
-}
 
-struct QueuedPlaybackBuffer {
-    samples: Vec<f32>,
-    valid_sample_count: usize,
-    sequence: u64,
+    fn recycle(&self, buffer: usize) {
+        if !self.accepting.load(Ordering::Acquire) {
+            return;
+        }
+        if self.free.push(buffer).is_err() {
+            // AudioQueue retains ownership of every allocated buffer. If our
+            // one-owner pool invariant fails, dropping this pointer value is
+            // safe and the queue still releases the allocation on disposal.
+        }
+    }
+
+    fn stop_accepting(&self) {
+        self.accepting.store(false, Ordering::Release);
+        while self.free.pop().is_some() {}
+    }
 }
 
 struct PlaybackShared {
     format: AudioFormat,
     channels: usize,
     maximum_frames_per_buffer: usize,
+    maximum_samples_per_buffer: usize,
+    queue_capacity: usize,
     submission_state: AtomicUsize,
-    pool: PlaybackBufferPool,
-    ready: ArrayQueue<QueuedPlaybackBuffer>,
-    counters: PlaybackCounters,
+    pool: Arc<PlaybackBufferPool>,
+    counters: Arc<PlaybackCounters>,
 }
 
 impl PlaybackShared {
@@ -342,31 +365,46 @@ impl Drop for SubmissionGuard<'_> {
     }
 }
 
-/// A producer-owned, preallocated buffer for CoreAudio playback.
+/// A producer-owned lease over an `AudioQueueBuffer` allocation.
 ///
-/// Samples are cleared when acquired, outside the realtime callback. Fill the
-/// frames to submit, then call [`MacAudioPlaybackBuffer::submit`]. Dropping an
-/// unsubmitted buffer returns its allocation to the bounded pool.
+/// `samples_mut()` exposes the queue's own output memory. Submitting transfers
+/// that buffer to CoreAudio; completion returns its pointer to the bounded pool.
 pub struct MacAudioPlaybackBuffer {
-    samples: Option<Vec<f32>>,
+    buffer: Option<usize>,
+    queue: Arc<PlaybackAudioQueueSession>,
     shared: Arc<PlaybackShared>,
 }
 
 impl MacAudioPlaybackBuffer {
     pub fn samples_mut(&mut self) -> &mut [f32] {
-        self.samples
-            .as_deref_mut()
-            .expect("playback buffer owns its sample allocation")
+        let buffer = self
+            .buffer
+            .expect("playback lease owns an AudioQueue buffer");
+        // SAFETY: This lease is the sole owner of the AudioQueue buffer until
+        // `submit` transfers it. AudioQueue allocated enough stable storage for
+        // the configured sample count, and the queue has not been disposed
+        // while this lease retains its session Arc.
+        let native = unsafe { &mut *(buffer as *mut AudioQueueBuffer) };
+        assert!(
+            native.mAudioDataBytesCapacity as usize
+                >= self.shared.maximum_samples_per_buffer * mem::size_of::<f32>()
+        );
+        // SAFETY: The checked capacity covers the full configured interleaved
+        // F32 sample range, and this buffer is exclusively leased to the caller.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                native.mAudioData.as_ptr().cast::<f32>(),
+                self.shared.maximum_samples_per_buffer,
+            )
+        }
     }
 
     pub fn maximum_frames_per_channel(&self) -> usize {
         self.shared.maximum_frames_per_buffer
     }
 
-    /// Queue the first `frames_per_channel` interleaved frames for playback.
-    ///
-    /// On any error, `self` is dropped and its allocation is recycled by the
-    /// caller thread.
+    /// Enqueue the first `frames_per_channel` interleaved frames without
+    /// copying them into another CoreAudio buffer.
     pub fn submit(mut self, frames_per_channel: usize) -> Result<u64, MacAudioPlaybackSubmitError> {
         if !self.shared.begin_producer_operation() {
             return Err(MacAudioPlaybackSubmitError::Stopped);
@@ -381,143 +419,342 @@ impl MacAudioPlaybackBuffer {
                 maximum: self.shared.maximum_frames_per_buffer,
             });
         }
-        let valid_sample_count = frames_per_channel.checked_mul(self.shared.channels).ok_or(
+        let sample_count = frames_per_channel.checked_mul(self.shared.channels).ok_or(
             MacAudioPlaybackSubmitError::BufferTooLarge {
                 requested: frames_per_channel,
                 maximum: self.shared.maximum_frames_per_buffer,
             },
         )?;
+        let byte_count = sample_count
+            .checked_mul(mem::size_of::<f32>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(MacAudioPlaybackSubmitError::BufferTooLarge {
+                requested: frames_per_channel,
+                maximum: self.shared.maximum_frames_per_buffer,
+            })?;
+        let Some(buffer) = self.buffer else {
+            return Err(MacAudioPlaybackSubmitError::Stopped);
+        };
         let sequence = self
             .shared
             .counters
             .next_sequence
             .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        let queued = QueuedPlaybackBuffer {
-            samples: self
-                .samples
-                .take()
-                .expect("playback buffer owns its sample allocation"),
-            valid_sample_count,
-            sequence,
-        };
-        match self.shared.ready.push(queued) {
-            Ok(()) => {
-                self.shared
-                    .counters
-                    .blocks_submitted
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(sequence)
-            }
-            Err(queued) => {
-                self.samples = Some(queued.samples);
+            .saturating_add(1);
+        if sequence == 0 {
+            return Err(MacAudioPlaybackSubmitError::Stopped);
+        }
+
+        loop {
+            let queued = self.shared.counters.queued_buffers.load(Ordering::Acquire);
+            if queued >= self.shared.queue_capacity {
                 self.shared
                     .counters
                     .queue_overflows
                     .fetch_add(1, Ordering::Relaxed);
-                Err(MacAudioPlaybackSubmitError::QueueFull)
+                return Err(MacAudioPlaybackSubmitError::QueueFull);
+            }
+            if self
+                .shared
+                .counters
+                .queued_buffers
+                .compare_exchange_weak(queued, queued + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
             }
         }
+
+        // SAFETY: This lease exclusively owns the queue buffer until the
+        // enqueue call succeeds. AudioQueue reads these fields on playback.
+        unsafe {
+            let native = &mut *(buffer as *mut AudioQueueBuffer);
+            native.mAudioDataByteSize = byte_count;
+            native.mUserData = ptr::without_provenance_mut(sequence as usize);
+        }
+        let status = self.queue.enqueue(buffer);
+        if status != NO_ERROR {
+            self.shared
+                .counters
+                .queued_buffers
+                .fetch_sub(1, Ordering::AcqRel);
+            self.shared
+                .counters
+                .last_render_status
+                .store(status, Ordering::Relaxed);
+            return Err(MacAudioPlaybackSubmitError::AudioQueue(status));
+        }
+
+        self.buffer = None;
+        self.shared
+            .counters
+            .blocks_submitted
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(sequence)
     }
 }
 
 impl Drop for MacAudioPlaybackBuffer {
     fn drop(&mut self) {
-        if let Some(samples) = self.samples.take() {
-            self.shared.pool.recycle(samples);
+        if let Some(buffer) = self.buffer.take() {
+            // AudioQueue remains alive through `self.queue`; once stopped, the
+            // pool rejects recycling and queue disposal owns the allocation.
+            self.shared.pool.recycle(buffer);
         }
     }
-}
-
-struct PlaybackCursor {
-    current: Option<QueuedPlaybackBuffer>,
-    sample_offset: usize,
 }
 
 struct PlaybackCallbackContext {
-    shared: Arc<PlaybackShared>,
-    cursor: UnsafeCell<PlaybackCursor>,
-    callback_active: AtomicBool,
+    pool: Arc<PlaybackBufferPool>,
+    counters: Arc<PlaybackCounters>,
+    channels: usize,
+    maximum_frames_per_buffer: usize,
+    silence_buffer: AtomicUsize,
+    callbacks_active: AtomicUsize,
 }
 
-struct PlaybackAudioUnitSession {
-    unit: Option<AudioUnit>,
+struct PlaybackAudioQueueSession {
+    queue: usize,
     callback_context: Option<Box<PlaybackCallbackContext>>,
-    started: bool,
+    started: std::sync::atomic::AtomicBool,
 }
 
-impl PlaybackAudioUnitSession {
-    fn new(unit: AudioUnit) -> Self {
-        Self {
-            unit: Some(unit),
-            callback_context: None,
-            started: false,
-        }
-    }
-
-    fn unit(&mut self) -> &mut AudioUnit {
-        self.unit
-            .as_mut()
-            .expect("playback session owns its Audio Unit")
-    }
-
-    fn install_callback(
-        &mut self,
-        context: Box<PlaybackCallbackContext>,
-    ) -> Result<(), MacAudioPlaybackError> {
-        let refcon = (&*context as *const PlaybackCallbackContext)
+impl PlaybackAudioQueueSession {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        device_id: AudioObjectID,
+        sample_rate: f64,
+        channels: usize,
+        maximum_frames_per_buffer: usize,
+        maximum_samples_per_buffer: usize,
+        producer_buffer_count: usize,
+        pool: Arc<PlaybackBufferPool>,
+        counters: Arc<PlaybackCounters>,
+    ) -> Result<Arc<Self>, MacAudioPlaybackError> {
+        let bytes_per_frame = u32::try_from(
+            channels
+                .checked_mul(mem::size_of::<f32>())
+                .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?,
+        )
+        .map_err(|_| MacAudioPlaybackError::BufferSizeOverflow)?;
+        let buffer_bytes = maximum_samples_per_buffer
+            .checked_mul(mem::size_of::<f32>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?;
+        let mut stream_description = AudioStreamBasicDescription {
+            mSampleRate: sample_rate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytes_per_frame,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytes_per_frame,
+            mChannelsPerFrame: channels as u32,
+            mBitsPerChannel: 32,
+            mReserved: 0,
+        };
+        let callback_context = Box::new(PlaybackCallbackContext {
+            pool: Arc::clone(&pool),
+            counters: Arc::clone(&counters),
+            channels,
+            maximum_frames_per_buffer,
+            silence_buffer: AtomicUsize::new(0),
+            callbacks_active: AtomicUsize::new(0),
+        });
+        let user_data = (&*callback_context as *const PlaybackCallbackContext)
             .cast_mut()
             .cast::<c_void>();
-        let callback = AURenderCallbackStruct {
-            inputProc: Some(playback_render_callback),
-            inputProcRefCon: refcon,
-        };
-        self.unit()
-            .set_property(
-                kAudioUnitProperty_SetRenderCallback,
-                Scope::Input,
-                Element::Output,
-                Some(&callback),
+        let mut raw_queue: AudioQueueRef = ptr::null_mut();
+        // SAFETY: The format and out handle are writable for this call; the
+        // callback context Box stays at a stable address through queue disposal.
+        let status = unsafe {
+            AudioQueueNewOutput(
+                NonNull::from(&mut stream_description),
+                Some(audio_queue_output_callback),
+                user_data,
+                None,
+                None,
+                0,
+                NonNull::from(&mut raw_queue),
             )
-            .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
-        self.callback_context = Some(context);
-        Ok(())
+        };
+        if status != NO_ERROR {
+            if !raw_queue.is_null() {
+                // SAFETY: CoreAudio returned a queue handle despite reporting
+                // creation failure; dispose it before releasing callback data.
+                unsafe { AudioQueueDispose(raw_queue, true) };
+            }
+            return Err(MacAudioPlaybackError::AudioQueue {
+                operation: "create output queue",
+                status,
+            });
+        }
+        let Some(raw_queue) = NonNull::new(raw_queue) else {
+            return Err(MacAudioPlaybackError::AudioQueue {
+                operation: "create output queue returned null",
+                status: -1,
+            });
+        };
+        let session = Arc::new(Self {
+            queue: raw_queue.as_ptr() as usize,
+            callback_context: Some(callback_context),
+            started: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let uid = audio_device_uid(device_id)?;
+        session.set_current_device(&uid)?;
+        for _ in 0..producer_buffer_count {
+            let buffer = session.allocate_buffer(buffer_bytes)?;
+            if pool.free.push(buffer as usize).is_err() {
+                return Err(MacAudioPlaybackError::BufferPoolInvariant);
+            }
+        }
+        let silence_buffer = session.allocate_buffer(buffer_bytes)?;
+        // SAFETY: The buffer was allocated by this live queue and its capacity
+        // is at least the requested size. It is reserved for silence and never
+        // leased to producers.
+        unsafe {
+            let native = &mut *silence_buffer;
+            native.mAudioDataByteSize = buffer_bytes;
+            native.mUserData = ptr::null_mut();
+            ptr::write_bytes(
+                native.mAudioData.as_ptr().cast::<u8>(),
+                0,
+                buffer_bytes as usize,
+            );
+            session
+                .callback_context
+                .as_ref()
+                .expect("queue session retains callback context")
+                .silence_buffer
+                .store(silence_buffer as usize, Ordering::Release);
+        }
+        let status = session.enqueue(silence_buffer as usize);
+        if status != NO_ERROR {
+            return Err(MacAudioPlaybackError::AudioQueue {
+                operation: "enqueue initial silence buffer",
+                status,
+            });
+        }
+        let status = session.start();
+        if status != NO_ERROR {
+            return Err(MacAudioPlaybackError::AudioQueue {
+                operation: "start output queue",
+                status,
+            });
+        }
+        Ok(session)
     }
 
-    fn into_parts(mut self) -> (AudioUnit, Box<PlaybackCallbackContext>) {
-        self.started = false;
-        (
-            self.unit
-                .take()
-                .expect("playback session owns its Audio Unit"),
-            self.callback_context
-                .take()
-                .expect("started playback session owns its callback"),
-        )
+    fn queue_ref(&self) -> AudioQueueRef {
+        self.queue as AudioQueueRef
+    }
+
+    fn set_current_device(&self, uid: &CFRetained<CFString>) -> Result<(), MacAudioPlaybackError> {
+        let mut uid_ref = CFRetained::as_ptr(uid).as_ptr();
+        let size = u32::try_from(mem::size_of_val(&uid_ref))
+            .map_err(|_| MacAudioPlaybackError::BufferSizeOverflow)?;
+        // SAFETY: AudioQueue's CurrentDevice property expects a CFStringRef
+        // value; `uid_ref` points to that retained value for the duration of
+        // the call.
+        let status = unsafe {
+            AudioQueueSetProperty(
+                self.queue_ref(),
+                kAudioQueueProperty_CurrentDevice,
+                NonNull::from(&mut uid_ref).cast(),
+                size,
+            )
+        };
+        if status == NO_ERROR {
+            Ok(())
+        } else {
+            Err(MacAudioPlaybackError::AudioQueue {
+                operation: "select output device",
+                status,
+            })
+        }
+    }
+
+    fn allocate_buffer(&self, size: u32) -> Result<AudioQueueBufferRef, MacAudioPlaybackError> {
+        let mut buffer: AudioQueueBufferRef = ptr::null_mut();
+        // SAFETY: The queue is live and the out parameter is writable.
+        let status =
+            unsafe { AudioQueueAllocateBuffer(self.queue_ref(), size, NonNull::from(&mut buffer)) };
+        if status != NO_ERROR {
+            return Err(MacAudioPlaybackError::AudioQueue {
+                operation: "allocate output buffer",
+                status,
+            });
+        }
+        NonNull::new(buffer)
+            .map(NonNull::as_ptr)
+            .ok_or(MacAudioPlaybackError::AudioQueue {
+                operation: "allocate output buffer returned null",
+                status: -1,
+            })
+    }
+
+    fn enqueue(&self, buffer: usize) -> i32 {
+        // SAFETY: The queue and buffer are live, and ownership of this buffer
+        // has been transferred to CoreAudio for playback.
+        unsafe {
+            AudioQueueEnqueueBuffer(
+                self.queue_ref(),
+                buffer as AudioQueueBufferRef,
+                0,
+                ptr::null(),
+            )
+        }
+    }
+
+    fn start(&self) -> i32 {
+        // SAFETY: The queue is live and the null start time requests immediate
+        // playback after the pre-enqueued silence buffer.
+        let status = unsafe { AudioQueueStart(self.queue_ref(), ptr::null()) };
+        if status == NO_ERROR {
+            self.started.store(true, Ordering::Release);
+        }
+        status
+    }
+
+    fn stop(&self) -> Result<(), MacAudioPlaybackError> {
+        if !self.started.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // SAFETY: The queue is live. Immediate stop prevents more media from
+        // being submitted to the device; callback storage remains alive until
+        // `AudioQueueDispose` returns in Drop.
+        let status = unsafe { AudioQueueStop(self.queue_ref(), true) };
+        if status == NO_ERROR {
+            Ok(())
+        } else {
+            self.started.store(true, Ordering::Release);
+            Err(MacAudioPlaybackError::AudioQueue {
+                operation: "stop output queue",
+                status,
+            })
+        }
     }
 }
 
-impl Drop for PlaybackAudioUnitSession {
+impl Drop for PlaybackAudioQueueSession {
     fn drop(&mut self) {
-        if let Some(mut unit) = self.unit.take() {
-            if self.started {
-                let _ = unit.stop();
-            }
-            // Dispose the Audio Unit before releasing the callback context.
-            drop(unit);
+        let queue = self.queue_ref();
+        if self.started.swap(false, Ordering::AcqRel) {
+            // SAFETY: Drop owns the queue and no producer lease remains. Keep
+            // callback_context alive until disposal synchronizes its callbacks.
+            unsafe { AudioQueueStop(queue, true) };
         }
+        // SAFETY: Drop owns this queue. Dispose synchronously releases all
+        // AudioQueueBuffer allocations and prevents later callbacks.
+        unsafe { AudioQueueDispose(queue, true) };
         self.callback_context.take();
     }
 }
 
-/// Native macOS audio output using a HAL Output Audio Unit.
-///
-/// Playback uses the selected device's native sample rate and channel count.
-/// Rate/channel conversion is a separate pipeline stage and is not implied by
-/// this sink.
+/// Native macOS audio output whose producer fills CoreAudio-owned queue
+/// buffers directly. AudioQueue returns a buffer only after playback completes.
 pub struct MacAudioPlayback {
-    unit: Option<AudioUnit>,
-    callback_context: Option<Box<PlaybackCallbackContext>>,
+    queue: Option<Arc<PlaybackAudioQueueSession>>,
     shared: Arc<PlaybackShared>,
     config: MacAudioPlaybackConfig,
 }
@@ -533,31 +770,26 @@ impl MacAudioPlayback {
         device_id: u32,
         config: MacAudioPlaybackConfig,
     ) -> Result<Self, MacAudioPlaybackError> {
-        let mut session = PlaybackAudioUnitSession::new(
-            audio_unit_from_device_id_uninitialized(device_id, false)
-                .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?,
-        );
-        let device_format = session
-            .unit()
+        let mut audio_unit = audio_unit_from_device_id_uninitialized(device_id, false)
+            .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
+        let device_format = audio_unit
             .stream_format(Scope::Output, Element::Output)
             .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
         validate_device_format(device_format)?;
-
         let requested_format = StreamFormat {
             sample_rate: device_format.sample_rate,
             sample_format: SampleFormat::F32,
             flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED,
             channels: device_format.channels,
         };
-        session
-            .unit()
+        audio_unit
             .set_stream_format(requested_format, Scope::Input, Element::Output)
             .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
-        let active_format = session
-            .unit()
+        let active_format = audio_unit
             .output_stream_format()
             .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
         validate_client_format(active_format, device_format.channels)?;
+        drop(audio_unit);
 
         let channels = usize::try_from(active_format.channels)
             .map_err(|_| MacAudioPlaybackError::UnsupportedChannelCount(active_format.channels))?;
@@ -566,19 +798,20 @@ impl MacAudioPlayback {
             .map_err(|_| MacAudioPlaybackError::UnsupportedChannelCount(active_format.channels))?;
         let audio_format = AudioFormat::new(sample_rate, channel_count)
             .map_err(|error| MacAudioPlaybackError::AudioContract(error.to_string()))?;
-        let maximum_frames = u32::try_from(config.maximum_frames_per_buffer)
-            .expect("validated playback frame count fits u32");
         let maximum_samples = config
             .maximum_frames_per_buffer
             .checked_mul(channels)
             .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?;
-        let buffer_count = config
+        let producer_buffer_count = config
             .queue_capacity
             .checked_add(2)
             .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?;
+        let total_buffer_count = producer_buffer_count
+            .checked_add(1)
+            .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?;
         let pool_bytes = maximum_samples
             .checked_mul(mem::size_of::<f32>())
-            .and_then(|bytes| bytes.checked_mul(buffer_count))
+            .and_then(|bytes| bytes.checked_mul(total_buffer_count))
             .ok_or(MacAudioPlaybackError::BufferSizeOverflow)?;
         if pool_bytes > MAX_POOL_BYTES {
             return Err(MacAudioPlaybackError::BufferPoolTooLarge {
@@ -586,50 +819,33 @@ impl MacAudioPlayback {
                 maximum_bytes: MAX_POOL_BYTES,
             });
         }
-        let pool = PlaybackBufferPool::new(buffer_count, maximum_samples)?;
+
+        let pool = Arc::new(PlaybackBufferPool::new(producer_buffer_count));
+        let counters = Arc::new(PlaybackCounters::default());
         let shared = Arc::new(PlaybackShared {
             format: audio_format,
             channels,
             maximum_frames_per_buffer: config.maximum_frames_per_buffer,
+            maximum_samples_per_buffer: maximum_samples,
+            queue_capacity: config.queue_capacity,
             submission_state: AtomicUsize::new(SUBMISSION_CLOSED),
+            pool: Arc::clone(&pool),
+            counters: Arc::clone(&counters),
+        });
+        let queue = PlaybackAudioQueueSession::create(
+            device_id,
+            active_format.sample_rate,
+            channels,
+            config.maximum_frames_per_buffer,
+            maximum_samples,
+            producer_buffer_count,
             pool,
-            ready: ArrayQueue::new(config.queue_capacity),
-            counters: PlaybackCounters::default(),
-        });
-
-        session
-            .unit()
-            .set_property(
-                kAudioUnitProperty_MaximumFramesPerSlice,
-                Scope::Global,
-                Element::Output,
-                Some(&maximum_frames),
-            )
-            .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
-        let context = Box::new(PlaybackCallbackContext {
-            shared: Arc::clone(&shared),
-            cursor: UnsafeCell::new(PlaybackCursor {
-                current: None,
-                sample_offset: 0,
-            }),
-            callback_active: AtomicBool::new(false),
-        });
-        session.install_callback(context)?;
-        session
-            .unit()
-            .initialize()
-            .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
-        session
-            .unit()
-            .start()
-            .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()))?;
-        session.started = true;
-        let (unit, callback_context) = session.into_parts();
+            counters,
+        )?;
         shared.submission_state.store(0, Ordering::Release);
 
         Ok(Self {
-            unit: Some(unit),
-            callback_context: Some(callback_context),
+            queue: Some(queue),
             shared,
             config,
         })
@@ -650,16 +866,19 @@ impl MacAudioPlayback {
             return Err(MacAudioPlaybackBufferUnavailable::Stopped);
         }
         let _operation = SubmissionGuard(&self.shared.submission_state);
-        let Some(mut samples) = self.shared.pool.free.pop() else {
+        let Some(queue) = self.queue.as_ref().cloned() else {
+            return Err(MacAudioPlaybackBufferUnavailable::Stopped);
+        };
+        let Some(buffer) = self.shared.pool.free.pop() else {
             self.shared
                 .counters
                 .buffer_starvations
                 .fetch_add(1, Ordering::Relaxed);
             return Err(MacAudioPlaybackBufferUnavailable::PoolEmpty);
         };
-        samples.fill(0.0);
         Ok(MacAudioPlaybackBuffer {
-            samples: Some(samples),
+            buffer: Some(buffer),
+            queue,
             shared: Arc::clone(&self.shared),
         })
     }
@@ -683,7 +902,7 @@ impl MacAudioPlayback {
             last_render_frame_count: counters.last_render_frame_count.load(Ordering::Relaxed)
                 as u32,
             last_rendered_sequence: counters.last_rendered_sequence.load(Ordering::Relaxed),
-            queued_blocks: self.shared.ready.len(),
+            queued_blocks: counters.queued_buffers.load(Ordering::Relaxed),
             available_buffers: self.shared.pool.free.len(),
             queue_capacity: self.config.queue_capacity,
             buffer_capacity: self.shared.pool.free.capacity(),
@@ -697,31 +916,8 @@ impl MacAudioPlayback {
         while self.shared.submission_state.load(Ordering::Acquire) & ACTIVE_SUBMISSIONS_MASK != 0 {
             std::thread::yield_now();
         }
-        let stop_result = if let Some(mut unit) = self.unit.take() {
-            let result = unit
-                .stop()
-                .map_err(|error| MacAudioPlaybackError::AudioUnit(error.to_string()));
-            // Dispose the Audio Unit while the callback context remains alive.
-            drop(unit);
-            result
-        } else {
-            Ok(())
-        };
-
-        if let Some(mut context) = self.callback_context.take() {
-            // The Audio Unit was stopped and disposed above, so the render
-            // callback can no longer access this state.
-            let cursor = context.cursor.get_mut();
-            if let Some(current) = cursor.current.take() {
-                self.shared.pool.recycle(current.samples);
-            }
-            cursor.sample_offset = 0;
-            drop(context);
-        }
-        while let Some(queued) = self.shared.ready.pop() {
-            self.shared.pool.recycle(queued.samples);
-        }
-        stop_result
+        self.shared.pool.stop_accepting();
+        self.queue.take().map_or(Ok(()), |queue| queue.stop())
     }
 }
 
@@ -731,224 +927,158 @@ impl Drop for MacAudioPlayback {
     }
 }
 
-struct CallbackActiveGuard<'a>(&'a AtomicBool);
+struct CallbackActiveGuard<'a>(&'a AtomicUsize);
 
 impl Drop for CallbackActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
-unsafe extern "C-unwind" fn playback_render_callback(
-    refcon: NonNull<c_void>,
-    _action_flags: NonNull<AudioUnitRenderActionFlags>,
-    _timestamp: NonNull<AudioTimeStamp>,
-    _bus_number: u32,
-    frame_count: u32,
-    io_data: *mut AudioBufferList,
-) -> i32 {
-    // SAFETY: PlaybackAudioUnitSession retains this context until after it
-    // disposes the Audio Unit and all callbacks have ceased.
-    let context = unsafe { &*refcon.as_ptr().cast::<PlaybackCallbackContext>() };
-    let counters = &context.shared.counters;
+unsafe extern "C-unwind" fn audio_queue_output_callback(
+    user_data: *mut c_void,
+    queue: AudioQueueRef,
+    buffer: AudioQueueBufferRef,
+) {
+    if user_data.is_null() || buffer.is_null() {
+        return;
+    }
+    // SAFETY: The callback context Box remains alive until AudioQueueDispose
+    // has synchronously stopped all callbacks.
+    let context = unsafe { &*user_data.cast::<PlaybackCallbackContext>() };
+    let active = context.callbacks_active.fetch_add(1, Ordering::Acquire);
+    let _active_guard = CallbackActiveGuard(&context.callbacks_active);
+    let counters = &context.counters;
     counters.callbacks.fetch_add(1, Ordering::Relaxed);
-    counters
-        .last_render_frame_count
-        .store(u64::from(frame_count), Ordering::Relaxed);
-
-    if context.callback_active.swap(true, Ordering::Acquire) {
+    if active > 0 {
         counters
             .concurrent_callbacks
             .fetch_add(1, Ordering::Relaxed);
-        // SAFETY: CoreAudio supplies a writable AudioBufferList for this render
-        // call; the helper bounds the number of buffers before walking it.
-        unsafe { silence_output_buffers(io_data) };
-        return NO_ERROR;
-    }
-    let _guard = CallbackActiveGuard(&context.callback_active);
-
-    if frame_count > context.shared.maximum_frames_per_buffer as u32 {
-        counters.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: CoreAudio supplies this callback's writable output list.
-        unsafe { silence_output_buffers(io_data) };
-        counters
-            .last_render_status
-            .store(kAudioUnitErr_TooManyFramesToProcess, Ordering::Relaxed);
-        return kAudioUnitErr_TooManyFramesToProcess;
-    }
-    let Some(buffer_list) = (unsafe { io_data.as_mut() }) else {
-        counters
-            .invalid_output_buffers
-            .fetch_add(1, Ordering::Relaxed);
-        counters
-            .last_render_status
-            .store(kAudio_ParamError, Ordering::Relaxed);
-        return kAudio_ParamError;
-    };
-    if buffer_list.mNumberBuffers != 1 {
-        // SAFETY: `silence_output_buffers` handles the variable-length buffer
-        // list and refuses to walk implausibly large lists.
-        unsafe { silence_output_buffers(io_data) };
-        counters
-            .invalid_output_buffers
-            .fetch_add(1, Ordering::Relaxed);
-        counters
-            .last_render_status
-            .store(kAudio_ParamError, Ordering::Relaxed);
-        return kAudio_ParamError;
     }
 
-    let output_buffer = &mut buffer_list.mBuffers[0];
-    let expected_channels = context.shared.channels as u32;
-    let requested_samples = match (frame_count as usize).checked_mul(context.shared.channels) {
-        Some(samples) => samples,
-        None => {
-            counters
-                .invalid_output_buffers
-                .fetch_add(1, Ordering::Relaxed);
-            counters
-                .last_render_status
-                .store(kAudio_ParamError, Ordering::Relaxed);
-            return kAudio_ParamError;
-        }
-    };
-    let requested_bytes = requested_samples.saturating_mul(mem::size_of::<f32>());
-    if output_buffer.mNumberChannels != expected_channels
-        || output_buffer.mData.is_null()
-        || (output_buffer.mDataByteSize as usize) < requested_bytes
-    {
-        // SAFETY: The callback supplied a writable buffer; clear only its
-        // advertised byte range before reporting the format/capacity failure.
-        unsafe { silence_output_buffers(io_data) };
+    // SAFETY: AudioQueue returns a live buffer that it has finished reading.
+    let native = unsafe { &mut *buffer };
+    let silence_buffer = context.silence_buffer.load(Ordering::Acquire);
+    if buffer as usize == silence_buffer {
+        let capacity = native.mAudioDataBytesCapacity as usize;
+        let frame_bytes = context.channels * mem::size_of::<f32>();
+        let frames = capacity.checked_div(frame_bytes).unwrap_or_default();
         counters
-            .invalid_output_buffers
-            .fetch_add(1, Ordering::Relaxed);
-        counters
-            .last_render_status
-            .store(kAudio_ParamError, Ordering::Relaxed);
-        return kAudio_ParamError;
-    }
-
-    // Clear the full CoreAudio-provided buffer first so an underrun always
-    // produces silence, including any bytes beyond the requested quantum.
-    // SAFETY: `mDataByteSize` is the writable size advertised by CoreAudio.
-    unsafe {
-        std::ptr::write_bytes(
-            output_buffer.mData.cast::<u8>(),
-            0,
-            output_buffer.mDataByteSize as usize,
-        );
-    }
-    // SAFETY: The byte-size check proves the pointer covers the requested
-    // number of aligned native-endian f32 samples for this negotiated format.
-    let output = unsafe {
-        std::slice::from_raw_parts_mut(output_buffer.mData.cast::<f32>(), requested_samples)
-    };
-    let mut output_offset = 0;
-    let mut underflow = false;
-    counters
-        .frames_requested
-        .fetch_add(u64::from(frame_count), Ordering::Relaxed);
-
-    // The atomic callback guard ensures this is the only concurrent access to
-    // the cursor, even if a device unexpectedly invokes the callback on two
-    // threads at once.
-    // SAFETY: The guard serializes all mutable access to the callback cursor.
-    let cursor = unsafe { &mut *context.cursor.get() };
-    while output_offset < requested_samples {
-        if cursor.current.is_none() {
-            cursor.current = context.shared.ready.pop();
-            cursor.sample_offset = 0;
-            if cursor.current.is_none() {
-                underflow = true;
-                break;
-            }
-        }
-
-        let current = cursor
-            .current
-            .as_mut()
-            .expect("current playback block was just checked");
-        let available = current
-            .valid_sample_count
-            .saturating_sub(cursor.sample_offset);
-        if available == 0 {
-            let completed = cursor
-                .current
-                .take()
-                .expect("completed playback block is present");
-            counters.blocks_rendered.fetch_add(1, Ordering::Relaxed);
-            counters
-                .last_rendered_sequence
-                .store(completed.sequence, Ordering::Relaxed);
-            context.shared.pool.recycle(completed.samples);
-            cursor.sample_offset = 0;
-            continue;
-        }
-        let copied = available.min(requested_samples - output_offset);
-        let input_start = cursor.sample_offset;
-        let input_end = input_start + copied;
-        output[output_offset..output_offset + copied]
-            .copy_from_slice(&current.samples[input_start..input_end]);
-        output_offset += copied;
-        cursor.sample_offset = input_end;
-        counters
-            .frames_from_queue
-            .fetch_add((copied / context.shared.channels) as u64, Ordering::Relaxed);
-
-        if cursor.sample_offset == current.valid_sample_count {
-            let completed = cursor
-                .current
-                .take()
-                .expect("completed playback block is present");
-            counters.blocks_rendered.fetch_add(1, Ordering::Relaxed);
-            counters
-                .last_rendered_sequence
-                .store(completed.sequence, Ordering::Relaxed);
-            context.shared.pool.recycle(completed.samples);
-            cursor.sample_offset = 0;
-        }
-    }
-
-    if underflow {
-        let silent_samples = requested_samples - output_offset;
-        let silent_frames = silent_samples / context.shared.channels;
+            .frames_requested
+            .fetch_add(frames as u64, Ordering::Relaxed);
         counters
             .frames_silenced
-            .fetch_add(silent_frames as u64, Ordering::Relaxed);
-        counters.queue_underflows.fetch_add(1, Ordering::Relaxed);
+            .fetch_add(frames as u64, Ordering::Relaxed);
+        if counters.queued_buffers.load(Ordering::Acquire) == 0 {
+            counters.queue_underflows.fetch_add(1, Ordering::Relaxed);
+        }
+        counters
+            .last_render_frame_count
+            .store(frames as u64, Ordering::Relaxed);
+        // The reserved silence buffer was zeroed before the queue started and
+        // is never exposed to producers. Reuse it unchanged to avoid touching
+        // the full sample allocation on every underrun callback.
+        // SAFETY: AudioQueue invoked its output callback for this live buffer;
+        // re-enqueueing the reserved silence buffer keeps an empty output stream
+        // silent without writing into the device's separate render buffer.
+        let status = unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, ptr::null()) };
+        counters.last_render_status.store(status, Ordering::Relaxed);
+        return;
     }
+
+    let frame_bytes = context.channels.saturating_mul(mem::size_of::<f32>());
+    let byte_count = native.mAudioDataByteSize as usize;
+    let capacity = native.mAudioDataBytesCapacity as usize;
+    if frame_bytes == 0
+        || byte_count == 0
+        || byte_count > capacity
+        || !byte_count.is_multiple_of(frame_bytes)
+    {
+        counters
+            .invalid_output_buffers
+            .fetch_add(1, Ordering::Relaxed);
+        counters.last_render_status.store(
+            objc2_audio_toolbox::kAudioQueueErr_InvalidBuffer,
+            Ordering::Relaxed,
+        );
+        counters.queued_buffers.fetch_sub(1, Ordering::AcqRel);
+        native.mAudioDataByteSize = 0;
+        native.mUserData = ptr::null_mut();
+        context.pool.recycle(buffer as usize);
+        return;
+    }
+    let frames = byte_count / frame_bytes;
+    if frames > context.maximum_frames_per_buffer {
+        counters.oversized_callbacks.fetch_add(1, Ordering::Relaxed);
+        counters.last_render_status.store(
+            objc2_audio_toolbox::kAudioQueueErr_InvalidBuffer,
+            Ordering::Relaxed,
+        );
+        counters.queued_buffers.fetch_sub(1, Ordering::AcqRel);
+        native.mAudioDataByteSize = 0;
+        native.mUserData = ptr::null_mut();
+        context.pool.recycle(buffer as usize);
+        return;
+    }
+
+    let sequence = u64::try_from(native.mUserData.addr()).unwrap_or_default();
+    counters
+        .frames_requested
+        .fetch_add(frames as u64, Ordering::Relaxed);
+    counters
+        .frames_from_queue
+        .fetch_add(frames as u64, Ordering::Relaxed);
+    counters.blocks_rendered.fetch_add(1, Ordering::Relaxed);
+    counters
+        .last_rendered_sequence
+        .store(sequence, Ordering::Relaxed);
+    counters
+        .last_render_frame_count
+        .store(frames as u64, Ordering::Relaxed);
+    counters.queued_buffers.fetch_sub(1, Ordering::AcqRel);
     counters
         .last_render_status
         .store(NO_ERROR, Ordering::Relaxed);
-    NO_ERROR
+    native.mAudioDataByteSize = 0;
+    native.mUserData = ptr::null_mut();
+    context.pool.recycle(buffer as usize);
 }
 
-unsafe fn silence_output_buffers(io_data: *mut AudioBufferList) {
-    let Some(buffer_list) = (unsafe { io_data.as_mut() }) else {
-        return;
+fn audio_device_uid(
+    device_id: AudioObjectID,
+) -> Result<CFRetained<CFString>, MacAudioPlaybackError> {
+    let mut address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyDeviceUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
     };
-    let buffer_count = buffer_list.mNumberBuffers as usize;
-    if buffer_count > MAX_AUDIO_CHANNELS as usize {
-        return;
-    }
-    // SAFETY: AudioBufferList declares a variable-length tail array with
-    // mNumberBuffers entries, allocated by CoreAudio for this callback.
-    let buffers = unsafe {
-        std::slice::from_raw_parts_mut(
-            std::ptr::addr_of_mut!(buffer_list.mBuffers).cast::<AudioBuffer>(),
-            buffer_count,
+    let mut uid: *const CFString = ptr::null();
+    let mut data_size = mem::size_of::<*const CFString>() as u32;
+    // SAFETY: CoreAudio writes the CFString reference and actual byte size to
+    // the supplied storage for the documented device UID property.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            NonNull::from(&mut address),
+            0,
+            ptr::null(),
+            NonNull::from(&mut data_size),
+            NonNull::from(&mut uid).cast(),
         )
     };
-    for buffer in buffers {
-        if !buffer.mData.is_null() && buffer.mDataByteSize > 0 {
-            // SAFETY: CoreAudio advertises the writable size for each output
-            // audio buffer in `mDataByteSize`.
-            unsafe {
-                std::ptr::write_bytes(buffer.mData.cast::<u8>(), 0, buffer.mDataByteSize as usize);
-            }
-        }
+    if status != NO_ERROR {
+        return Err(MacAudioPlaybackError::AudioQueue {
+            operation: "read output device UID",
+            status,
+        });
     }
+    let uid = NonNull::new(uid.cast_mut()).ok_or(MacAudioPlaybackError::AudioQueue {
+        operation: "read output device UID returned null",
+        status: -1,
+    })?;
+    // SAFETY: The AudioObject property returned a live CoreFoundation string;
+    // retain it before setting the queue's CurrentDevice property.
+    Ok(unsafe { CFRetained::retain(uid) })
 }
 
 fn validate_device_format(format: StreamFormat) -> Result<(), MacAudioPlaybackError> {

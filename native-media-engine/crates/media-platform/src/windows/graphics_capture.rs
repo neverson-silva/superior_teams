@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use superiorteams_media_core::frame::{
-    ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource, NativeStorageKind,
+    ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource, NativeResourceKind,
     PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
 };
 use windows::Foundation::TypedEventHandler;
@@ -319,8 +319,8 @@ impl Drop for WindowsGraphicsCaptureFrameResource {
 }
 
 impl NativeFrameResource for WindowsGraphicsCaptureFrameResource {
-    fn storage_kind(&self) -> NativeStorageKind {
-        NativeStorageKind::D3d11Texture
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::GpuSurface
     }
 
     fn device_identity(&self) -> Option<&str> {
@@ -347,6 +347,7 @@ impl NativeFrameResource for WindowsGraphicsCaptureFrameResource {
 /// explicit screen/window capture action; Windows owns the visible capture
 /// indicator and the caller owns authorization and target selection.
 pub struct WindowsGraphicsCaptureSession {
+    target: WindowsGraphicsCaptureTarget,
     item: GraphicsCaptureItem,
     closed_token: i64,
     capture: GraphicsCaptureSession,
@@ -487,6 +488,7 @@ impl WindowsGraphicsCaptureSession {
         }
 
         Ok(Self {
+            target,
             item,
             closed_token,
             capture,
@@ -684,6 +686,10 @@ impl WindowsGraphicsCaptureSession {
 
     pub fn metrics(&self) -> WindowsGraphicsCaptureMetrics {
         self.metrics.snapshot()
+    }
+
+    pub fn target(&self) -> &WindowsGraphicsCaptureTarget {
+        &self.target
     }
 
     pub fn adapter_luid(&self) -> &str {

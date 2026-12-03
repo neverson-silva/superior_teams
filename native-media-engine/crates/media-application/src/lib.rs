@@ -1,0 +1,39 @@
+//! Application services and outbound ports for the standalone native media
+//! engine. Services receive platform capabilities through constructor
+//! injection; the composition root selects concrete adapters.
+
+pub mod ports;
+pub mod services;
+
+pub use ports::audio::{
+    AudioCaptureSessionPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
+    InterleavedAudioPlaybackSessionPort, MicrophoneCapturePort, SystemAudioCapturePort,
+    TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
+};
+pub use ports::camera_video::{
+    CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
+    VideoSourceCapturePort,
+};
+pub use ports::foundation::{CapabilityDiscoveryPort, DeviceInventoryPort, PermissionPort};
+pub use ports::gpu_video::{
+    GpuVideoPort, NativeFrameImportPort, VideoCompositorPort, VideoPresentationPort,
+    VideoProcessingPort,
+};
+pub use ports::screen_sharing::{
+    ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort, ScreenPickerCapturePort,
+};
+pub use ports::session::ManagedMediaSessionPort;
+pub use ports::video_codec::{
+    VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort, VideoEncoderPort,
+    VideoEncoderSessionPort,
+};
+pub use services::audio::{
+    AudioCaptureStartError, AudioPlaybackStartError, AudioService, ManagedAudioCapture,
+};
+pub use services::camera::{CameraCaptureStartError, CameraService, ManagedCameraCapture};
+pub use services::foundation::{DeviceService, DiagnosticsService, PermissionService};
+pub use services::screen_sharing::{
+    ManagedScreenCapture, ScreenCaptureStartError, ScreenSharingService,
+};
+pub use services::session::{ManagedMediaSession, ManagedMediaSessionStopError};
+pub use services::video::VideoService;

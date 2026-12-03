@@ -1,14 +1,16 @@
 use std::time::{Duration, Instant};
 
-use superiorteams_media_platform::{
-    MacAudioPlayback, MacAudioPlaybackBufferUnavailable, MacAudioPlaybackConfig,
-    MacAudioPlaybackSubmitError,
+use superiorteams_media_engine::host::{
+    MacAudioPlaybackBufferUnavailable, MacAudioPlaybackSubmitError,
 };
+use superiorteams_media_engine::{MacAudioPlaybackConfig, MediaEngine};
 
 pub fn run_audio_playback(seconds: u64) -> Result<(), String> {
-    let mut playback = MacAudioPlayback::start_default(MacAudioPlaybackConfig::default())
+    let mut playback = MediaEngine::for_host()
+        .audio()
+        .start_playback("lab-audio-playback", MacAudioPlaybackConfig::default())
         .map_err(|error| error.to_string())?;
-    let format = playback.format();
+    let format = playback.playback_format();
     let sample_rate = format.sample_rate_hz();
     let channels = usize::from(format.channels());
     let target_frames = u64::from(sample_rate)

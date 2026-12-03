@@ -1,10 +1,12 @@
 use std::time::{Duration, Instant};
 
-use superiorteams_media_platform::{
+use superiorteams_media_engine::host::{
     MacCameraCapture, MacCameraCaptureMetrics, MacMetalFrameImporter, MacMetalLayerPresenter,
     MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
-    MacMetalYuvConversion, MacMetalYuvConversionResolution, request_camera_access,
-    request_microphone_access,
+    MacMetalYuvConversion, MacMetalYuvConversionResolution,
+};
+use superiorteams_media_engine::{
+    CameraAccess, MacCameraCaptureRequest, ManagedCameraCapture, MediaEngine, MicrophoneAccess,
 };
 use winit::{
     application::ApplicationHandler,
@@ -24,7 +26,9 @@ pub fn run_camera_preview(
     seconds: u64,
     window_validation: bool,
 ) -> Result<(), String> {
-    let permission = request_camera_access()
+    let permission = MediaEngine::for_host()
+        .permissions()
+        .request_permission(CameraAccess)
         .map_err(|error| format!("could not request camera access: {error}"))?;
     let authorized = permission
         .recv_timeout(Duration::from_secs(120))
@@ -176,7 +180,10 @@ impl ApplicationHandler<MicrophonePermissionEvent> for MicrophonePermissionApp {
         self.window = Some(window);
 
         eprintln!("Microphone permission window focused; requesting native access");
-        let receiver = match request_microphone_access() {
+        let receiver = match MediaEngine::for_host()
+            .permissions()
+            .request_permission(MicrophoneAccess)
+        {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.result = Some(Err(error.to_string()));
@@ -238,6 +245,7 @@ pub fn request_microphone_access_with_appkit() -> Result<bool, String> {
 }
 
 struct CameraPreviewApp {
+    engine: MediaEngine,
     device_index: usize,
     device_id: Option<String>,
     deadline: Option<Instant>,
@@ -245,7 +253,7 @@ struct CameraPreviewApp {
     presenter: Option<MacMetalLayerPresenter>,
     importer: Option<MacMetalFrameImporter>,
     processor: Option<MacMetalVideoProcessor>,
-    capture: Option<MacCameraCapture>,
+    capture: Option<ManagedCameraCapture<MacCameraCapture>>,
     capture_metrics: Option<MacCameraCaptureMetrics>,
     pending: Vec<MacMetalPresentationSubmission>,
     presentations_submitted: u64,
@@ -276,6 +284,7 @@ impl CameraPreviewApp {
         window_validation: bool,
     ) -> Self {
         Self {
+            engine: MediaEngine::for_host(),
             device_index,
             device_id: device_id.map(str::to_owned),
             deadline: (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds)),
@@ -328,10 +337,15 @@ impl CameraPreviewApp {
             }
         };
 
-        let processor = MacMetalVideoProcessor::new()
+        let processor = self
+            .engine
+            .video()
+            .open_processor()
             .map_err(|error| format!("could not initialize Metal presentation: {error}"))?;
-        let importer = MacMetalFrameImporter::new()
-            .map_err(|error| format!("could not initialize Core Video to Metal import: {error}"))?;
+        let importer =
+            self.engine.video().open_frame_importer().map_err(|error| {
+                format!("could not initialize Core Video to Metal import: {error}")
+            })?;
         let size = window.inner_size();
         self.last_drawable_geometry = Some((size.width, size.height, window.scale_factor()));
         // SAFETY: winit supplies a live AppKit NSView on this event-loop main
@@ -347,11 +361,15 @@ impl CameraPreviewApp {
             )
         }
         .map_err(|error| format!("could not attach CAMetalLayer: {error}"))?;
-        let capture = match self.device_id.as_deref() {
-            Some(unique_id) => MacCameraCapture::start_with_unique_id(unique_id, 4),
-            None => MacCameraCapture::start(self.device_index, 4),
-        }
-        .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
+        let request = match self.device_id.as_deref() {
+            Some(unique_id) => MacCameraCaptureRequest::by_unique_id(unique_id, 4),
+            None => MacCameraCaptureRequest::by_index(self.device_index, 4),
+        };
+        let capture = self
+            .engine
+            .camera()
+            .start_capture("lab-camera-preview", request)
+            .map_err(|error| format!("could not start AVFoundation camera capture: {error}"))?;
 
         window.set_visible(true);
         self.window = Some(window);
@@ -435,11 +453,14 @@ impl CameraPreviewApp {
         let Some(drawable) = presenter.next_drawable() else {
             return Ok(());
         };
-        let imported = self
+        let importer = self
             .importer
             .as_ref()
-            .ok_or_else(|| "Metal frame importer is not initialized".to_owned())?
-            .import_frame(&frame)
+            .ok_or_else(|| "Metal frame importer is not initialized".to_owned())?;
+        let imported = self
+            .engine
+            .video()
+            .import_native_frame(importer, &frame)
             .map_err(|error| format!("Core Video to Metal import failed: {error}"))?;
         let processor = self
             .processor
@@ -450,7 +471,8 @@ impl CameraPreviewApp {
         self.range_fallback_frames += u64::from(color_conversion.used_range_fallback);
         self.last_color_conversion = Some(color_conversion);
 
-        match processor.submit_imported_nv12_to_drawable(
+        match self.engine.video().present(
+            processor,
             imported,
             drawable,
             color_conversion.conversion,

@@ -8,7 +8,7 @@ use std::{
 use objc2_core_video::{
     CVPixelBufferGetPixelFormatType, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32BGRA,
 };
-use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat};
+use superiorteams_media_core::frame::{NativeResourceKind, PixelFormat};
 use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacCameraFormatInfo,
     MacCameraFormatRequest, MacCoreVideoPixelBuffer, discover_cameras,
@@ -350,8 +350,8 @@ fn collect_and_validate_frames(
                 delivered_dimensions.insert(current_dimensions);
             }
             assert_eq!(
-                frame.storage_kind(),
-                Some(NativeStorageKind::CoreVideoPixelBuffer),
+                frame.native_resource_kind(),
+                Some(NativeResourceKind::GpuSurface),
                 "camera capture must retain the native CoreVideo surface"
             );
             let fourcc = frame

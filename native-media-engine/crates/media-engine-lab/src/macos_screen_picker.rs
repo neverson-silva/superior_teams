@@ -1,8 +1,7 @@
 use std::time::{Duration, Instant};
 
-use superiorteams_media_platform::{
-    MacScreenCapture, MacScreenCaptureConfig, MacScreenCapturePicker,
-};
+use superiorteams_media_engine::host::{MacScreenCapture, MacScreenCapturePicker};
+use superiorteams_media_engine::{MacScreenCaptureConfig, ManagedScreenCapture, MediaEngine};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -17,7 +16,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub fn select_content_and_start_capture(
     config: MacScreenCaptureConfig,
-) -> Result<MacScreenCapture, String> {
+) -> Result<ManagedScreenCapture<MacScreenCapture>, String> {
     let mut builder = EventLoop::builder();
     builder.with_activation_policy(ActivationPolicy::Regular);
     let event_loop = builder
@@ -26,6 +25,7 @@ pub fn select_content_and_start_capture(
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = ScreenPickerApp {
+        engine: MediaEngine::for_host(),
         config,
         started: false,
         picker_presented: false,
@@ -48,13 +48,14 @@ pub fn select_content_and_start_capture(
 }
 
 struct ScreenPickerApp {
+    engine: MediaEngine,
     config: MacScreenCaptureConfig,
     started: bool,
     picker_presented: bool,
     deadline: Option<Instant>,
     window: Option<Window>,
     picker: Option<MacScreenCapturePicker>,
-    capture: Option<MacScreenCapture>,
+    capture: Option<ManagedScreenCapture<MacScreenCapture>>,
     error: Option<String>,
 }
 
@@ -149,7 +150,11 @@ impl ApplicationHandler for ScreenPickerApp {
             event_loop.exit();
             return;
         }
-        match picker.try_start_capture(self.config) {
+        match self.engine.screen_sharing().poll_screen_capture(
+            picker,
+            "lab-screen-picker",
+            self.config,
+        ) {
             Ok(Some(capture)) => {
                 self.capture = Some(capture);
                 event_loop.exit();

@@ -63,7 +63,9 @@ fn run_output_assertions() {
         |error| {
             matches!(
                 error,
-                MacAudioPlaybackError::NoDefaultOutputDevice | MacAudioPlaybackError::AudioUnit(_)
+                MacAudioPlaybackError::NoDefaultOutputDevice
+                    | MacAudioPlaybackError::AudioUnit(_)
+                    | MacAudioPlaybackError::AudioQueue { .. }
             )
         },
     )
@@ -145,7 +147,7 @@ fn run_output_assertions() {
         .expect("a producer buffer should remain available before stop");
     playback
         .stop()
-        .expect("the output Audio Unit should stop cleanly");
+        .expect("the output AudioQueue should stop cleanly");
     playback.stop().expect("stop should be idempotent");
     assert_eq!(
         pending.submit(1024),

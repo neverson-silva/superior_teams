@@ -26,18 +26,8 @@ use objc2_audio_toolbox::{
     kAudioOutputUnitProperty_SetInputCallback, kAudioUnitErr_TooManyFramesToProcess,
     kAudioUnitProperty_MaximumFramesPerSlice,
 };
-use objc2_core_audio::{
-    AudioConvertHostTimeToNanos, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
-    AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop, AudioGetCurrentHostTime,
-    AudioHardwareIOProcStreamUsage, AudioObjectGetPropertyDataSize, AudioObjectID,
-    AudioObjectPropertyAddress, AudioObjectSetPropertyData, kAudioDevicePropertyIOProcStreamUsage,
-    kAudioDevicePropertyStreams, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeOutput,
-};
-use objc2_core_audio_types::{
-    AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
-    kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
-    kAudioFormatLinearPCM,
-};
+use objc2_core_audio::{AudioConvertHostTimeToNanos, AudioGetCurrentHostTime};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp, AudioTimeStampFlags};
 use superiorteams_media_core::audio::{AudioBlockMetadata, AudioFormat};
 
 const DEFAULT_QUEUE_CAPACITY: usize = 8;
@@ -251,64 +241,6 @@ struct AudioUnitSession {
     started: bool,
 }
 
-#[derive(Clone, Copy)]
-struct SystemAudioInputFormat {
-    channels: u32,
-    sample_rate_hz: f64,
-    bytes_per_frame: usize,
-    non_interleaved: bool,
-    big_endian: bool,
-}
-
-impl SystemAudioInputFormat {
-    fn from_asbd(description: AudioStreamBasicDescription) -> Result<Self, MacAudioCaptureError> {
-        let non_interleaved = description.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
-        let big_endian = description.mFormatFlags & kAudioFormatFlagIsBigEndian != 0;
-        let expected_bytes_per_frame = if non_interleaved {
-            std::mem::size_of::<f32>()
-        } else {
-            description
-                .mChannelsPerFrame
-                .checked_mul(std::mem::size_of::<f32>() as u32)
-                .unwrap_or(0) as usize
-        };
-        if description.mFormatID != kAudioFormatLinearPCM
-            || description.mFormatFlags & kAudioFormatFlagIsFloat == 0
-            || description.mBitsPerChannel != 32
-            || description.mFramesPerPacket != 1
-            || description.mBytesPerFrame as usize != expected_bytes_per_frame
-            || description.mChannelsPerFrame == 0
-            || description.mChannelsPerFrame > MAX_AUDIO_CHANNELS
-            || !description.mSampleRate.is_finite()
-            || !(8_000.0..=384_000.0).contains(&description.mSampleRate)
-        {
-            return Err(MacAudioCaptureError::UnsupportedSystemAudioFormat {
-                format_id: description.mFormatID,
-                flags: description.mFormatFlags,
-                channels: description.mChannelsPerFrame,
-                bits_per_channel: description.mBitsPerChannel,
-                bytes_per_frame: description.mBytesPerFrame,
-            });
-        }
-        Ok(Self {
-            channels: description.mChannelsPerFrame,
-            sample_rate_hz: description.mSampleRate,
-            bytes_per_frame: expected_bytes_per_frame,
-            non_interleaved,
-            big_endian,
-        })
-    }
-}
-
-struct DeviceIoProcContext {
-    input_format: SystemAudioInputFormat,
-    audio_format: AudioFormat,
-    maximum_frames: u32,
-    pool: Arc<AudioBufferPool>,
-    ready: Arc<ArrayQueue<MacAudioBlock>>,
-    counters: Arc<CaptureCounters>,
-}
-
 struct CaptureQueues<'a> {
     pool: &'a Arc<AudioBufferPool>,
     ready: &'a Arc<ArrayQueue<MacAudioBlock>>,
@@ -346,232 +278,6 @@ impl CaptureQueues<'_> {
                 }
             }
         }
-    }
-}
-
-struct DeviceIoProcSession {
-    device_id: AudioObjectID,
-    io_proc_id: AudioDeviceIOProcID,
-    context: Option<Box<DeviceIoProcContext>>,
-    started: bool,
-}
-
-impl DeviceIoProcSession {
-    fn start(
-        device_id: AudioObjectID,
-        context: Box<DeviceIoProcContext>,
-    ) -> Result<Self, MacAudioCaptureError> {
-        let mut session = Self {
-            device_id,
-            io_proc_id: None,
-            context: Some(context),
-            started: false,
-        };
-        let refcon = (&**session
-            .context
-            .as_ref()
-            .expect("IOProc session owns its callback context")
-            as *const DeviceIoProcContext)
-            .cast_mut()
-            .cast::<c_void>();
-        let mut io_proc_id = None;
-        // SAFETY: The callback context remains boxed until the IOProc is
-        // stopped and destroyed. CoreAudio stores only this stable refcon.
-        let status = unsafe {
-            AudioDeviceCreateIOProcID(
-                device_id,
-                Some(system_audio_input_callback),
-                refcon,
-                NonNull::from(&mut io_proc_id),
-            )
-        };
-        if status != NO_ERROR {
-            return Err(MacAudioCaptureError::CoreAudio {
-                operation: "create system-audio IOProc",
-                status,
-            });
-        }
-        let Some(created_io_proc_id) = io_proc_id else {
-            return Err(MacAudioCaptureError::CoreAudio {
-                operation: "create system-audio IOProc returned an invalid ID",
-                status: -1,
-            });
-        };
-        session.io_proc_id = Some(created_io_proc_id);
-        disable_io_proc_output_streams(device_id, created_io_proc_id)?;
-        // SAFETY: The IOProc was registered for this device and remains alive
-        // with its stable callback context for the complete running interval.
-        let status = unsafe { AudioDeviceStart(device_id, Some(created_io_proc_id)) };
-        if status != NO_ERROR {
-            return Err(MacAudioCaptureError::CoreAudio {
-                operation: "start system-audio IOProc",
-                status,
-            });
-        }
-        session.started = true;
-        Ok(session)
-    }
-
-    fn stop(&mut self) -> Result<(), MacAudioCaptureError> {
-        let mut first_error = None;
-        if self.started {
-            if let Some(io_proc_id) = self.io_proc_id {
-                // SAFETY: This IOProc was created for `device_id`; its context
-                // remains boxed until CoreAudio confirms it was destroyed.
-                let status = unsafe { AudioDeviceStop(self.device_id, Some(io_proc_id)) };
-                if status == NO_ERROR {
-                    self.started = false;
-                } else {
-                    first_error = Some(MacAudioCaptureError::CoreAudio {
-                        operation: "stop system-audio IOProc",
-                        status,
-                    });
-                }
-            } else {
-                self.started = false;
-            }
-        }
-
-        if let Some(io_proc_id) = self.io_proc_id {
-            // SAFETY: This IOProc was created by this session. The callback
-            // context is retained unless CoreAudio confirms destruction.
-            let status = unsafe { AudioDeviceDestroyIOProcID(self.device_id, Some(io_proc_id)) };
-            if status == NO_ERROR {
-                self.io_proc_id = None;
-                self.started = false;
-            } else if first_error.is_none() {
-                first_error = Some(MacAudioCaptureError::CoreAudio {
-                    operation: "destroy system-audio IOProc",
-                    status,
-                });
-            }
-        }
-
-        if self.io_proc_id.is_none() {
-            self.context.take();
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-}
-
-impl Drop for DeviceIoProcSession {
-    fn drop(&mut self) {
-        let _ = self.stop();
-        if self.io_proc_id.is_some()
-            && let Some(context) = self.context.take()
-        {
-            // CoreAudio did not confirm IOProc destruction. Keep its callback
-            // refcon alive rather than risk a use-after-free from a late HAL
-            // callback. This exceptional path intentionally leaks the context.
-            let _ = Box::leak(context);
-        }
-    }
-}
-
-fn disable_io_proc_output_streams(
-    device_id: AudioObjectID,
-    io_proc_id: unsafe extern "C-unwind" fn(
-        AudioObjectID,
-        NonNull<AudioTimeStamp>,
-        NonNull<AudioBufferList>,
-        NonNull<AudioTimeStamp>,
-        NonNull<AudioBufferList>,
-        NonNull<AudioTimeStamp>,
-        *mut c_void,
-    ) -> i32,
-) -> Result<(), MacAudioCaptureError> {
-    let mut stream_address = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyStreams,
-        mScope: kAudioObjectPropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut stream_data_size = 0_u32;
-    // SAFETY: The property address is a valid output-stream query and the
-    // output size storage is writable.
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(
-            device_id,
-            NonNull::from(&mut stream_address),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut stream_data_size),
-        )
-    };
-    if status != NO_ERROR {
-        return Err(MacAudioCaptureError::CoreAudio {
-            operation: "query system-audio aggregate output streams",
-            status,
-        });
-    }
-    if !(stream_data_size as usize).is_multiple_of(std::mem::size_of::<u32>()) {
-        return Err(MacAudioCaptureError::CoreAudio {
-            operation: "query system-audio aggregate output streams returned an invalid size",
-            status: -1,
-        });
-    }
-    let stream_count = stream_data_size as usize / std::mem::size_of::<u32>();
-    if stream_count == 0 {
-        return Ok(());
-    }
-    let stream_count_u32 =
-        u32::try_from(stream_count).map_err(|_| MacAudioCaptureError::CoreAudio {
-            operation: "system-audio aggregate has too many output streams",
-            status: -1,
-        })?;
-    let usage_data_size = std::mem::offset_of!(AudioHardwareIOProcStreamUsage, mStreamIsOn)
-        .checked_add(
-            stream_count
-                .checked_mul(std::mem::size_of::<u32>())
-                .ok_or(MacAudioCaptureError::BufferSizeOverflow)?,
-        )
-        .ok_or(MacAudioCaptureError::BufferSizeOverflow)?;
-    let usage_data_size_u32 =
-        u32::try_from(usage_data_size).map_err(|_| MacAudioCaptureError::BufferSizeOverflow)?;
-    let mut usage_storage = vec![0_u64; usage_data_size.div_ceil(std::mem::size_of::<u64>())];
-    let proc_pointer = io_proc_id as *const () as *mut c_void;
-    let proc_pointer = NonNull::new(proc_pointer).ok_or(MacAudioCaptureError::CoreAudio {
-        operation: "system-audio IOProc returned an invalid function address",
-        status: -1,
-    })?;
-    // SAFETY: The allocated byte storage is correctly sized for the fixed
-    // header and trailing UInt32 stream flags; zero flags disable each output.
-    unsafe {
-        std::ptr::write(
-            usage_storage
-                .as_mut_ptr()
-                .cast::<AudioHardwareIOProcStreamUsage>(),
-            AudioHardwareIOProcStreamUsage {
-                mIOProc: proc_pointer,
-                mNumberStreams: stream_count_u32,
-                mStreamIsOn: [0],
-            },
-        );
-    }
-    let mut usage_address = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyIOProcStreamUsage,
-        mScope: kAudioObjectPropertyScopeOutput,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    // SAFETY: The CoreAudio stream-usage property accepts a header followed by
-    // one UInt32 flag per output stream. All pointers remain live for the call.
-    let status = unsafe {
-        AudioObjectSetPropertyData(
-            device_id,
-            NonNull::from(&mut usage_address),
-            0,
-            std::ptr::null(),
-            usage_data_size_u32,
-            NonNull::new(usage_storage.as_mut_ptr().cast::<c_void>())
-                .expect("allocated stream usage storage is non-null"),
-        )
-    };
-    if status == NO_ERROR {
-        Ok(())
-    } else {
-        Err(MacAudioCaptureError::CoreAudio {
-            operation: "disable system-audio IOProc output streams",
-            status,
-        })
     }
 }
 
@@ -643,7 +349,6 @@ impl Drop for AudioUnitSession {
 pub struct MacAudioCapture {
     unit: Option<AudioUnit>,
     callback_context: Option<Box<CallbackContext>>,
-    io_proc_session: Option<DeviceIoProcSession>,
     pool: Arc<AudioBufferPool>,
     ready: Arc<ArrayQueue<MacAudioBlock>>,
     counters: Arc<CaptureCounters>,
@@ -677,46 +382,13 @@ impl MacAudioCapture {
     /// AVFoundation microphone authorization check.
     pub(super) fn start_system_audio_device(
         device_id: u32,
-        asbd: AudioStreamBasicDescription,
         config: MacAudioCaptureConfig,
     ) -> Result<Self, MacAudioCaptureError> {
-        let input_format = SystemAudioInputFormat::from_asbd(asbd)?;
-        let sample_rate = input_format.sample_rate_hz.round() as u32;
-        let channel_count = u16::try_from(input_format.channels)
-            .map_err(|_| MacAudioCaptureError::UnsupportedChannelCount(input_format.channels))?;
-        let audio_format = AudioFormat::new(sample_rate, channel_count)
-            .map_err(|error| MacAudioCaptureError::AudioContract(error.to_string()))?;
-        let maximum_frames = u32::try_from(config.maximum_frames_per_callback)
-            .expect("validated callback frame count fits u32");
-        let maximum_samples = config
-            .maximum_frames_per_callback
-            .checked_mul(input_format.channels as usize)
-            .ok_or(MacAudioCaptureError::BufferSizeOverflow)?;
-        let pool = Arc::new(AudioBufferPool::new(
-            config.queue_capacity,
-            maximum_samples,
-        )?);
-        let ready = Arc::new(ArrayQueue::new(config.queue_capacity));
-        let counters = Arc::new(CaptureCounters::default());
-        let context = Box::new(DeviceIoProcContext {
-            input_format,
-            audio_format,
-            maximum_frames,
-            pool: Arc::clone(&pool),
-            ready: Arc::clone(&ready),
-            counters: Arc::clone(&counters),
-        });
-        let io_proc_session = DeviceIoProcSession::start(device_id, context)?;
-        Ok(Self {
-            unit: None,
-            callback_context: None,
-            io_proc_session: Some(io_proc_session),
-            pool,
-            ready,
-            counters,
-            config,
-            format: audio_format,
-        })
+        // The aggregate tap device is read through the same HAL Audio Unit
+        // path as microphone capture. AudioUnitRender writes directly into a
+        // preallocated pooled buffer, avoiding a copy from borrowed CoreAudio
+        // callback storage.
+        Self::start_device(device_id, config)
     }
 
     fn start_device(
@@ -840,7 +512,6 @@ impl MacAudioCapture {
         Ok(Self {
             unit: Some(unit),
             callback_context: Some(callback_context),
-            io_proc_session: None,
             pool,
             ready,
             counters,
@@ -882,10 +553,6 @@ impl MacAudioCapture {
 
     pub(super) fn is_stopped(&self) -> bool {
         self.unit.is_none()
-            && self
-                .io_proc_session
-                .as_ref()
-                .is_none_or(|session| session.io_proc_id.is_none())
     }
 
     pub fn stop(&mut self) -> Result<(), MacAudioCaptureError> {
@@ -900,11 +567,7 @@ impl MacAudioCapture {
             Ok(())
         };
         self.callback_context.take();
-        let io_proc_result = self
-            .io_proc_session
-            .as_mut()
-            .map_or(Ok(()), DeviceIoProcSession::stop);
-        stop_result.and(io_proc_result)
+        stop_result
     }
 }
 
@@ -923,13 +586,6 @@ pub enum MacAudioCaptureError {
     CoreAudio {
         operation: &'static str,
         status: i32,
-    },
-    UnsupportedSystemAudioFormat {
-        format_id: u32,
-        flags: u32,
-        channels: u32,
-        bits_per_channel: u32,
-        bytes_per_frame: u32,
     },
     UnsupportedChannelCount(u32),
     UnsupportedSampleRate(f64),
@@ -967,16 +623,6 @@ impl fmt::Display for MacAudioCaptureError {
                     "CoreAudio failed to {operation} (OSStatus {status})"
                 )
             }
-            Self::UnsupportedSystemAudioFormat {
-                format_id,
-                flags,
-                channels,
-                bits_per_channel,
-                bytes_per_frame,
-            } => write!(
-                formatter,
-                "system-audio tap format is unsupported (format ID {format_id:#x}, flags {flags:#x}, {channels} channels, {bits_per_channel} bits, {bytes_per_frame} bytes per frame)"
-            ),
             Self::UnsupportedChannelCount(channels) => {
                 write!(
                     formatter,
@@ -1147,223 +793,4 @@ unsafe extern "C-unwind" fn audio_input_callback(
     }
     .enqueue(samples, sample_count, frame_count, timestamp_ns);
     NO_ERROR
-}
-
-unsafe extern "C-unwind" fn system_audio_input_callback(
-    _device_id: AudioObjectID,
-    _now: NonNull<AudioTimeStamp>,
-    input_data: NonNull<AudioBufferList>,
-    input_time: NonNull<AudioTimeStamp>,
-    _output_data: NonNull<AudioBufferList>,
-    _output_time: NonNull<AudioTimeStamp>,
-    client_data: *mut c_void,
-) -> i32 {
-    // SAFETY: DeviceIoProcSession keeps this stable Box alive until the IOProc
-    // has stopped and been destroyed.
-    let context = unsafe { &*(client_data.cast::<DeviceIoProcContext>()) };
-    context.counters.callbacks.fetch_add(1, Ordering::Relaxed);
-
-    // SAFETY: CoreAudio supplies a valid AudioBufferList for the callback.
-    let list = unsafe { input_data.as_ref() };
-    let buffers = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!(list.mBuffers).cast::<AudioBuffer>(),
-            list.mNumberBuffers as usize,
-        )
-    };
-    let frames = match input_frame_count(buffers, context.input_format) {
-        Some(frames) if frames > 0 => frames,
-        _ => return NO_ERROR,
-    };
-    context
-        .counters
-        .last_render_frame_count
-        .store(frames as u64, Ordering::Relaxed);
-    if frames > context.maximum_frames as usize {
-        context
-            .counters
-            .oversized_callbacks
-            .fetch_add(1, Ordering::Relaxed);
-        context
-            .counters
-            .last_render_status
-            .store(-1, Ordering::Relaxed);
-        return NO_ERROR;
-    }
-    let Some(mut samples) = context.pool.free.pop() else {
-        context
-            .counters
-            .buffer_starvations
-            .fetch_add(1, Ordering::Relaxed);
-        return NO_ERROR;
-    };
-    let channels = context.input_format.channels as usize;
-    let sample_count = match frames.checked_mul(channels) {
-        Some(sample_count) if sample_count <= samples.len() => sample_count,
-        _ => {
-            context.pool.recycle(samples);
-            context
-                .counters
-                .oversized_callbacks
-                .fetch_add(1, Ordering::Relaxed);
-            return NO_ERROR;
-        }
-    };
-    samples[..sample_count].fill(0.0);
-    if !copy_system_audio_samples(
-        buffers,
-        frames,
-        context.input_format,
-        &mut samples[..sample_count],
-    ) {
-        context.pool.recycle(samples);
-        context
-            .counters
-            .render_failures
-            .fetch_add(1, Ordering::Relaxed);
-        context
-            .counters
-            .last_render_status
-            .store(-1, Ordering::Relaxed);
-        return NO_ERROR;
-    }
-    context
-        .counters
-        .last_render_status
-        .store(NO_ERROR, Ordering::Relaxed);
-    // SAFETY: CoreAudio supplies a valid input timestamp for this IO cycle.
-    let timestamp = unsafe { input_time.as_ref() };
-    let host_time = if timestamp
-        .mFlags
-        .contains(AudioTimeStampFlags::HostTimeValid)
-        && timestamp.mHostTime != 0
-    {
-        timestamp.mHostTime
-    } else {
-        context
-            .counters
-            .timestamp_fallbacks
-            .fetch_add(1, Ordering::Relaxed);
-        // SAFETY: This reads CoreAudio's host clock and does not block.
-        unsafe { AudioGetCurrentHostTime() }
-    };
-    // SAFETY: Host time came from CoreAudio's callback timestamp or host clock.
-    let timestamp_ns = unsafe { AudioConvertHostTimeToNanos(host_time) };
-    CaptureQueues {
-        pool: &context.pool,
-        ready: &context.ready,
-        counters: &context.counters,
-        audio_format: context.audio_format,
-    }
-    .enqueue(samples, sample_count, frames as u32, timestamp_ns);
-    NO_ERROR
-}
-
-fn input_frame_count(
-    buffers: &[AudioBuffer],
-    input_format: SystemAudioInputFormat,
-) -> Option<usize> {
-    if buffers.is_empty() {
-        return None;
-    }
-    if input_format.non_interleaved {
-        let channels = input_format.channels as usize;
-        if buffers.len() < channels
-            || buffers[..channels]
-                .iter()
-                .any(|buffer| buffer.mNumberChannels != 1)
-        {
-            return None;
-        }
-        buffers[..channels]
-            .iter()
-            .map(|buffer| buffer.mDataByteSize as usize / input_format.bytes_per_frame)
-            .min()
-    } else {
-        let buffer = buffers.first()?;
-        if buffer.mNumberChannels != input_format.channels {
-            return None;
-        }
-        Some(buffer.mDataByteSize as usize / input_format.bytes_per_frame)
-    }
-}
-
-fn copy_system_audio_samples(
-    buffers: &[AudioBuffer],
-    frames: usize,
-    input_format: SystemAudioInputFormat,
-    destination: &mut [f32],
-) -> bool {
-    let channels = input_format.channels as usize;
-    let Some(expected_samples) = frames.checked_mul(channels) else {
-        return false;
-    };
-    if destination.len() != expected_samples {
-        return false;
-    }
-    if input_format.non_interleaved {
-        if buffers.len() < channels {
-            return false;
-        }
-        for channel in 0..channels {
-            let buffer = &buffers[channel];
-            if buffer.mNumberChannels != 1 {
-                return false;
-            }
-            let required_bytes = frames.saturating_mul(input_format.bytes_per_frame);
-            if (buffer.mDataByteSize as usize) < required_bytes {
-                return false;
-            }
-            if buffer.mData.is_null() {
-                continue;
-            }
-            for frame in 0..frames {
-                // SAFETY: Buffer size and format were validated, and callback
-                // data remains valid for this synchronous copy.
-                destination[frame * channels + channel] = unsafe {
-                    read_system_audio_sample(buffer.mData.cast::<u8>(), frame, input_format)
-                };
-            }
-        }
-    } else {
-        let Some(buffer) = buffers.first() else {
-            return false;
-        };
-        if buffer.mNumberChannels != input_format.channels {
-            return false;
-        }
-        let required_bytes = frames.saturating_mul(input_format.bytes_per_frame);
-        if (buffer.mDataByteSize as usize) < required_bytes {
-            return false;
-        }
-        if buffer.mData.is_null() {
-            return true;
-        }
-        for (sample_index, destination_sample) in
-            destination.iter_mut().take(expected_samples).enumerate()
-        {
-            // SAFETY: Buffer size and format were validated, and callback
-            // data remains valid for this synchronous copy.
-            *destination_sample = unsafe {
-                read_system_audio_sample(buffer.mData.cast::<u8>(), sample_index, input_format)
-            };
-        }
-    }
-    true
-}
-
-unsafe fn read_system_audio_sample(
-    data: *const u8,
-    sample_index: usize,
-    input_format: SystemAudioInputFormat,
-) -> f32 {
-    let offset = sample_index * std::mem::size_of::<f32>();
-    // SAFETY: The caller verified the frame count and buffer byte length.
-    let bytes = unsafe { std::ptr::read_unaligned(data.add(offset).cast::<[u8; 4]>()) };
-    let bits = if input_format.big_endian {
-        u32::from_be_bytes(bytes)
-    } else {
-        u32::from_le_bytes(bytes)
-    };
-    f32::from_bits(bits)
 }

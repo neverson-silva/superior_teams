@@ -2112,6 +2112,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "superiorteams-media-application"
+version = "0.1.0"
+dependencies = [
+ "superiorteams-media-core",
+]
+
+[[package]]
 name = "superiorteams-media-core"
 version = "0.1.0"
 dependencies = [
@@ -2120,13 +2127,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "superiorteams-media-engine"
+version = "0.1.0"
+dependencies = [
+ "superiorteams-media-application",
+ "superiorteams-media-core",
+ "superiorteams-media-platform",
+]
+
+[[package]]
 name = "superiorteams-media-engine-lab"
 version = "0.1.0"
 dependencies = [
  "libc",
  "serde_json",
- "superiorteams-media-core",
- "superiorteams-media-platform",
+ "superiorteams-media-engine",
  "winit",
 ]
 
@@ -2137,7 +2152,9 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "pipewire",
+ "superiorteams-media-application",
  "superiorteams-media-core",
+ "superiorteams-media-engine",
  "superiorteams-media-platform",
  "windows",
  "winit",
@@ -2170,11 +2187,14 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "pipewire",
  "raw-window-handle",
+ "serde",
+ "superiorteams-media-application",
  "superiorteams-media-core",
  "tokio",
  "v4l",

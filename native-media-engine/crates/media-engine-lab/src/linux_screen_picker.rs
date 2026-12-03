@@ -1,8 +1,7 @@
 use std::time::Duration;
 
-use superiorteams_media_platform::{
-    LinuxScreenCaptureResult, capture_portal_screencast_with_wayland_parent,
-};
+use superiorteams_media_engine::MediaEngine;
+use superiorteams_media_engine::host::LinuxScreenCaptureResult;
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -77,7 +76,10 @@ impl ApplicationHandler for PortalPickerApp {
                     event_loop.exit();
                     return;
                 };
-                match capture_portal_screencast_with_wayland_parent(self.duration, window) {
+                match MediaEngine::for_host()
+                    .screen_sharing()
+                    .capture_snapshot((self.duration, window))
+                {
                     Ok(capture) => self.capture = Some(capture),
                     Err(error) => self.error = Some(error),
                 }

@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::collect_host_report;
+use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PipeWireServerIdentity, Probe, build_report,
 };
-use superiorteams_media_platform::collect_host_report;
 
 #[test]
 fn empty_registry_is_distinct_from_a_refused_server_connection() {

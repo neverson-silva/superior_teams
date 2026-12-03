@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::linux_model::{
     MAX_PIPEWIRE_PORTAL_RECOVERIES, PipeWireFailureKind, PipeWireRecoveryAction,
     PipeWireStreamLifecycle, PipeWireStreamState, choose_pipewire_recovery,
 };

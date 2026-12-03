@@ -8,7 +8,7 @@ use std::{
 
 use superiorteams_media_core::frame::{
     ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource,
-    NativeStorageKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
+    NativeResourceKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
     VideoFrameMetadata, VideoPlaneLayout,
 };
 
@@ -61,7 +61,7 @@ fn accepts_bgra_cpu_frame_with_explicit_stride_and_colorimetry() {
     assert_eq!(frame.metadata().timestamp_ns, 123_456_789);
     assert_eq!(frame.metadata().format.colorimetry.range, ColorRange::Full);
     assert_eq!(frame.cpu_bytes(), Some(bytes.as_ref()));
-    assert_eq!(frame.storage_kind(), None);
+    assert_eq!(frame.native_resource_kind(), None);
 }
 
 #[test]
@@ -267,8 +267,8 @@ impl Drop for FakeNativeResource {
 }
 
 impl NativeFrameResource for FakeNativeResource {
-    fn storage_kind(&self) -> NativeStorageKind {
-        NativeStorageKind::DmaBuf
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::GpuSurface
     }
 
     fn device_identity(&self) -> Option<&str> {
@@ -298,7 +298,10 @@ fn native_surface_is_retained_by_frame_clones_without_cpu_readback() {
     .unwrap();
     let retained = frame.clone();
 
-    assert_eq!(frame.storage_kind(), Some(NativeStorageKind::DmaBuf));
+    assert_eq!(
+        frame.native_resource_kind(),
+        Some(NativeResourceKind::GpuSurface)
+    );
     assert_eq!(
         frame.native_resource().unwrap().device_identity(),
         Some("pci:0000:03:00.0")

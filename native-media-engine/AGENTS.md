@@ -37,45 +37,27 @@ O core da engine, as filas, a sessão, o ownership e a telemetria são responsab
 
 Não adicione dependências da aplicação a este workspace nem mova a engine para dentro de `src-tauri`. A integração futura exige decisão separada e não é pré-requisito para desenvolver a engine.
 
-## 2. Arquitetura do workspace atual
+## 2. Arquitetura obrigatória: Hexagonal-first
+
+Toda implementação deve respeitar Ports and Adapters. As dependências Cargo seguem estas direções:
 
 ```text
-native-media-engine/
-  Cargo.toml                         # workspace Cargo independente
-  crates/
-    media-core/                      # contratos e políticas sem chamadas de SO
-      src/
-        audio.rs                     # blocos de áudio e fila comum
-        capability.rs                # fatos, estados e relatório de capacidade
-        frame.rs                     # formatos, metadados e ownership de vídeo
-        linux.rs                     # modelos/políticas Linux puros, sem I/O Linux
-        metrics.rs                   # classificação/contagem de operações
-        planner.rs                   # seleção de rotas e backends
-        session.rs                   # lifecycle comum
-        video_queue.rs               # fila limitada de vídeo
-    media-platform/                  # adapters e probes nativos por OS
-      src/
-        lib.rs                       # fachada e exportação condicionada por target
-        linux.rs, linux/             # implementação nativa Linux
-        macos.rs, macos/             # implementação nativa macOS
-        windows.rs, windows/         # criar aqui quando Windows começar
-    media-engine-lab/                # CLI/harness standalone
-  tests/                              # todos os testes do workspace
-    common/                          # contratos compartilhados
-    linux/                           # testes e cenários Linux
-    macos/                           # testes e cenários macOS
-    windows/                         # testes e cenários Windows
+media-engine-lab → media-engine
+media-engine → media-application, media-platform, media-core
+media-platform → media-application, media-core
+media-application → media-core
 ```
 
-O layout é uma fronteira de propriedade, não uma sugestão estética:
+- **Domínio:** `media-core` possui formatos, estados, lifecycle, limites de filas, classificação de evidência e política neutra de seleção. Mantenha SDKs, handles concretos, Linux/Windows/macOS, UI e I/O fora do domínio.
+- **Application Services:** `media-application/src/services/` agrupa operações existentes por responsabilidade coesa: Foundation (`DeviceService`, `PermissionService`, `DiagnosticsService`), Audio, Camera, Video e Screen Sharing. A aplicação e as portas pertencem ao mesmo crate; `src/ports/` mantém contratos outbound pequenos por capacidade. **Não adote Use Case per Operation:** não crie uma struct/arquivo com `execute()` para cada ação. Métodos de service devem ter nomes semânticos; não crie módulos vazios para Meetings/RTC ou services formais de Hardening enquanto não houver comportamento real.
+- **Entrada e composição:** `media-engine` expõe a API pública organizada por service: `engine.audio()`, `engine.camera()`, `engine.video()`, `engine.screen_sharing()`, `engine.devices()`, `engine.permissions()` e `engine.diagnostics()`. `MediaEngine::for_host` monta o grafo do target; `with_adapters` injeta os adapters no construtor dos services. Mantenha a injeção explícita, sem service locator, dependência oculta ou singleton global. A composição seleciona backend com evidência, respeitando compatibilidade de formato/recurso e fallback; preserve a negociação nativa quando ela for própria da capacidade.
+- **Saída:** `media-platform/src/adapters/` traduz ports para implementações em `macos/`, `linux/` e `windows/`. Gate módulos de I/O nativo e dependências de SDK com `cfg(target_os)`. Políticas Linux puras ficam em `media-platform/src/linux_model.rs` e podem ser testadas com fixtures em outros alvos. Preserve detecção independente da sessão gráfica e do backend de áudio.
+- **Hosts e exceções:** o Lab usa a fachada para fluxos de alto nível. Loops de UI, consentimento do SO, criação de superfícies de janela, inspeção de recursos nativos e benchmarks de adapter podem precisar de tipos concretos na borda. Registre a chamada, a justificativa e o limite no documento de arquitetura. Testes nativos podem exercitar o adapter diretamente quando o comportamento sob teste é específico dele.
+- **Ciclo de vida:** a aplicação coordena estados e propaga erros. O adapter mantém propriedade de handles, recursos de callback e workers e libera operações parciais. Preserve o erro nativo, a fase e detalhes recuperáveis. Limite todas as esperas. Mantenha chamadas que exigem main thread ou apartment no contexto indicado pelo SO. Prefira operações síncronas para comandos imediatos e explicite cancelamento, deadlines e ownership em contratos assíncronos ou quando houver delegação a worker.
+- **Caminho de mídia:** a aplicação controla inicialização, parada e composição. Mantenha filas e callbacks no adapter ou core conforme a propriedade, com dispatch estático quando possível. Um port não deve forçar cópia, readback, serialização, alocação ou travessia de thread. Frames continuam a carregar `NativeFrameResource` quando o caminho existente for nativo.
+- **Testes:** mantenha testes de domínio e contratos em `tests/common/`, testes dos Application Services e da composição em `tests/common/application_services.rs`, testes de adapter sob cada plataforma e testes E2E pela API pública quando aplicável. Use fakes para erros de serviço/lifecycle e mantenha a evidência física nos testes nativos. Registre todos em `tests/Cargo.toml`.
 
-- `media-core` define tipos, invariantes, políticas puras e traits neutras. Ele não abre devices, chama frameworks do SO, cria janelas nem importa bindings nativos.
-- `media-core/src/linux.rs` pode conter enumerações, cenários e decisões Linux puros que são úteis para testar a política no Mac. I/O, FFI, probes de sessão e chamadas Linux pertencem a `media-platform/src/linux.rs` ou `media-platform/src/linux/`.
-- `media-platform` traduz API nativa para contratos comuns. Deve manter detalhes específicos dentro do adapter correspondente.
-- `media-engine-lab` orquestra recursos e imprime/expõe diagnósticos. Não duplica política de backend nem contém API de aplicação.
-- `tests/` é o único local permitido para arquivos de teste. O package `tests/Cargo.toml` registra os arquivos externos ao código de produção.
-
-Os nomes conceituais de crates adicionais em `docs/media-engine/ARCHITECTURE.md` não obrigam a criar crates prematuramente. Prefira módulos dentro dos crates existentes até haver uma fronteira de dependência/API estável que justifique extração.
+As diretrizes de isolamento entre plataformas, evidência de runtime e permissão da execução seguem as seções abaixo.
 
 ## 3. Isolamento rígido entre plataformas
 
@@ -84,10 +66,10 @@ Os nomes conceituais de crates adicionais em `docs/media-engine/ARCHITECTURE.md`
 Uma mudança específica de macOS deve afetar somente o adapter macOS, suas dependências condicionadas ao target, seus testes `tests/macos/` e a documentação diretamente relacionada. Uma mudança específica de Linux ou Windows segue a mesma regra. **Não altere outro adapter para acomodar a implementação de um SO.**
 
 ```text
-macOS-only  → media-platform/src/macos/**  + tests/macos/**
-Linux-only  → media-platform/src/linux/**  + tests/linux/**
-Windows-only→ media-platform/src/windows/**+ tests/windows/**
-Common      → media-core/**                + tests/common/**
+macOS-only  → media-platform/src/{macos/**,adapters/macos.rs}     + tests/macos/**
+Linux-only  → media-platform/src/{linux/**,linux_model.rs,adapters/linux.rs} + tests/linux/**
+Windows-only→ media-platform/src/{windows/**,adapters/windows.rs} + tests/windows/**
+Common      → media-core/** ou media-application/**              + tests/common/**
 ```
 
 A fachada em `media-platform/src/lib.rs` e os manifests podem receber a pequena alteração de ligação necessária para expor um módulo ou dependência condicionada por target. Isso não autoriza espalhar a implementação por outros SOs.
@@ -102,7 +84,7 @@ Se uma necessidade específica revelar que falta um contrato comum:
 2. mude o menor contrato comum possível;
 3. acrescente ou atualize o cenário em `tests/common/`;
 4. adapte cada consumidor sem apagar capacidades ou semânticas próprias do OS;
-5. compile e rode os contratos comuns para macOS, Linux e Windows pela matriz disponível;
+5. compile e rode os contratos comuns para todos os alvos autorizados pela fase vigente; durante a reorganização hexagonal definida em `docs/media-engine/PLATFORM_CHECKLIST.md`, compile e execute somente no macOS e limite Linux/Windows a análise estática, sem cross-compilar;
 6. atualize as documentações de arquitetura, matriz e limitações.
 
 Não faça uma mudança comum para evitar terminar um adapter corretamente. Não faça um adapter retornar dados inventados só para caber em uma API comum estreita.
@@ -270,7 +252,7 @@ Quando alterar implementação, atualize os documentos cujo conteúdo ficou dife
 4. Defina semântica de erro, lifecycle, permission, formato, ownership, sincronização e telemetria antes de adicionar happy path.
 5. Implemente a fatia menor, nativa e reversível no adapter apropriado. Preserve os outros adapters inalterados.
 6. Acrescente os testes em arquivos externos na pasta correta; use mocks/fixtures para cobrir variantes indisponíveis sem hardware.
-7. Execute as verificações autorizadas para o alvo; para mudanças comuns, teste a matriz de alvos suportados quando possível. Se uma ferramenta/plataforma não estiver disponível, registre a limitação exata em vez de declarar sucesso.
+7. Execute as verificações autorizadas para o alvo; para mudanças comuns, teste a matriz de alvos suportados quando a fase permitir. Na reorganização hexagonal vigente, a autorização de build/teste é macOS; não compile nem execute Linux/Windows, e registre esses alvos como pendentes de validação nativa. Se uma ferramenta/plataforma não estiver disponível, registre a limitação exata em vez de declarar sucesso.
 8. Atualize arquitetura/matriz/limitações e comando de reprodução. Atualize CI se uma nova dependência de build/target for necessária.
 9. Revise `git diff` e `git diff --check`; confirme que nenhum SO alheio ou aplicação Tauri recebeu mudança incidental.
 10. Informe o que mudou, por que, quais comandos realmente passaram, testes ignorados e o que continua sem prova em hardware.

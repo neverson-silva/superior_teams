@@ -2,8 +2,8 @@
 
 use superiorteams_media_core::frame::PixelFormat;
 use superiorteams_media_platform::{
-    ImportedMetalPixelFormat, MacCameraCapture, MacCameraCaptureError, MacMetalFrameImporter,
-    request_camera_access,
+    ImportedMetalPixelFormat, MacCameraCapture, MacCameraCaptureError, MacCoreVideoPixelBuffer,
+    MacMetalFrameImporter, request_camera_access,
 };
 #[path = "support.rs"]
 mod support;
@@ -45,6 +45,11 @@ fn avfoundation_camera_frame_imports_into_native_metal_textures() {
         },
     )
     .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
+    let storage = frame
+        .native_resource()
+        .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+        .expect("AVFoundation frame should retain Core Video storage");
+    assert!(storage.is_iosurface_backed());
     let imported = importer
         .import_frame(&frame)
         .expect("Core Video camera frame should map to Metal textures");

@@ -4,9 +4,11 @@
 //! The Linux adapter supplies these facts from active session, DBus, PipeWire,
 //! V4L2 and GPU API connections. Tests cover the decision model on any host.
 
-use crate::capability::{CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use superiorteams_media_core::capability::{
+    CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]

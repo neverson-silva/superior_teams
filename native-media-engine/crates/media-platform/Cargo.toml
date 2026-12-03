@@ -6,14 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+superiorteams-media-application = { path = "../media-application" }
 superiorteams-media-core = { path = "../media-core" }
+serde.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 crossbeam-queue.workspace = true
 core-graphics-types = "0.2.0"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["alloc", "objc2"] }
 metal = "0.33.0"
-objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioQueue", "AudioUnitProperties", "objc2-core-audio-types", "objc2-core-foundation"] }
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "HostTime", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDirectDisplay", "CGWindow", "objc2"] }
@@ -24,7 +26,8 @@ objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["st
 coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFDictionary", "CFNumber", "CFString", "objc2"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "objc2-core-video"] }
-objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVReturn", "objc2", "objc2-metal"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-io-surface", "objc2-metal"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["IOSurfaceRef", "objc2-core-foundation"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "VTCompressionProperties", "VTCompressionSession", "VTDecompressionProperties", "VTDecompressionSession", "VTSession", "VTErrors", "objc2-core-media", "objc2-core-video"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCContentSharingPicker", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice", "MTLPixelFormat", "MTLTexture", "MTLTypes"] }

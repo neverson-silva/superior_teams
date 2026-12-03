@@ -3,7 +3,18 @@
 use superiorteams_media_core::capability::CapabilityReport;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use superiorteams_media_core::capability::{CapabilityRecord, EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{AudioServer, Desktop};
+
+mod adapters;
+pub mod linux_model;
+
+pub use adapters::NativePlatformAdapters;
+#[cfg(target_os = "linux")]
+pub use adapters::{LinuxCameraCaptureRequest, LinuxPipeWireAudioCaptureRequest};
+#[cfg(target_os = "macos")]
+pub use adapters::{
+    MacCameraCaptureRequest, MacMetalCoreVideoOutputRequest, MacScreenCaptureRequest,
+    MacVideoDecoderRequest, MacVideoEncoderRequest,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -23,8 +34,8 @@ pub use linux::{
     capture_pipewire_system_audio, capture_pipewire_video, capture_portal_screencast,
     capture_portal_screencast_with_wayland_parent, classify_linux_v4l2_failure,
     classify_pipewire_memory_type, copy_pipewire_f32le_chunk, copy_pipewire_packed_video_frame,
-    copy_pipewire_video_frame, linux_v4l2_video_format, play_pipewire_tone,
-    preferred_linux_v4l2_fourcc, resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
+    copy_pipewire_video_frame, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+    resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
@@ -194,3 +205,12 @@ pub fn select_linux_audio_backend(
         None
     }
 }
+
+pub use linux_model::{
+    AudioProbe, AudioServer, CameraProbe, CompositorProbe, Desktop, GpuProbe, LinuxRuntimeSnapshot,
+    LinuxScreenCaptureBackend, LinuxSession, PipeWireNode, PipeWireRecoveryAction,
+    PipeWireServerIdentity, PipeWireStreamLifecycle, PipeWireStreamState, PortalBackend,
+    PortalBackendCandidate, PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report,
+    choose_pipewire_recovery, classify_linux_compositor, classify_session,
+    select_screencast_portal_backend,
+};

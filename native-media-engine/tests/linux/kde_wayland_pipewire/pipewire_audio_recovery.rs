@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
 
 use std::time::{Duration, Instant};
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::LinuxPipeWireAudioCapture;
+use superiorteams_media_platform::linux_model::{
     MAX_PIPEWIRE_AUDIO_RECOVERIES, PipeWireAudioRecoveryAction, choose_pipewire_audio_recovery,
 };
-use superiorteams_media_platform::LinuxPipeWireAudioCapture;
 
 #[test]
 fn interrupted_active_audio_stream_reconnects_once() {

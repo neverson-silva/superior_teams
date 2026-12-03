@@ -24,9 +24,8 @@ use objc2_core_audio::{
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
     kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioSubDeviceUIDKey,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
+    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
 };
-use objc2_core_audio_types::AudioStreamBasicDescription;
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
 };
@@ -59,13 +58,8 @@ impl MacSystemAudioCapture {
         }
 
         let tap = SystemAudioTap::create()?;
-        let input_format = tap.input_format()?;
-        let capture = MacAudioCapture::start_system_audio_device(
-            tap.aggregate_device_id,
-            input_format,
-            config,
-        )
-        .map_err(MacSystemAudioCaptureError::AudioCapture)?;
+        let capture = MacAudioCapture::start_system_audio_device(tap.aggregate_device_id, config)
+            .map_err(MacSystemAudioCaptureError::AudioCapture)?;
         Ok(Self {
             capture,
             tap: Some(tap),
@@ -94,7 +88,7 @@ impl MacSystemAudioCapture {
         if !self.capture.is_stopped() {
             return capture_result.and(Err(MacSystemAudioCaptureError::AudioCapture(
                 MacAudioCaptureError::CoreAudio {
-                    operation: "retain system-audio tap because its IOProc is still registered",
+                    operation: "retain system-audio tap while its HAL Audio Unit is still running",
                     status: -1,
                 },
             )));
@@ -208,50 +202,6 @@ impl SystemAudioTap {
             self.tap_id = None;
         }
         Ok(())
-    }
-
-    fn input_format(&self) -> Result<AudioStreamBasicDescription, MacSystemAudioCaptureError> {
-        let tap_id = self.tap_id.ok_or(MacSystemAudioCaptureError::CoreAudio {
-            operation: "read system-audio tap format after tap destruction",
-            status: -1,
-        })?;
-        let mut address = AudioObjectPropertyAddress {
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain,
-        };
-        let mut description = AudioStreamBasicDescription {
-            mSampleRate: 0.0,
-            mFormatID: 0,
-            mFormatFlags: 0,
-            mBytesPerPacket: 0,
-            mFramesPerPacket: 0,
-            mBytesPerFrame: 0,
-            mChannelsPerFrame: 0,
-            mBitsPerChannel: 0,
-            mReserved: 0,
-        };
-        let mut data_size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-        // SAFETY: The property address selects the tap's documented ASBD;
-        // output storage and byte size match that structure exactly.
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                tap_id,
-                NonNull::from(&mut address),
-                0,
-                std::ptr::null(),
-                NonNull::from(&mut data_size),
-                NonNull::from(&mut description).cast(),
-            )
-        };
-        check_status("read system-audio tap format", status)?;
-        if data_size as usize != std::mem::size_of::<AudioStreamBasicDescription>() {
-            return Err(MacSystemAudioCaptureError::CoreAudio {
-                operation: "read system-audio tap format returned an unexpected size",
-                status: -1,
-            });
-        }
-        Ok(description)
     }
 
     fn wait_until_aggregate_alive(&self) -> Result<(), MacSystemAudioCaptureError> {
@@ -374,7 +324,7 @@ fn aggregate_properties(
     // Apple's HAL header documents that a true tap-auto-start value makes
     // AudioDeviceStart wait until a tapped process first emits audio. Capture
     // must start before the loopback test submits its tone, so opt out of that
-    // wait and let the IOProc receive silence until audio arrives.
+    // wait and let the aggregate device return silence until audio arrives.
     set_cf_value(
         &properties,
         kAudioAggregateDeviceTapAutoStartKey,

@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use superiorteams_media_core::linux::{PipeWireStreamTarget, choose_pipewire_stream_target};
+use superiorteams_media_platform::linux_model::{
+    PipeWireStreamTarget, choose_pipewire_stream_target,
+};
 
 #[test]
 fn portal_v6_pipewire_serial_is_preferred_over_reusable_node_id() {

@@ -1,7 +1,9 @@
 [workspace]
 members = [
     "crates/media-core",
+    "crates/media-application",
     "crates/media-platform",
+    "crates/media-engine",
     "crates/media-engine-lab",
     "tests",
 ]

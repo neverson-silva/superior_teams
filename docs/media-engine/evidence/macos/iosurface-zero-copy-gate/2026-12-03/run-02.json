@@ -1,0 +1,56 @@
+{
+  "recorded_at_utc": "2026-12-03T09:08:12Z",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "metal_device": "Apple M4"
+  },
+  "capture": {
+    "command": "./target/debug/media-engine-lab screen-capture --seconds 45 --display 0 --metal-process",
+    "source": "ScreenCaptureKit display capture with previously granted Screen Recording authorization",
+    "screen": "1512x982 NV12",
+    "callbacks": 1316,
+    "non_complete_callbacks": 7,
+    "frames_consumed_and_imported": 1309,
+    "metal_compute_dispatches": 1309,
+    "metal_outputs_retired": 1309,
+    "frames_rejected": 0,
+    "queue_replacements": 0,
+    "frames_in_flight_at_stop": 0,
+    "output": "BGRA8 GPU-resident texture"
+  },
+  "metal_system_trace": {
+    "command": "xcrun xctrace record --template 'Metal System Trace' --output <trace> --time-limit 8s --no-prompt --attach <media-engine-lab-pid>",
+    "recording_duration_seconds": 8.681411,
+    "target_process": "media-engine-lab",
+    "target_gpu": "Apple M4",
+    "application_command_buffer_submissions": 242,
+    "encoders_per_command_buffer": 1,
+    "command_buffer_duration_field_microseconds": {
+      "mean": 127.36,
+      "minimum": 36.83,
+      "maximum": 328.29
+    },
+    "application_iosurface_access_events": 242,
+    "iosurface_ids_observed": 2,
+    "iosurface_dimensions": "1512x982",
+    "iosurface_pixel_format_raw": "v024",
+    "iosurface_access_type_raw": 0,
+    "trace_path_local_temporary": "/tmp/native-media-engine-metal-screen-attached-45s.trace"
+  },
+  "interpretation": {
+    "proven": [
+      "The running application submitted Metal command buffers on the M4 during physical ScreenCaptureKit capture.",
+      "During the trace window, Metal System Trace recorded 242 accesses by the application process to two alternating 1512x982 IOSurfaces.",
+      "The full 45-second application run imported and GPU-processed 1309 frames, retired all submissions, and had no frame rejection or queue replacement.",
+      "The application capture path does not call the diagnostic readback API; its output remains GPU-resident."
+    ],
+    "not_proven": [
+      "The trace access-type raw value is not decoded here as a read or write direction.",
+      "These event counts are not byte-transfer counts and do not prove the absence of copies or transfers inside ScreenCaptureKit, Metal, the driver, or hardware.",
+      "The YUV-to-BGRA compute writes a destination texture, so this conversion path is GPU-first but is not literal zero-copy end to end.",
+      "This run profiles screen capture and Metal compute, not the VideoToolbox codec path or other display sizes."
+    ]
+  }
+}

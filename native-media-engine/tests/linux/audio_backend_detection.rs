@@ -1,4 +1,4 @@
-use superiorteams_media_core::linux::AudioServer;
+use superiorteams_media_platform::linux_model::AudioServer;
 use superiorteams_media_platform::{classify_linux_pulse_server, select_linux_audio_backend};
 
 #[test]

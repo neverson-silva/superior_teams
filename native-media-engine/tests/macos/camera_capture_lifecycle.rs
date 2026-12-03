@@ -98,8 +98,8 @@ fn run_camera_capture_assertions() {
     assert!(frame.metadata().format.width > 0);
     assert!(frame.metadata().format.height > 0);
     assert_eq!(
-        frame.storage_kind(),
-        Some(superiorteams_media_core::frame::NativeStorageKind::CoreVideoPixelBuffer)
+        frame.native_resource_kind(),
+        Some(superiorteams_media_core::frame::NativeResourceKind::GpuSurface)
     );
     assert!(
         frame

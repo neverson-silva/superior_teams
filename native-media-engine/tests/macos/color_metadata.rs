@@ -220,9 +220,9 @@ fn synthetic_p010_pixel_buffer(luma_codes: Option<[u16; 4]>) -> CFRetained<CVPix
         let luma_stride = CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 0) / 2;
         let chroma_stride = CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 1) / 2;
         for row in 0..4 {
-            for column in 0..4 {
+            for (column, code) in luma_codes.iter().enumerate() {
                 let sample = unsafe { luma.add(row * luma_stride + column) };
-                unsafe { sample.write_unaligned(luma_codes[column] << 6) };
+                unsafe { sample.write_unaligned(*code << 6) };
             }
         }
         for row in 0..2 {

@@ -3,14 +3,16 @@
 use std::collections::HashSet;
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_platform::{collect_host_report, discover_cameras};
+use superiorteams_media_engine::{CameraAccess, MediaEngine};
 #[path = "support.rs"]
 #[allow(dead_code)]
 mod support;
 
 #[test]
 fn macos_probe_uses_avfoundation_inventory_without_starting_capture_or_prompting() {
-    let report = collect_host_report();
+    let report = MediaEngine::for_host()
+        .diagnostics()
+        .discover_capabilities();
     let cameras: Vec<_> = report.records_for(ResourceKind::Camera).collect();
 
     assert!(
@@ -50,7 +52,9 @@ fn macos_probe_uses_avfoundation_inventory_without_starting_capture_or_prompting
 
 #[test]
 fn macos_camera_inventory_preserves_existing_authorization_state() {
-    let report = collect_host_report();
+    let report = MediaEngine::for_host()
+        .diagnostics()
+        .discover_capabilities();
     let summary = report
         .records_for(ResourceKind::Camera)
         .find(|record| record.facts.contains_key("device_count"))
@@ -80,7 +84,10 @@ fn run_camera_format_inventory_assertions() {
     let devices = support::retry_device(
         "AVFoundation camera format inventory",
         || {
-            let devices = discover_cameras().map_err(|error| error.to_string())?;
+            let devices = MediaEngine::for_host()
+                .devices()
+                .discover_devices(CameraAccess)
+                .map_err(|error| error.to_string())?;
             if devices.iter().any(|device| !device.formats.is_empty()) {
                 Ok(devices)
             } else {
@@ -118,7 +125,9 @@ fn run_camera_format_inventory_assertions() {
             })
     }));
 
-    let report = collect_host_report();
+    let report = MediaEngine::for_host()
+        .diagnostics()
+        .discover_capabilities();
     let inventory_record = report
         .records_for(ResourceKind::Camera)
         .find(|record| record.facts.get("unique_id") == Some(&camera.unique_id))

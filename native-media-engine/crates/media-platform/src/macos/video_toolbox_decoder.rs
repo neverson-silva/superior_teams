@@ -12,12 +12,12 @@ use std::{
 
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
+    kCFAllocatorNull,
 };
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
     CMVideoFormatDescriptionCreateFromH264ParameterSets,
-    CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMBlockBufferAssureMemoryNowFlag,
-    kCMTimeInvalid,
+    CMVideoFormatDescriptionCreateFromHEVCParameterSets, kCMTimeInvalid,
 };
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey,
@@ -68,8 +68,9 @@ impl MacVideoDecoderOutputPixelFormat {
     }
 }
 
-/// A bounded VideoToolbox decoder. It reconstructs a CoreMedia sample around
-/// each encoded packet and keeps decoded frames in native CoreVideo buffers.
+/// A bounded VideoToolbox decoder. It wraps each borrowed packet payload in a
+/// CoreMedia block reference without copying bytes and keeps decoded frames in
+/// native CoreVideo buffers.
 pub struct MacVideoDecoder {
     session: CFRetained<VTDecompressionSession>,
     callbacks: Box<DecoderCallbacks>,
@@ -201,9 +202,9 @@ impl MacVideoDecoder {
         {
             return Err(MacVideoDecoderError::TimestampNotMonotonic);
         }
-        if packet.data().is_empty() || packet.data().len() > MAX_ENCODED_PACKET_BYTES {
+        if packet.payload_len() == 0 || packet.payload_len() > MAX_ENCODED_PACKET_BYTES {
             return Err(MacVideoDecoderError::PacketSizeOutOfRange {
-                actual: packet.data().len(),
+                actual: packet.payload_len(),
                 maximum: MAX_ENCODED_PACKET_BYTES,
             });
         }
@@ -234,9 +235,6 @@ impl MacVideoDecoder {
         self.last_sequence = Some(packet.metadata.sequence);
         self.last_timestamp_ns = Some(packet.metadata.timestamp_ns);
         self.packets_submitted = self.packets_submitted.saturating_add(1);
-        self.callbacks
-            .bytes_copied_into_core_media
-            .fetch_add(packet.data().len() as u64, Ordering::Relaxed);
         if info_flags.contains(VTDecodeInfoFlags::FrameDropped) {
             self.callbacks
                 .frames_dropped
@@ -351,37 +349,45 @@ fn create_sample_buffer(
     format_description: &CMFormatDescription,
     packet: &EncodedVideoPacket,
 ) -> Result<CFRetained<CMSampleBuffer>, MacVideoDecoderError> {
-    let bytes = packet.data();
+    let segment_count = packet.segment_count();
+    let segment_capacity = u32::try_from(segment_count)
+        .map_err(|_| MacVideoDecoderError::BlockBufferSegmentCountOutOfRange)?;
     let mut raw_block = ptr::null_mut();
-    // SAFETY: A null memory pointer asks CoreMedia to allocate the block using
-    // its allocator; all lengths are nonzero and bounded by the decoder cap.
+    // SAFETY: CoreMedia returns a +1 empty block buffer with room for the
+    // packet's borrowed memory segments. The packet remains borrowed until the
+    // synchronous decoder callback completes.
     let status = unsafe {
-        CMBlockBuffer::create_with_memory_block(
-            None,
-            ptr::null_mut(),
-            bytes.len(),
-            None,
-            ptr::null(),
-            0,
-            bytes.len(),
-            kCMBlockBufferAssureMemoryNowFlag,
-            NonNull::from(&mut raw_block),
-        )
+        CMBlockBuffer::create_empty(None, segment_capacity, 0, NonNull::from(&mut raw_block))
     };
     if status != 0 {
         return Err(MacVideoDecoderError::BlockBufferCreate(status));
     }
     let raw_block =
         NonNull::new(raw_block).ok_or(MacVideoDecoderError::BlockBufferCreateReturnedNull)?;
-    // SAFETY: CMBlockBufferCreateWithMemoryBlock returned a +1 retained block.
+    // SAFETY: CMBlockBufferCreateEmpty returned a +1 retained block.
     let block = unsafe { CFRetained::<CMBlockBuffer>::from_raw(raw_block) };
-    let source = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
-        .ok_or(MacVideoDecoderError::BlockBufferCopy(-1))?;
-    // SAFETY: `source` points to `bytes.len()` readable bytes and block has an
-    // allocated destination of the same length.
-    let status = unsafe { CMBlockBuffer::replace_data_bytes(source, &block, 0, bytes.len()) };
-    if status != 0 {
-        return Err(MacVideoDecoderError::BlockBufferCopy(status));
+    let no_deallocation = unsafe { kCFAllocatorNull }
+        .expect("Core Foundation provides the no-deallocation allocator");
+    for segment in packet.segments() {
+        let source = NonNull::new(segment.as_ptr().cast_mut().cast::<c_void>())
+            .ok_or(MacVideoDecoderError::BlockBufferAppend(-1))?;
+        // SAFETY: Each segment is nonempty, immutable, and remains borrowed
+        // from `packet` until synchronous decode finishes. kCFAllocatorNull
+        // prevents CoreMedia from freeing the packet-owned memory.
+        let status = unsafe {
+            block.append_memory_block(
+                source.as_ptr(),
+                segment.len(),
+                Some(no_deallocation),
+                ptr::null(),
+                0,
+                segment.len(),
+                0,
+            )
+        };
+        if status != 0 {
+            return Err(MacVideoDecoderError::BlockBufferAppend(status));
+        }
     }
 
     let timestamp = ns_to_cm_time(packet.metadata.timestamp_ns)?;
@@ -392,7 +398,7 @@ fn create_sample_buffer(
         presentationTimeStamp: timestamp,
         decodeTimeStamp: decode_time_stamp,
     };
-    let sample_size = bytes.len();
+    let sample_size = packet.payload_len();
     let mut raw_sample = ptr::null_mut();
     // SAFETY: The block, format description, timing and size values remain
     // valid throughout the call; the returned sample retains its dependencies.
@@ -565,6 +571,8 @@ pub enum MacVideoDecoderError {
     PacketSizeOutOfRange { actual: usize, maximum: usize },
     BlockBufferCreate(i32),
     BlockBufferCreateReturnedNull,
+    BlockBufferSegmentCountOutOfRange,
+    BlockBufferAppend(i32),
     BlockBufferCopy(i32),
     SampleBufferCreate(i32),
     SampleBufferCreateReturnedNull,

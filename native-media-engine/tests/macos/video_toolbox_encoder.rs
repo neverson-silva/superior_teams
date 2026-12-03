@@ -8,8 +8,8 @@ use superiorteams_media_core::codec::{
 };
 use superiorteams_media_core::frame::VideoFrame;
 use superiorteams_media_platform::{
-    MacCameraCapture, MacCameraCaptureError, MacMetalFrameImporter, MacVideoDecoder,
-    MacVideoEncoder,
+    MacCameraCapture, MacCameraCaptureError, MacCoreVideoPixelBuffer, MacMetalFrameImporter,
+    MacVideoDecoder, MacVideoEncoder,
 };
 #[path = "support.rs"]
 mod support;
@@ -65,6 +65,11 @@ fn run_camera_videotoolbox_assertions() {
     .expect("grant camera permission and connect a camera; startup and first-frame acquisition retry for five seconds");
     let metal_importer =
         MacMetalFrameImporter::new().expect("Metal should be available on this Mac");
+    let camera_storage = first_frame
+        .native_resource()
+        .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+        .expect("AVFoundation frame should retain Core Video storage");
+    assert!(camera_storage.is_iosurface_backed());
     let mut initial_frame = Some(first_frame);
     for (codec, profile) in [
         (VideoCodec::H264, VideoCodecProfile::H264Main),
@@ -163,7 +168,7 @@ fn run_camera_videotoolbox_assertions() {
         );
         assert_eq!(encoder_metrics.queue.full, 0);
         assert_eq!(encoder_metrics.queue.oversized, 0);
-        assert!(encoder_metrics.bytes_copied_from_core_media > 0);
+        assert_eq!(encoder_metrics.bytes_copied_from_core_media, 0);
         let decoder_metrics = decoder.metrics();
         let decoder_hardware = decoder.hardware_accelerated();
         assert_eq!(
@@ -175,7 +180,7 @@ fn run_camera_videotoolbox_assertions() {
         assert_eq!(decoder_metrics.frames_dropped, 0);
         assert_eq!(decoder_metrics.frames.dropped_oldest, 0);
         assert_eq!(decoder_metrics.callback_errors, 0);
-        assert!(decoder_metrics.bytes_copied_into_core_media > 0);
+        assert_eq!(decoder_metrics.bytes_copied_into_core_media, 0);
         assert!(
             decoded.imported_to_metal,
             "decoded frames should import into Metal"
@@ -195,6 +200,8 @@ fn drain_encoded_packets(
     codec: VideoCodec,
 ) {
     while let Some(packet) = encoder.try_next_packet() {
+        assert!(packet.payload_len() > 0);
+        assert!(packet.native_payload().is_some());
         if decoded.decoder.is_none() {
             let stream_config = encoder
                 .stream_config()

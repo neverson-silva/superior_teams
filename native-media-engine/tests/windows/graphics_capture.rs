@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat};
+use superiorteams_media_application::ScreenCaptureStartError;
+use superiorteams_media_core::frame::{NativeResourceKind, PixelFormat};
+use superiorteams_media_engine::MediaEngine;
 use superiorteams_media_platform::{
     WindowsGraphicsCaptureConfig, WindowsGraphicsCaptureError, WindowsGraphicsCaptureFrameResource,
     WindowsGraphicsCaptureSession, WindowsGraphicsCaptureTarget,
@@ -23,14 +25,19 @@ fn wgc_rejects_an_unbounded_frame_pool_configuration_before_initialization() {
         frame_pool_capacity: 1,
         ..WindowsGraphicsCaptureConfig::default()
     };
-    let result = WindowsGraphicsCaptureSession::start(
-        WindowsGraphicsCaptureTarget::Monitor(Default::default()),
-        config,
+    let result = MediaEngine::for_host().screen_sharing().start_capture(
+        "test-wgc-reject",
+        (
+            WindowsGraphicsCaptureTarget::Monitor(Default::default()),
+            config,
+        ),
     );
 
     assert!(matches!(
         result,
-        Err(WindowsGraphicsCaptureError::InvalidConfiguration(_))
+        Err(ScreenCaptureStartError::Adapter(
+            WindowsGraphicsCaptureError::InvalidConfiguration(_)
+        ))
     ));
 }
 
@@ -59,7 +66,10 @@ fn wgc_delivers_native_d3d11_frames_and_stops() {
         .next_frame(Duration::from_secs(5))
         .expect("read a WGC frame")
         .expect("WGC frame should arrive within five seconds");
-    assert_eq!(frame.storage_kind(), Some(NativeStorageKind::D3d11Texture));
+    assert_eq!(
+        frame.native_resource_kind(),
+        Some(NativeResourceKind::GpuSurface)
+    );
     assert_eq!(frame.metadata().format.pixel_format, PixelFormat::Bgra8);
     assert!(frame.metadata().format.width > 0);
     assert!(frame.metadata().format.height > 0);

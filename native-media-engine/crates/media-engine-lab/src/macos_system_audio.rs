@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use superiorteams_media_platform::{MacAudioCaptureConfig, MacSystemAudioCapture};
+use superiorteams_media_engine::{MacAudioCaptureConfig, MediaEngine};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -115,7 +115,7 @@ impl ApplicationHandler<SystemAudioCaptureEvent> for SystemAudioCaptureApp {
         };
         if Instant::now() >= deadline {
             self.result = Some(Err(format!(
-                "timed out after {SYSTEM_AUDIO_PERMISSION_TIMEOUT:?} while macOS initialized the system-audio capture permission and IOProc"
+                "timed out after {SYSTEM_AUDIO_PERMISSION_TIMEOUT:?} while macOS initialized the system-audio capture permission and HAL Audio Unit"
             )));
             event_loop.exit();
         } else {
@@ -125,7 +125,9 @@ impl ApplicationHandler<SystemAudioCaptureEvent> for SystemAudioCaptureApp {
 }
 
 fn run_system_audio_capture_worker(seconds: u64) -> Result<(), String> {
-    let mut capture = MacSystemAudioCapture::start(MacAudioCaptureConfig::default())
+    let mut capture = MediaEngine::for_host()
+        .audio()
+        .start_system_audio_capture("lab-system-audio", MacAudioCaptureConfig::default())
         .map_err(|error| error.to_string())?;
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(seconds))
@@ -147,7 +149,9 @@ fn run_system_audio_capture_worker(seconds: u64) -> Result<(), String> {
 
     capture.stop().map_err(|error| error.to_string())?;
     let metrics = capture.metrics();
-    let format = capture.format();
+    let format = capture
+        .format()
+        .ok_or_else(|| "CoreAudio did not report an audio format".to_owned())?;
     println!(
         "CoreAudio system output: {} Hz, {} channel(s)",
         format.sample_rate_hz(),

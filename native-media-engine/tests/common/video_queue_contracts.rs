@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use superiorteams_media_core::{
     frame::{
-        Colorimetry, NativeFrameResource, NativeStorageKind, PixelFormat, VideoFormat, VideoFrame,
+        Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
         VideoFrameMetadata, VideoPlaneLayout,
     },
     video_queue::{VideoFrameQueue, VideoFrameQueueError},
@@ -13,8 +13,8 @@ struct NativeFrame {
 }
 
 impl NativeFrameResource for NativeFrame {
-    fn storage_kind(&self) -> NativeStorageKind {
-        NativeStorageKind::OtherNative
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::Opaque
     }
 
     fn device_identity(&self) -> Option<&str> {

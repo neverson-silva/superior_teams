@@ -12,10 +12,11 @@ use objc2_core_video::{
     kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
 };
-use superiorteams_media_core::frame::{ColorRange, NativeStorageKind, PixelFormat};
+use superiorteams_media_core::frame::{ColorRange, NativeResourceKind, PixelFormat};
 use superiorteams_media_platform::{
-    ImportedMetalPixelFormat, MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalYuvConversion,
-    MacMetalYuvMatrix, MacMetalYuvRange, wrap_core_video_pixel_buffer,
+    ImportedMetalPixelFormat, MacCoreVideoPixelBuffer, MacMetalFrameImporter,
+    MacMetalVideoProcessor, MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
+    wrap_core_video_pixel_buffer,
 };
 
 #[test]
@@ -46,10 +47,15 @@ fn core_video_p010_iosurface_imports_and_runs_metal_compute_in_both_ranges() {
             33_333_333,
         )
         .expect("Core Video should describe the synthetic P010 pixel buffer");
+        let storage = frame
+            .native_resource()
+            .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+            .expect("P010 should retain its native Core Video storage");
+        assert!(storage.is_iosurface_backed());
 
         assert_eq!(
-            frame.storage_kind(),
-            Some(NativeStorageKind::CoreVideoPixelBuffer)
+            frame.native_resource_kind(),
+            Some(NativeResourceKind::GpuSurface)
         );
         assert_eq!(frame.metadata().timestamp_ns, 33_333_333);
         assert_eq!(frame.metadata().format.pixel_format, PixelFormat::P010);

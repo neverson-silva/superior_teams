@@ -1,5 +1,5 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::linux_model::{
     Desktop, LinuxRuntimeSnapshot, Probe, build_report, classify_linux_compositor,
 };
 

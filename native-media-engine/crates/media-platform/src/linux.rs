@@ -8,15 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::linux_model::{
+    AudioProbe, AudioServer, CameraProbe, CompositorProbe, GpuProbe, LinuxRuntimeSnapshot,
+    PipeWireNode, PipeWireServerIdentity, PortalBackend, PortalBackendCandidate, Probe,
+    build_report, classify_linux_compositor, select_screencast_portal_backend,
+};
 use libpulse_binding as pulse;
 use pipewire as pw;
-use superiorteams_media_core::{
-    capability::{CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind},
-    linux::{
-        AudioProbe, AudioServer, CompositorProbe, GpuProbe, LinuxRuntimeSnapshot, PipeWireNode,
-        PipeWireServerIdentity, PortalBackend, PortalBackendCandidate, Probe, build_report,
-        classify_linux_compositor, select_screencast_portal_backend,
-    },
+use superiorteams_media_core::capability::{
+    CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind,
 };
 use v4l::{Device as V4lDevice, capability::Flags as V4lFlags, video::Capture as _};
 use wayland_client::{
@@ -39,9 +39,9 @@ pub use audio_capture::{
     PipeWireAudioChunkError, capture_pipewire_audio, capture_pipewire_system_audio,
     copy_pipewire_f32le_chunk, resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
 };
+pub(crate) use audio_playback::tone_profile;
 pub use audio_playback::{
-    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics,
-    PipeWireAudioPlaybackSubmitError, play_pipewire_tone,
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics, PipeWireAudioPlaybackSubmitError,
 };
 pub use screencast::{
     LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, PipeWireBufferDataCounts,
@@ -583,10 +583,9 @@ fn iterate_pulse(mainloop: &mut pulse::mainloop::standard::Mainloop) -> Result<(
     }
 }
 
-fn probe_v4l2_cameras() -> (Probe<()>, Vec<superiorteams_media_core::linux::CameraProbe>) {
+fn probe_v4l2_cameras() -> (Probe<()>, Vec<CameraProbe>) {
     use std::fs;
     use std::io::ErrorKind;
-    use superiorteams_media_core::linux::CameraProbe;
 
     let entries = match fs::read_dir("/dev") {
         Ok(entries) => entries,

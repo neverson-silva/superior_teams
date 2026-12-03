@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::linux_model::{
+    PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
+    PortalCaptureFailureStage, choose_pipewire_recovery,
+};
 use ashpd::desktop::{
     PersistMode, Session,
     screencast::{
@@ -20,10 +24,6 @@ use pw::{properties::properties, spa};
 use superiorteams_media_core::frame::{
     Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameError, VideoFrameMetadata,
     VideoPlaneLayout,
-};
-use superiorteams_media_core::linux::{
-    PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
-    PortalCaptureFailureStage, choose_pipewire_recovery,
 };
 use superiorteams_media_core::video_queue::VideoFrameQueue;
 

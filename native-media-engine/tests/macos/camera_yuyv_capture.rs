@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use objc2_core_video::CVPixelBufferGetPixelFormatType;
-use superiorteams_media_core::frame::{ColorRange, NativeStorageKind, PixelFormat};
+use superiorteams_media_core::frame::{ColorRange, NativeResourceKind, PixelFormat};
 use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacCameraFormatInfo,
     MacCameraFormatRequest, MacCoreVideoPixelBuffer, MacMetalCompositionRect,
@@ -99,8 +99,8 @@ fn run_yuyv_capture_assertions() {
     assert_eq!(metadata.bit_depth, 8);
     assert_eq!(metadata.colorimetry.range, ColorRange::Limited);
     assert_eq!(
-        frame.storage_kind(),
-        Some(NativeStorageKind::CoreVideoPixelBuffer)
+        frame.native_resource_kind(),
+        Some(NativeResourceKind::GpuSurface)
     );
     let actual_fourcc = frame
         .native_resource()

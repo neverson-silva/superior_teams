@@ -10,13 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::linux_model::{PipeWireAudioRecoveryAction, choose_pipewire_audio_recovery};
 use crossbeam_queue::ArrayQueue;
 use pipewire as pw;
 use pw::{properties::properties, spa};
-use superiorteams_media_core::{
-    audio::{AudioBlock, AudioBlockQueue, AudioFormat},
-    linux::{PipeWireAudioRecoveryAction, choose_pipewire_audio_recovery},
-};
+use superiorteams_media_core::audio::{AudioBlock, AudioBlockQueue, AudioFormat};
 
 const AUDIO_QUEUE_CAPACITY: usize = 16;
 const AUDIO_MAX_SAMPLES_PER_BLOCK: usize = 16_384;

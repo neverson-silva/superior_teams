@@ -166,7 +166,7 @@ fn metric(output: &str, prefix: &str) -> u64 {
     output
         .find(prefix)
         .map(|index| &output[index + prefix.len()..])
-        .and_then(|value| value.trim_start().split_whitespace().next())
+        .and_then(|value| value.split_whitespace().next())
         .map(|value| value.trim_end_matches(';'))
         .and_then(|value| value.parse().ok())
         .unwrap_or_else(|| panic!("missing numeric metric {prefix:?} in output:\n{output}"))

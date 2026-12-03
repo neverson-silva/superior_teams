@@ -1,5 +1,5 @@
-use superiorteams_media_core::linux::Desktop;
 use superiorteams_media_platform::linux_desktop_hint;
+use superiorteams_media_platform::linux_model::Desktop;
 
 #[test]
 fn desktop_environment_is_only_classified_as_a_hint() {

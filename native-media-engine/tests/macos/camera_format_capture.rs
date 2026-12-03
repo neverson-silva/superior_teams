@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use objc2_core_video::CVPixelBufferGetPixelFormatType;
-use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat};
+use superiorteams_media_core::frame::{NativeResourceKind, PixelFormat};
 use superiorteams_media_platform::{
     MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacCameraFormatInfo,
     MacCameraFormatRequest, MacCoreVideoPixelBuffer, discover_cameras,
@@ -93,8 +93,8 @@ fn run_camera_format_assertions() {
     );
     assert_eq!(metadata.pixel_format, PixelFormat::Nv12);
     assert_eq!(
-        frame.storage_kind(),
-        Some(NativeStorageKind::CoreVideoPixelBuffer)
+        frame.native_resource_kind(),
+        Some(NativeResourceKind::GpuSurface)
     );
     let actual_fourcc = frame
         .native_resource()

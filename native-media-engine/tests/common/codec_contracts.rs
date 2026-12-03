@@ -290,7 +290,7 @@ fn encoded_packet_rejects_empty_payload_and_preserves_timing() {
     );
     let encoded = EncodedVideoPacket::new(metadata, vec![1, 2, 3]).unwrap();
     assert_eq!(encoded.metadata, metadata);
-    assert_eq!(encoded.data(), &[1, 2, 3]);
+    assert_eq!(encoded.data(), Some(&[1, 2, 3][..]));
 }
 
 #[test]

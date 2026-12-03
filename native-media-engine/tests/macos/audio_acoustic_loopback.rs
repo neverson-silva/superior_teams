@@ -140,7 +140,9 @@ fn run_acoustic_loopback_assertions() {
         |error| {
             matches!(
                 error,
-                MacAudioPlaybackError::NoDefaultOutputDevice | MacAudioPlaybackError::AudioUnit(_)
+                MacAudioPlaybackError::NoDefaultOutputDevice
+                    | MacAudioPlaybackError::AudioUnit(_)
+                    | MacAudioPlaybackError::AudioQueue { .. }
             )
         },
     )

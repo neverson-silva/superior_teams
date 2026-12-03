@@ -246,15 +246,11 @@ pub struct VideoFrameMetadata {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum NativeStorageKind {
-    CoreVideoPixelBuffer,
-    IoSurface,
-    D3d11Texture,
-    DxgiSharedResource,
-    DmaBuf,
-    EglImage,
-    VulkanImage,
-    OtherNative,
+pub enum NativeResourceKind {
+    /// A retained native surface available to a GPU processing path.
+    GpuSurface,
+    /// A retained native resource whose storage is opaque to shared code.
+    Opaque,
 }
 
 /// Adapter-owned wrapper that retains a native frame resource for as long as
@@ -263,7 +259,7 @@ pub enum NativeStorageKind {
 /// operations to their owning queue inside the adapter rather than exposing
 /// an unchecked native handle to the core.
 pub trait NativeFrameResource: Any + Send + Sync {
-    fn storage_kind(&self) -> NativeStorageKind;
+    fn resource_kind(&self) -> NativeResourceKind;
     fn device_identity(&self) -> Option<&str>;
     fn debug_label(&self) -> &str;
     fn as_any(&self) -> &dyn Any;
@@ -284,7 +280,7 @@ impl fmt::Debug for FrameStorage {
                 .finish(),
             Self::Native(resource) => formatter
                 .debug_struct("Native")
-                .field("kind", &resource.storage_kind())
+                .field("kind", &resource.resource_kind())
                 .field("device_identity", &resource.device_identity())
                 .field("label", &resource.debug_label())
                 .finish(),
@@ -327,10 +323,10 @@ impl VideoFrame {
         &self.metadata
     }
 
-    pub fn storage_kind(&self) -> Option<NativeStorageKind> {
+    pub fn native_resource_kind(&self) -> Option<NativeResourceKind> {
         match &self.storage {
             FrameStorage::Cpu(_) => None,
-            FrameStorage::Native(resource) => Some(resource.storage_kind()),
+            FrameStorage::Native(resource) => Some(resource.resource_kind()),
         }
     }
 

@@ -7,8 +7,8 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use superiorteams_media_core::frame::{PixelFormat, VideoFormat, VideoFrame};
-use superiorteams_media_platform::{
+use superiorteams_media_engine::core::frame::{PixelFormat, VideoFormat, VideoFrame};
+use superiorteams_media_engine::host::{
     MacCameraCapture, MacCameraCaptureError, MacCameraDeviceInfo, MacCameraFormatRequest,
     MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
     discover_cameras,
@@ -498,7 +498,9 @@ fn process_frame(
                 .max(processor.metrics().frames_in_flight);
             Ok(())
         }
-        Err(superiorteams_media_platform::MacMetalVideoProcessError::FrameInFlightLimitReached) => {
+        Err(
+            superiorteams_media_engine::host::MacMetalVideoProcessError::FrameInFlightLimitReached,
+        ) => {
             samples.backpressure += 1;
             Ok(())
         }
@@ -592,7 +594,7 @@ fn retire_submissions(
                 submission
                     .wait()
                     .map_err(|error| format!("Metal command buffer failed: {error}"))?,
-                superiorteams_media_platform::MacMetalGpuTiming {
+                superiorteams_media_engine::host::MacMetalGpuTiming {
                     execution_seconds: None,
                 },
             )

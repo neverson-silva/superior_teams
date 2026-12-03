@@ -1,8 +1,11 @@
+#![cfg(target_os = "windows")]
+
 use std::sync::Arc;
 
 use superiorteams_media_core::frame::{
     Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
 };
+use superiorteams_media_engine::MediaEngine;
 use superiorteams_media_platform::{
     MediaFoundationCodecConfig, MediaFoundationCodecDirection, MediaFoundationCodecOutput,
     MediaFoundationCodecPolicy, MediaFoundationCodecSession, MediaFoundationCodecType,
@@ -24,8 +27,10 @@ fn synchronous_software_h264_mft_encodes_and_decodes_nv12_samples() {
     encoder_config.policy = MediaFoundationCodecPolicy::SoftwareOnly;
     encoder_config.average_bitrate = 250_000;
     encoder_config.output_queue_capacity = 16;
-    let mut encoder =
-        MediaFoundationCodecSession::start(encoder_config, None).expect("activate H.264 MFT");
+    let mut encoder = MediaEngine::for_host()
+        .video()
+        .open_encoder((encoder_config, None))
+        .expect("activate H.264 MFT");
     assert!(!encoder.selection().hardware);
     assert!(!encoder.selection().asynchronous);
 
@@ -52,8 +57,10 @@ fn synchronous_software_h264_mft_encodes_and_decodes_nv12_samples() {
     );
     decoder_config.policy = MediaFoundationCodecPolicy::SoftwareOnly;
     decoder_config.output_queue_capacity = 16;
-    let mut decoder =
-        MediaFoundationCodecSession::start(decoder_config, None).expect("activate H.264 decoder");
+    let mut decoder = MediaEngine::for_host()
+        .video()
+        .open_decoder((decoder_config, None))
+        .expect("activate H.264 decoder");
     assert!(!decoder.selection().hardware);
     assert!(!decoder.selection().asynchronous);
 

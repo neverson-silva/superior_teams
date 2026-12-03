@@ -99,6 +99,7 @@ mod metal_import;
 mod metal_process;
 mod render;
 mod screen_capture;
+mod video_output_pool;
 mod video_toolbox;
 mod video_toolbox_decoder;
 
@@ -138,6 +139,7 @@ pub use screen_capture::{
     request_screen_capture_access, screen_capture_access_granted,
     screen_content_picker_is_supported,
 };
+pub use video_output_pool::{MacCoreVideoOutputPool, MacCoreVideoOutputPoolError};
 pub use video_toolbox::{MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics};
 pub use video_toolbox_decoder::{
     MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics, MacVideoDecoderOutputPixelFormat,

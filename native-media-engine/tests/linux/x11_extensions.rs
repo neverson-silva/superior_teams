@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, Probe, build_report};
+use superiorteams_media_platform::linux_model::{LinuxRuntimeSnapshot, Probe, build_report};
 
 #[test]
 fn x11_extension_inventory_keeps_present_and_absent_distinct() {

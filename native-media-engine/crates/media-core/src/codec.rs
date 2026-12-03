@@ -1,7 +1,14 @@
 //! Platform-neutral video codec contracts and bounded encoded-packet handoff.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    any::Any,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
+use crate::frame::PixelFormat;
 use crossbeam_queue::ArrayQueue;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -45,6 +52,10 @@ pub struct VideoEncoderConfig {
     pub profile: VideoCodecProfile,
     pub width: u32,
     pub height: u32,
+    /// Optional native encoder input format request. Leaving it unset keeps
+    /// platform negotiation unchanged; GPU output pipelines may request a
+    /// pixel format accepted directly by the selected native encoder.
+    pub input_pixel_format: Option<PixelFormat>,
     pub frame_rate_numerator: u32,
     pub frame_rate_denominator: u32,
     pub target_bitrate_bps: u32,
@@ -88,12 +99,18 @@ impl VideoEncoderConfig {
             profile,
             width,
             height,
+            input_pixel_format: None,
             frame_rate_numerator,
             frame_rate_denominator,
             target_bitrate_bps,
             keyframe_interval,
             acceleration,
         })
+    }
+
+    pub fn with_input_pixel_format(mut self, pixel_format: PixelFormat) -> Self {
+        self.input_pixel_format = Some(pixel_format);
+        self
     }
 }
 
@@ -144,10 +161,31 @@ pub struct EncodedVideoPacketMetadata {
     pub keyframe: Option<bool>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Immutable, retained platform payload for encoded packets.
+///
+/// Implementations keep every segment stable while the resource is alive.
+/// This mirrors GStreamer's ref-counted `GstBuffer`/`GstMemory` ownership: a
+/// packet may carry multiple native memory blocks through queues without
+/// flattening them into a new byte vector.
+pub trait NativeEncodedPacketPayload: Any + Send + Sync {
+    fn byte_len(&self) -> usize;
+    fn segment_count(&self) -> usize;
+    fn segment(&self, index: usize) -> Option<&[u8]>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+#[derive(Clone)]
+enum EncodedPacketPayload {
+    /// Reference-counted so cloning a packet for multiple consumers does not
+    /// duplicate the bitstream allocation.
+    Cpu(Arc<Vec<u8>>),
+    Native(Arc<dyn NativeEncodedPacketPayload>),
+}
+
+#[derive(Clone)]
 pub struct EncodedVideoPacket {
     pub metadata: EncodedVideoPacketMetadata,
-    data: Vec<u8>,
+    payload: EncodedPacketPayload,
 }
 
 impl EncodedVideoPacket {
@@ -158,27 +196,169 @@ impl EncodedVideoPacket {
         if data.is_empty() {
             return Err(EncodedVideoPacketError::EmptyPayload);
         }
-        Ok(Self { metadata, data })
+        Ok(Self {
+            metadata,
+            payload: EncodedPacketPayload::Cpu(Arc::new(data)),
+        })
     }
 
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    pub fn from_native(
+        metadata: EncodedVideoPacketMetadata,
+        payload: Arc<dyn NativeEncodedPacketPayload>,
+    ) -> Result<Self, EncodedVideoPacketError> {
+        let byte_len = payload.byte_len();
+        let segment_count = payload.segment_count();
+        if byte_len == 0 || segment_count == 0 {
+            return Err(EncodedVideoPacketError::EmptyPayload);
+        }
+        let mut observed_len = 0_usize;
+        for index in 0..segment_count {
+            let segment = payload
+                .segment(index)
+                .ok_or(EncodedVideoPacketError::InvalidSegmentLayout)?;
+            if segment.is_empty() {
+                return Err(EncodedVideoPacketError::InvalidSegmentLayout);
+            }
+            observed_len = observed_len
+                .checked_add(segment.len())
+                .ok_or(EncodedVideoPacketError::InvalidSegmentLayout)?;
+        }
+        if observed_len != byte_len {
+            return Err(EncodedVideoPacketError::InvalidSegmentLayout);
+        }
+        Ok(Self {
+            metadata,
+            payload: EncodedPacketPayload::Native(payload),
+        })
+    }
+
+    /// Returns the packet bytes when they occupy one contiguous segment.
+    /// Multi-segment packets remain zero-copy through [`Self::segments`].
+    pub fn data(&self) -> Option<&[u8]> {
+        match &self.payload {
+            EncodedPacketPayload::Cpu(bytes) => Some(bytes.as_slice()),
+            EncodedPacketPayload::Native(payload) if payload.segment_count() == 1 => {
+                payload.segment(0)
+            }
+            EncodedPacketPayload::Native(_) => None,
+        }
+    }
+
+    /// Iterates over borrowed packet memory blocks without merging or copying
+    /// them. This is the preferred API for transports that support scatter/gather.
+    pub fn segments(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        (0..self.segment_count()).filter_map(|index| match &self.payload {
+            EncodedPacketPayload::Cpu(bytes) => (index == 0).then_some(bytes.as_slice()),
+            EncodedPacketPayload::Native(payload) => payload.segment(index),
+        })
+    }
+
+    pub fn segment_count(&self) -> usize {
+        match &self.payload {
+            EncodedPacketPayload::Cpu(_) => 1,
+            EncodedPacketPayload::Native(payload) => payload.segment_count(),
+        }
+    }
+
+    pub fn payload_len(&self) -> usize {
+        match &self.payload {
+            EncodedPacketPayload::Cpu(bytes) => bytes.len(),
+            EncodedPacketPayload::Native(payload) => payload.byte_len(),
+        }
+    }
+
+    pub fn native_payload(&self) -> Option<&dyn NativeEncodedPacketPayload> {
+        match &self.payload {
+            EncodedPacketPayload::Cpu(_) => None,
+            EncodedPacketPayload::Native(payload) => Some(payload.as_ref()),
+        }
     }
 
     pub fn into_data(self) -> Vec<u8> {
-        self.data
+        match self.payload {
+            EncodedPacketPayload::Cpu(bytes) => {
+                Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone())
+            }
+            EncodedPacketPayload::Native(payload) => {
+                let mut bytes = Vec::with_capacity(payload.byte_len());
+                for index in 0..payload.segment_count() {
+                    if let Some(segment) = payload.segment(index) {
+                        bytes.extend_from_slice(segment);
+                    }
+                }
+                bytes
+            }
+        }
     }
 }
+
+impl std::fmt::Debug for EncodedVideoPacket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EncodedVideoPacket")
+            .field("metadata", &self.metadata)
+            .field("payload_len", &self.payload_len())
+            .field(
+                "native_payload",
+                &matches!(self.payload, EncodedPacketPayload::Native(_)),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for EncodedVideoPacket {
+    fn eq(&self, other: &Self) -> bool {
+        if self.metadata != other.metadata || self.payload_len() != other.payload_len() {
+            return false;
+        }
+        let mut left_segments = self.segments();
+        let mut right_segments = other.segments();
+        let mut left = left_segments.next();
+        let mut right = right_segments.next();
+        let mut left_offset = 0;
+        let mut right_offset = 0;
+        loop {
+            match (left, right) {
+                (None, None) => return true,
+                (Some(_), None) | (None, Some(_)) => return false,
+                (Some(left_segment), Some(right_segment)) => {
+                    let remaining_left = &left_segment[left_offset..];
+                    let remaining_right = &right_segment[right_offset..];
+                    let compared_len = remaining_left.len().min(remaining_right.len());
+                    if remaining_left[..compared_len] != remaining_right[..compared_len] {
+                        return false;
+                    }
+                    left_offset += compared_len;
+                    right_offset += compared_len;
+                    if left_offset == left_segment.len() {
+                        left = left_segments.next();
+                        left_offset = 0;
+                    }
+                    if right_offset == right_segment.len() {
+                        right = right_segments.next();
+                        right_offset = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Eq for EncodedVideoPacket {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EncodedVideoPacketError {
     EmptyPayload,
+    InvalidSegmentLayout,
 }
 
 impl std::fmt::Display for EncodedVideoPacketError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EmptyPayload => formatter.write_str("encoded video packet payload is empty"),
+            Self::InvalidSegmentLayout => {
+                formatter.write_str("encoded video packet has an invalid segment layout")
+            }
         }
     }
 }
@@ -334,17 +514,18 @@ impl EncodedVideoPacketQueue {
         &self,
         packet: EncodedVideoPacket,
     ) -> Result<(), EncodedVideoPacketQueuePushError> {
-        if packet.data.len() > self.max_packet_bytes {
+        let payload_len = packet.payload_len();
+        if payload_len > self.max_packet_bytes {
             self.oversized.fetch_add(1, Ordering::Relaxed);
             return Err(EncodedVideoPacketQueuePushError {
                 kind: EncodedVideoPacketQueuePushErrorKind::PacketTooLarge {
-                    actual: packet.data.len(),
+                    actual: payload_len,
                     maximum: self.max_packet_bytes,
                 },
                 packet,
             });
         }
-        let bytes = packet.data.len() as u64;
+        let bytes = payload_len as u64;
         match self.packets.push(packet) {
             Ok(()) => {
                 self.accepted.fetch_add(1, Ordering::Relaxed);

@@ -12,7 +12,7 @@ use objc2_core_video::{
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_422YpCbCr8_yuvs, kCVReturnSuccess,
 };
-use superiorteams_media_core::frame::{ColorRange, NativeStorageKind, PixelFormat};
+use superiorteams_media_core::frame::{ColorRange, NativeResourceKind, PixelFormat};
 use superiorteams_media_platform::{
     ImportedMetalPixelFormat, MacCoreVideoPixelBuffer, MacMetalCompositionRect,
     MacMetalCompositionTile, MacMetalFrameImporter, MacMetalOutputStorage, MacMetalVideoProcessor,
@@ -42,8 +42,8 @@ fn core_video_yuvs_buffer_preserves_native_yuyv_layout_and_ownership() {
     assert_eq!(frame.metadata().sequence, 7);
     assert_eq!(frame.metadata().timestamp_ns, 33_333_333);
     assert_eq!(
-        frame.storage_kind(),
-        Some(NativeStorageKind::CoreVideoPixelBuffer)
+        frame.native_resource_kind(),
+        Some(NativeResourceKind::GpuSurface)
     );
     assert_eq!(
         frame

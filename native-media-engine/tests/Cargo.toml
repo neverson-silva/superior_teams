@@ -7,11 +7,13 @@ rust-version.workspace = true
 publish = false
 build = "build.rs"
 
-[dev-dependencies]
+[dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 superiorteams-media-platform = { path = "../crates/media-platform" }
+
+[dev-dependencies]
+superiorteams-media-engine = { path = "../crates/media-engine" }
+superiorteams-media-application = { path = "../crates/media-application" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10.1"
@@ -22,7 +24,6 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["C
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-superiorteams-media-platform = { path = "../crates/media-platform" }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [[test]]
@@ -248,6 +249,10 @@ name = "macos_metal_frame_import"
 path = "macos/metal_frame_import.rs"
 
 [[test]]
+name = "macos_iosurface_backing_policy"
+path = "macos/iosurface_backing_policy.rs"
+
+[[test]]
 name = "macos_metal_compute"
 path = "macos/metal_compute.rs"
 
@@ -311,3 +316,7 @@ path = "windows/media_foundation_codecs.rs"
 name = "windows_graphics_capture"
 path = "windows/graphics_capture.rs"
 
+
+[[test]]
+name = "application_services"
+path = "common/application_services.rs"

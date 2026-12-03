@@ -2,12 +2,15 @@ use std::{fmt, ptr::NonNull};
 
 use metal::foreign_types::ForeignType;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{
+    CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_video::{
-    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, kCVReturnSuccess,
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, kCVMetalTextureUsage,
+    kCVReturnSuccess,
 };
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat};
-use superiorteams_media_core::frame::{NativeStorageKind, PixelFormat, VideoFrame};
+use superiorteams_media_core::frame::{PixelFormat, VideoFrame, VideoFrameMetadata};
 
 use super::core_video::MacCoreVideoPixelBuffer;
 
@@ -27,6 +30,7 @@ pub struct ImportedMetalPlane {
 
 pub struct ImportedMetalFrame {
     planes: Vec<ImportedMetalPlane>,
+    metadata: VideoFrameMetadata,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,13 +45,37 @@ pub enum ImportedMetalPixelFormat {
 
 impl MacMetalFrameImporter {
     pub fn new() -> Result<Self, MacMetalFrameImportError> {
+        Self::with_texture_usage(None)
+    }
+
+    /// Create an importer whose Core Video texture cache gives Metal textures
+    /// the requested usage. Output surfaces need `ShaderWrite` in addition to
+    /// the source path's `ShaderRead` usage.
+    pub fn with_texture_usage(
+        usage: Option<metal::MTLTextureUsage>,
+    ) -> Result<Self, MacMetalFrameImportError> {
         let device =
             MTLCreateSystemDefaultDevice().ok_or(MacMetalFrameImportError::NoMetalDevice)?;
+        let cache_attributes = usage.map(|usage| {
+            let usage_number = CFNumber::new_i32(usage.bits() as i32);
+            let attributes = CFMutableDictionary::<CFString, CFType>::with_capacity(1);
+            // SAFETY: Core Video expects kCVMetalTextureUsage to contain an
+            // NSNumber/CFNumber representing MTLTextureUsage bits.
+            unsafe { attributes.set(kCVMetalTextureUsage, &usage_number) };
+            // SAFETY: The dictionary retains its CFString key and CFNumber value.
+            unsafe { CFRetained::cast_unchecked::<CFDictionary>(attributes) }
+        });
         let mut cache_ptr = std::ptr::null_mut();
         // SAFETY: The Metal device is retained for at least as long as the
         // cache; the output pointer is valid and initially null.
         let status = unsafe {
-            CVMetalTextureCache::create(None, None, &device, None, NonNull::from(&mut cache_ptr))
+            CVMetalTextureCache::create(
+                None,
+                cache_attributes.as_deref(),
+                &device,
+                None,
+                NonNull::from(&mut cache_ptr),
+            )
         };
         if status != kCVReturnSuccess {
             return Err(MacMetalFrameImportError::TextureCacheCreation(status));
@@ -67,13 +95,13 @@ impl MacMetalFrameImporter {
         &self,
         frame: &VideoFrame,
     ) -> Result<ImportedMetalFrame, MacMetalFrameImportError> {
-        if frame.storage_kind() != Some(NativeStorageKind::CoreVideoPixelBuffer) {
-            return Err(MacMetalFrameImportError::NotCoreVideoFrame);
-        }
         let resource = frame
             .native_resource()
             .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
             .ok_or(MacMetalFrameImportError::MissingCoreVideoPixelBuffer)?;
+        if !resource.is_iosurface_backed() {
+            return Err(MacMetalFrameImportError::PixelBufferNotIOSurfaceBacked);
+        }
         resource.with_pixel_buffer(|pixel_buffer| {
             let format = &frame.metadata().format;
             let width = usize::try_from(format.width)
@@ -179,7 +207,10 @@ impl MacMetalFrameImporter {
                     format: pixel_format,
                 });
             }
-            Ok(ImportedMetalFrame { planes })
+            Ok(ImportedMetalFrame {
+                planes,
+                metadata: frame.metadata().clone(),
+            })
         })
     }
 }
@@ -187,6 +218,25 @@ impl MacMetalFrameImporter {
 impl ImportedMetalFrame {
     pub fn planes(&self) -> &[ImportedMetalPlane] {
         &self.planes
+    }
+
+    pub fn metadata(&self) -> &VideoFrameMetadata {
+        &self.metadata
+    }
+
+    pub(crate) fn into_bgra_plane(self) -> Result<ImportedMetalPlane, MacMetalFrameImportError> {
+        if self.metadata.format.pixel_format != PixelFormat::Bgra8 || self.planes.len() != 1 {
+            return Err(MacMetalFrameImportError::UnexpectedBgraPlaneLayout);
+        }
+        let plane = self
+            .planes
+            .into_iter()
+            .next()
+            .ok_or(MacMetalFrameImportError::UnexpectedBgraPlaneLayout)?;
+        if plane.pixel_format() != ImportedMetalPixelFormat::Bgra8Unorm {
+            return Err(MacMetalFrameImportError::UnexpectedBgraPlaneLayout);
+        }
+        Ok(plane)
     }
 }
 
@@ -206,6 +256,10 @@ impl ImportedMetalPlane {
     pub fn texture(&self) -> &metal::TextureRef {
         &self.texture
     }
+
+    pub(crate) fn into_parts(self) -> (CFRetained<CVMetalTexture>, metal::Texture) {
+        (self._cv_texture, self.texture)
+    }
 }
 
 #[derive(Debug)]
@@ -215,11 +269,13 @@ pub enum MacMetalFrameImportError {
     MissingTextureCache,
     NotCoreVideoFrame,
     MissingCoreVideoPixelBuffer,
+    PixelBufferNotIOSurfaceBacked,
     InvalidDimensions,
     UnsupportedPixelFormat(PixelFormat),
     TextureCreation { plane: usize, status: i32 },
     MissingTexture { plane: usize },
     MissingMetalTexture { plane: usize },
+    UnexpectedBgraPlaneLayout,
 }
 
 impl fmt::Display for MacMetalFrameImportError {
@@ -241,6 +297,9 @@ impl fmt::Display for MacMetalFrameImportError {
             Self::MissingCoreVideoPixelBuffer => {
                 formatter.write_str("frame does not contain the Mac Core Video buffer wrapper")
             }
+            Self::PixelBufferNotIOSurfaceBacked => formatter.write_str(
+                "Metal import requires an IOSurface-backed Core Video buffer; CPU-copy fallback is disabled",
+            ),
             Self::InvalidDimensions => {
                 formatter.write_str("frame dimensions do not fit this platform")
             }
@@ -261,6 +320,9 @@ impl fmt::Display for MacMetalFrameImportError {
             }
             Self::MissingMetalTexture { plane } => {
                 write!(formatter, "CVMetalTexture plane {plane} has no MTLTexture")
+            }
+            Self::UnexpectedBgraPlaneLayout => {
+                formatter.write_str("Core Video BGRA output has an unexpected plane layout")
             }
         }
     }

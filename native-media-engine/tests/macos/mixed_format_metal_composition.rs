@@ -14,16 +14,19 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8_yuvs,
     kCVReturnSuccess,
 };
+use superiorteams_media_engine::{MediaEngine, VideoCompositorPort};
 use superiorteams_media_platform::{
-    MacMetalCompositionRect, MacMetalCompositionTile, MacMetalFrameImporter,
-    MacMetalVideoProcessor, MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
-    wrap_core_video_pixel_buffer,
+    MacMetalCompositionRect, MacMetalCompositionTile, MacMetalFrameImporter, MacMetalYuvConversion,
+    MacMetalYuvMatrix, MacMetalYuvRange, wrap_core_video_pixel_buffer,
 };
 
 #[test]
 fn metal_composes_new_nv12_p010_and_yuyv_sources_in_one_headless_layout() {
     let importer = MacMetalFrameImporter::new().expect("Metal texture cache should initialize");
-    let processor = MacMetalVideoProcessor::new().expect("Metal compute should initialize");
+    let processor = MediaEngine::for_host()
+        .video()
+        .open_processor()
+        .expect("Metal compute should initialize");
     let conversion = MacMetalYuvConversion {
         matrix: MacMetalYuvMatrix::Bt709,
         range: MacMetalYuvRange::Limited,
@@ -82,7 +85,7 @@ fn metal_composes_new_nv12_p010_and_yuyv_sources_in_one_headless_layout() {
         .collect();
 
     let (output, _) = processor
-        .submit_video_composition(6, 2, tiles)
+        .compose_video(6, 2, tiles)
         .expect("NV12, P010, and YUYV should share one composition pass")
         .wait_with_timing()
         .expect("Metal should complete the mixed-format composition");

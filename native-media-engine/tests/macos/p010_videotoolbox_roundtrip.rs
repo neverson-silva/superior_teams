@@ -17,10 +17,11 @@ use superiorteams_media_core::{
     codec::{HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig},
     frame::PixelFormat,
 };
+use superiorteams_media_engine::{MacVideoDecoderRequest, MacVideoEncoderRequest, MediaEngine};
 use superiorteams_media_platform::{
-    ImportedMetalPixelFormat, MacMetalFrameImporter, MacMetalVideoProcessor, MacMetalYuvConversion,
-    MacMetalYuvMatrix, MacMetalYuvRange, MacVideoDecoder, MacVideoDecoderOutputPixelFormat,
-    MacVideoEncoder, wrap_core_video_pixel_buffer,
+    ImportedMetalPixelFormat, MacCoreVideoPixelBuffer, MacMetalFrameImporter,
+    MacMetalVideoProcessor, MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
+    MacVideoDecoderOutputPixelFormat, wrap_core_video_pixel_buffer,
 };
 
 const WIDTH: usize = 64;
@@ -36,6 +37,11 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
         33_333_333,
     )
     .expect("Core Video should wrap the synthetic P010 input");
+    let input_storage = frame
+        .native_resource()
+        .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+        .expect("encoder input should retain Core Video storage");
+    assert!(input_storage.is_iosurface_backed());
     assert_eq!(frame.metadata().format.pixel_format, PixelFormat::P010);
     assert_eq!(frame.metadata().format.bit_depth, 10);
 
@@ -51,7 +57,14 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
         HardwareAccelerationPolicy::PreferHardware,
     )
     .expect("HEVC Main10 configuration should be valid");
-    let mut encoder = MacVideoEncoder::new(config, 4, 2 * 1024 * 1024)
+    let engine = MediaEngine::for_host();
+    let mut encoder = engine
+        .video()
+        .open_encoder(MacVideoEncoderRequest {
+            config,
+            packet_queue_capacity: 4,
+            max_packet_bytes: 2 * 1024 * 1024,
+        })
         .expect("VideoToolbox should create a bounded HEVC Main10 encoder");
     encoder
         .encode(&frame)
@@ -71,15 +84,19 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
     let packet = encoder
         .try_next_packet()
         .expect("the encoded HEVC Main10 packet should be queued");
+    assert!(packet.native_payload().is_some());
+    assert_eq!(encoder_metrics.bytes_copied_from_core_media, 0);
     assert!(encoder.try_next_packet().is_none());
 
-    let mut decoder = MacVideoDecoder::new_with_output_pixel_format(
-        Arc::clone(&stream_config),
-        HardwareAccelerationPolicy::PreferHardware,
-        2,
-        Some(MacVideoDecoderOutputPixelFormat::P010VideoRange),
-    )
-    .expect("VideoToolbox should create a decoder for the Main10 stream");
+    let mut decoder = engine
+        .video()
+        .open_decoder(MacVideoDecoderRequest {
+            stream_config: Arc::clone(&stream_config),
+            acceleration: HardwareAccelerationPolicy::PreferHardware,
+            frame_queue_capacity: 2,
+            output_pixel_format: Some(MacVideoDecoderOutputPixelFormat::P010VideoRange),
+        })
+        .expect("VideoToolbox should create a decoder for the Main10 stream");
     decoder
         .decode(&packet)
         .expect("VideoToolbox should decode the HEVC Main10 packet");
@@ -91,6 +108,11 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
             encoder.metrics()
         )
     });
+    let decoded_storage = decoded
+        .native_resource()
+        .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+        .expect("decoder output should retain Core Video storage");
+    assert!(decoded_storage.is_iosurface_backed());
     assert_eq!(
         (
             decoded.metadata().format.width,
@@ -139,7 +161,7 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
         "HEVC Main10: encoder_hw={:?}, decoder_hw={:?}, encoded_bytes={}, decoded={:?}",
         encoder.hardware_accelerated(),
         decoder.hardware_accelerated(),
-        encoder_metrics.bytes_copied_from_core_media,
+        packet.payload_len(),
         decoded.metadata().format
     );
 }

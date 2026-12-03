@@ -1,8 +1,10 @@
 use std::env;
-use superiorteams_media_core::capability::CapabilityReport;
+use superiorteams_media_engine::MediaEngine;
+use superiorteams_media_engine::core::capability::CapabilityReport;
 #[cfg(target_os = "linux")]
-use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{LinuxRuntimeSnapshot, build_report};
+use superiorteams_media_engine::core::capability::{EvidenceLevel, ResourceKind};
+#[cfg(target_os = "macos")]
+use superiorteams_media_engine::host::linux_model::{LinuxRuntimeSnapshot, build_report};
 
 #[cfg(target_os = "linux")]
 mod linux_screen_picker;
@@ -388,7 +390,9 @@ fn main() {
             let result = if args.iter().any(|arg| arg == "--pick") {
                 linux_screen_picker::select_source_and_capture(duration)
             } else {
-                superiorteams_media_platform::capture_portal_screencast(duration)
+                MediaEngine::for_host()
+                    .screen_sharing()
+                    .capture_snapshot(duration)
             };
             match result {
                 Ok(result) => {
@@ -442,9 +446,11 @@ fn main() {
     }
 
     let report = match command.unwrap_or("capabilities") {
-        "capabilities" => superiorteams_media_platform::collect_host_report(),
+        "capabilities" => MediaEngine::for_host()
+            .diagnostics()
+            .discover_capabilities(),
         "linux-model" => {
-            let desktop_hint = superiorteams_media_platform::linux_desktop_hint(
+            let desktop_hint = superiorteams_media_engine::host::linux_desktop_hint(
                 env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
             );
             let snapshot = LinuxRuntimeSnapshot {
@@ -546,10 +552,9 @@ fn print_help() {
 fn run_pipewire_video_capture(seconds: u64, target_object: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let result = superiorteams_media_platform::capture_pipewire_video(
-            std::time::Duration::from_secs(seconds),
-            target_object,
-        )?;
+        let result = MediaEngine::for_host()
+            .video()
+            .capture_source((std::time::Duration::from_secs(seconds), target_object))?;
         let metrics = result.metrics;
         println!("PipeWire stream node: {}", metrics.stream_node_id);
         println!("Selected Video/Source: {target_object}");
@@ -592,9 +597,10 @@ fn run_pipewire_video_capture(seconds: u64, target_object: &str) -> Result<(), S
 
 #[cfg(target_os = "macos")]
 fn run_metal_self_test() -> Result<(), String> {
-    use superiorteams_media_platform::MacMetalVideoProcessor;
-
-    let processor = MacMetalVideoProcessor::new().map_err(|error| error.to_string())?;
+    let processor = MediaEngine::for_host()
+        .video()
+        .open_processor()
+        .map_err(|error| error.to_string())?;
     let result = processor
         .synthetic_nv12_diagnostic()
         .map_err(|error| error.to_string())?;
@@ -619,9 +625,9 @@ fn run_metal_self_test() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn run_linux_audio_playback(seconds: u64, target_object: Option<&str>) -> Result<(), String> {
-    let metrics = superiorteams_media_platform::play_pipewire_tone(
+    let metrics = MediaEngine::for_host().audio().play_diagnostic_tone(
         std::time::Duration::from_secs(seconds),
-        target_object,
+        target_object.map(str::to_owned),
     )?;
     println!("PipeWire output stream node: {}", metrics.stream_node_id);
     println!(
@@ -658,7 +664,7 @@ fn run_audio_capture(
         }
         let _ = target_object;
         use std::time::{Duration, Instant};
-        use superiorteams_media_platform::{MacAudioCapture, MacAudioCaptureConfig};
+        use superiorteams_media_engine::MacAudioCaptureConfig;
 
         eprintln!("Requesting macOS microphone authorization");
         let authorized = macos_preview::request_microphone_access_with_appkit()
@@ -668,7 +674,9 @@ fn run_audio_capture(
         }
         eprintln!("Microphone authorization granted; starting CoreAudio input");
 
-        let mut capture = MacAudioCapture::start_default(MacAudioCaptureConfig::default())
+        let mut capture = MediaEngine::for_host()
+            .audio()
+            .start_microphone_capture("lab-microphone", MacAudioCaptureConfig::default())
             .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut blocks = 0_u64;
@@ -693,12 +701,13 @@ fn run_audio_capture(
             }
         }
         let metrics = capture.metrics();
-        let format = capture.format();
-        println!(
-            "CoreAudio input: {} Hz, {} channel(s)",
-            format.sample_rate_hz(),
-            format.channels()
-        );
+        if let Some(format) = capture.format() {
+            println!(
+                "CoreAudio input: {} Hz, {} channel(s)",
+                format.sample_rate_hz(),
+                format.channels()
+            );
+        }
         println!("Audio blocks consumed: {blocks}");
         println!("Frames per channel: {frames}");
         println!("Peak absolute sample: {peak:.6}");
@@ -735,17 +744,48 @@ fn run_audio_capture(
                 "Linux microphone capture requires --device NODE; use capabilities to find a PipeWire Audio/Source node".to_owned()
             }
         })?;
-        let metrics = if system_audio {
-            superiorteams_media_platform::capture_pipewire_system_audio(
-                std::time::Duration::from_secs(seconds),
-                target_object,
-            )?
-        } else {
-            superiorteams_media_platform::capture_pipewire_audio(
-                std::time::Duration::from_secs(seconds),
-                target_object,
-            )?
+        use std::time::{Duration, Instant};
+        use superiorteams_media_engine::LinuxPipeWireAudioCaptureRequest;
+
+        let engine = MediaEngine::for_host();
+        let request = LinuxPipeWireAudioCaptureRequest {
+            target_object: target_object.to_owned(),
         };
+        let capture = if system_audio {
+            engine
+                .audio()
+                .start_system_audio_capture("lab-system-audio", request)
+        } else {
+            engine
+                .audio()
+                .start_microphone_capture("lab-microphone", request)
+        };
+        let mut capture = capture.map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = capture.next_audio_block(remaining)?;
+        }
+        capture.stop().map_err(|error| error.to_string())?;
+        while capture.try_next_block().is_some() {}
+        let metrics = capture.metrics();
+        if metrics.blocks_received == 0 {
+            return Err(format!(
+                "PipeWire {} stream delivered no F32LE blocks during {:?} (callbacks={}, negotiated_rate={}, negotiated_channels={}, malformed_buffers={})",
+                if system_audio {
+                    "sink monitor"
+                } else {
+                    "microphone"
+                },
+                Duration::from_secs(seconds),
+                metrics.callbacks,
+                metrics.sample_rate_hz,
+                metrics.channels,
+                metrics.malformed_buffers
+            ));
+        }
         println!(
             "PipeWire stream node: {}; selected {}: {target_object}",
             metrics.stream_node_id,
@@ -795,14 +835,15 @@ fn run_macos_screen_capture(
     metal_process: bool,
 ) -> Result<(), String> {
     use std::time::{Duration, Instant};
-    use superiorteams_media_platform::{
-        MacMetalFrameImporter, MacMetalVideoProcessor, MacScreenCapture, MacScreenCaptureConfig,
-        MacScreenCaptureTarget,
-    };
+    use superiorteams_media_engine::host::MacScreenCaptureTarget;
+    use superiorteams_media_engine::{MacScreenCaptureConfig, MacScreenCaptureRequest};
 
+    let engine = MediaEngine::for_host();
     let importer = if metal_import {
         Some(
-            MacMetalFrameImporter::new()
+            engine
+                .video()
+                .open_frame_importer()
                 .map_err(|error| format!("could not initialize Metal import: {error}"))?,
         )
     } else {
@@ -810,7 +851,9 @@ fn run_macos_screen_capture(
     };
     let processor = if metal_process {
         Some(
-            MacMetalVideoProcessor::new()
+            engine
+                .video()
+                .open_processor()
                 .map_err(|error| format!("could not initialize Metal compute: {error}"))?,
         )
     } else {
@@ -825,17 +868,17 @@ fn run_macos_screen_capture(
         let _appkit_host = window_id
             .map(|_| macos_preview::initialize_appkit_host())
             .transpose()?;
-        match window_id {
-            Some(window_id) => {
-                MacScreenCapture::start_window(window_id, MacScreenCaptureConfig::default())
-            }
-            None => {
-                MacScreenCapture::start_display(display_index, MacScreenCaptureConfig::default())
-            }
-        }
-        .map_err(|error| error.to_string())?
+        let config = MacScreenCaptureConfig::default();
+        let request = match window_id {
+            Some(id) => MacScreenCaptureRequest::Window(id, config),
+            None => MacScreenCaptureRequest::Display(display_index, config),
+        };
+        engine
+            .screen_sharing()
+            .start_capture("lab-screen", request)
+            .map_err(|error| error.to_string())?
     };
-    let target = capture.target().clone();
+    let target = capture.screen_source().clone();
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut frames = 0_u64;
     let mut last_format = None;
@@ -847,7 +890,8 @@ fn run_macos_screen_capture(
     while Instant::now() < deadline {
         retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, false)?;
         let (received, format, imports, plane_count) = consume_screen_frames(
-            &capture,
+            &engine,
+            &mut capture,
             importer.as_ref(),
             processor.as_ref(),
             &mut pending_submissions,
@@ -866,7 +910,8 @@ fn run_macos_screen_capture(
     capture.stop().map_err(|error| error.to_string())?;
     retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, false)?;
     let (received, format, imports, plane_count) = consume_screen_frames(
-        &capture,
+        &engine,
+        &mut capture,
         importer.as_ref(),
         processor.as_ref(),
         &mut pending_submissions,
@@ -972,15 +1017,18 @@ fn run_macos_screen_capture(
 
 #[cfg(target_os = "macos")]
 fn consume_screen_frames(
-    capture: &superiorteams_media_platform::MacScreenCapture,
-    importer: Option<&superiorteams_media_platform::MacMetalFrameImporter>,
-    processor: Option<&superiorteams_media_platform::MacMetalVideoProcessor>,
-    pending_submissions: &mut Vec<superiorteams_media_platform::MacMetalVideoSubmission>,
+    engine: &MediaEngine,
+    capture: &mut superiorteams_media_engine::ManagedScreenCapture<
+        superiorteams_media_engine::host::MacScreenCapture,
+    >,
+    importer: Option<&superiorteams_media_engine::host::MacMetalFrameImporter>,
+    processor: Option<&superiorteams_media_engine::host::MacMetalVideoProcessor>,
+    pending_submissions: &mut Vec<superiorteams_media_engine::host::MacMetalVideoSubmission>,
     pipeline_metrics: &mut MetalPipelineLabMetrics,
 ) -> Result<
     (
         u64,
-        Option<superiorteams_media_core::frame::VideoFormat>,
+        Option<superiorteams_media_engine::core::frame::VideoFormat>,
         u64,
         Option<usize>,
     ),
@@ -990,30 +1038,35 @@ fn consume_screen_frames(
     let mut last_format = None;
     let mut imported = 0;
     let mut last_plane_count = None;
-    while let Some(frame) = capture.try_next_frame() {
+    while let Some(frame) = capture
+        .try_next_screen_frame()
+        .map_err(|error| error.to_string())?
+    {
         received += 1;
         last_format = Some(frame.metadata().format.clone());
-        let conversion = superiorteams_media_platform::MacMetalYuvConversion::resolve_colorimetry(
-            frame.metadata().format.colorimetry,
-        );
+        let conversion =
+            superiorteams_media_engine::host::MacMetalYuvConversion::resolve_colorimetry(
+                frame.metadata().format.colorimetry,
+            );
         if let Some(importer) = importer {
-            let metal_frame = importer
-                .import_frame(&frame)
+            let metal_frame = engine
+                .video()
+                .import_native_frame(importer, &frame)
                 .map_err(|error| format!("Metal screen-frame import failed: {error}"))?;
             imported += 1;
             last_plane_count = Some(metal_frame.planes().len());
             if let Some(processor) = processor {
                 pipeline_metrics.record_color_conversion(conversion);
-                match processor.submit_imported_nv12_to_bgra(
-                    metal_frame,
-                    conversion.conversion,
-                ) {
+                match engine
+                    .video()
+                    .submit_processing(processor, (metal_frame, conversion.conversion))
+                {
                     Ok(submission) => {
                         pending_submissions.push(submission);
                         pipeline_metrics.submitted += 1;
                     }
                     Err(
-                        superiorteams_media_platform::MacMetalVideoProcessError::FrameInFlightLimitReached,
+                        superiorteams_media_engine::host::MacMetalVideoProcessError::FrameInFlightLimitReached,
                     ) => pipeline_metrics.backpressured += 1,
                     Err(error) => {
                         return Err(format!("Metal screen-frame processing failed: {error}"));
@@ -1080,12 +1133,13 @@ fn run_camera_capture(
     #[cfg(target_os = "macos")]
     {
         use std::time::{Duration, Instant};
-        use superiorteams_media_platform::{
-            MacCameraCapture, MacMetalFrameImporter, MacMetalVideoProcessor,
-            MacMetalVideoSubmission, request_camera_access,
-        };
+        use superiorteams_media_engine::host::MacMetalVideoSubmission;
+        use superiorteams_media_engine::{CameraAccess, MacCameraCaptureRequest};
 
-        let permission = request_camera_access()
+        let engine = MediaEngine::for_host();
+        let permission = engine
+            .permissions()
+            .request_permission(CameraAccess)
             .map_err(|error| format!("could not request camera access: {error}"))?;
         let authorized = permission
             .recv_timeout(Duration::from_secs(120))
@@ -1096,7 +1150,9 @@ fn run_camera_capture(
         let import_metal = metal_import || metal_process;
         let importer = if import_metal {
             Some(
-                MacMetalFrameImporter::new()
+                engine
+                    .video()
+                    .open_frame_importer()
                     .map_err(|error| format!("could not initialize Metal import: {error}"))?,
             )
         } else {
@@ -1104,17 +1160,22 @@ fn run_camera_capture(
         };
         let processor = if metal_process {
             Some(
-                MacMetalVideoProcessor::new()
+                engine
+                    .video()
+                    .open_processor()
                     .map_err(|error| format!("could not initialize Metal compute: {error}"))?,
             )
         } else {
             None
         };
-        let mut capture = match device_id {
-            Some(unique_id) => MacCameraCapture::start_with_unique_id(unique_id, 4),
-            None => MacCameraCapture::start(device_index, 4),
-        }
-        .map_err(|error| error.to_string())?;
+        let request = match device_id {
+            Some(unique_id) => MacCameraCaptureRequest::by_unique_id(unique_id, 4),
+            None => MacCameraCaptureRequest::by_index(device_index, 4),
+        };
+        let mut capture = engine
+            .camera()
+            .start_capture("lab-camera-capture", request)
+            .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut consumed = 0_u64;
         let mut last_format = None;
@@ -1125,6 +1186,7 @@ fn run_camera_capture(
         while Instant::now() < deadline {
             retire_metal_submissions(&mut pending_submissions, &mut pipeline_metrics, false)?;
             let (frames, format, imports, plane_count) = consume_camera_frames(
+                &engine,
                 &capture,
                 importer.as_ref(),
                 processor.as_ref(),
@@ -1143,6 +1205,7 @@ fn run_camera_capture(
         }
         capture.stop().map_err(|error| error.to_string())?;
         let (frames, format, imports, plane_count) = consume_camera_frames(
+            &engine,
             &capture,
             importer.as_ref(),
             processor.as_ref(),
@@ -1213,7 +1276,7 @@ fn run_camera_capture(
     #[cfg(target_os = "linux")]
     {
         use std::time::{Duration, Instant};
-        use superiorteams_media_platform::{LinuxV4l2Capture, collect_host_report};
+        use superiorteams_media_engine::LinuxCameraCaptureRequest;
 
         if device_id.is_some() {
             return Err("--device-id is currently supported only for macOS cameras".into());
@@ -1223,7 +1286,9 @@ fn run_camera_capture(
                 "--metal and --metal-process are currently available for macOS capture only".into(),
             );
         }
-        let report = collect_host_report();
+        let report = MediaEngine::for_host()
+            .diagnostics()
+            .discover_capabilities();
         let camera_paths: Vec<_> = report
             .records_for(ResourceKind::Camera)
             .filter(|record| {
@@ -1241,7 +1306,16 @@ fn run_camera_capture(
                 )
             }
         })?;
-        let mut capture = LinuxV4l2Capture::start(path, 4)
+        let request_path = std::path::PathBuf::from(path);
+        let mut capture = MediaEngine::for_host()
+            .camera()
+            .start_capture(
+                "lab-camera-capture",
+                LinuxCameraCaptureRequest {
+                    device_path: request_path.clone(),
+                    queue_capacity: 4,
+                },
+            )
             .map_err(|error| format!("could not start {path}: {error}"))?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut consumed = 0_u64;
@@ -1258,12 +1332,13 @@ fn run_camera_capture(
             consumed += 1;
         }
         let metrics = capture.metrics();
-        let format = capture.format();
-        println!("V4L2 device: {}", capture.path().display());
-        println!(
-            "Last format: {}x{} {:?}, {} bit",
-            format.width, format.height, format.pixel_format, format.bit_depth
-        );
+        println!("V4L2 device: {}", request_path.display());
+        if let Some(format) = capture.negotiated_camera_format() {
+            println!(
+                "Last format: {}x{} {:?}, {} bit",
+                format.width, format.height, format.pixel_format, format.bit_depth
+            );
+        }
         println!("Frames consumed: {consumed}");
         println!("Frames received: {}", metrics.frames_received);
         println!("Frames rejected: {}", metrics.frames_rejected);
@@ -1293,16 +1368,17 @@ fn run_camera_capture(
 }
 
 #[cfg(target_os = "macos")]
-fn consume_camera_frames(
-    capture: &superiorteams_media_platform::MacCameraCapture,
-    importer: Option<&superiorteams_media_platform::MacMetalFrameImporter>,
-    processor: Option<&superiorteams_media_platform::MacMetalVideoProcessor>,
-    pending_submissions: &mut Vec<superiorteams_media_platform::MacMetalVideoSubmission>,
+fn consume_camera_frames<C: superiorteams_media_engine::CameraCaptureSessionPort>(
+    engine: &MediaEngine,
+    capture: &superiorteams_media_engine::ManagedCameraCapture<C>,
+    importer: Option<&superiorteams_media_engine::host::MacMetalFrameImporter>,
+    processor: Option<&superiorteams_media_engine::host::MacMetalVideoProcessor>,
+    pending_submissions: &mut Vec<superiorteams_media_engine::host::MacMetalVideoSubmission>,
     pipeline_metrics: &mut MetalPipelineLabMetrics,
 ) -> Result<
     (
         u64,
-        Option<superiorteams_media_core::frame::VideoFormat>,
+        Option<superiorteams_media_engine::core::frame::VideoFormat>,
         u64,
         Option<usize>,
     ),
@@ -1315,26 +1391,28 @@ fn consume_camera_frames(
     while let Some(frame) = capture.try_next_frame() {
         consumed += 1;
         last_format = Some(frame.metadata().format.clone());
-        let conversion = superiorteams_media_platform::MacMetalYuvConversion::resolve_colorimetry(
-            frame.metadata().format.colorimetry,
-        );
+        let conversion =
+            superiorteams_media_engine::host::MacMetalYuvConversion::resolve_colorimetry(
+                frame.metadata().format.colorimetry,
+            );
         if let Some(importer) = importer {
-            let metal_frame = importer
-                .import_frame(&frame)
+            let metal_frame = engine
+                .video()
+                .import_native_frame(importer, &frame)
                 .map_err(|error| format!("Metal frame import failed: {error}"))?;
             imported += 1;
             last_plane_count = Some(metal_frame.planes().len());
             if let Some(processor) = processor {
                 pipeline_metrics.record_color_conversion(conversion);
-                match processor.submit_imported_nv12_to_bgra(
-                    metal_frame,
-                    conversion.conversion,
-                ) {
+                match engine
+                    .video()
+                    .submit_processing(processor, (metal_frame, conversion.conversion))
+                {
                     Ok(submission) => {
                         pending_submissions.push(submission);
                         pipeline_metrics.submitted += 1;
                     }
-                    Err(superiorteams_media_platform::MacMetalVideoProcessError::FrameInFlightLimitReached) => {
+                    Err(superiorteams_media_engine::host::MacMetalVideoProcessError::FrameInFlightLimitReached) => {
                         pipeline_metrics.backpressured += 1;
                     }
                     Err(error) => {
@@ -1356,14 +1434,15 @@ struct MetalPipelineLabMetrics {
     last_output_size: Option<(u32, u32)>,
     matrix_fallback_frames: u64,
     range_fallback_frames: u64,
-    last_color_conversion: Option<superiorteams_media_platform::MacMetalYuvConversionResolution>,
+    last_color_conversion:
+        Option<superiorteams_media_engine::host::MacMetalYuvConversionResolution>,
 }
 
 #[cfg(target_os = "macos")]
 impl MetalPipelineLabMetrics {
     fn record_color_conversion(
         &mut self,
-        resolution: superiorteams_media_platform::MacMetalYuvConversionResolution,
+        resolution: superiorteams_media_engine::host::MacMetalYuvConversionResolution,
     ) {
         self.matrix_fallback_frames += u64::from(resolution.used_matrix_fallback);
         self.range_fallback_frames += u64::from(resolution.used_range_fallback);
@@ -1390,7 +1469,7 @@ fn print_color_conversion_resolution(metrics: &MetalPipelineLabMetrics) {
 
 #[cfg(target_os = "macos")]
 fn retire_metal_submissions(
-    pending: &mut Vec<superiorteams_media_platform::MacMetalVideoSubmission>,
+    pending: &mut Vec<superiorteams_media_engine::host::MacMetalVideoSubmission>,
     metrics: &mut MetalPipelineLabMetrics,
     wait_for_all: bool,
 ) -> Result<(), String> {

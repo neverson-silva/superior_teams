@@ -9,14 +9,21 @@ use std::{
     },
 };
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFBoolean, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
+};
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMTimeInvalid, kCMVideoCodecType_H264,
     kCMVideoCodecType_HEVC,
 };
-use objc2_core_video::CVPixelBuffer;
+use objc2_core_video::{
+    CVPixelBuffer, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8_yuvs,
+};
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
@@ -34,20 +41,23 @@ use superiorteams_media_core::{
         EncodedVideoPacket, EncodedVideoPacketMetadata, EncodedVideoPacketQueue,
         EncodedVideoPacketQueueError, EncodedVideoPacketQueueMetrics,
         EncodedVideoPacketQueuePushErrorKind, EncodedVideoStreamConfig,
-        EncodedVideoStreamConfigError, HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile,
-        VideoEncoderConfig,
+        EncodedVideoStreamConfigError, HardwareAccelerationPolicy, NativeEncodedPacketPayload,
+        VideoCodec, VideoCodecProfile, VideoEncoderConfig,
     },
     frame::VideoFrame,
 };
 
 use super::core_video::MacCoreVideoPixelBuffer;
+use super::video_output_pool::{MacCoreVideoOutputPool, MacCoreVideoOutputPoolError};
 
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 const NANOSECONDS_TIMESCALE: i32 = 1_000_000_000;
 
-/// A bounded VideoToolbox encoder. Encoded packets are copied out of CoreMedia
-/// into a size-limited Rust queue; camera surfaces remain native until VT reads
-/// them. This does not promise that the driver avoids an internal copy.
+/// A bounded VideoToolbox encoder. The callback retains CoreMedia's encoded
+/// sample and queues borrowed views of every block-buffer segment; it does not
+/// flatten fragmented output into a Rust allocation. Camera surfaces remain
+/// native until VideoToolbox consumes them. This does not promise that the
+/// driver avoids internal transfers.
 pub struct MacVideoEncoder {
     session: CFRetained<VTCompressionSession>,
     callbacks: Box<EncoderCallbacks>,
@@ -98,6 +108,8 @@ impl MacVideoEncoder {
         let height =
             i32::try_from(config.height).map_err(|_| MacVideoEncoderError::DimensionOutOfRange)?;
         let duration_ns = frame_duration_ns(config)?;
+        let source_image_buffer_attributes =
+            source_image_buffer_attributes(config.width, config.height, config.input_pixel_format)?;
         let queue = Arc::new(
             EncodedVideoPacketQueue::new(packet_queue_capacity, max_packet_bytes)
                 .map_err(MacVideoEncoderError::PacketQueue)?,
@@ -122,8 +134,9 @@ impl MacVideoEncoder {
         // SAFETY: Width/height and codec are validated. The callback refcon
         // points to a stable Box retained until all pending frames are flushed
         // in `finish`/`drop`. The callback only reads immutable fields and
-        // atomic counters, and copies bounded bitstream output to a thread-safe
-        // queue. VideoToolbox invokes it in decode order, possibly off-thread.
+        // atomic counters, and retains bounded CoreMedia samples in a
+        // thread-safe queue. VideoToolbox invokes it in decode order, possibly
+        // off-thread.
         let status = unsafe {
             VTCompressionSession::create(
                 None,
@@ -131,7 +144,7 @@ impl MacVideoEncoder {
                 height,
                 codec_type(config.codec),
                 Some(&encoder_specification),
-                None,
+                source_image_buffer_attributes.as_deref(),
                 None,
                 Some(compression_output_callback),
                 (&*callbacks as *const EncoderCallbacks).cast_mut().cast(),
@@ -191,6 +204,14 @@ impl MacVideoEncoder {
                 actual: (metadata.format.width, metadata.format.height),
             });
         }
+        if let Some(expected) = self.config.input_pixel_format {
+            if metadata.format.pixel_format != expected {
+                return Err(MacVideoEncoderError::InputPixelFormatMismatch {
+                    expected,
+                    actual: metadata.format.pixel_format,
+                });
+            }
+        }
         if self
             .last_timestamp_ns
             .is_some_and(|last| metadata.timestamp_ns <= last)
@@ -205,6 +226,9 @@ impl MacVideoEncoder {
         else {
             return Err(MacVideoEncoderError::UnsupportedFrameStorage);
         };
+        if !resource.is_iosurface_backed() {
+            return Err(MacVideoEncoderError::InputPixelBufferNotIOSurfaceBacked);
+        }
         let timestamp = i64::try_from(metadata.timestamp_ns)
             .map_err(|_| MacVideoEncoderError::TimestampOutOfRange)?;
         // Strict provenance is preserved: VideoToolbox treats this as an
@@ -248,6 +272,33 @@ impl MacVideoEncoder {
 
     pub fn try_next_packet(&self) -> Option<EncodedVideoPacket> {
         self.queue.try_pop()
+    }
+
+    /// Wrap the pool selected by VideoToolbox for this exact compression
+    /// session. Metal can write directly into these session-compatible source
+    /// surfaces before they are submitted to the encoder.
+    pub fn core_video_output_pool(
+        &self,
+        maximum_buffers: usize,
+    ) -> Result<MacCoreVideoOutputPool, MacVideoEncoderError> {
+        let pixel_format = self
+            .config
+            .input_pixel_format
+            .ok_or(MacVideoEncoderError::InputPixelFormatRequired)?;
+        if pixel_format != superiorteams_media_core::frame::PixelFormat::Bgra8 {
+            return Err(MacVideoEncoderError::OutputPoolRequiresBgra);
+        }
+        // SAFETY: The retained compression session is live and exposes its
+        // configured source pixel-buffer pool after session preparation.
+        let pool = unsafe { self.session.pixel_buffer_pool() }
+            .ok_or(MacVideoEncoderError::EncoderOutputPoolUnavailable)?;
+        MacCoreVideoOutputPool::from_video_toolbox_pool(
+            pool,
+            self.config.width,
+            self.config.height,
+            maximum_buffers,
+        )
+        .map_err(MacVideoEncoderError::EncoderOutputPool)
     }
 
     /// Returns the codec configuration once VideoToolbox has emitted its
@@ -408,8 +459,8 @@ unsafe extern "C-unwind" fn compression_output_callback(
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    // SAFETY: The retained CoreMedia block buffer is valid for the duration of
-    // the copy and its reported length is checked against the configured cap.
+    // SAFETY: The CoreMedia block buffer is valid for the callback duration,
+    // and its reported length is checked against the configured cap.
     let byte_count = unsafe { data_buffer.data_length() };
     let max_bytes = callbacks.queue.metrics().max_packet_bytes;
     if byte_count == 0 {
@@ -428,26 +479,57 @@ unsafe extern "C-unwind" fn compression_output_callback(
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let mut payload = vec![0; byte_count];
-    let Some(destination) = NonNull::new(payload.as_mut_ptr().cast::<c_void>()) else {
-        callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    // SAFETY: payload owns `byte_count` writable bytes and the block buffer
-    // length was checked to be nonzero and no greater than the configured cap.
-    let copy_status = unsafe { data_buffer.copy_data_bytes(0, byte_count, destination) };
-    if copy_status != 0 {
-        callbacks
-            .last_callback_status
-            .store(copy_status, Ordering::Relaxed);
-        callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
-        return;
+    let mut segments = Vec::new();
+    let mut offset = 0_usize;
+    while offset < byte_count {
+        let mut contiguous_length = 0_usize;
+        let mut total_length = 0_usize;
+        let mut payload_pointer = ptr::null_mut();
+        // SAFETY: All output slots are valid and the retained block buffer is
+        // live. CoreMedia returns a borrowed contiguous view beginning at the
+        // requested offset; retaining the sample keeps its block alive.
+        let pointer_status = unsafe {
+            data_buffer.data_pointer(
+                offset,
+                &mut contiguous_length,
+                &mut total_length,
+                &mut payload_pointer,
+            )
+        };
+        if pointer_status != 0 {
+            callbacks
+                .last_callback_status
+                .store(pointer_status, Ordering::Relaxed);
+            callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(payload_pointer) = NonNull::new(payload_pointer.cast::<u8>()) else {
+            callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if total_length != byte_count
+            || contiguous_length == 0
+            || contiguous_length > byte_count - offset
+        {
+            callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        segments.push(MacEncodedPacketSegment {
+            data_pointer: payload_pointer.as_ptr() as usize,
+            data_length: contiguous_length,
+        });
+        offset += contiguous_length;
     }
-    callbacks
-        .bytes_copied_from_core_media
-        .fetch_add(byte_count as u64, Ordering::Relaxed);
     let sequence = u64::try_from(source_frame_refcon.addr()).unwrap_or(u64::MAX);
-    let packet = EncodedVideoPacket::new(
+    // SAFETY: VideoToolbox lends the sample only for this callback. Retaining
+    // it keeps every borrowed segment alive while the packet is queued.
+    let retained_sample = unsafe { CFRetained::retain(NonNull::from(sample_buffer)) };
+    let payload = Arc::new(MacEncodedPacketPayload {
+        _sample_buffer: retained_sample,
+        segments,
+        byte_length: byte_count,
+    });
+    let packet = EncodedVideoPacket::from_native(
         EncodedVideoPacketMetadata {
             sequence,
             timestamp_ns,
@@ -470,6 +552,93 @@ unsafe extern "C-unwind" fn compression_output_callback(
                 callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+struct MacEncodedPacketPayload {
+    // Retaining this object keeps all CoreMedia blocks backing these pointers
+    // alive. The packet and segment layout are immutable after construction.
+    _sample_buffer: CFRetained<CMSampleBuffer>,
+    segments: Vec<MacEncodedPacketSegment>,
+    byte_length: usize,
+}
+
+struct MacEncodedPacketSegment {
+    data_pointer: usize,
+    data_length: usize,
+}
+
+// SAFETY: The retained CMSampleBuffer is immutable after the encoder callback
+// and CoreMedia permits retained sample buffers to move across worker queues.
+unsafe impl Send for MacEncodedPacketPayload {}
+
+// SAFETY: The payload pointer is read-only and remains valid for the lifetime
+// of the retained sample buffer. No mutable access is exposed.
+unsafe impl Sync for MacEncodedPacketPayload {}
+
+impl NativeEncodedPacketPayload for MacEncodedPacketPayload {
+    fn byte_len(&self) -> usize {
+        self.byte_length
+    }
+
+    fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        let segment = self.segments.get(index)?;
+        // SAFETY: The retained sample buffer keeps the CoreMedia block that
+        // backs this immutable contiguous region alive. Construction obtained
+        // the pointer and length from `CMBlockBufferGetDataPointer`.
+        Some(unsafe {
+            std::slice::from_raw_parts(segment.data_pointer as *const u8, segment.data_length)
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn source_image_buffer_attributes(
+    width: u32,
+    height: u32,
+    pixel_format: Option<superiorteams_media_core::frame::PixelFormat>,
+) -> Result<Option<CFRetained<CFDictionary>>, MacVideoEncoderError> {
+    let Some(pixel_format) = pixel_format else {
+        return Ok(None);
+    };
+    let core_video_format = match pixel_format {
+        superiorteams_media_core::frame::PixelFormat::Bgra8 => kCVPixelFormatType_32BGRA,
+        superiorteams_media_core::frame::PixelFormat::Nv12 => {
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        superiorteams_media_core::frame::PixelFormat::P010 => {
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        }
+        superiorteams_media_core::frame::PixelFormat::Yuyv => kCVPixelFormatType_422YpCbCr8_yuvs,
+        unsupported => {
+            return Err(MacVideoEncoderError::InputPixelFormatUnsupported(
+                unsupported,
+            ));
+        }
+    };
+    let width = i32::try_from(width).map_err(|_| MacVideoEncoderError::DimensionOutOfRange)?;
+    let height = i32::try_from(height).map_err(|_| MacVideoEncoderError::DimensionOutOfRange)?;
+    let width = CFNumber::new_i32(width);
+    let height = CFNumber::new_i32(height);
+    let pixel_format = CFNumber::new_i32(core_video_format as i32);
+    let iosurface_properties = CFDictionary::<CFString, CFType>::empty();
+    let attributes = CFMutableDictionary::<CFString, CFType>::with_capacity(5);
+    // SAFETY: The documented VideoToolbox source-image attributes receive
+    // Core Video-compatible CF values; Metal uses the session pool surfaces.
+    unsafe {
+        attributes.set(kCVPixelBufferWidthKey, &width);
+        attributes.set(kCVPixelBufferHeightKey, &height);
+        attributes.set(kCVPixelBufferPixelFormatTypeKey, &pixel_format);
+        attributes.set(kCVPixelBufferMetalCompatibilityKey, CFBoolean::new(true));
+        attributes.set(kCVPixelBufferIOSurfacePropertiesKey, &iosurface_properties);
+        Ok(Some(CFRetained::cast_unchecked::<CFDictionary>(attributes)))
     }
 }
 
@@ -704,6 +873,16 @@ pub enum MacVideoEncoderError {
     Prepare(i32),
     HardwareAccelerationNotConfirmed(Option<bool>),
     UnsupportedFrameStorage,
+    InputPixelBufferNotIOSurfaceBacked,
+    InputPixelFormatRequired,
+    InputPixelFormatUnsupported(superiorteams_media_core::frame::PixelFormat),
+    InputPixelFormatMismatch {
+        expected: superiorteams_media_core::frame::PixelFormat,
+        actual: superiorteams_media_core::frame::PixelFormat,
+    },
+    OutputPoolRequiresBgra,
+    EncoderOutputPoolUnavailable,
+    EncoderOutputPool(MacCoreVideoOutputPoolError),
     FrameDimensionsMismatch {
         expected: (u32, u32),
         actual: (u32, u32),

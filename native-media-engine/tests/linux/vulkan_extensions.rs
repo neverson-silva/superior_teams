@@ -1,10 +1,8 @@
-use superiorteams_media_core::{
-    capability::{EvidenceLevel, ResourceKind},
-    linux::{
-        GpuProbe, LinuxRuntimeSnapshot, Probe, VK_EXT_EXTERNAL_MEMORY_DMA_BUF,
-        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER, VK_KHR_EXTERNAL_MEMORY_FD, build_report,
-        vulkan_dmabuf_image_import_extensions_advertised,
-    },
+use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_platform::linux_model::{
+    GpuProbe, LinuxRuntimeSnapshot, Probe, VK_EXT_EXTERNAL_MEMORY_DMA_BUF,
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER, VK_KHR_EXTERNAL_MEMORY_FD, build_report,
+    vulkan_dmabuf_image_import_extensions_advertised,
 };
 
 fn required_extensions() -> Vec<String> {

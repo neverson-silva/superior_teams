@@ -13,7 +13,7 @@ use super::camera_capture::{
 };
 use super::{ActivationArray, ComApartment, attribute_string};
 use superiorteams_media_core::frame::{
-    Colorimetry, NativeFrameResource, NativeStorageKind, PixelFormat, VideoFormat, VideoFrame,
+    Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
     VideoFrameMetadata, VideoPlaneLayout,
 };
 use windows::Win32::Foundation::E_POINTER;
@@ -504,7 +504,7 @@ impl MediaFoundationCodecSession {
             else {
                 return Err(MediaFoundationCodecError::UnsupportedNativeFrame);
             };
-            if resource.storage_kind() == NativeStorageKind::D3d11Texture {
+            if resource.resource_kind() == NativeResourceKind::GpuSurface {
                 let frame_luid = resource.device_identity().unwrap_or_default();
                 let manager_luid = self
                     .d3d_manager
@@ -900,7 +900,7 @@ impl MediaFoundationCodecSession {
                 if let Some(buffer) = d3d_buffers.first() {
                     let resource = Arc::new(MediaFoundationCodecFrame::register(
                         &sample,
-                        NativeStorageKind::D3d11Texture,
+                        NativeResourceKind::GpuSurface,
                         Some(buffer.device_identity().to_owned()),
                         Arc::clone(&self.runtime),
                         Arc::clone(&self.cleanup_stats),
@@ -937,7 +937,7 @@ impl MediaFoundationCodecSession {
                         Err(_) => {
                             let resource = Arc::new(MediaFoundationCodecFrame::register(
                                 &sample,
-                                NativeStorageKind::OtherNative,
+                                NativeResourceKind::Opaque,
                                 None,
                                 Arc::clone(&self.runtime),
                                 Arc::clone(&self.cleanup_stats),
@@ -1602,7 +1602,7 @@ fn camera_error_hresult(error: &super::camera_capture::MediaFoundationCameraCapt
 
 pub struct MediaFoundationCodecFrame {
     sample_cookie: u32,
-    storage: NativeStorageKind,
+    storage: NativeResourceKind,
     device_identity: Option<String>,
     _runtime: Arc<CameraRuntime>,
     cleanup_stats: Arc<CaptureStats>,
@@ -1611,7 +1611,7 @@ pub struct MediaFoundationCodecFrame {
 impl MediaFoundationCodecFrame {
     fn register(
         sample: &IMFSample,
-        storage: NativeStorageKind,
+        storage: NativeResourceKind,
         device_identity: Option<String>,
         runtime: Arc<CameraRuntime>,
         cleanup_stats: Arc<CaptureStats>,
@@ -1655,7 +1655,7 @@ impl MediaFoundationCodecFrame {
 }
 
 impl NativeFrameResource for MediaFoundationCodecFrame {
-    fn storage_kind(&self) -> NativeStorageKind {
+    fn resource_kind(&self) -> NativeResourceKind {
         self.storage
     }
 

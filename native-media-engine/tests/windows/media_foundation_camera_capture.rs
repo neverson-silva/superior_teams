@@ -4,10 +4,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use superiorteams_media_core::capability::ResourceKind;
+use superiorteams_media_engine::MediaEngine;
 use superiorteams_media_platform::{
-    MediaFoundationCameraCapture, MediaFoundationCameraCaptureConfig, MediaFoundationCameraFrame,
-    collect_host_report,
+    MediaFoundationCameraCaptureConfig, MediaFoundationCameraFrame,
 };
+
+#[path = "../common/support/managed_session.rs"]
+mod managed_session;
 
 #[test]
 fn media_foundation_frame_resource_satisfies_cross_thread_core_contract() {
@@ -19,7 +22,8 @@ fn media_foundation_frame_resource_satisfies_cross_thread_core_contract() {
 #[test]
 #[ignore = "requires explicit camera permission and an available Windows camera device"]
 fn media_foundation_camera_delivers_native_sample_and_stops() {
-    let report = collect_host_report();
+    let engine = MediaEngine::for_host();
+    let report = engine.diagnostics().discover_capabilities();
     let camera = report
         .records_for(ResourceKind::Camera)
         .find(|record| {
@@ -33,9 +37,13 @@ fn media_foundation_camera_delivers_native_sample_and_stops() {
         .expect("camera symbolic link")
         .clone();
 
-    let mut capture =
-        MediaFoundationCameraCapture::start(MediaFoundationCameraCaptureConfig::new(symbolic_link))
-            .expect("explicit Media Foundation camera start");
+    let mut capture = engine
+        .camera()
+        .start_capture(
+            "test-mf-camera",
+            MediaFoundationCameraCaptureConfig::new(symbolic_link),
+        )
+        .expect("explicit Media Foundation camera start");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let frame = loop {
@@ -76,9 +84,7 @@ fn media_foundation_camera_delivers_native_sample_and_stops() {
         "captured IMFSample must retain at least one buffer"
     );
 
-    capture
-        .stop()
-        .expect("Source Reader flush and camera shutdown");
+    managed_session::assert_stops_idempotently(&mut capture);
     let metrics = capture.metrics();
     assert!(metrics.frames_received > 0);
     assert!(metrics.stopped);

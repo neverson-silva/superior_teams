@@ -6,19 +6,19 @@ use objc2_core_foundation::{CFComparisonResult, CFRetained, CFString, CFStringCo
 use objc2_core_media::CMTime;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, kCVImageBufferColorPrimaries_DCI_P3,
-    kCVImageBufferColorPrimaries_EBU_3213, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferColorPrimaries_P3_D65,
-    kCVImageBufferColorPrimaries_SMPTE_C, kCVImageBufferColorPrimariesKey,
-    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_2020,
-    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_Linear,
-    kCVImageBufferTransferFunction_SMPTE_240M_1995, kCVImageBufferTransferFunction_SMPTE_ST_428_1,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_sRGB,
-    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32ARGB, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
+    kCVImageBufferColorPrimaries_DCI_P3, kCVImageBufferColorPrimaries_EBU_3213,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferColorPrimaries_SMPTE_C,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_2020, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+    kCVImageBufferTransferFunction_Linear, kCVImageBufferTransferFunction_SMPTE_240M_1995,
+    kCVImageBufferTransferFunction_SMPTE_ST_428_1, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+    kCVImageBufferTransferFunction_sRGB, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32ARGB,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr8_yuvs,
@@ -29,7 +29,7 @@ use objc2_core_video::{
 use objc2_core_video::kCVImageBufferTransferFunction_EBU_3213;
 use superiorteams_media_core::frame::{
     ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, NativeFrameResource,
-    NativeStorageKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
+    NativeResourceKind, PixelFormat, TransferFunction, VideoFormat, VideoFrame, VideoFrameError,
     VideoFrameMetadata, VideoPlaneLayout,
 };
 
@@ -42,6 +42,7 @@ pub struct MacCoreVideoPixelBuffer {
     pixel_buffer: CFRetained<CVPixelBuffer>,
     source_name: String,
     device_identity: String,
+    iosurface_backed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +87,13 @@ unsafe impl Send for MacCoreVideoPixelBuffer {}
 unsafe impl Sync for MacCoreVideoPixelBuffer {}
 
 impl MacCoreVideoPixelBuffer {
+    /// Whether Core Video reports a shared IOSurface as the backing storage.
+    /// This is required by the strict Metal import and native encoder paths;
+    /// it does not prove that a framework or driver performs no internal copy.
+    pub fn is_iosurface_backed(&self) -> bool {
+        self.iosurface_backed
+    }
+
     #[allow(clippy::needless_lifetimes)]
     pub fn with_pixel_buffer<R>(
         &self,
@@ -96,8 +104,8 @@ impl MacCoreVideoPixelBuffer {
 }
 
 impl NativeFrameResource for MacCoreVideoPixelBuffer {
-    fn storage_kind(&self) -> NativeStorageKind {
-        NativeStorageKind::CoreVideoPixelBuffer
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::GpuSurface
     }
 
     fn device_identity(&self) -> Option<&str> {
@@ -124,6 +132,7 @@ pub(super) fn frame_from_pixel_buffer(
     let width = u32::try_from(CVPixelBufferGetWidth(&pixel_buffer)).map_err(|_| ())?;
     let height = u32::try_from(CVPixelBufferGetHeight(&pixel_buffer)).map_err(|_| ())?;
     let raw_pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
+    let iosurface_backed = CVPixelBufferGetIOSurface(Some(&pixel_buffer)).is_some();
     #[allow(non_upper_case_globals)]
     let (pixel_format, bit_depth, range) = match raw_pixel_format {
         // AVFoundation's macOS RGB output format is 32ARGB. On little-endian
@@ -184,6 +193,7 @@ pub(super) fn frame_from_pixel_buffer(
         pixel_buffer,
         source_name: source_name.to_owned(),
         device_identity: device_identity.to_owned(),
+        iosurface_backed,
     });
     Ok((metadata, resource))
 }

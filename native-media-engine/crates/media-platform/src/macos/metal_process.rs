@@ -11,12 +11,20 @@ use metal::{
     TextureRef,
 };
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVMetalTexture;
 use superiorteams_media_core::frame::{
-    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, TransferFunction,
+    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, PixelFormat, TransferFunction,
+    VideoFrame,
 };
 
-use super::metal_import::{ImportedMetalFrame, ImportedMetalPixelFormat};
 use super::render::MacMetalDrawable;
+use super::{
+    MacCoreVideoOutputPool, MacCoreVideoOutputPoolError,
+    metal_import::{
+        ImportedMetalFrame, ImportedMetalPixelFormat, ImportedMetalPlane, MacMetalFrameImporter,
+    },
+};
 
 const MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
@@ -269,10 +277,13 @@ pub struct MacMetalYuvConversionResolution {
 pub enum MacMetalOutputStorage {
     Private,
     SharedForDiagnostics,
+    CoreVideoBacked,
 }
 
 pub struct MacMetalOutputTexture {
     texture: Texture,
+    _cv_texture: Option<CFRetained<CVMetalTexture>>,
+    frame: Option<VideoFrame>,
     width: u32,
     height: u32,
     storage: MacMetalOutputStorage,
@@ -318,6 +329,18 @@ impl MacMetalOutputTexture {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Access the CVPixelBuffer that is also exposed as this Metal texture.
+    /// It remains retained for the lifetime of this output object.
+    pub fn video_frame(&self) -> Option<&VideoFrame> {
+        self.frame.as_ref()
+    }
+
+    /// Return the output frame after GPU completion, dropping the Metal view.
+    pub fn into_video_frame(self) -> Result<VideoFrame, MacMetalVideoProcessError> {
+        self.frame
+            .ok_or(MacMetalVideoProcessError::OutputHasNoCoreVideoFrame)
     }
 
     /// Explicit diagnostic readback. The runtime video path should keep this
@@ -384,7 +407,7 @@ enum YuvTextureFormat {
     Yuyv,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum HdrTransfer {
     None,
     Pq,
@@ -481,6 +504,7 @@ pub struct MacMetalVideoProcessor {
     pipeline: ComputePipelineState,
     yuyv_pipeline: ComputePipelineState,
     clear_pipeline: ComputePipelineState,
+    output_importer: MacMetalFrameImporter,
     compute_dispatches: AtomicU64,
     compositions_submitted: AtomicU64,
     composition_tiles_submitted: AtomicU64,
@@ -550,12 +574,19 @@ impl MacMetalVideoProcessor {
                 .new_compute_pipeline_state_with_function(&clear_function)
                 .map_err(MacMetalVideoProcessError::PipelineCreation)?;
             let command_queue = device.new_command_queue();
+            let output_importer = MacMetalFrameImporter::with_texture_usage(Some(
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+            ))
+            .map_err(|error| {
+                MacMetalVideoProcessError::OutputFrameImportSetup(error.to_string())
+            })?;
             Ok(Self {
                 device,
                 command_queue,
                 pipeline,
                 yuyv_pipeline,
                 clear_pipeline,
+                output_importer,
                 compute_dispatches: AtomicU64::new(0),
                 compositions_submitted: AtomicU64::new(0),
                 composition_tiles_submitted: AtomicU64::new(0),
@@ -591,6 +622,92 @@ impl MacMetalVideoProcessor {
             &command_buffer,
             conversion,
         )?;
+        command_buffer.commit();
+        permit.submitted = true;
+
+        Ok(MacMetalVideoSubmission {
+            command_buffer,
+            input: Some(input),
+            output: Some(output),
+            permit: Some(permit),
+        })
+    }
+
+    /// Convert imported NV12, P010, or YUYV directly into a bounded
+    /// IOSurface-backed Core Video frame. The resulting VideoFrame can be
+    /// submitted to VideoToolbox without a GPU-to-CPU readback or a second
+    /// pixel copy.
+    pub fn submit_imported_to_core_video(
+        &self,
+        input: ImportedMetalFrame,
+        conversion: MacMetalYuvConversion,
+        output_pool: &MacCoreVideoOutputPool,
+    ) -> Result<MacMetalVideoSubmission, MacMetalVideoProcessError> {
+        let format = input.metadata().format.pixel_format;
+        let (width, height) = match format {
+            PixelFormat::Nv12 => validate_imported_nv12(&input)?,
+            PixelFormat::P010 => validate_imported_p010(&input)?,
+            PixelFormat::Yuyv => validate_imported_yuyv(&input)?,
+            _ => return Err(MacMetalVideoProcessError::UnexpectedTextureFormat),
+        };
+        if output_pool.dimensions() != (width, height) {
+            return Err(MacMetalVideoProcessError::OutputPoolDimensionsMismatch {
+                expected: (width, height),
+                actual: output_pool.dimensions(),
+            });
+        }
+        let mut permit = self.acquire_in_flight_permit()?;
+        let metadata = input.metadata();
+        let source_colorimetry = metadata.format.colorimetry;
+        let (hdr_transfer, output_colorimetry) =
+            output_colorimetry_for_processing(format, source_colorimetry)?;
+        let output_frame = output_pool
+            .create_frame_with_colorimetry(
+                metadata.sequence,
+                metadata.timestamp_ns,
+                output_colorimetry,
+            )
+            .map_err(MacMetalVideoProcessError::OutputPool)?;
+        let output_import = self
+            .output_importer
+            .import_frame(&output_frame)
+            .map_err(|error| MacMetalVideoProcessError::OutputFrameImport(error.to_string()))?;
+        let output_plane = output_import
+            .into_bgra_plane()
+            .map_err(|error| MacMetalVideoProcessError::OutputFrameImport(error.to_string()))?;
+        let output = MacMetalOutputTexture::from_core_video_plane(output_plane, output_frame);
+        let planes = input.planes();
+        let command_buffer = self.new_command_buffer();
+        match format {
+            PixelFormat::Nv12 => self.encode_nv12_to_bgra(
+                planes[0].texture(),
+                planes[1].texture(),
+                &output,
+                &command_buffer,
+                conversion,
+            )?,
+            PixelFormat::P010 => self.encode_yuv420_to_texture_with_hdr(
+                planes[0].texture(),
+                planes[1].texture(),
+                output.texture(),
+                &command_buffer,
+                conversion,
+                YuvTextureInput {
+                    viewport: MacMetalCompositionRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    format: YuvTextureFormat::P010,
+                },
+                hdr_transfer,
+            )?,
+            PixelFormat::Yuyv => {
+                self.encode_yuyv_to_bgra(planes[0].texture(), &output, &command_buffer, conversion)?
+            }
+            _ => return Err(MacMetalVideoProcessError::UnexpectedTextureFormat),
+        }
         command_buffer.commit();
         permit.submitted = true;
 
@@ -1073,6 +1190,9 @@ impl MacMetalVideoProcessor {
         let storage_mode = match storage {
             MacMetalOutputStorage::Private => MTLStorageMode::Private,
             MacMetalOutputStorage::SharedForDiagnostics => MTLStorageMode::Shared,
+            MacMetalOutputStorage::CoreVideoBacked => {
+                return Err(MacMetalVideoProcessError::CoreVideoStorageRequiresPixelBufferPool);
+            }
         };
         autoreleasepool(|_| {
             let descriptor = TextureDescriptor::new();
@@ -1089,6 +1209,8 @@ impl MacMetalVideoProcessor {
             let texture = self.device.new_texture(&descriptor);
             Ok(MacMetalOutputTexture {
                 texture,
+                _cv_texture: None,
+                frame: None,
                 width,
                 height,
                 storage,
@@ -1289,6 +1411,7 @@ impl MacMetalVideoProcessor {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_yuv420_to_texture_with_hdr(
         &self,
         luma: &TextureRef,
@@ -1624,6 +1747,64 @@ impl MacMetalVideoProcessor {
             row_bytes as u64,
         );
         Ok(texture)
+    }
+}
+
+fn output_colorimetry_for_processing(
+    input_format: PixelFormat,
+    input: Colorimetry,
+) -> Result<(HdrTransfer, Colorimetry), MacMetalVideoProcessError> {
+    let hdr_transfer = match (input_format, input.transfer) {
+        (PixelFormat::P010, TransferFunction::Pq)
+            if input.primaries == ColorPrimaries::Bt2020
+                && input.matrix == MatrixCoefficients::Bt2020
+                && input.range != ColorRange::Unknown =>
+        {
+            HdrTransfer::Pq
+        }
+        (PixelFormat::P010, TransferFunction::Hlg)
+            if input.primaries == ColorPrimaries::Bt2020
+                && input.matrix == MatrixCoefficients::Bt2020
+                && input.range != ColorRange::Unknown =>
+        {
+            HdrTransfer::Hlg
+        }
+        (_, TransferFunction::Pq | TransferFunction::Hlg) => {
+            return Err(MacMetalVideoProcessError::UnsupportedHdrColorimetry(input));
+        }
+        _ => HdrTransfer::None,
+    };
+
+    let output = if hdr_transfer == HdrTransfer::None {
+        Colorimetry {
+            matrix: MatrixCoefficients::Identity,
+            range: ColorRange::Full,
+            ..input
+        }
+    } else {
+        Colorimetry {
+            primaries: ColorPrimaries::Bt709,
+            transfer: TransferFunction::Srgb,
+            matrix: MatrixCoefficients::Identity,
+            range: ColorRange::Full,
+        }
+    };
+    Ok((hdr_transfer, output))
+}
+
+impl MacMetalOutputTexture {
+    fn from_core_video_plane(plane: ImportedMetalPlane, frame: VideoFrame) -> Self {
+        let width = frame.metadata().format.width;
+        let height = frame.metadata().format.height;
+        let (cv_texture, texture) = plane.into_parts();
+        Self {
+            texture,
+            _cv_texture: Some(cv_texture),
+            frame: Some(frame),
+            width,
+            height,
+            storage: MacMetalOutputStorage::CoreVideoBacked,
+        }
     }
 }
 
@@ -2052,6 +2233,15 @@ pub enum MacMetalVideoProcessError {
     InputDimensionsMismatch,
     DeviceMismatch,
     TextureUsageMismatch,
+    OutputFrameImportSetup(String),
+    OutputFrameImport(String),
+    OutputPool(MacCoreVideoOutputPoolError),
+    OutputPoolDimensionsMismatch {
+        expected: (u32, u32),
+        actual: (u32, u32),
+    },
+    CoreVideoStorageRequiresPixelBufferPool,
+    OutputHasNoCoreVideoFrame,
     EmptyComposition,
     TooManyCompositionTiles {
         actual: usize,
@@ -2114,6 +2304,24 @@ impl fmt::Display for MacMetalVideoProcessError {
             Self::TextureUsageMismatch => formatter.write_str(
                 "Metal input textures need ShaderRead and output texture needs ShaderWrite usage",
             ),
+            Self::OutputFrameImportSetup(error) => write!(
+                formatter,
+                "could not create writable Core Video Metal cache: {error}"
+            ),
+            Self::OutputFrameImport(error) => {
+                write!(formatter, "could not import the Core Video output frame: {error}")
+            }
+            Self::OutputPool(error) => write!(formatter, "Core Video output pool failed: {error}"),
+            Self::OutputPoolDimensionsMismatch { expected, actual } => write!(
+                formatter,
+                "Core Video output pool is {actual:?}, expected input size {expected:?}"
+            ),
+            Self::CoreVideoStorageRequiresPixelBufferPool => formatter.write_str(
+                "Core Video-backed output textures must be allocated from a pixel buffer pool",
+            ),
+            Self::OutputHasNoCoreVideoFrame => {
+                formatter.write_str("Metal output texture is not backed by a Core Video frame")
+            }
             Self::EmptyComposition => {
                 formatter.write_str("Metal composition requires at least one visible tile")
             }

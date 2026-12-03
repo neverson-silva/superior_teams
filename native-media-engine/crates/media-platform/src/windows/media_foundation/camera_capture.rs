@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::{ActivationArray, ComApartment, attribute_string, create_attributes};
 use superiorteams_media_core::frame::{
-    Colorimetry, NativeFrameResource, NativeStorageKind, PixelFormat, VideoFormat, VideoFrame,
+    Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
     VideoFrameMetadata, VideoPlaneLayout,
 };
 use superiorteams_media_core::video_queue::{
@@ -509,7 +509,7 @@ impl Drop for MediaFoundationCameraCapture {
 
 pub struct MediaFoundationCameraFrame {
     sample_cookie: u32,
-    storage: NativeStorageKind,
+    storage: NativeResourceKind,
     device_identity: Option<String>,
     runtime: Arc<CameraRuntime>,
     stats: Arc<CaptureStats>,
@@ -579,7 +579,7 @@ impl MediaFoundationD3d11Buffer {
 }
 
 impl NativeFrameResource for MediaFoundationCameraFrame {
-    fn storage_kind(&self) -> NativeStorageKind {
+    fn resource_kind(&self) -> NativeResourceKind {
         self.storage
     }
 
@@ -948,7 +948,7 @@ impl SourceReaderCallback_Impl {
                 .stats
                 .non_dxgi_samples
                 .fetch_add(1, Ordering::Relaxed);
-            (NativeStorageKind::OtherNative, None)
+            (NativeResourceKind::Opaque, None)
         } else {
             let requested_luid = self
                 .shared
@@ -973,7 +973,7 @@ impl SourceReaderCallback_Impl {
                 .stats
                 .dxgi_samples
                 .fetch_add(1, Ordering::Relaxed);
-            (NativeStorageKind::D3d11Texture, device_identity)
+            (NativeResourceKind::GpuSurface, device_identity)
         };
         let git = global_interface_table()?;
         let sample_cookie = unsafe { git.RegisterInterfaceInGlobal(sample, &IMFSample::IID)? };

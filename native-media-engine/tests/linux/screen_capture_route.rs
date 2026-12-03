@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
-use superiorteams_media_core::{
-    capability::{EvidenceLevel, ResourceKind},
-    linux::{
-        LinuxRuntimeSnapshot, LinuxScreenCaptureBackend, PortalCaptureFailureStage,
-        PortalCaptureOutcome, Probe, build_report, select_linux_screen_capture_route,
-    },
+use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_platform::linux_model::{
+    LinuxRuntimeSnapshot, LinuxScreenCaptureBackend, PortalCaptureFailureStage,
+    PortalCaptureOutcome, Probe, build_report, select_linux_screen_capture_route,
 };
 
 fn wayland_with_portal() -> LinuxRuntimeSnapshot {

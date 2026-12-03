@@ -535,79 +535,15 @@ fn run_pipewire_playback_worker(
 }
 
 /// Produce a diagnostic 440 Hz stereo tone using the bounded PipeWire output.
-pub fn play_pipewire_tone(
-    duration: Duration,
-    target_object: Option<&str>,
-) -> Result<LinuxPipeWireAudioPlaybackMetrics, String> {
-    if duration.is_zero() {
-        return Err("audio playback duration must be greater than zero".into());
-    }
-    let mut playback = LinuxPipeWireAudioPlayback::start(target_object)?;
-    let mut samples = Vec::with_capacity(2400);
-    let mut phase = 0.0_f32;
-    let phase_step = std::f32::consts::TAU * 440.0 / PLAYBACK_SAMPLE_RATE_HZ as f32;
-    for _ in 0..1200 {
-        let sample = phase.sin() * 0.12;
-        samples.push(sample);
-        samples.push(sample);
-        phase += phase_step;
-        if phase >= std::f32::consts::TAU {
-            phase -= std::f32::consts::TAU;
-        }
-    }
-    let deadline = Instant::now() + duration;
-    let block_period = Duration::from_millis(25);
-    let mut next_submit = Instant::now();
-    for _ in 0..PLAYBACK_QUEUE_CAPACITY {
-        if next_submit >= deadline {
-            break;
-        }
-        submit_tone_block(&playback, &samples)?;
-        next_submit += block_period;
-    }
-    while next_submit < deadline {
-        if let Some(wait) = next_submit.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
-        }
-        match playback.try_submit_interleaved(&samples) {
-            Ok(()) => next_submit += block_period,
-            Err(PipeWireAudioPlaybackSubmitError::QueueFull)
-            | Err(PipeWireAudioPlaybackSubmitError::BufferPoolEmpty) => {
-                next_submit = Instant::now() + block_period;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    playback.finish_input();
-    let drain_deadline = Instant::now() + Duration::from_secs(1);
-    while playback.metrics().frames_played < playback.metrics().frames_submitted
-        && Instant::now() < drain_deadline
-    {
-        thread::sleep(Duration::from_millis(2));
-    }
-    playback.stop()?;
-    let metrics = playback.metrics();
-    if metrics.frames_played == 0 {
-        return Err("PipeWire playback produced no output frames".into());
-    }
-    if metrics.frames_played != metrics.frames_submitted {
-        return Err(format!(
-            "PipeWire playback stopped after emitting {} of {} submitted frames",
-            metrics.frames_played, metrics.frames_submitted
-        ));
-    }
-    Ok(metrics)
-}
-
-fn submit_tone_block(playback: &LinuxPipeWireAudioPlayback, samples: &[f32]) -> Result<(), String> {
-    loop {
-        match playback.try_submit_interleaved(samples) {
-            Ok(()) => return Ok(()),
-            Err(PipeWireAudioPlaybackSubmitError::QueueFull)
-            | Err(PipeWireAudioPlaybackSubmitError::BufferPoolEmpty) => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => return Err(error.to_string()),
-        }
+/// Existing PipeWire diagnostic configuration. Native playback owns the
+/// pool capacities and its negotiated stream contract.
+pub(crate) fn tone_profile() -> superiorteams_media_application::ports::audio::TonePlaybackProfile {
+    superiorteams_media_application::ports::audio::TonePlaybackProfile {
+        backend_label: "PipeWire",
+        sample_rate_hz: PLAYBACK_SAMPLE_RATE_HZ,
+        frames_per_block: 1200,
+        priming_blocks: PLAYBACK_QUEUE_CAPACITY,
+        block_period: Duration::from_millis(25),
+        amplitude: 0.12,
     }
 }

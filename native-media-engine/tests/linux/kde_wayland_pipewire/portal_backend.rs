@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use superiorteams_media_core::capability::ResourceKind;
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PortalBackend, PortalBackendCandidate, Probe, build_report,
     select_screencast_portal_backend,
 };

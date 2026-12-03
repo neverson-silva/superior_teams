@@ -188,7 +188,9 @@ fn is_retryable(error: &SystemAudioRigError) -> bool {
         }
         SystemAudioRigError::Playback(error) => matches!(
             error,
-            MacAudioPlaybackError::NoDefaultOutputDevice | MacAudioPlaybackError::AudioUnit(_)
+            MacAudioPlaybackError::NoDefaultOutputDevice
+                | MacAudioPlaybackError::AudioUnit(_)
+                | MacAudioPlaybackError::AudioQueue { .. }
         ),
         SystemAudioRigError::Capture(MacSystemAudioCaptureError::UnsupportedMacOsVersion) => false,
     }

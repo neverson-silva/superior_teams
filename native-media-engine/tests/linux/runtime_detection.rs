@@ -1,5 +1,5 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::linux_model::{
     AudioProbe, AudioServer, CameraProbe, CodecProbe, Desktop, DmaBufProbe, GpuProbe,
     LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PipeWireServerIdentity, PortalCaptureOutcome,
     Probe, build_report, classify_session, session_environment_diagnostics,

@@ -9,10 +9,14 @@ use superiorteams_media_core::{
     frame::{PixelFormat, VideoFrameError},
     video_queue::VideoFrameQueueError,
 };
+use superiorteams_media_engine::{LinuxCameraCaptureRequest, MediaEngine};
 use superiorteams_media_platform::{
     LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2FailureClass, classify_linux_v4l2_failure,
     linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
 };
+
+#[path = "../common/support/managed_session.rs"]
+mod managed_session;
 
 #[test]
 fn nv12_layout_uses_reported_stride_and_contiguous_chroma_offset() {
@@ -171,7 +175,15 @@ fn reports_a_missing_v4l2_node_as_disconnected() {
 fn v4l2_camera_stream_delivers_owned_frames_and_stops() {
     let device = std::env::var("SUPERIORTEAMS_V4L2_TEST_DEVICE")
         .unwrap_or_else(|_| "/dev/video0".to_owned());
-    let mut capture = LinuxV4l2Capture::start(&device, 4)
+    let mut capture = MediaEngine::for_host()
+        .camera()
+        .start_capture(
+            "test-v4l2",
+            LinuxCameraCaptureRequest {
+                device_path: device.into(),
+                queue_capacity: 4,
+            },
+        )
         .expect("selected V4L2 device should open and negotiate a supported raw stream");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut frames = Vec::new();
@@ -185,7 +197,7 @@ fn v4l2_camera_stream_delivers_owned_frames_and_stops() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    capture.stop().expect("V4L2 stream should stop cleanly");
+    managed_session::assert_stops_idempotently(&mut capture);
 
     assert!(!frames.is_empty(), "camera did not deliver a frame in time");
     let metrics = capture.metrics();

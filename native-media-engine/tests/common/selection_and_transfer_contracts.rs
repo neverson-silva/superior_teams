@@ -1,6 +1,7 @@
 use superiorteams_media_core::capability::EvidenceLevel;
 use superiorteams_media_core::metrics::TransferLedger;
 use superiorteams_media_core::planner::{BackendCandidate, choose_backend};
+use superiorteams_media_engine::MediaEngine;
 
 fn candidate(name: &str, evidence: EvidenceLevel, score: i64, hardware: bool) -> BackendCandidate {
     BackendCandidate {
@@ -17,7 +18,7 @@ fn candidate(name: &str, evidence: EvidenceLevel, score: i64, hardware: bool) ->
 
 #[test]
 fn advertised_candidate_is_not_selectable() {
-    let selection = choose_backend(
+    let selection = MediaEngine::with_adapters(()).diagnostics().select_backend(
         &[candidate("metal", EvidenceLevel::Advertised, 100, true)],
         true,
     );

@@ -5,20 +5,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use superiorteams_media_platform::{
-    LinuxPipeWireAudioCapture, LinuxPipeWireAudioPlayback, PipeWireAudioPlaybackSubmitError,
-    play_pipewire_tone,
-};
+use superiorteams_media_engine::{LinuxPipeWireAudioCaptureRequest, MediaEngine};
+use superiorteams_media_platform::PipeWireAudioPlaybackSubmitError;
 
 #[test]
 fn rejects_invalid_playback_requests_before_connecting_to_pipewire() {
     assert_eq!(
-        play_pipewire_tone(Duration::ZERO, None).unwrap_err(),
+        MediaEngine::for_host()
+            .audio()
+            .play_diagnostic_tone(Duration::ZERO, None)
+            .unwrap_err(),
         "audio playback duration must be greater than zero"
     );
     assert_eq!(
-        LinuxPipeWireAudioPlayback::start(Some(" ")).err().unwrap(),
-        "PipeWire audio playback target must not be empty"
+        MediaEngine::for_host()
+            .audio()
+            .start_playback("bad-target", Some(" ".into()))
+            .err()
+            .unwrap()
+            .to_string(),
+        "audio playback adapter failed to start: PipeWire audio playback target must not be empty"
     );
 }
 
@@ -27,17 +33,27 @@ fn rejects_invalid_playback_requests_before_connecting_to_pipewire() {
 fn pipewire_tone_playback_is_received_by_the_selected_sink_monitor() {
     let target = std::env::var("SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK")
         .expect("set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK to an Audio/Sink id or name");
-    let mut capture = LinuxPipeWireAudioCapture::start_sink_monitor(&target)
+    let mut capture = MediaEngine::for_host()
+        .audio()
+        .start_system_audio_capture(
+            "test-tone-monitor",
+            LinuxPipeWireAudioCaptureRequest {
+                target_object: target.clone(),
+            },
+        )
         .expect("PipeWire sink monitor should start");
     let playback_target = target.clone();
-    let playback =
-        thread::spawn(move || play_pipewire_tone(Duration::from_secs(3), Some(&playback_target)));
+    let playback = thread::spawn(move || {
+        MediaEngine::for_host()
+            .audio()
+            .play_diagnostic_tone(Duration::from_secs(3), Some(playback_target))
+    });
     let timeout = Instant::now() + Duration::from_secs(6);
     let mut captured_blocks = 0_u64;
     let mut peak = 0.0_f32;
     while !playback.is_finished() && Instant::now() < timeout {
         if let Some(block) = capture
-            .next_block(Duration::from_millis(100))
+            .next_audio_block(Duration::from_millis(100))
             .expect("PipeWire monitor should remain active")
         {
             captured_blocks += 1;

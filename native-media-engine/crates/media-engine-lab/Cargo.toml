@@ -11,8 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json.workspace = true
-superiorteams-media-core = { path = "../media-core" }
-superiorteams-media-platform = { path = "../media-platform" }
+superiorteams-media-engine = { path = "../media-engine" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

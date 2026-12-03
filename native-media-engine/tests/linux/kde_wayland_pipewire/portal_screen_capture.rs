@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
-use superiorteams_media_core::linux::{
+use superiorteams_media_platform::capture_portal_screencast;
+use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report,
 };
-use superiorteams_media_platform::capture_portal_screencast;
 
 #[test]
 fn dbus_unavailable_and_unsupported_screencast_interface_fail_closed() {
