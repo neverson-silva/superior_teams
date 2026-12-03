@@ -1,13 +1,18 @@
 use ashpd::WindowIdentifier;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
+    cell::UnsafeCell,
     os::fd::OwnedFd,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
+
+use crossbeam_queue::ArrayQueue;
 
 use crate::linux_model::{
     PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
@@ -22,8 +27,8 @@ use ashpd::desktop::{
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use superiorteams_media_core::frame::{
-    Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameError, VideoFrameMetadata,
-    VideoPlaneLayout,
+    Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
+    VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
 };
 use superiorteams_media_core::video_queue::VideoFrameQueue;
 
@@ -54,12 +59,8 @@ pub fn copy_pipewire_packed_video_frame(
     row_stride: i32,
 ) -> Result<VideoFrame, PipeWireVideoFrameError> {
     let pixel_format = match source_format {
-        spa::param::video::VideoFormat::BGRx | spa::param::video::VideoFormat::BGRA => {
-            PixelFormat::Bgra8
-        }
-        spa::param::video::VideoFormat::RGBx | spa::param::video::VideoFormat::RGBA => {
-            PixelFormat::Rgba8
-        }
+        spa::param::video::VideoFormat::BGRA => PixelFormat::Bgra8,
+        spa::param::video::VideoFormat::RGBA => PixelFormat::Rgba8,
         spa::param::video::VideoFormat::YUY2 => PixelFormat::Yuyv,
         _ => {
             return Err(PipeWireVideoFrameError::UnsupportedFormat(
@@ -169,6 +170,47 @@ pub struct PipeWireBufferDataCounts {
     pub first_unknown_raw_type: Option<u32>,
 }
 
+/// Borrowed DMA-BUF metadata exposed only by Linux adapters. The fd remains
+/// owned by the retained PipeWire buffer and is valid while its frame lease is
+/// alive; consumers that import asynchronously must duplicate it first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeDmaBufPlaneDescriptor {
+    pub fd: i32,
+    pub offset: usize,
+    pub row_stride: usize,
+    pub size: usize,
+    pub modifier: u64,
+}
+
+/// A DMA-BUF plane descriptor borrowed from a live frame lease. The fd is
+/// owned by PipeWire and must not outlive this borrow.
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxDmaBufPlaneDescriptor<'a> {
+    pub(crate) native: &'a NativeDmaBufPlaneDescriptor,
+}
+
+impl LinuxDmaBufPlaneDescriptor<'_> {
+    pub fn fd(self) -> i32 {
+        self.native.fd
+    }
+
+    pub fn offset(self) -> usize {
+        self.native.offset
+    }
+
+    pub fn row_stride(self) -> usize {
+        self.native.row_stride
+    }
+
+    pub fn size(self) -> usize {
+        self.native.size
+    }
+
+    pub fn modifier(self) -> u64 {
+        self.native.modifier
+    }
+}
+
 impl PipeWireBufferDataCounts {
     pub fn record(&mut self, data_type: spa::buffer::DataType) {
         match classify_pipewire_memory_type(data_type) {
@@ -194,6 +236,12 @@ pub struct LinuxScreenCaptureMetrics {
     /// Bytes copied from mapped MemPtr/MemFd buffers into owned CPU frames.
     pub cpu_copy_bytes: u64,
     pub cpu_frames_copied: u64,
+    /// CPU-mapped source payload delivered without a Vulkan image import; this does not imply a payload copy.
+    pub cpu_mapped_frames: u64,
+    pub cpu_mapped_bytes: u64,
+    pub native_buffers_held: u64,
+    pub native_buffers_released: u64,
+    pub release_queue_overflows: u64,
     pub frame_copy_failures: u64,
     pub queue_dropped_oldest: u64,
     pub width: u32,
@@ -211,12 +259,152 @@ pub struct LinuxScreenCaptureResult {
     pub frames: Vec<VideoFrame>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PortalPlaneView {
+    address: usize,
+    length: usize,
+    row_stride: usize,
+    dma_buf: Option<NativeDmaBufPlaneDescriptor>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PortalFrameView {
+    planes: [PortalPlaneView; 2],
+    plane_count: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PortalBufferDataView {
+    address: usize,
+    size: usize,
+    row_stride: usize,
+    dma_buf: Option<NativeDmaBufPlaneDescriptor>,
+}
+
+/// A borrowed view into an already mapped PipeWire buffer retained until its
+/// last VideoFrame lease is dropped.
+pub struct LinuxPortalNativeVideoFrame {
+    view: UnsafeCell<PortalFrameView>,
+    buffer_id: usize,
+    leases: AtomicUsize,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
+    stats: Arc<CaptureStats>,
+}
+
+impl LinuxPortalNativeVideoFrame {
+    fn new(
+        buffer_id: usize,
+        release_queue: Arc<ArrayQueue<usize>>,
+        outstanding_buffers: Arc<AtomicUsize>,
+        stats: Arc<CaptureStats>,
+    ) -> Self {
+        Self {
+            view: UnsafeCell::new(PortalFrameView::default()),
+            buffer_id,
+            leases: AtomicUsize::new(0),
+            release_queue,
+            outstanding_buffers,
+            stats,
+        }
+    }
+
+    pub fn plane_bytes(&self, index: usize) -> Option<&[u8]> {
+        // SAFETY: the last VideoFrame lease queues this buffer back to the
+        // worker; PipeWire cannot reuse it while this borrowed view is live.
+        let view = unsafe { *self.view.get() };
+        let plane = *view
+            .planes
+            .get(index)
+            .filter(|_| index < view.plane_count)?;
+        if plane.address == 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(plane.address as *const u8, plane.length) })
+    }
+
+    pub fn plane_count(&self) -> usize {
+        unsafe { (*self.view.get()).plane_count }
+    }
+
+    pub fn dma_buf_plane(&self, index: usize) -> Option<LinuxDmaBufPlaneDescriptor<'_>> {
+        let view = unsafe { &*self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .and_then(|plane| plane.dma_buf.as_ref())
+            .map(|native| LinuxDmaBufPlaneDescriptor { native })
+    }
+
+    pub fn plane_row_stride(&self, index: usize) -> Option<usize> {
+        let view = unsafe { *self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .map(|plane| plane.row_stride)
+    }
+
+    unsafe fn update(&self, view: PortalFrameView) {
+        // SAFETY: caller owns the dequeued buffer and confirms no frame lease.
+        unsafe { *self.view.get() = view };
+    }
+}
+
+// SAFETY: the mapped PipeWire memory is immutable until its buffer is queued
+// back by the owning PipeWire worker after the final frame lease.
+unsafe impl Send for LinuxPortalNativeVideoFrame {}
+// SAFETY: same invariant as Send; readers only access bytes through a live
+// frame borrow, while updates happen before the frame is published.
+unsafe impl Sync for LinuxPortalNativeVideoFrame {}
+
+impl NativeFrameResource for LinuxPortalNativeVideoFrame {
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::Opaque
+    }
+
+    fn device_identity(&self) -> Option<&str> {
+        None
+    }
+
+    fn debug_label(&self) -> &str {
+        "XDG Portal PipeWire screen buffer"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retain_lease(&self) {
+        if self.leases.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.outstanding_buffers.fetch_add(1, Ordering::AcqRel);
+            self.stats
+                .native_buffers_held
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release_lease(&self) {
+        if self.leases.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.release_queue.push(self.buffer_id).is_err()
+        {
+            self.stats
+                .release_queue_overflows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Default)]
 struct CaptureStats {
     frames_received: AtomicU64,
     payload_bytes_received: AtomicU64,
     cpu_copy_bytes: AtomicU64,
     cpu_frames_copied: AtomicU64,
+    cpu_mapped_frames: AtomicU64,
+    cpu_mapped_bytes: AtomicU64,
+    native_buffers_held: AtomicU64,
+    native_buffers_released: AtomicU64,
+    release_queue_overflows: AtomicU64,
     frame_copy_failures: AtomicU64,
     sequence: AtomicU64,
     width: AtomicU32,
@@ -280,8 +468,45 @@ struct StreamUserData {
     negotiated_format: spa::param::video::VideoInfoRaw,
     stats: Arc<CaptureStats>,
     frames: Arc<VideoFrameQueue>,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
     capture_started: Instant,
     stream_lifecycle: PipeWireStreamLifecycle,
+}
+
+struct PortalDequeuedBuffer<'a> {
+    stream: &'a pw::stream::Stream,
+    pointer: usize,
+    retained: bool,
+}
+
+impl<'a> PortalDequeuedBuffer<'a> {
+    fn dequeue(stream: &'a pw::stream::Stream) -> Option<Self> {
+        // SAFETY: the raw buffer must be returned to this stream after use.
+        let buffer = unsafe { stream.dequeue_raw_buffer() };
+        (!buffer.is_null()).then_some(Self {
+            stream,
+            pointer: buffer as usize,
+            retained: false,
+        })
+    }
+
+    fn raw(&self) -> *mut pw::sys::pw_buffer {
+        self.pointer as *mut pw::sys::pw_buffer
+    }
+
+    fn retain(&mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for PortalDequeuedBuffer<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            // SAFETY: pointer was dequeued from this stream and remains valid.
+            unsafe { self.stream.queue_raw_buffer(self.raw()) };
+        }
+    }
 }
 
 enum PipeWireReceiveError {
@@ -302,10 +527,8 @@ impl From<&str> for PipeWireReceiveError {
 }
 
 /// Open the desktop's XDG ScreenCast picker and receive frames from its
-/// PipeWire remote for a bounded duration. It retains a bounded set of recent
-/// packed CPU frames from already mapped MemPtr/MemFd buffers. DMA-BUF frames
-/// remain unimported and are reported by storage type; no CPU mapping is
-/// requested from PipeWire.
+/// PipeWire remote for a bounded duration. Returned frames retain their mapped
+/// PipeWire buffers without copying until their final lease is dropped.
 pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptureResult, String> {
     capture_portal_screencast_inner(duration, None)
 }
@@ -378,16 +601,12 @@ fn capture_portal_screencast_inner(
             })?
         })?;
 
-        match receive_pipewire_stream(stream, remote_fd, capture_time_remaining) {
+        match receive_pipewire_stream(stream, remote_fd, capture_time_remaining, proxy, session) {
             Ok(mut result) => {
                 result.metrics.recovery_attempts = recovery_attempts;
-                drop(session);
-                drop(proxy);
                 return Ok(result);
             }
             Err(PipeWireReceiveError::Interrupted { reason, elapsed }) => {
-                drop(session);
-                drop(proxy);
                 capture_time_remaining = capture_time_remaining.saturating_sub(elapsed);
                 if capture_time_remaining.is_zero() {
                     return Err(format!(
@@ -407,8 +626,6 @@ fn capture_portal_screencast_inner(
                 }
             }
             Err(PipeWireReceiveError::Failed(reason)) => {
-                drop(session);
-                drop(proxy);
                 return Err(reason);
             }
         }
@@ -464,7 +681,40 @@ fn receive_pipewire_stream(
     portal_stream: ScreenCastStream,
     remote_fd: OwnedFd,
     duration: Duration,
+    portal_proxy: Screencast,
+    portal_session: Session<Screencast>,
 ) -> Result<LinuxScreenCaptureResult, PipeWireReceiveError> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("superiorteams-portal-screencast".to_owned())
+        .spawn(move || {
+            let result =
+                receive_pipewire_stream_worker(portal_stream, remote_fd, duration, sender.clone());
+            if let Err(error) = result {
+                let _ = sender.send(Err(error));
+            }
+            // Keep the Portal proxy and consent session alive while the worker
+            // waits for every returned PipeWire frame lease to be released.
+            drop((portal_session, portal_proxy));
+        })
+        .map_err(|error| {
+            PipeWireReceiveError::Failed(format!("could not start Portal capture worker: {error}"))
+        })?;
+    receiver
+        .recv_timeout(duration.saturating_add(Duration::from_secs(10)))
+        .map_err(|error| {
+            PipeWireReceiveError::Failed(format!(
+                "Portal PipeWire worker did not return a capture result: {error}"
+            ))
+        })?
+}
+
+fn receive_pipewire_stream_worker(
+    portal_stream: ScreenCastStream,
+    remote_fd: OwnedFd,
+    duration: Duration,
+    result_sender: mpsc::SyncSender<Result<LinuxScreenCaptureResult, PipeWireReceiveError>>,
+) -> Result<(), PipeWireReceiveError> {
     let pipewire_node_id = portal_stream.pipe_wire_node_id();
     if pipewire_node_id == 0 {
         return Err("Portal returned an invalid PipeWire node id (0)".into());
@@ -482,11 +732,15 @@ fn receive_pipewire_stream(
         VideoFrameQueue::new(SCREEN_FRAME_QUEUE_CAPACITY)
             .map_err(|error| PipeWireReceiveError::Failed(error.to_string()))?,
     );
+    let release_queue = Arc::new(ArrayQueue::new(16));
+    let outstanding_buffers = Arc::new(AtomicUsize::new(0));
     let capture_started = Instant::now();
     let user_data = StreamUserData {
         negotiated_format: Default::default(),
         stats: Arc::clone(&stats),
         frames: Arc::clone(&frames),
+        release_queue: Arc::clone(&release_queue),
+        outstanding_buffers: Arc::clone(&outstanding_buffers),
         capture_started,
         stream_lifecycle: PipeWireStreamLifecycle::default(),
     };
@@ -502,8 +756,37 @@ fn receive_pipewire_stream(
     )
     .map_err(|error| format!("could not create PipeWire screen stream: {error}"))?;
 
-    let _listener = stream
+    let listener = stream
         .add_local_listener_with_user_data(user_data)
+        .add_buffer(|_, user_data, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            // SAFETY: PipeWire owns the buffer until remove_buffer. We store a
+            // persistent Arc to its native frame slot in user_data.
+            unsafe {
+                let slot = Arc::new(LinuxPortalNativeVideoFrame::new(
+                    buffer as usize,
+                    Arc::clone(&user_data.release_queue),
+                    Arc::clone(&user_data.outstanding_buffers),
+                    Arc::clone(&user_data.stats),
+                ));
+                (*buffer).user_data = Arc::into_raw(slot) as *mut std::ffi::c_void;
+            }
+        })
+        .remove_buffer(|_, _, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            // SAFETY: add_buffer installs exactly one persistent Arc pointer.
+            unsafe {
+                let raw = (*buffer).user_data as *const LinuxPortalNativeVideoFrame;
+                if !raw.is_null() {
+                    (*buffer).user_data = std::ptr::null_mut();
+                    drop(Arc::from_raw(raw));
+                }
+            }
+        })
         .state_changed(|_, user_data, _, new_state| {
             let state = match new_state {
                 pw::stream::StreamState::Unconnected => PipeWireStreamState::Unconnected,
@@ -557,87 +840,343 @@ fn receive_pipewire_stream(
             );
         })
         .process(|stream, user_data| {
-            let Some(mut buffer) = stream.dequeue_buffer() else {
+            let Some(mut buffer) = PortalDequeuedBuffer::dequeue(stream) else {
                 return;
             };
-            let mut payload_bytes = 0_u64;
-            let mut frame_copy_attempted = false;
-            for data in buffer.datas_mut() {
-                let data_type = data.type_();
-                let chunk = data.chunk();
-                let chunk_offset = chunk.offset();
-                let chunk_size = chunk.size();
-                let row_stride = chunk.stride();
-                payload_bytes += u64::from(chunk_size);
+            // SAFETY: this raw buffer was just dequeued on this PipeWire stream.
+            let raw = unsafe { &mut *buffer.raw() };
+            let Some(spa_buffer) = (unsafe { raw.buffer.as_ref() }) else {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let data_count = spa_buffer.n_datas as usize;
+            if !(1..=2).contains(&data_count) || spa_buffer.datas.is_null() {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let size = user_data.negotiated_format.size();
+            let planar = matches!(
+                user_data.negotiated_format.format(),
+                spa::param::video::VideoFormat::NV12 | spa::param::video::VideoFormat::P010_10LE
+            );
+            let Some((pixel_format, bit_depth, _)) = super::video_capture::pipewire_video_layout(
+                user_data.negotiated_format.format(),
+                size.width,
+                size.height,
+                data_count,
+            ) else {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let plane_count = if planar { 2 } else { 1 };
+            let plane_rows = [size.height as usize, size.height.div_ceil(2) as usize];
+            let mut source_planes = [PortalBufferDataView::default(); 2];
+            let mut source_payload_bytes = [0_u64; 2];
+            let raw_data = unsafe { std::slice::from_raw_parts(spa_buffer.datas, data_count) };
+            for index in 0..data_count {
+                let data = &raw_data[index];
+                let data_type = spa::buffer::DataType::from_raw(data.type_);
                 user_data.stats.buffer_data.record(data_type);
-
-                if frame_copy_attempted
-                    || !matches!(
-                        data_type,
-                        spa::buffer::DataType::MemPtr | spa::buffer::DataType::MemFd
-                    )
-                    || chunk_size == 0
-                {
-                    continue;
-                }
-                frame_copy_attempted = true;
-                let Some(source) = data.data() else {
-                    continue;
+                let dma_buf_fd = if data_type == spa::buffer::DataType::DmaBuf {
+                    i32::try_from(data.fd).ok().filter(|fd| *fd >= 0)
+                } else {
+                    None
                 };
-                let size = user_data.negotiated_format.size();
-                let sequence = user_data.stats.sequence.fetch_add(1, Ordering::Relaxed);
-                match copy_pipewire_packed_video_frame(
-                    sequence,
+                if !matches!(
+                    data_type,
+                    spa::buffer::DataType::MemPtr
+                        | spa::buffer::DataType::MemFd
+                        | spa::buffer::DataType::DmaBuf
+                ) || (data_type == spa::buffer::DataType::DmaBuf && dma_buf_fd.is_none())
+                {
                     user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let Some(chunk) = (unsafe { data.chunk.as_ref() }) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let offset = chunk.offset as usize;
+                let chunk_size = chunk.size as usize;
+                let stride = usize::try_from(chunk.stride)
+                    .ok()
+                    .filter(|stride| *stride > 0);
+                let rows = if planar && data_count == 2 {
+                    plane_rows[index]
+                } else if planar {
+                    plane_rows[0].saturating_add(plane_rows[1])
+                } else {
+                    plane_rows[0]
+                };
+                let Some(row_stride) = stride else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let Some(required_size) = row_stride.checked_mul(rows) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let Some(end) = offset.checked_add(required_size) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                if chunk_size < required_size
+                    || end > data.maxsize as usize
+                    || chunk.flags as u32 & spa::sys::SPA_CHUNK_FLAG_CORRUPTED != 0
+                    || (data.data.is_null() && data_type != spa::buffer::DataType::DmaBuf)
+                {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let map_offset = usize::try_from(data.mapoffset).unwrap_or(usize::MAX);
+                let Some(dma_offset) = map_offset.checked_add(offset) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let address = if data.data.is_null() {
+                    0
+                } else {
+                    unsafe { (data.data as *const u8).add(offset) as usize }
+                };
+                source_planes[index] = PortalBufferDataView {
+                    address,
+                    size: required_size,
+                    row_stride,
+                    dma_buf: dma_buf_fd.map(|fd| NativeDmaBufPlaneDescriptor {
+                        fd,
+                        offset: dma_offset,
+                        row_stride,
+                        size: required_size,
+                        modifier: user_data.negotiated_format.modifier(),
+                    }),
+                };
+                source_payload_bytes[index] = u64::from(chunk.size);
+            }
+            let mut planes = [PortalPlaneView::default(); 2];
+            let mut layouts = Vec::with_capacity(plane_count);
+            if planar && data_count == 1 {
+                let source = source_planes[0];
+                let Some(y_size) = source.row_stride.checked_mul(plane_rows[0]) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let Some(uv_size) = source.row_stride.checked_mul(plane_rows[1]) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                if y_size
+                    .checked_add(uv_size)
+                    .is_none_or(|total| total > source.size)
+                {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let uv_dma_buf = match source.dma_buf {
+                    Some(mut descriptor) => {
+                        let Some(offset) = descriptor.offset.checked_add(y_size) else {
+                            user_data
+                                .stats
+                                .frame_copy_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        };
+                        descriptor.offset = offset;
+                        descriptor.size = uv_size;
+                        Some(descriptor)
+                    }
+                    None => None,
+                };
+                let uv_address = if source.address == 0 {
+                    0
+                } else if let Some(address) = source.address.checked_add(y_size) {
+                    address
+                } else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                planes[0] = PortalPlaneView {
+                    address: source.address,
+                    length: y_size,
+                    row_stride: source.row_stride,
+                    dma_buf: source.dma_buf.map(|mut descriptor| {
+                        descriptor.size = y_size;
+                        descriptor
+                    }),
+                };
+                planes[1] = PortalPlaneView {
+                    address: uv_address,
+                    length: uv_size,
+                    row_stride: source.row_stride,
+                    dma_buf: uv_dma_buf,
+                };
+                for index in 0..2 {
+                    layouts.push(VideoPlaneLayout {
+                        offset: None,
+                        row_stride: planes[index].row_stride,
+                        rows: plane_rows[index],
+                    });
+                }
+            } else {
+                for index in 0..plane_count {
+                    let source = source_planes[index];
+                    planes[index] = PortalPlaneView {
+                        address: source.address,
+                        length: source.size,
+                        row_stride: source.row_stride,
+                        dma_buf: source.dma_buf,
+                    };
+                    layouts.push(VideoPlaneLayout {
+                        offset: None,
+                        row_stride: source.row_stride,
+                        rows: plane_rows[index],
+                    });
+                }
+            }
+            let payload_bytes = source_payload_bytes[..data_count]
+                .iter()
+                .copied()
+                .sum::<u64>();
+            let slot_ptr = raw.user_data as *const LinuxPortalNativeVideoFrame;
+            if slot_ptr.is_null() {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // SAFETY: add_buffer installed a persistent Arc until remove_buffer.
+            unsafe { Arc::increment_strong_count(slot_ptr) };
+            let slot = unsafe { Arc::from_raw(slot_ptr) };
+            if slot.leases.load(Ordering::Acquire) != 0 {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            unsafe {
+                slot.update(PortalFrameView {
+                    planes,
+                    plane_count,
+                })
+            };
+            let format = VideoFormat {
+                pixel_format,
+                width: size.width,
+                height: size.height,
+                planes: layouts,
+                colorimetry: Colorimetry::default(),
+                bit_depth,
+            };
+            if format.validate(None).is_err() {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let sequence = user_data.stats.sequence.fetch_add(1, Ordering::Relaxed);
+            let frame = VideoFrame::from_native(
+                VideoFrameMetadata {
+                    sequence,
+                    timestamp_ns: user_data
                         .capture_started
                         .elapsed()
                         .as_nanos()
                         .min(u64::MAX as u128) as u64,
-                    user_data.negotiated_format.format(),
-                    size.width,
-                    size.height,
-                    source,
-                    chunk_offset,
-                    chunk_size,
-                    row_stride,
-                ) {
-                    Ok(frame) => {
-                        user_data.stats.cpu_copy_bytes.fetch_add(
-                            frame.cpu_bytes().map_or(0, |bytes| bytes.len()) as u64,
-                            Ordering::Relaxed,
-                        );
+                    format,
+                },
+                slot,
+            );
+            match frame {
+                Ok(frame) => {
+                    buffer.retain();
+                    let _ = user_data.frames.push_latest(frame);
+                    if planes
+                        .iter()
+                        .take(plane_count)
+                        .all(|plane| plane.address != 0)
+                    {
                         user_data
                             .stats
-                            .cpu_frames_copied
+                            .cpu_mapped_frames
                             .fetch_add(1, Ordering::Relaxed);
-                        let _ = user_data.frames.push_latest(frame);
-                    }
-                    Err(_) => {
                         user_data
                             .stats
-                            .frame_copy_failures
-                            .fetch_add(1, Ordering::Relaxed);
+                            .cpu_mapped_bytes
+                            .fetch_add(payload_bytes, Ordering::Relaxed);
                     }
                 }
+                Err(_) => {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
-            if payload_bytes > 0 {
-                user_data
-                    .stats
-                    .payload_bytes_received
-                    .fetch_add(payload_bytes, Ordering::Relaxed);
-                user_data
-                    .stats
-                    .frames_received
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            user_data
+                .stats
+                .payload_bytes_received
+                .fetch_add(payload_bytes, Ordering::Relaxed);
+            user_data
+                .stats
+                .frames_received
+                .fetch_add(1, Ordering::Relaxed);
         })
         .register()
         .map_err(|error| format!("could not register PipeWire stream callbacks: {error}"))?;
 
-    let format_bytes = video_format_pod_bytes()?;
-    let format_pod = spa::pod::Pod::from_bytes(&format_bytes)
-        .ok_or_else(|| "could not build the PipeWire video format parameter".to_owned())?;
-    let mut params = [format_pod];
+    let mut params_bytes = vec![video_format_pod_bytes()?];
+    params_bytes.extend(super::video_capture::video_buffer_negotiation_params()?);
+    let mut params = params_bytes
+        .iter()
+        .map(|bytes| {
+            spa::pod::Pod::from_bytes(bytes)
+                .ok_or_else(|| "could not build a PipeWire video parameter".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     stream
         .connect(
             spa::utils::Direction::Input,
@@ -676,6 +1215,7 @@ fn receive_pipewire_stream(
         return Err(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
     }
 
+    let _ = stream.set_active(false);
     let metrics = LinuxScreenCaptureMetrics {
         pipewire_node_id: portal_stream.pipe_wire_node_id(),
         pipewire_serial: portal_stream.pipewire_serial(),
@@ -683,6 +1223,11 @@ fn receive_pipewire_stream(
         payload_bytes_received: stats.payload_bytes_received.load(Ordering::Relaxed),
         cpu_copy_bytes: stats.cpu_copy_bytes.load(Ordering::Relaxed),
         cpu_frames_copied: stats.cpu_frames_copied.load(Ordering::Relaxed),
+        cpu_mapped_frames: stats.cpu_mapped_frames.load(Ordering::Relaxed),
+        cpu_mapped_bytes: stats.cpu_mapped_bytes.load(Ordering::Relaxed),
+        native_buffers_held: stats.native_buffers_held.load(Ordering::Relaxed),
+        native_buffers_released: stats.native_buffers_released.load(Ordering::Relaxed),
+        release_queue_overflows: stats.release_queue_overflows.load(Ordering::Relaxed),
         frame_copy_failures: stats.frame_copy_failures.load(Ordering::Relaxed),
         queue_dropped_oldest: frames.metrics().dropped_oldest,
         width: stats.width.load(Ordering::Relaxed),
@@ -700,10 +1245,30 @@ fn receive_pipewire_stream(
     while let Some(frame) = frames.try_pop() {
         captured_frames.push(frame);
     }
-    Ok(LinuxScreenCaptureResult {
+    let result = LinuxScreenCaptureResult {
         metrics,
         frames: captured_frames,
-    })
+    };
+    if let Err(error) = result_sender.send(Ok(result)) {
+        drop(error.0);
+    }
+    while outstanding_buffers.load(Ordering::Acquire) > 0 {
+        while let Some(buffer_id) = release_queue.pop() {
+            // SAFETY: the raw buffer is still owned by this live stream and
+            // its final VideoFrame lease has ended before entering the queue.
+            unsafe { stream.queue_raw_buffer(buffer_id as *mut pw::sys::pw_buffer) };
+            outstanding_buffers.fetch_sub(1, Ordering::AcqRel);
+            stats
+                .native_buffers_released
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+    }
+    drop(listener);
+    drop(stream);
+    Ok(())
 }
 
 fn startup_failure_reason(stats: &CaptureStats) -> String {
@@ -739,13 +1304,11 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
             Choice,
             Enum,
             Id,
-            spa::param::video::VideoFormat::RGB,
-            spa::param::video::VideoFormat::RGB,
+            spa::param::video::VideoFormat::NV12,
+            spa::param::video::VideoFormat::P010_10LE,
             spa::param::video::VideoFormat::RGBA,
-            spa::param::video::VideoFormat::RGBx,
-            spa::param::video::VideoFormat::BGRx,
+            spa::param::video::VideoFormat::BGRA,
             spa::param::video::VideoFormat::YUY2,
-            spa::param::video::VideoFormat::I420,
         ),
         spa::pod::property!(
             spa::param::format::FormatProperties::VideoSize,

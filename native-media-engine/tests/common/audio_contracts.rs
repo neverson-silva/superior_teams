@@ -1,7 +1,46 @@
+use std::{
+    any::Any,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use superiorteams_media_core::audio::{
     AudioBlock, AudioBlockError, AudioBlockQueue, AudioBlockQueueError,
-    AudioBlockQueuePushErrorKind, AudioFormat, AudioFormatConverter,
+    AudioBlockQueuePushErrorKind, AudioFormat, AudioFormatConverter, NativeAudioSamples,
 };
+
+struct RetainedSamples(Vec<f32>);
+
+impl NativeAudioSamples for RetainedSamples {
+    fn samples(&self) -> &[f32] {
+        &self.0
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct LeaseSamples {
+    samples: Vec<f32>,
+    releases: Arc<AtomicUsize>,
+}
+
+impl NativeAudioSamples for LeaseSamples {
+    fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn release_lease(&self) {
+        self.releases.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn format(channels: u16) -> AudioFormat {
     AudioFormat::new(48_000, channels).unwrap()
@@ -34,6 +73,44 @@ fn interleaved_block_preserves_format_clock_sequence_and_frame_count() {
         }
     );
     assert_eq!(audio.samples(), &[0.1, -0.1, 0.2, -0.2]);
+}
+
+#[test]
+fn native_block_retains_its_storage_without_materializing_an_owned_vector() {
+    let storage = Arc::new(RetainedSamples(vec![0.25, -0.25, 0.5, -0.5]));
+    let block = AudioBlock::from_native(8, 234_567, format(2), storage.clone()).unwrap();
+
+    assert_eq!(block.samples(), &[0.25, -0.25, 0.5, -0.5]);
+    assert_eq!(block.metadata().frames_per_channel, 2);
+    assert!(block.native_samples().is_some());
+    assert!(AudioBlock::try_into_owned_samples(block).is_err());
+    assert_eq!(Arc::strong_count(&storage), 1);
+}
+
+#[test]
+fn native_block_releases_its_external_buffer_lease_once_on_drop() {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(LeaseSamples {
+        samples: vec![0.25, -0.25],
+        releases: Arc::clone(&releases),
+    });
+    let block = AudioBlock::from_native(9, 345_678, format(2), storage).unwrap();
+
+    assert_eq!(releases.load(Ordering::Relaxed), 0);
+    drop(block);
+    assert_eq!(releases.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rejected_native_storage_releases_its_external_buffer_lease_once() {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(LeaseSamples {
+        samples: vec![0.25],
+        releases: Arc::clone(&releases),
+    });
+
+    assert!(AudioBlock::from_native(10, 456_789, format(2), storage).is_err());
+    assert_eq!(releases.load(Ordering::Relaxed), 1);
 }
 
 #[test]

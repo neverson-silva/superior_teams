@@ -1,9 +1,10 @@
 use std::{
+    cell::UnsafeCell,
     marker::PhantomData,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle, Thread},
@@ -14,7 +15,9 @@ use crate::linux_model::{PipeWireAudioRecoveryAction, choose_pipewire_audio_reco
 use crossbeam_queue::ArrayQueue;
 use pipewire as pw;
 use pw::{properties::properties, spa};
-use superiorteams_media_core::audio::{AudioBlock, AudioBlockQueue, AudioFormat};
+use superiorteams_media_core::audio::{
+    AudioBlock, AudioBlockQueue, AudioFormat, NativeAudioSamples,
+};
 
 const AUDIO_QUEUE_CAPACITY: usize = 16;
 const AUDIO_MAX_SAMPLES_PER_BLOCK: usize = 16_384;
@@ -32,6 +35,9 @@ pub struct LinuxPipeWireAudioMetrics {
     pub peak_absolute_sample: u32,
     pub queue_overflows: u64,
     pub buffer_pool_starvations: u64,
+    pub native_buffers_held: u64,
+    pub native_buffers_released: u64,
+    pub release_queue_overflows: u64,
     pub malformed_buffers: u64,
     pub timestamp_metadata_buffers: u64,
     pub timestamp_fallbacks: u64,
@@ -42,16 +48,6 @@ impl LinuxPipeWireAudioMetrics {
     pub fn peak(self) -> f32 {
         f32::from_bits(self.peak_absolute_sample)
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PipeWireAudioChunkError {
-    ZeroChannels,
-    EmptyChunk,
-    MisalignedChunkSize,
-    IncompleteInterleavedFrame,
-    ChunkOutOfBounds,
-    OutputBufferTooSmall,
 }
 
 /// Prefer the PipeWire media presentation timestamp; use monotonic callback
@@ -72,50 +68,6 @@ pub fn resolve_pipewire_timestamp(header_pts_ns: Option<i64>, fallback_ns: u64) 
     }
 }
 
-/// Copy one interleaved F32LE PipeWire chunk into caller-owned preallocated storage.
-/// The callback path can use this without allocating when `output` has enough capacity.
-pub fn copy_pipewire_f32le_chunk(
-    source: &[u8],
-    offset: u32,
-    size: u32,
-    channels: u16,
-    output: &mut Vec<f32>,
-) -> Result<usize, PipeWireAudioChunkError> {
-    if channels == 0 {
-        return Err(PipeWireAudioChunkError::ZeroChannels);
-    }
-    if size == 0 {
-        return Err(PipeWireAudioChunkError::EmptyChunk);
-    }
-    if !size.is_multiple_of(std::mem::size_of::<f32>() as u32) {
-        return Err(PipeWireAudioChunkError::MisalignedChunkSize);
-    }
-    let start = usize::try_from(offset).map_err(|_| PipeWireAudioChunkError::ChunkOutOfBounds)?;
-    let byte_count =
-        usize::try_from(size).map_err(|_| PipeWireAudioChunkError::ChunkOutOfBounds)?;
-    let end = start
-        .checked_add(byte_count)
-        .ok_or(PipeWireAudioChunkError::ChunkOutOfBounds)?;
-    let bytes = source
-        .get(start..end)
-        .ok_or(PipeWireAudioChunkError::ChunkOutOfBounds)?;
-    let sample_count = byte_count / std::mem::size_of::<f32>();
-    if !sample_count.is_multiple_of(usize::from(channels)) {
-        return Err(PipeWireAudioChunkError::IncompleteInterleavedFrame);
-    }
-    if output.capacity() < sample_count {
-        return Err(PipeWireAudioChunkError::OutputBufferTooSmall);
-    }
-
-    output.clear();
-    for sample in bytes.chunks_exact(std::mem::size_of::<f32>()) {
-        output.push(f32::from_le_bytes([
-            sample[0], sample[1], sample[2], sample[3],
-        ]));
-    }
-    Ok(sample_count / usize::from(channels))
-}
-
 #[derive(Default)]
 struct CaptureStats {
     callbacks: AtomicU64,
@@ -128,6 +80,9 @@ struct CaptureStats {
     stream_state: AtomicU32,
     queue_overflows: AtomicU64,
     buffer_pool_starvations: AtomicU64,
+    native_buffers_held: AtomicU64,
+    native_buffers_released: AtomicU64,
+    release_queue_overflows: AtomicU64,
     malformed_buffers: AtomicU64,
     timestamp_metadata_buffers: AtomicU64,
     timestamp_fallbacks: AtomicU64,
@@ -143,17 +98,219 @@ struct CaptureStats {
 struct AudioStreamUserData {
     format: Option<AudioFormat>,
     queue: Arc<AudioBlockQueue>,
-    buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
+    stop_requested: Arc<AtomicBool>,
     stats: Arc<CaptureStats>,
     capture_started: Instant,
     consumer_thread: Thread,
 }
 
-/// A PipeWire audio block that returns its sample allocation to the capture
-/// pool when dropped. Retaining blocks is bounded by the preallocated pool.
+/// Retains the PipeWire-owned F32LE allocation while an AudioBlock references
+/// it. The PipeWire worker requeues `buffer_id` only after this resource drops.
+struct PipeWireAudioSamples {
+    samples: UnsafeCell<PipeWireAudioSampleView>,
+    buffer_id: usize,
+    release_queue: Arc<ArrayQueue<usize>>,
+    leased: AtomicBool,
+    stats: Arc<CaptureStats>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PipeWireAudioSampleView {
+    samples: usize,
+    sample_count: usize,
+}
+
+impl PipeWireAudioSamples {
+    fn new(
+        buffer_id: usize,
+        release_queue: Arc<ArrayQueue<usize>>,
+        stats: Arc<CaptureStats>,
+    ) -> Self {
+        Self {
+            samples: UnsafeCell::new(PipeWireAudioSampleView::default()),
+            buffer_id,
+            release_queue,
+            leased: AtomicBool::new(false),
+            stats,
+        }
+    }
+
+    /// # Safety
+    /// The PipeWire buffer must be dequeued, and its persistent Arc slot must
+    /// have no sample lease (strong count is exactly the user_data owner).
+    unsafe fn update(&self, samples: usize, sample_count: usize) {
+        // SAFETY: guaranteed by the caller's buffer-lease and strong-count gate.
+        unsafe {
+            *self.samples.get() = PipeWireAudioSampleView {
+                samples,
+                sample_count,
+            };
+        }
+    }
+
+    fn activate_lease(&self) -> bool {
+        self.leased
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+// SAFETY: PipeWire does not reuse or mutate a dequeued input buffer until the
+// owner worker queues its buffer id after the final Arc lease is dropped.
+unsafe impl Send for PipeWireAudioSamples {}
+unsafe impl Sync for PipeWireAudioSamples {}
+
+impl NativeAudioSamples for PipeWireAudioSamples {
+    fn samples(&self) -> &[f32] {
+        // SAFETY: a block only exposes its slot while leased. The worker may
+        // update the view only after this block drops and the buffer is dequeued.
+        let view = unsafe { *self.samples.get() };
+        unsafe { std::slice::from_raw_parts(view.samples as *const f32, view.sample_count) }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn release_lease(&self) {
+        if !self.leased.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self.release_queue.push(self.buffer_id).is_err() {
+            // Queue capacity equals the negotiated upper bound on outstanding
+            // PipeWire buffers. Keep the lease marked active if it breaks.
+            self.leased.store(true, Ordering::Release);
+            self.stats
+                .release_queue_overflows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct DequeuedPipeWireBuffer<'a> {
+    stream: &'a pw::stream::Stream,
+    buffer_id: usize,
+    retained: bool,
+}
+
+impl<'a> DequeuedPipeWireBuffer<'a> {
+    fn dequeue(stream: &'a pw::stream::Stream) -> Option<Self> {
+        // SAFETY: the returned buffer is immediately wrapped and either
+        // requeued by Drop or transferred to one native sample lease.
+        let buffer = unsafe { stream.dequeue_raw_buffer() };
+        (!buffer.is_null()).then_some(Self {
+            stream,
+            buffer_id: buffer as usize,
+            retained: false,
+        })
+    }
+
+    fn raw(&self) -> *mut pw::sys::pw_buffer {
+        self.buffer_id as *mut pw::sys::pw_buffer
+    }
+
+    fn retain(&mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for DequeuedPipeWireBuffer<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            // SAFETY: this id came from dequeue_raw_buffer on this stream and
+            // has not been transferred to a native sample lease.
+            unsafe { self.stream.queue_raw_buffer(self.raw()) };
+        }
+    }
+}
+
+/// Return the strong count for a persistent Arc held only through a raw
+/// `pw_buffer.user_data` pointer, excluding this temporary observation Arc.
+unsafe fn pipewire_slot_strong_count(slot: *const PipeWireAudioSamples) -> usize {
+    // SAFETY: caller guarantees that PipeWire still owns the raw Arc pointer.
+    unsafe { Arc::increment_strong_count(slot) };
+    // SAFETY: balances the increment above without consuming the owner Arc.
+    let observer = unsafe { Arc::from_raw(slot) };
+    let count = Arc::strong_count(&observer) - 1;
+    drop(observer);
+    count
+}
+
+unsafe fn raw_audio_buffer_view(
+    buffer: *mut pw::sys::pw_buffer,
+) -> Option<(usize, usize, Option<i64>, bool, bool)> {
+    // SAFETY: caller passes a live buffer dequeued from PipeWire and holds it
+    // until either this function's result is leased or the guard requeues it.
+    let spa_buffer = unsafe { (*buffer).buffer };
+    if spa_buffer.is_null() || unsafe { (*spa_buffer).n_datas != 1 } {
+        return None;
+    }
+    let data = unsafe { (*spa_buffer).datas };
+    if data.is_null() {
+        return None;
+    }
+    let data = unsafe { &*data };
+    let chunk = data.chunk;
+    if chunk.is_null() {
+        return None;
+    }
+    let chunk = unsafe { &*chunk };
+
+    let header = unsafe {
+        pw::spa::sys::spa_buffer_find_meta_data(
+            spa_buffer,
+            pw::spa::sys::SPA_META_Header,
+            std::mem::size_of::<pw::spa::sys::spa_meta_header>(),
+        )
+    };
+    let header_present = !header.is_null();
+    let (pts, corrupted_header) = if header.is_null() {
+        (None, false)
+    } else {
+        let header = unsafe { &*(header as *const pw::spa::sys::spa_meta_header) };
+        let flags = spa::buffer::meta::MetaHeaderFlags::from_bits_retain(header.flags);
+        (
+            Some(header.pts),
+            flags.contains(spa::buffer::meta::MetaHeaderFlags::CORRUPTED),
+        )
+    };
+    let chunk_flags = spa::buffer::ChunkFlags::from_bits_retain(chunk.flags);
+    if corrupted_header || chunk_flags.contains(spa::buffer::ChunkFlags::CORRUPTED) {
+        return Some((0, 0, pts, true, header_present));
+    }
+    if !matches!(
+        spa::buffer::DataType::from_raw(data.type_),
+        spa::buffer::DataType::MemPtr | spa::buffer::DataType::MemFd
+    ) || data.data.is_null()
+    {
+        return None;
+    }
+
+    let offset = usize::try_from(chunk.offset).ok()?;
+    let size = usize::try_from(chunk.size).ok()?;
+    let end = offset.checked_add(size)?;
+    if end > usize::try_from(data.maxsize).ok()? || size == 0 || !size.is_multiple_of(4) {
+        return None;
+    }
+    let samples = unsafe { (data.data as *const u8).add(offset) } as usize;
+    if !samples.is_multiple_of(std::mem::align_of::<f32>()) {
+        return None;
+    }
+    Some((
+        samples,
+        size / std::mem::size_of::<f32>(),
+        pts,
+        false,
+        header_present,
+    ))
+}
+
+/// A PipeWire audio block that retains its native buffer until dropped.
+/// Outstanding blocks are bounded by PipeWire's negotiated buffer pool.
 pub struct LinuxPipeWireAudioBlock {
     block: Option<AudioBlock>,
-    buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
 }
 
 impl LinuxPipeWireAudioBlock {
@@ -174,18 +331,15 @@ impl LinuxPipeWireAudioBlock {
 
 impl Drop for LinuxPipeWireAudioBlock {
     fn drop(&mut self) {
-        if let Some(block) = self.block.take() {
-            let samples = block.into_samples();
-            let _ = self.buffer_pool.push(samples);
-        }
+        self.block.take();
     }
 }
 
 /// Long-running PipeWire microphone capture. PipeWire owns a worker thread;
-/// callers receive bounded, pooled blocks through [`Self::next_block`].
+/// callers receive bounded native-buffer leases through [`Self::next_block`].
 pub struct LinuxPipeWireAudioCapture {
     queue: Arc<AudioBlockQueue>,
-    buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
+    outstanding_buffers: Arc<AtomicUsize>,
     stats: Arc<CaptureStats>,
     stop_requested: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -214,19 +368,16 @@ impl LinuxPipeWireAudioCapture {
             AudioBlockQueue::new(AUDIO_QUEUE_CAPACITY, AUDIO_MAX_SAMPLES_PER_BLOCK)
                 .map_err(|error| format!("could not create bounded audio queue: {error}"))?,
         );
-        let buffer_pool = Arc::new(ArrayQueue::new(AUDIO_QUEUE_CAPACITY));
-        for _ in 0..AUDIO_QUEUE_CAPACITY {
-            buffer_pool
-                .push(Vec::with_capacity(AUDIO_MAX_SAMPLES_PER_BLOCK))
-                .map_err(|_| "could not initialize audio sample buffer pool".to_owned())?;
-        }
+        let release_queue = Arc::new(ArrayQueue::new(AUDIO_QUEUE_CAPACITY));
+        let outstanding_buffers = Arc::new(AtomicUsize::new(0));
         let stats = Arc::new(CaptureStats::default());
         let stop_requested = Arc::new(AtomicBool::new(false));
         let consumer_thread = thread::current();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let worker = {
             let queue = Arc::clone(&queue);
-            let buffer_pool = Arc::clone(&buffer_pool);
+            let release_queue = Arc::clone(&release_queue);
+            let outstanding_buffers = Arc::clone(&outstanding_buffers);
             let stats = Arc::clone(&stats);
             let stop_requested = Arc::clone(&stop_requested);
             let consumer_thread = consumer_thread.clone();
@@ -242,7 +393,8 @@ impl LinuxPipeWireAudioCapture {
                         &target_object,
                         captures_sink_monitor,
                         queue,
-                        buffer_pool,
+                        release_queue,
+                        outstanding_buffers,
                         stats,
                         stop_requested,
                         consumer_thread,
@@ -273,7 +425,7 @@ impl LinuxPipeWireAudioCapture {
         }
         Ok(Self {
             queue,
-            buffer_pool,
+            outstanding_buffers,
             stats,
             stop_requested,
             worker: Some(worker),
@@ -287,10 +439,7 @@ impl LinuxPipeWireAudioCapture {
     pub fn try_next_block(&mut self) -> Option<LinuxPipeWireAudioBlock> {
         let block = self.queue.try_pop()?;
         self.record_block(&block);
-        Some(LinuxPipeWireAudioBlock {
-            block: Some(block),
-            buffer_pool: Arc::clone(&self.buffer_pool),
-        })
+        Some(LinuxPipeWireAudioBlock { block: Some(block) })
     }
 
     pub fn next_block(
@@ -339,6 +488,9 @@ impl LinuxPipeWireAudioCapture {
             peak_absolute_sample: self.stats.peak_absolute_sample.load(Ordering::Relaxed),
             queue_overflows: self.stats.queue_overflows.load(Ordering::Relaxed),
             buffer_pool_starvations: self.stats.buffer_pool_starvations.load(Ordering::Relaxed),
+            native_buffers_held: self.stats.native_buffers_held.load(Ordering::Relaxed),
+            native_buffers_released: self.stats.native_buffers_released.load(Ordering::Relaxed),
+            release_queue_overflows: self.stats.release_queue_overflows.load(Ordering::Relaxed),
             malformed_buffers: self.stats.malformed_buffers.load(Ordering::Relaxed),
             timestamp_metadata_buffers: self
                 .stats
@@ -355,12 +507,27 @@ impl LinuxPipeWireAudioCapture {
         }
         self.stop_requested.store(true, Ordering::Release);
         self.consumer_thread.unpark();
-        self.stopped = true;
+        while let Some(block) = self.queue.try_pop() {
+            drop(block);
+        }
+        let release_deadline = Instant::now() + Duration::from_millis(200);
+        while self.outstanding_buffers.load(Ordering::Acquire) > 0
+            && Instant::now() < release_deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if self.outstanding_buffers.load(Ordering::Acquire) > 0 {
+            return Err(format!(
+                "PipeWire audio stop is waiting for {} retained native buffer(s); drop their blocks and call stop again",
+                self.outstanding_buffers.load(Ordering::Relaxed)
+            ));
+        }
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
                 .map_err(|_| "PipeWire audio worker panicked".to_owned())??;
         }
+        self.stopped = true;
         Ok(())
     }
 
@@ -410,7 +577,8 @@ fn run_pipewire_audio_worker(
     target_object: &str,
     captures_sink_monitor: bool,
     queue: Arc<AudioBlockQueue>,
-    buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
     stats: Arc<CaptureStats>,
     stop_requested: Arc<AtomicBool>,
     consumer_thread: Thread,
@@ -424,7 +592,8 @@ fn run_pipewire_audio_worker(
             target_object,
             captures_sink_monitor,
             Arc::clone(&queue),
-            Arc::clone(&buffer_pool),
+            Arc::clone(&release_queue),
+            Arc::clone(&outstanding_buffers),
             Arc::clone(&stats),
             Arc::clone(&stop_requested),
             consumer_thread.clone(),
@@ -476,7 +645,8 @@ fn run_pipewire_audio_worker_once(
     target_object: &str,
     captures_sink_monitor: bool,
     queue: Arc<AudioBlockQueue>,
-    buffer_pool: Arc<ArrayQueue<Vec<f32>>>,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
     stats: Arc<CaptureStats>,
     stop_requested: Arc<AtomicBool>,
     consumer_thread: Thread,
@@ -539,7 +709,9 @@ fn run_pipewire_audio_worker_once(
     let user_data = AudioStreamUserData {
         format: None,
         queue: Arc::clone(&queue),
-        buffer_pool: Arc::clone(&buffer_pool),
+        release_queue: Arc::clone(&release_queue),
+        outstanding_buffers: Arc::clone(&outstanding_buffers),
+        stop_requested: Arc::clone(&stop_requested),
         stats: Arc::clone(&stats),
         capture_started,
         consumer_thread,
@@ -632,50 +804,71 @@ fn run_pipewire_audio_worker_once(
                 .store(u32::from(format.channels()), Ordering::Relaxed);
             user_data.format = Some(format);
         })
+        .add_buffer(|_, user_data, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            // Allocate once per PipeWire buffer, outside the real-time process
+            // callback. The slot remains owned by pw_buffer.user_data until
+            // PipeWire invokes remove_buffer.
+            let samples = Arc::new(PipeWireAudioSamples::new(
+                buffer as usize,
+                Arc::clone(&user_data.release_queue),
+                Arc::clone(&user_data.stats),
+            ));
+            unsafe { (*buffer).user_data = Arc::into_raw(samples).cast_mut().cast() };
+        })
+        .remove_buffer(|_, _, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            let slot = unsafe { (*buffer).user_data.cast::<PipeWireAudioSamples>() };
+            if !slot.is_null() {
+                // Stream teardown/removal is ordered after a buffer is no
+                // longer in use. A retained Arc would indicate a lifecycle bug.
+                debug_assert_eq!(unsafe { pipewire_slot_strong_count(slot) }, 1);
+                unsafe {
+                    (*buffer).user_data = std::ptr::null_mut();
+                    drop(Arc::from_raw(slot));
+                }
+            }
+        })
         .process(|stream, user_data| {
             user_data.stats.callbacks.fetch_add(1, Ordering::Relaxed);
-            let Some(mut buffer) = stream.dequeue_buffer() else {
+            let Some(mut buffer) = DequeuedPipeWireBuffer::dequeue(stream) else {
+                user_data
+                    .stats
+                    .buffer_pool_starvations
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let header = buffer.find_meta::<spa::buffer::meta::MetaHeader>();
-            if header.is_some() {
+            if user_data.stop_requested.load(Ordering::Acquire) {
+                return;
+            }
+            // SAFETY: `buffer` retains this dequeued PipeWire allocation until
+            // it is explicitly transferred to the sample lease below.
+            let view = unsafe { raw_audio_buffer_view(buffer.raw()) };
+            let Some((sample_ptr, sample_count, header_pts_ns, corrupted, has_header)) = view
+            else {
+                user_data
+                    .stats
+                    .malformed_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            if has_header {
                 user_data
                     .stats
                     .timestamp_metadata_buffers
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if header.is_some_and(|header| {
-                header
-                    .flags()
-                    .contains(spa::buffer::meta::MetaHeaderFlags::CORRUPTED)
-            }) {
+            if corrupted {
                 user_data
                     .stats
                     .malformed_buffers
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let header_pts_ns = header.map(spa::buffer::meta::MetaHeader::pts);
-            let Some(data) = buffer.datas_mut().first_mut() else {
-                user_data
-                    .stats
-                    .malformed_buffers
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            if data
-                .chunk()
-                .flags()
-                .contains(spa::buffer::ChunkFlags::CORRUPTED)
-            {
-                user_data
-                    .stats
-                    .malformed_buffers
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let chunk_offset = data.chunk().offset();
-            let chunk_size = data.chunk().size();
             let Some(format) = user_data.format else {
                 user_data
                     .stats
@@ -683,35 +876,14 @@ fn run_pipewire_audio_worker_once(
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let Some(mut samples) = user_data.buffer_pool.pop() else {
-                user_data
-                    .stats
-                    .buffer_pool_starvations
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            let Some(source) = data.data() else {
-                user_data
-                    .stats
-                    .malformed_buffers
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = user_data.buffer_pool.push(samples);
-                return;
-            };
-            if copy_pipewire_f32le_chunk(
-                source,
-                chunk_offset,
-                chunk_size,
-                format.channels(),
-                &mut samples,
-            )
-            .is_err()
+            if !cfg!(target_endian = "little")
+                || sample_count > AUDIO_MAX_SAMPLES_PER_BLOCK
+                || !sample_count.is_multiple_of(usize::from(format.channels()))
             {
                 user_data
                     .stats
                     .malformed_buffers
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = user_data.buffer_pool.push(samples);
                 return;
             }
             let sequence = user_data.stats.sequence.fetch_add(1, Ordering::Relaxed);
@@ -728,9 +900,45 @@ fn run_pipewire_audio_worker_once(
                     .timestamp_fallbacks
                     .fetch_add(1, Ordering::Relaxed);
             }
-            let block = match AudioBlock::new(sequence, timestamp_ns, format, samples) {
+            let slot = unsafe { (*buffer.raw()).user_data.cast::<PipeWireAudioSamples>() };
+            if slot.is_null() {
+                user_data
+                    .stats
+                    .malformed_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // A persistent slot is created in add_buffer. It is reusable only
+            // when its user_data Arc is the sole owner and no lease is active.
+            if unsafe { pipewire_slot_strong_count(slot) } != 1 {
+                user_data
+                    .stats
+                    .buffer_pool_starvations
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let slot_ref = unsafe { &*slot };
+            unsafe { slot_ref.update(sample_ptr, sample_count) };
+            if !slot_ref.activate_lease() {
+                user_data
+                    .stats
+                    .buffer_pool_starvations
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            user_data.outstanding_buffers.fetch_add(1, Ordering::AcqRel);
+            user_data
+                .stats
+                .native_buffers_held
+                .fetch_add(1, Ordering::Relaxed);
+            unsafe { Arc::increment_strong_count(slot) };
+            let samples: Arc<dyn NativeAudioSamples> = unsafe { Arc::from_raw(slot) };
+            let release_on_error = Arc::clone(&samples);
+            buffer.retain();
+            let block = match AudioBlock::from_native(sequence, timestamp_ns, format, samples) {
                 Ok(block) => block,
                 Err(_) => {
+                    release_on_error.release_lease();
                     user_data
                         .stats
                         .malformed_buffers
@@ -745,7 +953,7 @@ fn run_pipewire_audio_worker_once(
                         .stats
                         .queue_overflows
                         .fetch_add(1, Ordering::Relaxed);
-                    let _ = user_data.buffer_pool.push(error.block.into_samples());
+                    drop(error.block);
                 }
             }
         })
@@ -759,6 +967,7 @@ fn run_pipewire_audio_worker_once(
         }
     };
 
+    let mut release_pending = Vec::with_capacity(AUDIO_QUEUE_CAPACITY);
     let mut native_format = spa::param::audio::AudioInfoRaw::new();
     native_format.set_format(spa::param::audio::AudioFormat::F32LE);
     let format_object = spa::pod::Object {
@@ -873,10 +1082,43 @@ fn run_pipewire_audio_worker_once(
             stats.stream_failed.store(true, Ordering::Release);
             break;
         }
+        requeue_released_audio_buffers(
+            &stream,
+            &release_queue,
+            &mut release_pending,
+            &outstanding_buffers,
+            &stats,
+        );
         if stats.stream_failed.load(Ordering::Acquire) {
             break;
         }
     }
+    if stop_requested.load(Ordering::Acquire) {
+        while let Some(block) = queue.try_pop() {
+            drop(block);
+        }
+    }
+    while outstanding_buffers.load(Ordering::Acquire) > 0 {
+        requeue_released_audio_buffers(
+            &stream,
+            &release_queue,
+            &mut release_pending,
+            &outstanding_buffers,
+            &stats,
+        );
+        if outstanding_buffers.load(Ordering::Acquire) > 0 {
+            let _ = mainloop
+                .loop_()
+                .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+        }
+    }
+    requeue_released_audio_buffers(
+        &stream,
+        &release_queue,
+        &mut release_pending,
+        &outstanding_buffers,
+        &stats,
+    );
     drop(listener);
     drop(stream);
     if stats.stream_failed.load(Ordering::Acquire) {
@@ -884,6 +1126,35 @@ fn run_pipewire_audio_worker_once(
     } else {
         Ok(())
     }
+}
+
+fn requeue_released_audio_buffers(
+    stream: &pw::stream::Stream,
+    release_queue: &ArrayQueue<usize>,
+    release_pending: &mut Vec<usize>,
+    outstanding_buffers: &AtomicUsize,
+    stats: &CaptureStats,
+) {
+    while let Some(buffer_id) = release_queue.pop() {
+        release_pending.push(buffer_id);
+    }
+    release_pending.retain(|buffer_id| {
+        let raw = *buffer_id as *mut pw::sys::pw_buffer;
+        // SAFETY: the persistent slot remains owned by this live pw_buffer;
+        // the block's Arc count reaches one after its Drop completes.
+        let slot = unsafe { (*raw).user_data.cast::<PipeWireAudioSamples>() };
+        if slot.is_null() || unsafe { pipewire_slot_strong_count(slot) } != 1 {
+            return true;
+        }
+        // SAFETY: each id is emitted once by the lease for a buffer dequeued
+        // from this still-live stream, and is not reused before this call.
+        unsafe { stream.queue_raw_buffer(raw) };
+        outstanding_buffers.fetch_sub(1, Ordering::AcqRel);
+        stats
+            .native_buffers_released
+            .fetch_add(1, Ordering::Relaxed);
+        false
+    });
 }
 
 fn notify_audio_worker_start(

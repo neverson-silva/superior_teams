@@ -3,82 +3,9 @@
 use std::time::Duration;
 
 use superiorteams_media_platform::{
-    LinuxPipeWireAudioCapture, PipeWireAudioChunkError, capture_pipewire_audio,
-    capture_pipewire_system_audio, copy_pipewire_f32le_chunk, resolve_pipewire_audio_timestamp,
+    LinuxPipeWireAudioCapture, capture_pipewire_audio, capture_pipewire_system_audio,
+    resolve_pipewire_audio_timestamp,
 };
-
-fn encode(samples: &[f32]) -> Vec<u8> {
-    samples
-        .iter()
-        .flat_map(|sample| sample.to_le_bytes())
-        .collect()
-}
-
-#[test]
-fn copies_interleaved_f32le_samples_from_the_declared_chunk_range() {
-    let mut source = vec![0xaa; 4];
-    source.extend(encode(&[0.25, -0.5, 1.0, 0.0]));
-    source.extend([0xbb; 3]);
-    let mut output = Vec::with_capacity(4);
-
-    let frames = copy_pipewire_f32le_chunk(&source, 4, 16, 2, &mut output).unwrap();
-
-    assert_eq!(frames, 2);
-    assert_eq!(output, [0.25, -0.5, 1.0, 0.0]);
-    assert_eq!(output.capacity(), 4);
-}
-
-#[test]
-fn malformed_chunks_are_rejected_without_mutating_the_recycled_buffer() {
-    let mut output = vec![0.75];
-    output.reserve(7);
-    let capacity = output.capacity();
-    for (source, offset, size, channels, expected) in [
-        (&[][..], 0, 4, 0, PipeWireAudioChunkError::ZeroChannels),
-        (&[][..], 0, 0, 1, PipeWireAudioChunkError::EmptyChunk),
-        (
-            &[0; 3][..],
-            0,
-            3,
-            1,
-            PipeWireAudioChunkError::MisalignedChunkSize,
-        ),
-        (
-            &[0; 4][..],
-            0,
-            4,
-            2,
-            PipeWireAudioChunkError::IncompleteInterleavedFrame,
-        ),
-        (
-            &[0; 4][..],
-            2,
-            4,
-            1,
-            PipeWireAudioChunkError::ChunkOutOfBounds,
-        ),
-    ] {
-        assert_eq!(
-            copy_pipewire_f32le_chunk(source, offset, size, channels, &mut output),
-            Err(expected)
-        );
-        assert_eq!(output, [0.75]);
-        assert_eq!(output.capacity(), capacity);
-    }
-}
-
-#[test]
-fn rejects_a_chunk_larger_than_the_preallocated_callback_buffer() {
-    let source = encode(&[0.1, 0.2]);
-    let mut output = Vec::with_capacity(1);
-
-    assert_eq!(
-        copy_pipewire_f32le_chunk(&source, 0, 8, 1, &mut output),
-        Err(PipeWireAudioChunkError::OutputBufferTooSmall)
-    );
-    assert!(output.is_empty());
-    assert_eq!(output.capacity(), 1);
-}
 
 #[test]
 fn uses_pipewire_pts_and_falls_back_for_missing_or_negative_timestamps() {
@@ -133,6 +60,9 @@ fn selected_pipewire_microphone_stream_delivers_real_audio_blocks() {
     assert!(metrics.frames_per_channel > 0);
     assert_eq!(metrics.queue_overflows, 0);
     assert_eq!(metrics.buffer_pool_starvations, 0);
+    assert!(metrics.native_buffers_held > 0);
+    assert_eq!(metrics.native_buffers_held, metrics.native_buffers_released);
+    assert_eq!(metrics.release_queue_overflows, 0);
 }
 
 #[test]
@@ -154,9 +84,19 @@ fn persistent_pipewire_session_delivers_and_recycles_audio_blocks() {
         blocks_received += 1;
         drop(block);
     }
+    let retained_block = capture
+        .next_block(Duration::from_secs(2))
+        .expect("PipeWire session should remain active")
+        .expect("PipeWire session should deliver a block to retain across stop");
+    let pending_stop = capture
+        .stop()
+        .expect_err("stop must wait instead of invalidating an externally retained buffer");
+    assert!(pending_stop.contains("retained native buffer"));
+    assert!(!retained_block.samples().is_empty());
+    drop(retained_block);
     capture
         .stop()
-        .expect("PipeWire session should stop cleanly");
+        .expect("PipeWire should stop after the retained block is released");
     capture
         .stop()
         .expect("stopping PipeWire twice should be safe");
@@ -173,6 +113,9 @@ fn persistent_pipewire_session_delivers_and_recycles_audio_blocks() {
     assert!(metrics.blocks_received >= 32);
     assert_eq!(metrics.queue_overflows, 0);
     assert_eq!(metrics.buffer_pool_starvations, 0);
+    assert!(metrics.native_buffers_held >= 32);
+    assert_eq!(metrics.native_buffers_held, metrics.native_buffers_released);
+    assert_eq!(metrics.release_queue_overflows, 0);
 }
 
 #[test]
@@ -192,4 +135,7 @@ fn selected_pipewire_sink_monitor_delivers_system_audio_blocks() {
     assert!(metrics.peak() > 0.0, "monitor received only silent samples");
     assert_eq!(metrics.queue_overflows, 0);
     assert_eq!(metrics.buffer_pool_starvations, 0);
+    assert!(metrics.native_buffers_held > 0);
+    assert_eq!(metrics.native_buffers_held, metrics.native_buffers_released);
+    assert_eq!(metrics.release_queue_overflows, 0);
 }

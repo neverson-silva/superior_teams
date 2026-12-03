@@ -52,6 +52,37 @@ fn metadata(format: VideoFormat) -> VideoFrameMetadata {
     }
 }
 
+struct LeaseFrame {
+    retained: Arc<AtomicUsize>,
+    released: Arc<AtomicUsize>,
+}
+
+impl NativeFrameResource for LeaseFrame {
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::Opaque
+    }
+
+    fn device_identity(&self) -> Option<&str> {
+        None
+    }
+
+    fn debug_label(&self) -> &str {
+        "test frame lease"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn retain_lease(&self) {
+        self.retained.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release_lease(&self) {
+        self.released.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn accepts_bgra_cpu_frame_with_explicit_stride_and_colorimetry() {
     let bytes: Arc<[u8]> = vec![0; 4 * 3 * 2].into();
@@ -63,6 +94,27 @@ fn accepts_bgra_cpu_frame_with_explicit_stride_and_colorimetry() {
     assert_eq!(frame.cpu_bytes(), Some(bytes.as_ref()));
     assert_eq!(frame.native_resource_kind(), None);
     assert_eq!(frame.frame_transform(), None);
+}
+
+#[test]
+fn native_frame_clones_retain_and_release_individual_leases() {
+    let retained = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicUsize::new(0));
+    let frame = VideoFrame::from_native(
+        metadata(bgra_format(2, 2)),
+        Arc::new(LeaseFrame {
+            retained: Arc::clone(&retained),
+            released: Arc::clone(&released),
+        }),
+    )
+    .unwrap();
+    assert_eq!(retained.load(Ordering::Relaxed), 1);
+    let clone = frame.clone();
+    assert_eq!(retained.load(Ordering::Relaxed), 2);
+    drop(frame);
+    assert_eq!(released.load(Ordering::Relaxed), 1);
+    drop(clone);
+    assert_eq!(released.load(Ordering::Relaxed), 2);
 }
 
 #[test]

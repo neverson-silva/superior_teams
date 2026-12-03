@@ -3,9 +3,10 @@ use std::{path::PathBuf, time::Duration};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use superiorteams_media_application::ports::{
     audio::{
-        AudioCaptureSessionPort, AudioPlaybackPort, InterleavedAudioPlaybackSessionPort,
-        MicrophoneCapturePort, SystemAudioCapturePort, TimedAudioCaptureSessionPort,
-        TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
+        AudioCaptureSessionPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
+        InterleavedAudioPlaybackSessionPort, MicrophoneCapturePort, SystemAudioCapturePort,
+        TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile,
+        TonePlaybackSessionPort,
     },
     camera_video::{
         CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
@@ -178,6 +179,23 @@ impl InterleavedAudioPlaybackSessionPort for LinuxPipeWireAudioPlayback {
     }
 }
 
+impl BufferedAudioPlaybackSessionPort for LinuxPipeWireAudioPlayback {
+    type Buffer<'a> = crate::LinuxPipeWireAudioPlaybackBuffer<'a>;
+    type AcquireError = PipeWireAudioPlaybackSubmitError;
+
+    fn playback_format(&self) -> AudioFormat {
+        AudioFormat::new(48_000, 2).expect("static PipeWire playback format is valid")
+    }
+
+    fn maximum_frames_per_buffer(&self) -> usize {
+        crate::LinuxPipeWireAudioPlaybackBuffer::maximum_frames_per_channel_from_format()
+    }
+
+    fn try_acquire_buffer(&self) -> Result<Self::Buffer<'_>, Self::AcquireError> {
+        LinuxPipeWireAudioPlayback::try_acquire_buffer(self)
+    }
+}
+
 impl VideoSourceCapturePort<(Duration, &str)> for NativePlatformAdapters {
     type Output = LinuxPipeWireVideoCaptureResult;
     type Error = String;
@@ -214,5 +232,23 @@ impl TonePlaybackSessionPort for LinuxPipeWireAudioPlayback {
     fn playback_progress(&self) -> (u64, u64) {
         let metrics = self.metrics();
         (metrics.frames_played, metrics.frames_submitted)
+    }
+
+    fn try_submit_generated(
+        &self,
+        frames_per_channel: usize,
+        channels: u16,
+        generate: &mut dyn FnMut(&mut [f32]),
+    ) -> Result<(), Self::SubmitError> {
+        if channels != 2 {
+            return Err(PipeWireAudioPlaybackSubmitError::IncompleteInterleavedFrame);
+        }
+        let mut buffer = LinuxPipeWireAudioPlayback::try_acquire_buffer(self)?;
+        let sample_count = frames_per_channel
+            .checked_mul(usize::from(channels))
+            .filter(|count| *count <= buffer.samples_mut().len())
+            .ok_or(PipeWireAudioPlaybackSubmitError::BlockTooLarge)?;
+        generate(&mut buffer.samples_mut()[..sample_count]);
+        buffer.submit(frames_per_channel)
     }
 }

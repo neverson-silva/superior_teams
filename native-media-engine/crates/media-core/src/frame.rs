@@ -178,7 +178,8 @@ impl VideoFormat {
             });
         }
 
-        let mut ranges = Vec::with_capacity(self.planes.len());
+        let mut ranges = [(0_usize, 0_usize); 2];
+        let mut range_count = 0;
         for (index, plane) in self.planes.iter().enumerate() {
             let minimum_row_bytes = self
                 .pixel_format
@@ -212,7 +213,9 @@ impl VideoFormat {
                 let end = offset
                     .checked_add(plane_len)
                     .ok_or(VideoFrameError::PlaneRangeOverflow { index })?;
-                for (other_index, (other_start, other_end)) in ranges.iter().copied().enumerate() {
+                for (other_index, (other_start, other_end)) in
+                    ranges[..range_count].iter().copied().enumerate()
+                {
                     if offset < other_end && other_start < end {
                         return Err(VideoFrameError::OverlappingPlanes {
                             first: other_index,
@@ -228,7 +231,8 @@ impl VideoFormat {
                         });
                     }
                 }
-                ranges.push((offset, end));
+                ranges[range_count] = (offset, end);
+                range_count += 1;
             } else if storage_len.is_some() {
                 return Err(VideoFrameError::CpuPlaneOffsetUnavailable { index });
             }
@@ -296,6 +300,14 @@ pub trait NativeFrameResource: Any + Send + Sync {
         None
     }
     fn as_any(&self) -> &dyn Any;
+
+    /// Called for each `VideoFrame` value that retains this native resource.
+    /// Adapters use this to keep the underlying producer buffer leased across
+    /// frame clones without exposing native ownership to the core.
+    fn retain_lease(&self) {}
+
+    /// Called once for each retained `VideoFrame` value when it is dropped.
+    fn release_lease(&self) {}
 }
 
 #[derive(Clone)]
@@ -323,10 +335,30 @@ impl fmt::Debug for FrameStorage {
 
 /// A frame owns either a CPU allocation or a retained native resource. Its
 /// metadata is always explicit and never inferred from a pixel pointer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VideoFrame {
     metadata: VideoFrameMetadata,
     storage: FrameStorage,
+}
+
+impl Clone for VideoFrame {
+    fn clone(&self) -> Self {
+        if let FrameStorage::Native(resource) = &self.storage {
+            resource.retain_lease();
+        }
+        Self {
+            metadata: self.metadata.clone(),
+            storage: self.storage.clone(),
+        }
+    }
+}
+
+impl Drop for VideoFrame {
+    fn drop(&mut self) {
+        if let FrameStorage::Native(resource) = &self.storage {
+            resource.release_lease();
+        }
+    }
 }
 
 impl VideoFrame {
@@ -346,6 +378,7 @@ impl VideoFrame {
         resource: Arc<dyn NativeFrameResource>,
     ) -> Result<Self, VideoFrameError> {
         metadata.format.validate(None)?;
+        resource.retain_lease();
         Ok(Self {
             metadata,
             storage: FrameStorage::Native(resource),

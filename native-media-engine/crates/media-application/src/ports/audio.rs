@@ -69,6 +69,7 @@ pub trait TimedAudioCaptureSessionPort: AudioCaptureSessionPort {
 pub struct TonePlaybackProfile {
     pub backend_label: &'static str,
     pub sample_rate_hz: u32,
+    pub channels: u16,
     pub frames_per_block: usize,
     pub priming_blocks: usize,
     pub block_period: std::time::Duration,
@@ -84,4 +85,17 @@ pub trait TonePlaybackSessionPort:
 {
     fn is_backpressure(error: &Self::SubmitError) -> bool;
     fn playback_progress(&self) -> (u64, u64);
+
+    /// Generate directly into an adapter-owned producer buffer when
+    /// supported. The default preserves adapters that only accept slices.
+    fn try_submit_generated(
+        &self,
+        frames_per_channel: usize,
+        channels: u16,
+        generate: &mut dyn FnMut(&mut [f32]),
+    ) -> Result<(), Self::SubmitError> {
+        let mut samples = vec![0.0; frames_per_channel * usize::from(channels)];
+        generate(&mut samples);
+        self.try_submit_interleaved(&samples)
+    }
 }

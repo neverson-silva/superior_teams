@@ -54,13 +54,19 @@ fn active_pipewire_audio_capture_reconnects_after_server_restart() {
             ),
         }
     }
-    let metrics = capture.metrics();
     capture
         .stop()
         .expect("capture worker should stop after its recovery window");
+    let metrics = capture.metrics();
 
     assert!(metrics.blocks_received > 0, "metrics={metrics:?}");
     assert!(metrics.recovery_attempts > 0, "metrics={metrics:?}");
     assert_eq!(metrics.queue_overflows, 0);
     assert_eq!(metrics.buffer_pool_starvations, 0);
+    assert!(metrics.native_buffers_held > 0, "metrics={metrics:?}");
+    assert_eq!(
+        metrics.native_buffers_held, metrics.native_buffers_released,
+        "metrics={metrics:?}"
+    );
+    assert_eq!(metrics.release_queue_overflows, 0);
 }
