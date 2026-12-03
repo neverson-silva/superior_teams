@@ -283,7 +283,7 @@ pub struct MediaFoundationCodecSession {
     async_events: Option<IMFMediaEventGenerator>,
     config: MediaFoundationCodecConfig,
     selection: MediaFoundationMftSelection,
-    d3d_manager: Option<Arc<super::camera_capture::D3dDeviceManager>>,
+    d3d_manager: Option<Rc<super::camera_capture::D3dDeviceManager>>,
     runtime: Arc<CameraRuntime>,
     cleanup_stats: Arc<CaptureStats>,
     _apartment: ComApartment,
@@ -361,8 +361,8 @@ impl MediaFoundationCodecSession {
             && config.policy != MediaFoundationCodecPolicy::SoftwareOnly
         {
             let manager = match source_d3d_manager {
-                Some(manager) => Arc::clone(&manager.inner),
-                None => Arc::new(
+                Some(manager) => Rc::clone(&manager.inner),
+                None => Rc::new(
                     super::camera_capture::create_hardware_device_manager().map_err(|error| {
                         native_error("creating MFT D3D11 device manager", &error)
                     })?,
@@ -996,12 +996,10 @@ impl MediaFoundationCodecSession {
 impl Drop for MediaFoundationCodecSession {
     fn drop(&mut self) {
         if !self.stopped {
-            if let Err(error) = self.stop() {
-                if let MediaFoundationCodecError::Native { hresult, .. } = error {
-                    self.cleanup_stats
-                        .cleanup_last_hresult
-                        .store(hresult, Ordering::Release);
-                }
+            if let Err(MediaFoundationCodecError::Native { hresult, .. }) = self.stop() {
+                self.cleanup_stats
+                    .cleanup_last_hresult
+                    .store(hresult, Ordering::Release);
             }
         }
     }
@@ -1031,7 +1029,7 @@ fn validate_config(
             "width and height must be nonzero",
         ));
     }
-    if config.width % 2 != 0 || config.height % 2 != 0 {
+    if !config.width.is_multiple_of(2) || !config.height.is_multiple_of(2) {
         return Err(MediaFoundationCodecError::InvalidConfiguration(
             "H.264/HEVC 4:2:0 dimensions must be even",
         ));

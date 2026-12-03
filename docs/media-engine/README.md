@@ -28,18 +28,18 @@ Na VM Fedora 45 `aarch64` com KDE/Wayland e PipeWire, a suíte Linux registrada 
 
 Com `screen-capture --pick`, o lab abre uma janela host nativa; clique nela para apresentar o seletor do macOS, escolha display, app ou janela e então a engine inicia a stream. O runner de integração `tests/macos/screen_content_picker_runner.rs` apresenta o picker automaticamente. O teste opt-in selecionou a janela host (NV12 560×152), o display inteiro (NV12 1512×982, display_id 1) e um aplicativo. Para o aplicativo `Code` (`com.microsoft.VSCode`), ScreenCaptureKit retornou filtro de estilo `Display` com somente esse app incluído; o adapter classificou pelo escopo, recebeu um frame NV12 3024×1964 e encerrou corretamente ([evidência](evidence/macos/screen-picker-application/2026-12-02/run-03.json)).
 
-### Windows 11 ARM64 — build do workspace
+### Windows 11 ARM64 — ambiente de build e estado do adapter
 
-O host atual está preparado com Rust 1.100.1 (`aarch64-pc-windows-msvc`), Visual Studio Build Tools 2022 com ferramentas MSVC ARM64 e Windows 11 SDK 10.0.26100.0. Para compilar, abra um prompt com ambiente MSVC ARM64 e execute:
+O host de validação é Windows 11 Pro 10.0.26300 ARM64 em VM VMware, com GPU VMware SVGA 3D. O perfil já possui Rust/Cargo 1.100.1 para stable-aarch64-pc-windows-msvc, rustfmt, clippy, Visual Studio Build Tools 2022 17.14.45 (MSVC 19.44.35230) e Windows SDK 10.0.26100.0. O PATH persistente do usuário inclui Cargo; nesta sessão de automação ele estava filtrado e foi adicionado apenas ao processo de build. Não foi necessária instalação de dependências de mídia ou serviços globais.
 
-```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" -no_logo -host_arch=arm64 -arch=arm64
-cd native-media-engine
-cargo build --workspace --locked
-```
+Para reproduzir, abra o Developer Command Prompt do Visual Studio para ARM64, acesse native-media-engine/ e rode:
 
-Esse build passou neste host em 02/12/2026. Também passaram o inventário passivo Media Foundation e o teste `cargo test -p superiorteams-media-engine-tests --target aarch64-pc-windows-msvc --test windows_media_foundation_inventory -- --nocapture`. A verificação enumerou uma câmera e MFTs H.264/HEVC, sem ativar a câmera ou criar streams. O host é virtualizado e os quatro MFTs enumerados reportaram `hardware=false`; captura ativa, WASAPI, WGC e D3D/DXGI continuam pendentes.
+- cargo fmt --all -- --check
+- cargo build --workspace --locked --offline
+- cargo test --workspace --all-targets --locked --offline
+- cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
+Os quatro comandos passaram em 02/12/2026. A suíte também executou o inventário nativo Media Foundation e o roundtrip H.264 por MFT síncrono de software com frames NV12 sintéticos. Windows Graphics Capture está implementado e compilado, com dois testes de contrato aprovados e o probe nativo IsSupported retornando true. Isso confirma suporte reportado pelo runtime, não captura ativa. A integração de captura real segue opt-in/ignorada porque exige sessão interativa e consentimento; nenhuma tela foi capturada. O fallback DXGI Desktop Duplication ainda não foi implementado ou avaliado. Os MFTs descobertos reportaram hardware=false, portanto essa VM não demonstra aceleração física. Detalhes dos resultados ficam em [TEST_MATRIX.md](TEST_MATRIX.md).
 ## Documentos
 
 | Documento | Conteúdo |

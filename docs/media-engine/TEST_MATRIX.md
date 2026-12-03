@@ -97,7 +97,18 @@ No fluxo `screen-capture --pick`, o lab abre uma janela host nativa; esse fluxo 
 - No Mac, executar apenas regras puras, mocks e testes de classificação que não aleguem execução de APIs Linux.
 - O runtime KDE/Wayland da VM já foi validado; continua pendente uma sessão X11 pura e ampliar cobertura para outros desktops Linux. Registrar GPU/driver, backend Portal e servidor de áudio reais em cada ambiente.
 
-### Windows 11 ARM64 — build, inventário e roundtrip H.264 de software validados; captura e aceleração pendentes
+### Windows 11 ARM64 — build, inventário, H.264 de software e contratos WGC validados; captura e aceleração pendentes
+
+O host é Windows 11 Pro 10.0.26300, ARM64, em VM VMware com GPU VMware SVGA 3D (driver 9.17.11.4). O ambiente de build já dispõe de Rust/Cargo 1.100.1 (stable-aarch64-pc-windows-msvc), rustfmt e clippy; Visual Studio Build Tools 2022 17.14.45 (MSVC 19.44.35230) e Windows SDK 10.0.26100.0 estão instalados. O PATH persistente do usuário contém o diretório do Cargo; a sessão de automação veio com PATH filtrado, então ele foi acrescentado somente ao processo usado para validar. Não foi necessário instalar dependência de mídia, serviço ou runtime global.
+
+Para reproduzir no host, abra o Developer Command Prompt do Visual Studio para ARM64, entre em native-media-engine/ e rode os comandos abaixo:
+
+- cargo fmt --all -- --check
+- cargo build --workspace --locked --offline
+- cargo test --workspace --all-targets --locked --offline
+- cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
+Em 02/12/2026, os quatro comandos passaram no host nativo ARM64. A suíte de workspace terminou sem falhas. Em tests/windows/graphics_capture.rs, passaram os dois contratos e o probe nativo GraphicsCaptureSession::IsSupported retornou true; a integração de monitor foi ignorada por exigir sessão interativa e consentimento de captura. O probe não abriu sessão nem recebeu frame. Em media_foundation_camera_capture.rs, passou o contrato de frame e a captura física foi ignorada; o roundtrip H.264 síncrono de software e o inventário Media Foundation também passaram. Nenhuma tela ou stream de câmera foi iniciada nesta validação. Testes de modelos Linux executados no Windows não validam adapters/runtime Linux; executáveis macOS sem casos para este alvo também não contam como validação macOS.
 
 Em 02/12/2026, o host ARM64 reportou Windows `10.0.26300` (Caption: `Microsoft Windows 11 Pro`) e GPU `VMware SVGA 3D`. A máquina está virtualizada. Rust/Cargo 1.100.1 (`aarch64-pc-windows-msvc`), Visual Studio Build Tools 2022 17.14.45 (MSVC 19.44.35230) e Windows SDK 10.0.26100.0 foram inicializados por `VsDevCmd.bat -no_logo -host_arch=arm64 -arch=arm64`. `cargo build --workspace --locked`, `cargo check -p superiorteams-media-platform --target aarch64-pc-windows-msvc` e `cargo build -p superiorteams-media-engine-lab --target aarch64-pc-windows-msvc` passaram. O teste nativo `cargo test -p superiorteams-media-engine-tests --target aarch64-pc-windows-msvc --test windows_media_foundation_inventory -- --nocapture` passou (1 aprovado, 0 falhas), e `media-engine-lab capabilities --json` executou no host.
 
@@ -105,7 +116,7 @@ O inventário Media Foundation retornou uma câmera (`VMware Virtual USB Video D
 
 Em 02/12/2026, `cargo build --workspace --locked --offline` passou sem warnings no alvo nativo ARM64 após inicializar `VsDevCmd.bat -arch=arm64 -host_arch=arm64`. `cargo test --locked --offline -p superiorteams-media-engine-tests --test windows_media_foundation_camera_capture` passou com 1 teste aprovado e 1 integração de câmera ignorada por exigir permissão/dispositivo. O teste aprovado verifica que o recurso opaco de frame pode cruzar threads sem transportar wrappers COM; nenhum stream de câmera foi iniciado. `cargo test --locked --offline -p superiorteams-media-engine-tests --test windows_media_foundation_codecs -- --nocapture` passou com encode e decode reais pelo MFT síncrono H.264 de software usando seis entradas NV12 sintéticas 64×64; os seis frames foram decodificados e conferidos como NV12 64×64. A sessão validada usa política explícita `SoftwareOnly`; isso não prova HEVC, MFT assíncrono, aceleração por hardware, GPU zero-copy nem câmera física.
 
-- Validar captura ativa de câmera e ampliar sessões Media Foundation para HEVC, MFT assíncrono e MFT acelerado por hardware; implementar WASAPI, WGC, D3D/DXGI, permissões e recuperação de device.
+- Validar captura ativa de câmera; ampliar sessões Media Foundation para HEVC, MFT assíncrono e MFT acelerado por hardware; implementar WASAPI e compositor D3D/DXGI; executar a captura WGC real com consentimento e avaliar/implementar DXGI Desktop Duplication somente com motivo e evidência observáveis.
 - No Mac, executar apenas regras puras, mocks e verificações de código que não aleguem execução de APIs Windows.
 - Neste host Windows ARM64, ainda cobrir device de câmera/áudio real, captura de janela/tela e confirmação do encoder/decoder selecionado no hardware testado.
 

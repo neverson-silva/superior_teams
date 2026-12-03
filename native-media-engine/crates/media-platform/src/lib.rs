@@ -61,10 +61,9 @@ pub use windows::{
     MediaFoundationCodecOutput, MediaFoundationCodecPolicy, MediaFoundationCodecSession,
     MediaFoundationCodecType, MediaFoundationD3d11Buffer, MediaFoundationD3dDeviceManager,
     MediaFoundationD3dPolicy, MediaFoundationEncodedPacket, MediaFoundationMftSelection,
-    MediaFoundationVideoFormatRequest, WindowsGraphicsCaptureConfig,
-    WindowsGraphicsCaptureError, WindowsGraphicsCaptureFrameResource,
-    WindowsGraphicsCaptureMetrics, WindowsGraphicsCaptureSession,
-    WindowsGraphicsCaptureTarget,
+    MediaFoundationVideoFormatRequest, WindowsGraphicsCaptureConfig, WindowsGraphicsCaptureError,
+    WindowsGraphicsCaptureFrameResource, WindowsGraphicsCaptureMetrics,
+    WindowsGraphicsCapturePixelFormat, WindowsGraphicsCaptureSession, WindowsGraphicsCaptureTarget,
 };
 /// Query the current host without requesting capture permissions or opening a
 /// media stream. This report is diagnostic; it never labels an advertised API

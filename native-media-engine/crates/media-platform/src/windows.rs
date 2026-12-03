@@ -8,7 +8,8 @@ mod media_foundation;
 
 pub use graphics_capture::{
     WindowsGraphicsCaptureConfig, WindowsGraphicsCaptureError, WindowsGraphicsCaptureFrameResource,
-    WindowsGraphicsCaptureMetrics, WindowsGraphicsCaptureSession, WindowsGraphicsCaptureTarget,
+    WindowsGraphicsCaptureMetrics, WindowsGraphicsCapturePixelFormat,
+    WindowsGraphicsCaptureSession, WindowsGraphicsCaptureTarget,
 };
 pub use media_foundation::{
     MediaFoundationCameraCapture, MediaFoundationCameraCaptureConfig,

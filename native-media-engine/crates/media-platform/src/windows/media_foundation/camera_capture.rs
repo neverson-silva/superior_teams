@@ -176,7 +176,7 @@ pub struct MediaFoundationCameraCapture {
     frames: Arc<VideoFrameQueue>,
     shared: Arc<CaptureShared>,
     runtime: Option<Arc<CameraRuntime>>,
-    d3d_manager: Option<Arc<D3dDeviceManager>>,
+    d3d_manager: Option<Rc<D3dDeviceManager>>,
     reader_cookie: Option<u32>,
     source_cookie: Option<u32>,
     stopped: bool,
@@ -236,7 +236,7 @@ impl MediaFoundationCameraCapture {
                 })?)
             }
         }
-        .map(Arc::new);
+        .map(Rc::new);
         if let Some(manager) = d3d.as_ref() {
             stats.d3d_manager_enabled.store(true, Ordering::Release);
             *stats
@@ -357,7 +357,7 @@ impl MediaFoundationCameraCapture {
         self.d3d_manager
             .as_ref()
             .map(|inner| MediaFoundationD3dDeviceManager {
-                inner: Arc::clone(inner),
+                inner: Rc::clone(inner),
                 _thread_affine: PhantomData,
             })
     }
@@ -554,7 +554,7 @@ pub struct MediaFoundationD3d11Buffer {
 /// on its creating thread and pass it to a Media Foundation codec session to
 /// preserve device identity across capture and transform.
 pub struct MediaFoundationD3dDeviceManager {
-    pub(super) inner: Arc<D3dDeviceManager>,
+    pub(super) inner: Rc<D3dDeviceManager>,
     _thread_affine: PhantomData<Rc<()>>,
 }
 
@@ -1169,7 +1169,7 @@ fn select_native_media_type(
             best = Some(candidate);
         }
     }
-    best.ok_or_else(|| match requested {
+    best.ok_or(match requested {
         Some(request) => MediaFoundationCameraCaptureError::RequestedNativeFormatNotFound(request),
         None => MediaFoundationCameraCaptureError::NoSupportedNativeFormat,
     })

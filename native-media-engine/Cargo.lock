@@ -2139,6 +2139,7 @@ dependencies = [
  "pipewire",
  "superiorteams-media-core",
  "superiorteams-media-platform",
+ "windows",
  "winit",
 ]
 
