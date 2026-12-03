@@ -259,7 +259,7 @@ Windows é o foco atual de implementação da engine. Cada item continua pendent
 ### APIs e adapters
 
 - [x] **Validado em 02/12/2026** Implementar inventário passivo de câmeras e MFTs H.264/HEVC com Media Foundation. `MFEnumDeviceSources` e `MFTEnumEx` foram executados no host Windows; o relatório distingue MFTs anunciados de codecs ativos e preserva HRESULTs de falhas. Nenhuma fonte, MFT ou stream foi ativada.
-- [ ] **Pendente** Implementar captura ativa de câmera e sessões de encode/decode Media Foundation, preservando `IMFSample`/superfícies D3D quando compatíveis. Resolver o ownership/threading COM sem `unsafe Send/Sync` não comprovado antes de publicar frames no core.
+- [ ] **Parcial — captura e sessões H.264 implementadas; captura real e GPU pendentes** O adapter tem captura assíncrona pelo Source Reader, seleção explícita por symbolic link/formato nativo, retenção de `IMFSample` no GIT e inspeção de texturas D3D11/LUID. As sessões MFT H.264/HEVC distinguem software/hardware e síncrono/assíncrono, usam eventos nativos em MFTs assíncronos, negociam tipos por direção e mantêm fila limitada. No Windows ARM64, o H.264 MFT síncrono de software codificou e decodificou frames NV12 sintéticos; hardware MFTs, HEVC ativo e captura física continuam sem validação neste host. Nenhum stream de câmera foi iniciado.
 - [ ] **Pendente** Implementar Windows Graphics Capture para display/janela e avaliar DXGI Desktop Duplication como fallback com motivo observável.
 - [ ] **Pendente** Implementar WASAPI para captura, playback e loopback; reportar endpoint, clock, underflow/overflow, permissões e falhas.
 - [ ] **Pendente** Implementar compositor D3D11/DXGI e compartilhamento de recursos com LUID, sincronização/fences e device loss observáveis; considerar D3D12 somente se medição justificar.
@@ -269,7 +269,7 @@ Windows é o foco atual de implementação da engine. Cada item continua pendent
 ### Testes Windows
 
 - [x] **Validado em 02/12/2026** Criar e executar `native-media-engine/tests/windows/media_foundation_inventory.rs`; a enumeração passiva nativa de câmeras e MFTs passou no Windows ARM64.
-- [ ] **Pendente** Criar os demais testes externos sob `native-media-engine/tests/windows/` para captura/codec Media Foundation, WASAPI, WGC, D3D/DXGI, permissões e falhas/recuperação.
+- [ ] **Parcial** `native-media-engine/tests/windows/media_foundation_camera_capture.rs` valida o contrato de frame sem hardware (1 passou; captura física permanece opt-in/ignorada). `native-media-engine/tests/windows/media_foundation_codecs.rs` exercitou o MFT H.264 síncrono de software com encode/decode NV12 sintético (1 passou). Faltam captura física, validação HEVC e de MFT assíncrono/hardware, WASAPI, WGC, D3D/DXGI, permissões e recuperação.
 - [ ] **Pendente** Cobrir contratos específicos com providers/fakes sem hardware e manter integrações nativas separadas/opt-in.
 - [ ] **Pendente** Executar suíte e integrações em runner/host Windows; registrar versão do Windows, hardware, driver, endpoint/device e evidência de cada caminho ativo.
 

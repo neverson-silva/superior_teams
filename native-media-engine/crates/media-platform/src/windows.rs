@@ -1,9 +1,22 @@
 //! Windows-specific native media adapters.
 //!
-//! The first Windows slice probes Media Foundation without activating a camera
-//! or creating a stream. COM interfaces remain local to this call and are not
-//! moved into the cross-platform frame contract.
+//! Media Foundation inventory is passive. Camera capture is a separate,
+//! explicit API that retains samples through COM's Global Interface Table.
 
+mod graphics_capture;
 mod media_foundation;
 
-pub use media_foundation::collect_host_report;
+pub use graphics_capture::{
+    WindowsGraphicsCaptureConfig, WindowsGraphicsCaptureError, WindowsGraphicsCaptureFrameResource,
+    WindowsGraphicsCaptureMetrics, WindowsGraphicsCaptureSession, WindowsGraphicsCaptureTarget,
+};
+pub use media_foundation::{
+    MediaFoundationCameraCapture, MediaFoundationCameraCaptureConfig,
+    MediaFoundationCameraCaptureError, MediaFoundationCameraCaptureMetrics,
+    MediaFoundationCameraFrame, MediaFoundationCodecConfig, MediaFoundationCodecDirection,
+    MediaFoundationCodecError, MediaFoundationCodecFrame, MediaFoundationCodecMetrics,
+    MediaFoundationCodecOutput, MediaFoundationCodecPolicy, MediaFoundationCodecSession,
+    MediaFoundationCodecType, MediaFoundationD3d11Buffer, MediaFoundationD3dDeviceManager,
+    MediaFoundationD3dPolicy, MediaFoundationEncodedPacket, MediaFoundationMftSelection,
+    MediaFoundationVideoFormatRequest, collect_host_report,
+};

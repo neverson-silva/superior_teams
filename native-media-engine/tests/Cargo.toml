@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 build = "build.rs"
 
-[dependencies]
+[dev-dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -21,7 +21,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[target.'cfg(target_os = "windows")'.dev-dependencies]
 superiorteams-media-platform = { path = "../crates/media-platform" }
 
 [[test]]
@@ -269,4 +269,12 @@ path = "macos/video_toolbox_session.rs"
 [[test]]
 name = "windows_media_foundation_inventory"
 path = "windows/media_foundation_inventory.rs"
+
+[[test]]
+name = "windows_media_foundation_camera_capture"
+path = "windows/media_foundation_camera_capture.rs"
+
+[[test]]
+name = "windows_media_foundation_codecs"
+path = "windows/media_foundation_codecs.rs"
 

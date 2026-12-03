@@ -52,6 +52,20 @@ pub use macos::{
     request_microphone_access, request_screen_capture_access, screen_capture_access_granted,
     screen_content_picker_is_supported, wrap_core_video_pixel_buffer,
 };
+#[cfg(target_os = "windows")]
+pub use windows::{
+    MediaFoundationCameraCapture, MediaFoundationCameraCaptureConfig,
+    MediaFoundationCameraCaptureError, MediaFoundationCameraCaptureMetrics,
+    MediaFoundationCameraFrame, MediaFoundationCodecConfig, MediaFoundationCodecDirection,
+    MediaFoundationCodecError, MediaFoundationCodecFrame, MediaFoundationCodecMetrics,
+    MediaFoundationCodecOutput, MediaFoundationCodecPolicy, MediaFoundationCodecSession,
+    MediaFoundationCodecType, MediaFoundationD3d11Buffer, MediaFoundationD3dDeviceManager,
+    MediaFoundationD3dPolicy, MediaFoundationEncodedPacket, MediaFoundationMftSelection,
+    MediaFoundationVideoFormatRequest, WindowsGraphicsCaptureConfig,
+    WindowsGraphicsCaptureError, WindowsGraphicsCaptureFrameResource,
+    WindowsGraphicsCaptureMetrics, WindowsGraphicsCaptureSession,
+    WindowsGraphicsCaptureTarget,
+};
 /// Query the current host without requesting capture permissions or opening a
 /// media stream. This report is diagnostic; it never labels an advertised API
 /// as active hardware.
