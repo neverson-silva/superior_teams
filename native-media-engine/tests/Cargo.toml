@@ -301,6 +301,10 @@ name = "macos_video_toolbox_session"
 path = "macos/video_toolbox_session.rs"
 
 [[test]]
+name = "macos_compute_videotoolbox_pool"
+path = "macos/compute_videotoolbox_pool.rs"
+
+[[test]]
 name = "windows_media_foundation_inventory"
 path = "windows/media_foundation_inventory.rs"
 

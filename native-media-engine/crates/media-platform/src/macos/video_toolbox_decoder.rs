@@ -90,7 +90,10 @@ pub struct MacVideoDecoderMetrics {
     pub frames_decoded: u64,
     pub frames_dropped: u64,
     pub callback_errors: u64,
-    pub bytes_copied_into_core_media: u64,
+    /// Input packet bytes represented by borrowed segments in a CoreMedia
+    /// block buffer. This counts adapter references, not framework-internal
+    /// copies that cannot be observed here.
+    pub input_packet_bytes_wrapped: u64,
     pub last_callback_status: Option<i32>,
     pub frames: VideoFrameQueueMetrics,
 }
@@ -100,7 +103,7 @@ struct DecoderCallbacks {
     frames_decoded: AtomicU64,
     frames_dropped: AtomicU64,
     callback_errors: AtomicU64,
-    bytes_copied_into_core_media: AtomicU64,
+    input_packet_bytes_wrapped: AtomicU64,
     last_callback_status: AtomicU64,
 }
 
@@ -128,7 +131,7 @@ impl MacVideoDecoder {
             frames_decoded: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
             callback_errors: AtomicU64::new(0),
-            bytes_copied_into_core_media: AtomicU64::new(0),
+            input_packet_bytes_wrapped: AtomicU64::new(0),
             last_callback_status: AtomicU64::new(0),
         });
         let callback_record = VTDecompressionOutputCallbackRecord {
@@ -232,6 +235,10 @@ impl MacVideoDecoder {
                 .store(status as u64, Ordering::Relaxed);
             return Err(MacVideoDecoderError::Decode(status));
         }
+        self.callbacks.input_packet_bytes_wrapped.fetch_add(
+            u64::try_from(packet.payload_len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         self.last_sequence = Some(packet.metadata.sequence);
         self.last_timestamp_ns = Some(packet.metadata.timestamp_ns);
         self.packets_submitted = self.packets_submitted.saturating_add(1);
@@ -261,9 +268,9 @@ impl MacVideoDecoder {
             frames_decoded: self.callbacks.frames_decoded.load(Ordering::Relaxed),
             frames_dropped: self.callbacks.frames_dropped.load(Ordering::Relaxed),
             callback_errors: self.callbacks.callback_errors.load(Ordering::Relaxed),
-            bytes_copied_into_core_media: self
+            input_packet_bytes_wrapped: self
                 .callbacks
-                .bytes_copied_into_core_media
+                .input_packet_bytes_wrapped
                 .load(Ordering::Relaxed),
             last_callback_status: match self.callbacks.last_callback_status.load(Ordering::Relaxed)
             {

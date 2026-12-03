@@ -76,7 +76,10 @@ pub struct MacVideoEncoderMetrics {
     pub frames_encoded: u64,
     pub frames_dropped: u64,
     pub callback_errors: u64,
-    pub bytes_copied_from_core_media: u64,
+    /// Encoded payload bytes wrapped as retained native CoreMedia segments.
+    /// This is a reference count metric, not proof about copies inside Apple
+    /// frameworks, drivers, or hardware.
+    pub native_packet_bytes_wrapped: u64,
     pub outputs_rejected_oversized: u64,
     pub last_callback_status: Option<i32>,
     pub queue: EncodedVideoPacketQueueMetrics,
@@ -92,7 +95,7 @@ struct EncoderCallbacks {
     frames_encoded: AtomicU64,
     frames_dropped: AtomicU64,
     callback_errors: AtomicU64,
-    bytes_copied_from_core_media: AtomicU64,
+    native_packet_bytes_wrapped: AtomicU64,
     outputs_rejected_oversized: AtomicU64,
     last_callback_status: AtomicI32,
 }
@@ -124,7 +127,7 @@ impl MacVideoEncoder {
             frames_encoded: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
             callback_errors: AtomicU64::new(0),
-            bytes_copied_from_core_media: AtomicU64::new(0),
+            native_packet_bytes_wrapped: AtomicU64::new(0),
             outputs_rejected_oversized: AtomicU64::new(0),
             last_callback_status: AtomicI32::new(0),
         });
@@ -322,9 +325,9 @@ impl MacVideoEncoder {
             frames_encoded: self.callbacks.frames_encoded.load(Ordering::Relaxed),
             frames_dropped: self.callbacks.frames_dropped.load(Ordering::Relaxed),
             callback_errors: self.callbacks.callback_errors.load(Ordering::Relaxed),
-            bytes_copied_from_core_media: self
+            native_packet_bytes_wrapped: self
                 .callbacks
-                .bytes_copied_from_core_media
+                .native_packet_bytes_wrapped
                 .load(Ordering::Relaxed),
             outputs_rejected_oversized: self
                 .callbacks
@@ -479,7 +482,11 @@ unsafe extern "C-unwind" fn compression_output_callback(
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let mut segments = Vec::new();
+    // Most VideoToolbox access units are one contiguous CoreMedia region.
+    // Keep that common case inline; allocate a Vec only if CoreMedia exposes
+    // multiple blocks. The packet retains the sample that owns every region.
+    let mut first_segment: Option<MacEncodedPacketSegment> = None;
+    let mut additional_segments: Option<Vec<MacEncodedPacketSegment>> = None;
     let mut offset = 0_usize;
     while offset < byte_count {
         let mut contiguous_length = 0_usize;
@@ -514,12 +521,33 @@ unsafe extern "C-unwind" fn compression_output_callback(
             callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        segments.push(MacEncodedPacketSegment {
+        let segment = MacEncodedPacketSegment {
             data_pointer: payload_pointer.as_ptr() as usize,
             data_length: contiguous_length,
-        });
+        };
+        if let Some(segments) = additional_segments.as_mut() {
+            segments.push(segment);
+        } else if first_segment.is_none() {
+            first_segment = Some(segment);
+        } else {
+            let Some(first_segment) = first_segment.take() else {
+                callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            additional_segments = Some(vec![first_segment, segment]);
+        }
         offset += contiguous_length;
     }
+    let segments = match additional_segments {
+        Some(segments) => MacEncodedPacketSegments::Multiple(segments),
+        None => match first_segment {
+            Some(segment) => MacEncodedPacketSegments::Single(segment),
+            None => {
+                callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        },
+    };
     let sequence = u64::try_from(source_frame_refcon.addr()).unwrap_or(u64::MAX);
     // SAFETY: VideoToolbox lends the sample only for this callback. Retaining
     // it keeps every borrowed segment alive while the packet is queued.
@@ -542,6 +570,10 @@ unsafe extern "C-unwind" fn compression_output_callback(
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    callbacks.native_packet_bytes_wrapped.fetch_add(
+        u64::try_from(byte_count).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     callbacks.frames_encoded.fetch_add(1, Ordering::Relaxed);
     match callbacks.queue.try_push(packet) {
         Ok(()) => {}
@@ -559,8 +591,29 @@ struct MacEncodedPacketPayload {
     // Retaining this object keeps all CoreMedia blocks backing these pointers
     // alive. The packet and segment layout are immutable after construction.
     _sample_buffer: CFRetained<CMSampleBuffer>,
-    segments: Vec<MacEncodedPacketSegment>,
+    segments: MacEncodedPacketSegments,
     byte_length: usize,
+}
+
+enum MacEncodedPacketSegments {
+    Single(MacEncodedPacketSegment),
+    Multiple(Vec<MacEncodedPacketSegment>),
+}
+
+impl MacEncodedPacketSegments {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multiple(segments) => segments.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&MacEncodedPacketSegment> {
+        match self {
+            Self::Single(segment) => (index == 0).then_some(segment),
+            Self::Multiple(segments) => segments.get(index),
+        }
+    }
 }
 
 struct MacEncodedPacketSegment {

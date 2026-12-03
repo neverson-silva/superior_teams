@@ -18,11 +18,13 @@ pub mod host {
     #[cfg(target_os = "macos")]
     pub use superiorteams_media_platform::{
         MacAudioPlaybackBufferUnavailable, MacAudioPlaybackSubmitError, MacCameraCapture,
-        MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraDeviceInfo,
-        MacCameraFormatRequest, MacMetalFrameImporter, MacMetalGpuTiming, MacMetalLayerPresenter,
+        MacCameraCaptureError, MacCameraCaptureMetrics, MacCameraCaptureRequest,
+        MacCameraDeviceInfo, MacCameraFormatRequest, MacMetalCoreVideoOutputRequest,
+        MacMetalFrameImporter, MacMetalGpuTiming, MacMetalLayerPresenter,
         MacMetalPresentationSubmission, MacMetalVideoProcessError, MacMetalVideoProcessor,
         MacMetalVideoSubmission, MacMetalYuvConversion, MacMetalYuvConversionResolution,
-        MacScreenCapture, MacScreenCapturePicker, MacScreenCaptureTarget, discover_cameras,
+        MacScreenCapture, MacScreenCapturePicker, MacScreenCaptureTarget, MacVideoEncoderRequest,
+        discover_cameras,
     };
 }
 

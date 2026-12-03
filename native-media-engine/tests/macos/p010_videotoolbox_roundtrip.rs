@@ -85,7 +85,10 @@ fn videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal() {
         .try_next_packet()
         .expect("the encoded HEVC Main10 packet should be queued");
     assert!(packet.native_payload().is_some());
-    assert_eq!(encoder_metrics.bytes_copied_from_core_media, 0);
+    assert_eq!(
+        encoder_metrics.native_packet_bytes_wrapped,
+        u64::try_from(packet.payload_len()).unwrap_or(u64::MAX)
+    );
     assert!(encoder.try_next_packet().is_none());
 
     let mut decoder = engine

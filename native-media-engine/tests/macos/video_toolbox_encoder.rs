@@ -168,7 +168,7 @@ fn run_camera_videotoolbox_assertions() {
         );
         assert_eq!(encoder_metrics.queue.full, 0);
         assert_eq!(encoder_metrics.queue.oversized, 0);
-        assert_eq!(encoder_metrics.bytes_copied_from_core_media, 0);
+        assert!(encoder_metrics.native_packet_bytes_wrapped > 0);
         let decoder_metrics = decoder.metrics();
         let decoder_hardware = decoder.hardware_accelerated();
         assert_eq!(
@@ -180,7 +180,7 @@ fn run_camera_videotoolbox_assertions() {
         assert_eq!(decoder_metrics.frames_dropped, 0);
         assert_eq!(decoder_metrics.frames.dropped_oldest, 0);
         assert_eq!(decoder_metrics.callback_errors, 0);
-        assert_eq!(decoder_metrics.bytes_copied_into_core_media, 0);
+        assert!(decoder_metrics.input_packet_bytes_wrapped > 0);
         assert!(
             decoded.imported_to_metal,
             "decoded frames should import into Metal"

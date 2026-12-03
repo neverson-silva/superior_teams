@@ -96,6 +96,7 @@
     "diagnostic_readbacks": "outside the tested real-time camera encode path",
     "framework_driver_or_device_internal_transfers": "not observable or proven absent by these tests"
   },
+  "metrics_note": "At the time of this run, bytes_copied_from_core_media and bytes_copied_into_core_media were initialized to zero and had no increment sites. Their recorded zeros are not independent measurements; source inspection establishes the explicit adapter path uses retained/native segments.",
   "workspace_checks": {
     "command": "cargo test --workspace --all-targets",
     "status": "passed on macOS arm64; physical/device/UI tests remained ignored by default; Linux policy tests used fixtures; Windows tests were not run on this target"
