@@ -1,7 +1,7 @@
 //! Native runtime adapters, selected for the host operating system.
 
 use superiorteams_media_core::capability::CapabilityReport;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use superiorteams_media_core::capability::{CapabilityRecord, EvidenceLevel, ResourceKind};
 use superiorteams_media_core::linux::{AudioServer, Desktop};
 
@@ -9,6 +9,8 @@ use superiorteams_media_core::linux::{AudioServer, Desktop};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
@@ -50,7 +52,6 @@ pub use macos::{
     request_microphone_access, request_screen_capture_access, screen_capture_access_granted,
     screen_content_picker_is_supported, wrap_core_video_pixel_buffer,
 };
-
 /// Query the current host without requesting capture permissions or opening a
 /// media stream. This report is diagnostic; it never labels an advertised API
 /// as active hardware.
@@ -65,7 +66,12 @@ pub fn collect_host_report() -> CapabilityReport {
         macos::collect_host_report()
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::collect_host_report()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let mut report = CapabilityReport::new(std::env::consts::OS, std::env::consts::ARCH);
         report.push(

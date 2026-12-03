@@ -2,11 +2,11 @@
 
 **Atualizado em:** 2026-12-02
 
-**Foco de implementação atual:** macOS (D-017). O checklist e as evidências Linux/Windows existentes são preservados; novos incrementos específicos desses adapters ficam adiados nesta fase.
+**Foco de implementação atual:** Windows 11 (D-018). As implementações, checklists e evidências Linux/macOS são preservadas integralmente; incrementos específicos dessas plataformas ficam adiados nesta fase.
 
 **Fonte de status por feature:** este documento
 
-Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-017 prioriza macOS nesta fase. Os quatro perfis Linux mantêm checklists independentes com o estado já alcançado, sem receber novos incrementos específicos até o foco voltar a eles; Windows permanece registrado no roadmap.
+Este é o checklist vivo da engine: cada capacidade aparece sob o sistema operacional que a implementa. O [`MIGRATION_ROADMAP.md`](MIGRATION_ROADMAP.md) mantém as fases e os gates gerais; aqui fica o andamento concreto de cada feature. A decisão temporária D-018 prioriza Windows 11 nesta fase. Os perfis Linux e macOS mantêm checklists independentes com o estado e as evidências já alcançados, sem receber novos incrementos específicos até o foco voltar a eles.
 
 ## Como atualizar o checklist
 
@@ -260,13 +260,14 @@ Alvo: sessão GNOME Shell/Mutter com PipeWire ativo como servidor/grafo nativo d
 - [ ] **Implementado; execução real pendente** Executar adapter e integrações neste perfil; registrar ambiente completo, comando, resultado e evidência em `TEST_MATRIX.md`.
 - [ ] **Pendente** Executar Portal/tela, câmera, PipeWire, GPU e codecs em GNOME real, separando resultados Wayland e X11.
 
-## Windows — backlog multiplataforma, sem implementação ativa nesta etapa
+## Windows 11 — implementação e validações desta etapa
 
-Windows permanece no escopo da engine, mas fora do foco de implementação atual. Não declarar suporte por código comum ou cross-compilation.
+Windows é o foco atual de implementação da engine. Cada item continua pendente até cumprir implementação e validação exigidas; build ou cross-compilation não comprova runtime, hardware ou driver.
 
 ### APIs e adapters
 
-- [ ] **Pendente** Implementar inventário, captura de câmera e codecs Media Foundation, preservando `IMFSample`/superfícies D3D quando compatíveis.
+- [x] **Validado em 02/12/2026** Implementar inventário passivo de câmeras e MFTs H.264/HEVC com Media Foundation. `MFEnumDeviceSources` e `MFTEnumEx` foram executados no host Windows; o relatório distingue MFTs anunciados de codecs ativos e preserva HRESULTs de falhas. Nenhuma fonte, MFT ou stream foi ativada.
+- [ ] **Pendente** Implementar captura ativa de câmera e sessões de encode/decode Media Foundation, preservando `IMFSample`/superfícies D3D quando compatíveis. Resolver o ownership/threading COM sem `unsafe Send/Sync` não comprovado antes de publicar frames no core.
 - [ ] **Pendente** Implementar Windows Graphics Capture para display/janela e avaliar DXGI Desktop Duplication como fallback com motivo observável.
 - [ ] **Pendente** Implementar WASAPI para captura, playback e loopback; reportar endpoint, clock, underflow/overflow, permissões e falhas.
 - [ ] **Pendente** Implementar compositor D3D11/DXGI e compartilhamento de recursos com LUID, sincronização/fences e device loss observáveis; considerar D3D12 somente se medição justificar.
@@ -275,7 +276,8 @@ Windows permanece no escopo da engine, mas fora do foco de implementação atual
 
 ### Testes Windows
 
-- [ ] **Pendente** Criar testes externos sob `native-media-engine/tests/windows/` para Media Foundation, WASAPI, WGC, D3D/DXGI, codecs, permissões e falhas/recuperação.
+- [x] **Validado em 02/12/2026** Criar e executar `native-media-engine/tests/windows/media_foundation_inventory.rs`; a enumeração passiva nativa de câmeras e MFTs passou no Windows ARM64.
+- [ ] **Pendente** Criar os demais testes externos sob `native-media-engine/tests/windows/` para captura/codec Media Foundation, WASAPI, WGC, D3D/DXGI, permissões e falhas/recuperação.
 - [ ] **Pendente** Cobrir contratos específicos com providers/fakes sem hardware e manter integrações nativas separadas/opt-in.
 - [ ] **Pendente** Executar suíte e integrações em runner/host Windows; registrar versão do Windows, hardware, driver, endpoint/device e evidência de cada caminho ativo.
 
