@@ -2139,6 +2139,7 @@ dependencies = [
  "pipewire",
  "superiorteams-media-core",
  "superiorteams-media-platform",
+ "windows",
  "winit",
 ]
 
@@ -2179,6 +2180,7 @@ dependencies = [
  "v4l",
  "wayland-client",
  "windows",
+ "windows-core",
  "x11rb",
  "zbus 5.19.0",
 ]

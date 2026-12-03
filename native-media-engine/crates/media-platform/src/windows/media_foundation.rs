@@ -20,6 +20,22 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{Error, GUID, Result};
 
+mod camera_capture;
+mod codec_sessions;
+
+pub use camera_capture::{
+    MediaFoundationCameraCapture, MediaFoundationCameraCaptureConfig,
+    MediaFoundationCameraCaptureError, MediaFoundationCameraCaptureMetrics,
+    MediaFoundationCameraFrame, MediaFoundationD3d11Buffer, MediaFoundationD3dDeviceManager,
+    MediaFoundationD3dPolicy, MediaFoundationVideoFormatRequest,
+};
+pub use codec_sessions::{
+    MediaFoundationCodecConfig, MediaFoundationCodecDirection, MediaFoundationCodecError,
+    MediaFoundationCodecFrame, MediaFoundationCodecMetrics, MediaFoundationCodecOutput,
+    MediaFoundationCodecPolicy, MediaFoundationCodecSession, MediaFoundationCodecType,
+    MediaFoundationEncodedPacket, MediaFoundationMftSelection,
+};
+
 /// Probe Windows Media Foundation camera registrations and H.264/HEVC MFT
 /// registrations without activating hardware or creating capture/codec streams.
 pub fn collect_host_report() -> CapabilityReport {
@@ -303,13 +319,13 @@ fn enumerate_video_mfts(category: GUID, direction: MftDirection) -> Result<Vec<C
     Ok(records)
 }
 
-fn create_attributes(initial_size: u32) -> Result<IMFAttributes> {
+pub(super) fn create_attributes(initial_size: u32) -> Result<IMFAttributes> {
     let mut attributes = None;
     unsafe { MFCreateAttributes(&mut attributes, initial_size)? };
     attributes.ok_or_else(|| Error::from_hresult(E_POINTER))
 }
 
-fn attribute_string(attributes: &IMFAttributes, key: &GUID) -> Result<String> {
+pub(super) fn attribute_string(attributes: &IMFAttributes, key: &GUID) -> Result<String> {
     let length = unsafe { attributes.GetStringLength(key)? };
     let mut buffer = vec![0; length as usize + 1];
     let mut written = 0;
@@ -370,21 +386,32 @@ impl MftDirection {
     }
 }
 
-struct ComApartment;
+pub(super) struct ComApartment {
+    must_uninitialize: bool,
+}
 
 impl ComApartment {
-    fn initialize() -> Result<Self> {
+    pub(super) fn initialize() -> Result<Self> {
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result.0 == windows::Win32::Foundation::RPC_E_CHANGED_MODE.0 {
+            return Ok(Self {
+                must_uninitialize: false,
+            });
+        }
         if result.is_err() {
             return Err(Error::from_hresult(result));
         }
-        Ok(Self)
+        Ok(Self {
+            must_uninitialize: true,
+        })
     }
 }
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        if self.must_uninitialize {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -403,13 +430,13 @@ impl Drop for MediaFoundationRuntime {
     }
 }
 
-struct ActivationArray {
+pub(super) struct ActivationArray {
     pointer: *mut Option<IMFActivate>,
     count: usize,
 }
 
 impl ActivationArray {
-    fn new(pointer: *mut Option<IMFActivate>, count: u32) -> Result<Self> {
+    pub(super) fn new(pointer: *mut Option<IMFActivate>, count: u32) -> Result<Self> {
         let count = count as usize;
         if count > isize::MAX as usize / std::mem::size_of::<Option<IMFActivate>>()
             || (count > 0 && pointer.is_null())
@@ -422,7 +449,7 @@ impl ActivationArray {
         Ok(Self { pointer, count })
     }
 
-    fn take_all(&mut self) -> Vec<IMFActivate> {
+    pub(super) fn take_all(&mut self) -> Vec<IMFActivate> {
         if self.count == 0 {
             return Vec::new();
         }

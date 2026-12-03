@@ -272,8 +272,8 @@ macOS é o foco atual de implementação da engine (D-019). Os itens Windows e L
 ### APIs e adapters
 
 - [x] **Validado em 02/12/2026** Implementar inventário passivo de câmeras e MFTs H.264/HEVC com Media Foundation. `MFEnumDeviceSources` e `MFTEnumEx` foram executados no host Windows; o relatório distingue MFTs anunciados de codecs ativos e preserva HRESULTs de falhas. Nenhuma fonte, MFT ou stream foi ativada.
-- [ ] **Pendente** Implementar captura ativa de câmera e sessões de encode/decode Media Foundation, preservando `IMFSample`/superfícies D3D quando compatíveis. Resolver o ownership/threading COM sem `unsafe Send/Sync` não comprovado antes de publicar frames no core.
-- [ ] **Pendente** Implementar Windows Graphics Capture para display/janela e avaliar DXGI Desktop Duplication como fallback com motivo observável.
+- [ ] **Parcial — captura e sessões H.264 implementadas; captura real e GPU pendentes** O adapter tem captura assíncrona pelo Source Reader, seleção explícita por symbolic link/formato nativo, retenção de `IMFSample` no GIT e inspeção de texturas D3D11/LUID. As sessões MFT H.264/HEVC distinguem software/hardware e síncrono/assíncrono, usam eventos nativos em MFTs assíncronos, negociam tipos por direção e mantêm fila limitada. No Windows ARM64, o H.264 MFT síncrono de software codificou e decodificou frames NV12 sintéticos; hardware MFTs, HEVC ativo e captura física continuam sem validação neste host. Nenhum stream de câmera foi iniciado.
+- [ ] **Parcial — adapter WGC compilado; captura real e fallback pendentes** O adapter Windows Graphics Capture para monitor/janela está implementado com superfícies D3D11 nativas, fila limitada, recriação explícita do frame pool e notificação terminal quando o alvo emite Closed. O probe nativo GraphicsCaptureSession::IsSupported retornou true no host Windows 11 Pro ARM64 e passaram três testes sem captura: dois contratos e o probe. Isso só confirma suporte anunciado pelo runtime, não entrega de frame. A captura real está opt-in/ignorada por exigir sessão interativa e consentimento; nenhuma tela foi capturada. Como WGC reportou suporte, nenhum fallback foi selecionado nesta VM; DXGI Desktop Duplication permanece sem implementação e deve ser reavaliado se a captura WGC falhar no hardware-alvo.
 - [ ] **Pendente** Implementar WASAPI para captura, playback e loopback; reportar endpoint, clock, underflow/overflow, permissões e falhas.
 - [ ] **Pendente** Implementar compositor D3D11/DXGI e compartilhamento de recursos com LUID, sincronização/fences e device loss observáveis; considerar D3D12 somente se medição justificar.
 - [ ] **Pendente** Detectar runtime, formatos, permissões, codecs, adapters e fallbacks reais sem inferir uso ativo por build, vendor ou API enumerada.
@@ -282,9 +282,9 @@ macOS é o foco atual de implementação da engine (D-019). Os itens Windows e L
 ### Testes Windows
 
 - [x] **Validado em 02/12/2026** Criar e executar `native-media-engine/tests/windows/media_foundation_inventory.rs`; a enumeração passiva nativa de câmeras e MFTs passou no Windows ARM64.
-- [ ] **Pendente** Criar os demais testes externos sob `native-media-engine/tests/windows/` para captura/codec Media Foundation, WASAPI, WGC, D3D/DXGI, permissões e falhas/recuperação.
+- [ ] **Parcial** A suíte completa do workspace passou no host Windows 11 Pro ARM64. tests/windows/graphics_capture.rs: 3 testes não intrusivos passaram (dois contratos e GraphicsCaptureSession::IsSupported=true); a captura real ficou ignorada por exigir consentimento/sessão interativa; media_foundation_camera_capture.rs: 1 contrato passou e a câmera física ficou ignorada; media_foundation_codecs.rs: roundtrip H.264 de software passou; media_foundation_inventory.rs: inventário nativo passou. Nenhum stream de câmera ou tela foi iniciado. Integrações físicas, WASAPI, D3D/DXGI ativo, permissões e recuperação continuam pendentes.
 - [ ] **Pendente** Cobrir contratos específicos com providers/fakes sem hardware e manter integrações nativas separadas/opt-in.
-- [ ] **Pendente** Executar suíte e integrações em runner/host Windows; registrar versão do Windows, hardware, driver, endpoint/device e evidência de cada caminho ativo.
+- [ ] **Parcial** Executar a suíte no host Windows ARM64 foi validado em 02/12/2026; ainda falta um runner/CI Windows e executar as integrações físicas opt-in. Registrar versão, hardware, driver, endpoint/device e evidência de cada caminho ativo.
 
 ## Contratos comuns e conclusão da engine
 
