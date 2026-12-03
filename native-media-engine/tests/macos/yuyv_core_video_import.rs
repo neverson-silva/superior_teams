@@ -110,14 +110,16 @@ fn synthetic_yuyv_imports_as_gbgr422_and_converts_limited_black_and_white_on_met
     command_buffer.commit();
     command_buffer.wait_until_completed();
 
-    let bgra = output
-        .readback_bgra()
-        .expect("diagnostic readback is explicit");
-    assert_eq!(bgra.len(), 4 * 2 * 4);
-    assert!(bgra[0..3].iter().all(|channel| *channel <= 1));
-    assert_eq!(bgra[3], 255);
-    assert!(bgra[4..7].iter().all(|channel| *channel >= 254));
-    assert_eq!(bgra[7], 255);
+    let black = output
+        .diagnostic_bgra_pixel(0, 0)
+        .expect("shared diagnostic texture exposes its backing pixel");
+    let white = output
+        .diagnostic_bgra_pixel(1, 0)
+        .expect("shared diagnostic texture exposes its backing pixel");
+    assert!(black[..3].iter().all(|channel| *channel <= 1));
+    assert_eq!(black[3], 255);
+    assert!(white[..3].iter().all(|channel| *channel >= 254));
+    assert_eq!(white[3], 255);
     assert_eq!(processor.metrics().compute_dispatches_encoded, 1);
 }
 

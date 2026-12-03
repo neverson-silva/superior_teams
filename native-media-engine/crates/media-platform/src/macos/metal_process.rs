@@ -1,14 +1,15 @@
 use std::{
     ffi::c_void,
     fmt,
+    ops::Deref,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use metal::foreign_types::ForeignType;
 use metal::{
-    CommandBuffer, CommandBufferRef, ComputePipelineState, Device, MTLPixelFormat, MTLRegion,
-    MTLSize, MTLStorageMode, MTLTextureType, MTLTextureUsage, Texture, TextureDescriptor,
-    TextureRef,
+    Buffer, CommandBuffer, CommandBufferRef, ComputePipelineState, Device, MTLPixelFormat,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTextureType, MTLTextureUsage, Texture,
+    TextureDescriptor, TextureRef,
 };
 use objc2::{msg_send, rc::autoreleasepool, runtime::AnyObject};
 use objc2_core_foundation::CFRetained;
@@ -282,6 +283,8 @@ pub enum MacMetalOutputStorage {
 
 pub struct MacMetalOutputTexture {
     texture: Texture,
+    diagnostic_buffer: Option<Buffer>,
+    diagnostic_bytes_per_row: usize,
     _cv_texture: Option<CFRetained<CVMetalTexture>>,
     frame: Option<VideoFrame>,
     width: u32,
@@ -343,27 +346,42 @@ impl MacMetalOutputTexture {
             .ok_or(MacMetalVideoProcessError::OutputHasNoCoreVideoFrame)
     }
 
-    /// Explicit diagnostic readback. The runtime video path should keep this
-    /// texture on the GPU and avoid calling this method.
-    pub fn readback_bgra(&self) -> Result<Vec<u8>, MacMetalVideoProcessError> {
-        if self.storage != MacMetalOutputStorage::SharedForDiagnostics {
-            return Err(MacMetalVideoProcessError::ReadbackRequiresSharedTexture);
+    /// Borrow a diagnostic pixel directly from the shared Metal buffer after
+    /// the command buffer writing it has completed. This reads the same
+    /// storage the GPU wrote and does not copy the texture into a CPU buffer.
+    pub fn diagnostic_bgra_pixel(
+        &self,
+        x: u32,
+        y: u32,
+    ) -> Result<&[u8; 4], MacMetalVideoProcessError> {
+        let Some(buffer) = self
+            .diagnostic_buffer
+            .as_ref()
+            .filter(|_| self.storage == MacMetalOutputStorage::SharedForDiagnostics)
+        else {
+            return Err(MacMetalVideoProcessError::DiagnosticPixelsRequireSharedTexture);
+        };
+        if x >= self.width || y >= self.height {
+            return Err(MacMetalVideoProcessError::InvalidOutputDimensions);
         }
-        let row_bytes = usize::try_from(self.width)
+        let offset = usize::try_from(y)
             .ok()
-            .and_then(|width| width.checked_mul(4))
+            .and_then(|row| row.checked_mul(self.diagnostic_bytes_per_row))
+            .and_then(|row| {
+                usize::try_from(x)
+                    .ok()
+                    .and_then(|column| column.checked_mul(4))
+                    .and_then(|column| row.checked_add(column))
+            })
             .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
-        let length = row_bytes
-            .checked_mul(self.height as usize)
-            .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
-        let mut bytes = vec![0; length];
-        self.texture.get_bytes(
-            bytes.as_mut_ptr().cast::<c_void>(),
-            row_bytes as u64,
-            MTLRegion::new_2d(0, 0, self.width as u64, self.height as u64),
-            0,
-        );
-        Ok(bytes)
+        let base = buffer.contents().cast::<u8>();
+        if base.is_null() {
+            return Err(MacMetalVideoProcessError::DiagnosticPixelsRequireSharedTexture);
+        }
+        // SAFETY: The shared buffer is retained by self, the offset is within
+        // its checked row/column bounds, and callers must wait for GPU
+        // completion before borrowing diagnostic output.
+        Ok(unsafe { &*base.add(offset).cast::<[u8; 4]>() })
     }
 }
 
@@ -545,6 +563,19 @@ struct MacMetalInFlightPermit {
     frames_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     frames_retired: std::sync::Arc<AtomicU64>,
     submitted: bool,
+}
+
+struct MacMetalSharedInputTexture {
+    texture: Texture,
+    _buffer: Buffer,
+}
+
+impl Deref for MacMetalSharedInputTexture {
+    type Target = TextureRef;
+
+    fn deref(&self) -> &Self::Target {
+        &self.texture
+    }
 }
 
 impl MacMetalVideoProcessor {
@@ -763,7 +794,7 @@ impl MacMetalVideoProcessor {
     /// Convert BT.2020 P010 PQ/HLG into sRGB BGRA8 on Metal. The shader
     /// linearizes the HDR transfer, converts BT.2020 primaries to BT.709,
     /// applies a bounded shoulder with 80% linear SDR reference white, and
-    /// encodes sRGB. Shared output is intended only for diagnostics/readback.
+    /// encodes sRGB. Shared output is intended only for direct-buffer diagnostics.
     pub fn submit_imported_p010_to_sdr_bgra_with_colorimetry(
         &self,
         input: ImportedMetalFrame,
@@ -935,24 +966,39 @@ impl MacMetalVideoProcessor {
         self.submit_video_composition(width, height, tiles)
     }
 
-    /// Diagnostic composition using synthetic P010 sources. Readback is
-    /// limited to this diagnostic; realtime composition keeps the output on
-    /// the GPU.
+    /// Diagnostic composition using synthetic P010 sources. Pixel checks
+    /// borrow the shared output buffer; realtime composition keeps the output
+    /// on the GPU.
     pub fn synthetic_p010_composition_diagnostic(
         &self,
     ) -> Result<MacMetalCompositionDiagnosticReport, MacMetalVideoProcessError> {
         autoreleasepool(|_| {
-            let white_luma = p010_codes_to_bytes(&[940; 4]);
-            let gray_luma = p010_codes_to_bytes(&[502; 4]);
-            let neutral_chroma = p010_codes_to_bytes(&[512, 512]);
             let white_luma =
-                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, &white_luma, 4)?;
+                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, 4, |bytes, row| {
+                    for y in 0..2 {
+                        for x in 0..2 {
+                            write_shared_u16(bytes, y * row + x * 2, 940 << 6);
+                        }
+                    }
+                })?;
             let gray_luma =
-                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, &gray_luma, 4)?;
+                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 2, 4, |bytes, row| {
+                    for y in 0..2 {
+                        for x in 0..2 {
+                            write_shared_u16(bytes, y * row + x * 2, 502 << 6);
+                        }
+                    }
+                })?;
             let white_chroma =
-                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &neutral_chroma, 4)?;
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, 4, |bytes, _| {
+                    write_shared_u16(bytes, 0, 512 << 6);
+                    write_shared_u16(bytes, 2, 512 << 6);
+                })?;
             let gray_chroma =
-                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &neutral_chroma, 4)?;
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, 4, |bytes, _| {
+                    write_shared_u16(bytes, 0, 512 << 6);
+                    write_shared_u16(bytes, 2, 512 << 6);
+                })?;
             let output =
                 self.create_output_texture(6, 2, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
@@ -985,14 +1031,9 @@ impl MacMetalVideoProcessor {
                     command_buffer.status(),
                 ));
             }
-            let pixels = output.readback_bgra()?;
-            let pixel_at = |x: usize| {
-                let offset = x * 4;
-                <[u8; 4]>::try_from(&pixels[offset..offset + 4]).expect("BGRA pixel is four bytes")
-            };
-            let left_white_bgra = pixel_at(0);
-            let uncovered_black_bgra = pixel_at(2);
-            let right_gray_bgra = pixel_at(4);
+            let left_white_bgra = *output.diagnostic_bgra_pixel(0, 0)?;
+            let uncovered_black_bgra = *output.diagnostic_bgra_pixel(2, 0)?;
+            let right_gray_bgra = *output.diagnostic_bgra_pixel(4, 0)?;
             if left_white_bgra[..3].iter().any(|channel| *channel < 254)
                 || left_white_bgra[3] < 254
                 || uncovered_black_bgra[..3].iter().any(|channel| *channel > 1)
@@ -1015,7 +1056,7 @@ impl MacMetalVideoProcessor {
                 height: 2,
                 tiles: 2,
                 gpu_blits: 0,
-                cpu_readback_bytes: pixels.len(),
+                adapter_cpu_copy_bytes: 0,
                 left_white_bgra,
                 uncovered_black_bgra,
                 right_gray_bgra,
@@ -1023,20 +1064,35 @@ impl MacMetalVideoProcessor {
         })
     }
 
-    /// Diagnostic composition with synthetic NV12 sources. The shared output
-    /// readback is intentional and must never be used in the realtime path.
+    /// Diagnostic composition with synthetic NV12 sources. Pixel checks
+    /// borrow the shared output buffer; the synthetic path never transfers the
+    /// output into a separate CPU allocation.
     pub fn synthetic_nv12_composition_diagnostic(
         &self,
     ) -> Result<MacMetalCompositionDiagnosticReport, MacMetalVideoProcessError> {
         autoreleasepool(|_| {
             let white_luma =
-                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 2, &[235, 235, 235, 235], 2)?;
+                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 2, 2, |bytes, row| {
+                    bytes[0] = 235;
+                    bytes[1] = 235;
+                    bytes[row] = 235;
+                    bytes[row + 1] = 235;
+                })?;
             let white_chroma =
-                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, &[128, 128], 2)?;
+                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, 2, |bytes, _| {
+                    bytes[..2].fill(128)
+                })?;
             let gray_luma =
-                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 2, &[126, 126, 126, 126], 2)?;
+                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 2, 2, |bytes, row| {
+                    bytes[0] = 126;
+                    bytes[1] = 126;
+                    bytes[row] = 126;
+                    bytes[row + 1] = 126;
+                })?;
             let gray_chroma =
-                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, &[128, 128], 2)?;
+                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, 2, |bytes, _| {
+                    bytes[..2].fill(128)
+                })?;
             let output =
                 self.create_output_texture(6, 2, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
@@ -1080,14 +1136,9 @@ impl MacMetalVideoProcessor {
                     command_buffer.status(),
                 ));
             }
-            let pixels = output.readback_bgra()?;
-            let pixel_at = |x: usize| {
-                let offset = x * 4;
-                <[u8; 4]>::try_from(&pixels[offset..offset + 4]).expect("BGRA pixel is four bytes")
-            };
-            let left_white_bgra = pixel_at(0);
-            let uncovered_black_bgra = pixel_at(2);
-            let right_gray_bgra = pixel_at(4);
+            let left_white_bgra = *output.diagnostic_bgra_pixel(0, 0)?;
+            let uncovered_black_bgra = *output.diagnostic_bgra_pixel(2, 0)?;
+            let right_gray_bgra = *output.diagnostic_bgra_pixel(4, 0)?;
             if left_white_bgra[..3].iter().any(|channel| *channel < 254)
                 || left_white_bgra[3] < 254
                 || uncovered_black_bgra[..3].iter().any(|channel| *channel > 1)
@@ -1110,7 +1161,7 @@ impl MacMetalVideoProcessor {
                 height: 2,
                 tiles: 2,
                 gpu_blits: 0,
-                cpu_readback_bytes: pixels.len(),
+                adapter_cpu_copy_bytes: 0,
                 left_white_bgra,
                 uncovered_black_bgra,
                 right_gray_bgra,
@@ -1206,9 +1257,48 @@ impl MacMetalVideoProcessor {
             descriptor.set_sample_count(1);
             descriptor.set_storage_mode(storage_mode);
             descriptor.set_usage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-            let texture = self.device.new_texture(&descriptor);
+            let (texture, diagnostic_buffer, diagnostic_bytes_per_row) = match storage {
+                MacMetalOutputStorage::SharedForDiagnostics => {
+                    let packed_row_bytes = (width as usize)
+                        .checked_mul(4)
+                        .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
+                    let alignment = self
+                        .device
+                        .minimum_linear_texture_alignment_for_pixel_format(
+                            MTLPixelFormat::BGRA8Unorm,
+                        )
+                        .max(1);
+                    let alignment = usize::try_from(alignment)
+                        .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+                    let bytes_per_row = packed_row_bytes
+                        .checked_add(alignment - 1)
+                        .and_then(|value| value.checked_div(alignment))
+                        .and_then(|rows| rows.checked_mul(alignment))
+                        .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
+                    let buffer_length = bytes_per_row
+                        .checked_mul(height as usize)
+                        .filter(|length| *length <= MAX_OUTPUT_BYTES)
+                        .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
+                    let buffer = self
+                        .device
+                        .new_buffer(buffer_length as u64, MTLResourceOptions::StorageModeShared);
+                    let texture =
+                        buffer.new_texture_with_descriptor(&descriptor, 0, bytes_per_row as u64);
+                    (texture, Some(buffer), bytes_per_row)
+                }
+                MacMetalOutputStorage::Private => (
+                    self.device.new_texture(&descriptor),
+                    None,
+                    (width as usize) * 4,
+                ),
+                MacMetalOutputStorage::CoreVideoBacked => {
+                    return Err(MacMetalVideoProcessError::CoreVideoStorageRequiresPixelBufferPool);
+                }
+            };
             Ok(MacMetalOutputTexture {
                 texture,
+                diagnostic_buffer,
+                diagnostic_bytes_per_row,
                 _cv_texture: None,
                 frame: None,
                 width,
@@ -1547,9 +1637,15 @@ impl MacMetalVideoProcessor {
         &self,
     ) -> Result<MacMetalDiagnosticReport, MacMetalVideoProcessError> {
         autoreleasepool(|_| {
-            let luma = self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 1, &[16, 235], 2)?;
+            let luma =
+                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 1, 2, |bytes, _| {
+                    bytes[0] = 16;
+                    bytes[1] = 235;
+                })?;
             let chroma =
-                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, &[128, 128], 2)?;
+                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, 2, |bytes, _| {
+                    bytes[..2].fill(128)
+                })?;
             let output =
                 self.create_output_texture(2, 1, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
@@ -1567,9 +1663,8 @@ impl MacMetalVideoProcessor {
                     command_buffer.status(),
                 ));
             }
-            let pixels = output.readback_bgra()?;
-            let black_pixel_bgra: [u8; 4] = pixels[0..4].try_into().expect("four bytes per pixel");
-            let white_pixel_bgra: [u8; 4] = pixels[4..8].try_into().expect("four bytes per pixel");
+            let black_pixel_bgra = *output.diagnostic_bgra_pixel(0, 0)?;
+            let white_pixel_bgra = *output.diagnostic_bgra_pixel(1, 0)?;
             if black_pixel_bgra[..3].iter().any(|channel| *channel > 1)
                 || black_pixel_bgra[3] < 254
                 || white_pixel_bgra[..3].iter().any(|channel| *channel < 254)
@@ -1584,7 +1679,7 @@ impl MacMetalVideoProcessor {
                 width: 2,
                 height: 1,
                 compute_dispatches: 1,
-                cpu_readback_bytes: pixels.len(),
+                adapter_cpu_copy_bytes: 0,
                 black_pixel_bgra,
                 white_pixel_bgra,
             })
@@ -1592,8 +1687,8 @@ impl MacMetalVideoProcessor {
     }
 
     /// Convert synthetic black/white P010 values through the production Metal
-    /// shader. The tiny CPU readback is diagnostic only and does not represent
-    /// the realtime pipeline; no transfer conversion or HDR tone mapping runs.
+    /// shader. Pixel assertions borrow directly from the shared diagnostic
+    /// buffer; no CPU readback allocation or transfer conversion runs.
     pub fn synthetic_p010_diagnostic(
         &self,
         conversion: MacMetalYuvConversion,
@@ -1603,19 +1698,16 @@ impl MacMetalVideoProcessor {
                 MacMetalYuvRange::Full => [0, 1023],
                 MacMetalYuvRange::Limited => [64, 940],
             };
-            let luma_bytes: Vec<u8> = luma_values
-                .map(|code| code << 6)
-                .into_iter()
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            let chroma_bytes: Vec<u8> = [512_u16, 512_u16]
-                .map(|code| code << 6)
-                .into_iter()
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            let luma = self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 1, &luma_bytes, 4)?;
+            let luma =
+                self.create_input_texture(MTLPixelFormat::R16Unorm, 2, 1, 4, |bytes, _| {
+                    write_shared_u16(bytes, 0, luma_values[0] << 6);
+                    write_shared_u16(bytes, 2, luma_values[1] << 6);
+                })?;
             let chroma =
-                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, &chroma_bytes, 4)?;
+                self.create_input_texture(MTLPixelFormat::RG16Unorm, 1, 1, 4, |bytes, _| {
+                    write_shared_u16(bytes, 0, 512 << 6);
+                    write_shared_u16(bytes, 2, 512 << 6);
+                })?;
             let output =
                 self.create_output_texture(2, 1, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
@@ -1627,9 +1719,8 @@ impl MacMetalVideoProcessor {
                     command_buffer.status(),
                 ));
             }
-            let pixels = output.readback_bgra()?;
-            let black_pixel_bgra: [u8; 4] = pixels[0..4].try_into().expect("four bytes per pixel");
-            let white_pixel_bgra: [u8; 4] = pixels[4..8].try_into().expect("four bytes per pixel");
+            let black_pixel_bgra = *output.diagnostic_bgra_pixel(0, 0)?;
+            let white_pixel_bgra = *output.diagnostic_bgra_pixel(1, 0)?;
             if black_pixel_bgra[..3].iter().any(|channel| *channel > 1)
                 || black_pixel_bgra[3] < 254
                 || white_pixel_bgra[..3].iter().any(|channel| *channel < 254)
@@ -1644,7 +1735,7 @@ impl MacMetalVideoProcessor {
                 width: 2,
                 height: 1,
                 compute_dispatches: 1,
-                cpu_readback_bytes: pixels.len(),
+                adapter_cpu_copy_bytes: 0,
                 black_pixel_bgra,
                 white_pixel_bgra,
             })
@@ -1657,9 +1748,15 @@ impl MacMetalVideoProcessor {
         &self,
     ) -> Result<MacMetalResizeDiagnosticReport, MacMetalVideoProcessError> {
         autoreleasepool(|_| {
-            let luma = self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 1, &[16, 235], 2)?;
+            let luma =
+                self.create_input_texture(MTLPixelFormat::R8Unorm, 2, 1, 2, |bytes, _| {
+                    bytes[0] = 16;
+                    bytes[1] = 235;
+                })?;
             let chroma =
-                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, &[128, 128], 2)?;
+                self.create_input_texture(MTLPixelFormat::RG8Unorm, 1, 1, 2, |bytes, _| {
+                    bytes[..2].fill(128)
+                })?;
             let output =
                 self.create_output_texture(4, 4, MacMetalOutputStorage::SharedForDiagnostics)?;
             let command_buffer = self.new_command_buffer();
@@ -1677,15 +1774,10 @@ impl MacMetalVideoProcessor {
                     command_buffer.status(),
                 ));
             }
-            let pixels = output.readback_bgra()?;
-            let pixel_at = |x: usize, y: usize| {
-                let offset = (y * 4 + x) * 4;
-                <[u8; 4]>::try_from(&pixels[offset..offset + 4]).expect("BGRA pixel is four bytes")
-            };
-            let top_bar = pixel_at(0, 0);
-            let fitted_black = pixel_at(0, 1);
-            let fitted_white = pixel_at(2, 1);
-            let bottom_bar = pixel_at(0, 3);
+            let top_bar = *output.diagnostic_bgra_pixel(0, 0)?;
+            let fitted_black = *output.diagnostic_bgra_pixel(0, 1)?;
+            let fitted_white = *output.diagnostic_bgra_pixel(2, 1)?;
+            let bottom_bar = *output.diagnostic_bgra_pixel(0, 3)?;
             if top_bar != [0, 0, 0, 255]
                 || bottom_bar != [0, 0, 0, 255]
                 || fitted_black[..3].iter().any(|channel| *channel > 1)
@@ -1705,7 +1797,7 @@ impl MacMetalVideoProcessor {
                 input_height: 1,
                 output_width: 4,
                 output_height: 4,
-                cpu_readback_bytes: pixels.len(),
+                adapter_cpu_copy_bytes: 0,
                 top_bar,
                 fitted_black,
                 fitted_white,
@@ -1719,15 +1811,9 @@ impl MacMetalVideoProcessor {
         pixel_format: MTLPixelFormat,
         width: u32,
         height: u32,
-        bytes: &[u8],
         row_bytes: usize,
-    ) -> Result<Texture, MacMetalVideoProcessError> {
-        let required_bytes = row_bytes
-            .checked_mul(height as usize)
-            .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
-        if bytes.len() != required_bytes {
-            return Err(MacMetalVideoProcessError::InputBufferSizeMismatch);
-        }
+        initialize: impl FnOnce(&mut [u8], usize),
+    ) -> Result<MacMetalSharedInputTexture, MacMetalVideoProcessError> {
         let descriptor = TextureDescriptor::new();
         descriptor.set_texture_type(MTLTextureType::D2);
         descriptor.set_pixel_format(pixel_format);
@@ -1739,14 +1825,50 @@ impl MacMetalVideoProcessor {
         descriptor.set_sample_count(1);
         descriptor.set_storage_mode(MTLStorageMode::Shared);
         descriptor.set_usage(MTLTextureUsage::ShaderRead);
-        let texture = self.device.new_texture(&descriptor);
-        texture.replace_region(
-            MTLRegion::new_2d(0, 0, width as u64, height as u64),
-            0,
-            bytes.as_ptr().cast::<c_void>(),
-            row_bytes as u64,
-        );
-        Ok(texture)
+        let alignment = self
+            .device
+            .minimum_linear_texture_alignment_for_pixel_format(pixel_format)
+            .max(1);
+        let alignment = usize::try_from(alignment)
+            .map_err(|_| MacMetalVideoProcessError::InvalidOutputDimensions)?;
+        let bytes_per_row = row_bytes
+            .checked_add(alignment - 1)
+            .and_then(|value| value.checked_div(alignment))
+            .and_then(|rows| rows.checked_mul(alignment))
+            .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
+        let buffer_length = bytes_per_row
+            .checked_mul(height as usize)
+            .filter(|length| *length <= MAX_OUTPUT_BYTES)
+            .ok_or(MacMetalVideoProcessError::InvalidOutputDimensions)?;
+        let buffer = self
+            .device
+            .new_buffer(buffer_length as u64, MTLResourceOptions::StorageModeShared);
+        let contents = buffer.contents().cast::<u8>();
+        if contents.is_null() {
+            return Err(MacMetalVideoProcessError::InvalidOutputDimensions);
+        }
+        // SAFETY: The buffer is retained below, Shared storage has CPU-visible
+        // contents, and the checked allocation covers every initialized byte.
+        let contents = unsafe { std::slice::from_raw_parts_mut(contents, buffer_length) };
+        initialize(contents, bytes_per_row);
+        let texture = buffer.new_texture_with_descriptor(&descriptor, 0, bytes_per_row as u64);
+        Ok(MacMetalSharedInputTexture {
+            texture,
+            _buffer: buffer,
+        })
+    }
+}
+
+fn write_shared_u16(buffer: &mut [u8], offset: usize, value: u16) {
+    assert!(offset.checked_add(2).is_some_and(|end| end <= buffer.len()));
+    // SAFETY: The checked range has two writable bytes; write_unaligned avoids
+    // requiring a typed alignment guarantee for a byte buffer.
+    unsafe {
+        buffer
+            .as_mut_ptr()
+            .add(offset)
+            .cast::<u16>()
+            .write_unaligned(value.to_le());
     }
 }
 
@@ -1799,6 +1921,8 @@ impl MacMetalOutputTexture {
         let (cv_texture, texture) = plane.into_parts();
         Self {
             texture,
+            diagnostic_buffer: None,
+            diagnostic_bytes_per_row: 0,
             _cv_texture: Some(cv_texture),
             frame: Some(frame),
             width,
@@ -2178,19 +2302,12 @@ fn validate_imported_yuv420_planes(
     Ok((luma, chroma, format))
 }
 
-fn p010_codes_to_bytes(codes: &[u16]) -> Vec<u8> {
-    codes
-        .iter()
-        .flat_map(|code| (*code << 6).to_le_bytes())
-        .collect()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacMetalDiagnosticReport {
     pub width: u32,
     pub height: u32,
     pub compute_dispatches: u64,
-    pub cpu_readback_bytes: usize,
+    pub adapter_cpu_copy_bytes: usize,
     pub black_pixel_bgra: [u8; 4],
     pub white_pixel_bgra: [u8; 4],
 }
@@ -2201,7 +2318,7 @@ pub struct MacMetalResizeDiagnosticReport {
     pub input_height: u32,
     pub output_width: u32,
     pub output_height: u32,
-    pub cpu_readback_bytes: usize,
+    pub adapter_cpu_copy_bytes: usize,
     pub top_bar: [u8; 4],
     pub fitted_black: [u8; 4],
     pub fitted_white: [u8; 4],
@@ -2214,7 +2331,7 @@ pub struct MacMetalCompositionDiagnosticReport {
     pub height: u32,
     pub tiles: u32,
     pub gpu_blits: u32,
-    pub cpu_readback_bytes: usize,
+    pub adapter_cpu_copy_bytes: usize,
     pub left_white_bgra: [u8; 4],
     pub uncovered_black_bgra: [u8; 4],
     pub right_gray_bgra: [u8; 4],
@@ -2227,7 +2344,6 @@ pub enum MacMetalVideoProcessError {
     ShaderFunction(String),
     PipelineCreation(String),
     InvalidOutputDimensions,
-    InputBufferSizeMismatch,
     UnsupportedHdrColorimetry(Colorimetry),
     UnexpectedTextureFormat,
     InputDimensionsMismatch,
@@ -2251,7 +2367,7 @@ pub enum MacMetalVideoProcessError {
         index: usize,
     },
     FrameInFlightLimitReached,
-    ReadbackRequiresSharedTexture,
+    DiagnosticPixelsRequireSharedTexture,
     CommandBufferFailed(metal::MTLCommandBufferStatus),
     DiagnosticPixelMismatch {
         black: [u8; 4],
@@ -2286,8 +2402,6 @@ impl fmt::Display for MacMetalVideoProcessError {
             Self::InvalidOutputDimensions => formatter.write_str(
                 "Metal output dimensions are empty or exceed the bounded allocation size",
             ),
-            Self::InputBufferSizeMismatch => formatter
-                .write_str("synthetic Metal input byte length does not match its texture layout"),
             Self::UnsupportedHdrColorimetry(colorimetry) => write!(
                 formatter,
                 "HDR tone mapping requires explicit BT.2020 matrix/primaries and PQ or HLG transfer metadata; got {colorimetry:?}"
@@ -2336,8 +2450,8 @@ impl fmt::Display for MacMetalVideoProcessError {
             Self::FrameInFlightLimitReached => formatter.write_str(
                 "Metal frame processing is backpressured because the in-flight frame limit is full",
             ),
-            Self::ReadbackRequiresSharedTexture => formatter.write_str(
-                "CPU readback is available only for diagnostic shared-storage output textures",
+            Self::DiagnosticPixelsRequireSharedTexture => formatter.write_str(
+                "diagnostic pixel access requires a shared buffer-backed output texture",
             ),
             Self::CommandBufferFailed(status) => write!(
                 formatter,

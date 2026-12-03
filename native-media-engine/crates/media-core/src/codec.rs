@@ -273,23 +273,6 @@ impl EncodedVideoPacket {
             EncodedPacketPayload::Native(payload) => Some(payload.as_ref()),
         }
     }
-
-    pub fn into_data(self) -> Vec<u8> {
-        match self.payload {
-            EncodedPacketPayload::Cpu(bytes) => {
-                Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.as_ref().clone())
-            }
-            EncodedPacketPayload::Native(payload) => {
-                let mut bytes = Vec::with_capacity(payload.byte_len());
-                for index in 0..payload.segment_count() {
-                    if let Some(segment) = payload.segment(index) {
-                        bytes.extend_from_slice(segment);
-                    }
-                }
-                bytes
-            }
-        }
-    }
 }
 
 impl std::fmt::Debug for EncodedVideoPacket {
@@ -365,17 +348,34 @@ impl std::fmt::Display for EncodedVideoPacketError {
 
 impl std::error::Error for EncodedVideoPacketError {}
 
+/// A retained platform-owned set of codec headers.
+///
+/// The backing media object must stay alive and keep every returned slice
+/// stable for the lifetime of this owner. This lets native encoders publish
+/// configuration without copying small parameter-set payloads into Rust
+/// vectors.
+pub trait NativeEncodedVideoParameterSets: Send + Sync {
+    fn parameter_set_count(&self) -> usize;
+    fn parameter_set(&self, index: usize) -> Option<&[u8]>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+#[derive(Clone)]
+enum EncodedVideoParameterSets {
+    Owned(Arc<Vec<Vec<u8>>>),
+    Native(Arc<dyn NativeEncodedVideoParameterSets>),
+}
+
 /// Codec initialization data required to decode length-prefixed AVC/HEVC
-/// samples. Parameter sets are copied from the platform format description so
-/// a decoder can be constructed without retaining an OS-owned media object.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// samples. Parameter sets may be owned by a native format description or by
+/// the architecture-neutral byte representation used by synthetic callers.
 pub struct EncodedVideoStreamConfig {
     codec: VideoCodec,
     width: u32,
     height: u32,
     /// Number of bytes used to prefix each NAL unit in encoded samples.
     nal_unit_length_bytes: u8,
-    parameter_sets: Vec<Vec<u8>>,
+    parameter_sets: EncodedVideoParameterSets,
 }
 
 impl EncodedVideoStreamConfig {
@@ -386,46 +386,77 @@ impl EncodedVideoStreamConfig {
         nal_unit_length_bytes: u8,
         parameter_sets: Vec<Vec<u8>>,
     ) -> Result<Self, EncodedVideoStreamConfigError> {
-        if width == 0 || height == 0 {
-            return Err(EncodedVideoStreamConfigError::ZeroDimensions);
-        }
-        if !(1..=4).contains(&nal_unit_length_bytes) {
-            return Err(EncodedVideoStreamConfigError::InvalidNalLengthField);
-        }
-        if parameter_sets.is_empty() || parameter_sets.iter().any(Vec::is_empty) {
-            return Err(EncodedVideoStreamConfigError::MissingParameterSets);
-        }
-        if parameter_sets.iter().any(|set| set.len() > 1024 * 1024) {
-            return Err(EncodedVideoStreamConfigError::ParameterSetTooLarge);
-        }
-
-        let has_parameter_set = |kind| {
-            parameter_sets.iter().any(|set| match codec {
-                VideoCodec::H264 => set.first().is_some_and(|byte| byte & 0x1f == kind),
-                VideoCodec::Hevc => set.first().is_some_and(|byte| (byte >> 1) & 0x3f == kind),
-            })
-        };
-        let complete = match codec {
-            VideoCodec::H264 => has_parameter_set(7) && has_parameter_set(8),
-            VideoCodec::Hevc => {
-                has_parameter_set(32) && has_parameter_set(33) && has_parameter_set(34)
-            }
-        };
-        if !complete {
-            return Err(EncodedVideoStreamConfigError::IncompleteParameterSets);
-        }
+        validate_encoded_video_stream_config(
+            codec,
+            width,
+            height,
+            nal_unit_length_bytes,
+            parameter_sets.iter().map(Vec::as_slice),
+        )?;
 
         Ok(Self {
             codec,
             width,
             height,
             nal_unit_length_bytes,
-            parameter_sets,
+            parameter_sets: EncodedVideoParameterSets::Owned(Arc::new(parameter_sets)),
         })
     }
 
-    pub fn parameter_sets(&self) -> &[Vec<u8>] {
-        &self.parameter_sets
+    /// Retain native codec headers without flattening or copying them.
+    pub fn from_native(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        nal_unit_length_bytes: u8,
+        parameter_sets: Arc<dyn NativeEncodedVideoParameterSets>,
+    ) -> Result<Self, EncodedVideoStreamConfigError> {
+        let count = parameter_sets.parameter_set_count();
+        validate_encoded_video_stream_config(
+            codec,
+            width,
+            height,
+            nal_unit_length_bytes,
+            (0..count).map(|index| parameter_sets.parameter_set(index).unwrap_or(&[])),
+        )?;
+
+        Ok(Self {
+            codec,
+            width,
+            height,
+            nal_unit_length_bytes,
+            parameter_sets: EncodedVideoParameterSets::Native(parameter_sets),
+        })
+    }
+
+    pub fn parameter_set_count(&self) -> usize {
+        match &self.parameter_sets {
+            EncodedVideoParameterSets::Owned(sets) => sets.len(),
+            EncodedVideoParameterSets::Native(sets) => sets.parameter_set_count(),
+        }
+    }
+
+    pub fn parameter_set(&self, index: usize) -> Option<&[u8]> {
+        match &self.parameter_sets {
+            EncodedVideoParameterSets::Owned(sets) => sets.get(index).map(std::vec::Vec::as_slice),
+            EncodedVideoParameterSets::Native(sets) => sets.parameter_set(index),
+        }
+    }
+
+    /// Return the retained native owner for platform adapters that can reuse
+    /// a native codec description without rebuilding it from parameter sets.
+    pub fn native_parameter_sets_owner(&self) -> Option<&dyn NativeEncodedVideoParameterSets> {
+        match &self.parameter_sets {
+            EncodedVideoParameterSets::Owned(_) => None,
+            EncodedVideoParameterSets::Native(sets) => Some(sets.as_ref()),
+        }
+    }
+
+    pub fn parameter_sets(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        (0..self.parameter_set_count()).map(|index| {
+            self.parameter_set(index)
+                .expect("validated codec parameter set remains available")
+        })
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -444,6 +475,99 @@ impl EncodedVideoStreamConfig {
         self.nal_unit_length_bytes
     }
 }
+
+fn validate_encoded_video_stream_config<'a>(
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    nal_unit_length_bytes: u8,
+    parameter_sets: impl Iterator<Item = &'a [u8]>,
+) -> Result<(), EncodedVideoStreamConfigError> {
+    if width == 0 || height == 0 {
+        return Err(EncodedVideoStreamConfigError::ZeroDimensions);
+    }
+    if !(1..=4).contains(&nal_unit_length_bytes) {
+        return Err(EncodedVideoStreamConfigError::InvalidNalLengthField);
+    }
+
+    let mut count = 0_usize;
+    let mut has_sequence = false;
+    let mut has_picture = false;
+    let mut has_video_parameter = false;
+    for parameter_set in parameter_sets {
+        if parameter_set.is_empty() {
+            return Err(EncodedVideoStreamConfigError::MissingParameterSets);
+        }
+        if parameter_set.len() > 1024 * 1024 {
+            return Err(EncodedVideoStreamConfigError::ParameterSetTooLarge);
+        }
+        count = count.saturating_add(1);
+        let Some(header) = parameter_set.first() else {
+            return Err(EncodedVideoStreamConfigError::MissingParameterSets);
+        };
+        match codec {
+            VideoCodec::H264 => match header & 0x1f {
+                7 => has_sequence = true,
+                8 => has_picture = true,
+                _ => {}
+            },
+            VideoCodec::Hevc => match (header >> 1) & 0x3f {
+                32 => has_video_parameter = true,
+                33 => has_sequence = true,
+                34 => has_picture = true,
+                _ => {}
+            },
+        }
+    }
+    if count == 0 {
+        return Err(EncodedVideoStreamConfigError::MissingParameterSets);
+    }
+    let complete = match codec {
+        VideoCodec::H264 => has_sequence && has_picture,
+        VideoCodec::Hevc => has_video_parameter && has_sequence && has_picture,
+    };
+    if !complete {
+        return Err(EncodedVideoStreamConfigError::IncompleteParameterSets);
+    }
+    Ok(())
+}
+
+impl Clone for EncodedVideoStreamConfig {
+    fn clone(&self) -> Self {
+        Self {
+            codec: self.codec,
+            width: self.width,
+            height: self.height,
+            nal_unit_length_bytes: self.nal_unit_length_bytes,
+            parameter_sets: self.parameter_sets.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EncodedVideoStreamConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EncodedVideoStreamConfig")
+            .field("codec", &self.codec)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("nal_unit_length_bytes", &self.nal_unit_length_bytes)
+            .field("parameter_set_count", &self.parameter_set_count())
+            .finish()
+    }
+}
+
+impl PartialEq for EncodedVideoStreamConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.codec == other.codec
+            && self.width == other.width
+            && self.height == other.height
+            && self.nal_unit_length_bytes == other.nal_unit_length_bytes
+            && self.parameter_sets().eq(other.parameter_sets())
+    }
+}
+
+impl Eq for EncodedVideoStreamConfig {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EncodedVideoStreamConfigError {

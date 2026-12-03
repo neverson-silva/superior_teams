@@ -19,7 +19,7 @@ fn metal_compositor_places_synthetic_nv12_tiles_and_clears_uncovered_pixels() {
 
     assert_eq!((report.width, report.height), (6, 2));
     assert_eq!((report.tiles, report.gpu_blits), (2, 0));
-    assert_eq!(report.cpu_readback_bytes, 48);
+    assert_eq!(report.adapter_cpu_copy_bytes, 0);
     assert!(
         report.left_white_bgra[..3]
             .iter()

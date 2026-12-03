@@ -127,20 +127,18 @@ fn p010_bt2020_pq_and_hlg_metadata_drive_metal_hdr_to_sdr_tone_mapping() {
             )
             .expect("explicit BT.2020 PQ/HLG metadata should select the HDR path")
             .wait()
-            .expect("Metal should complete HDR conversion and tone mapping")
-            .readback_bgra()
-            .expect("diagnostic output should permit explicit readback");
+            .expect("Metal should complete HDR conversion and tone mapping");
 
         let gray_at = |x: usize| {
-            let offset = x * 4;
-            let blue = output[offset];
-            let green = output[offset + 1];
-            let red = output[offset + 2];
+            let pixel = *output
+                .diagnostic_bgra_pixel(x as u32, 0)
+                .expect("shared diagnostic output exposes its backing pixel");
+            let [blue, green, red, alpha] = pixel;
             assert!(
                 blue.abs_diff(green) <= 2 && green.abs_diff(red) <= 2,
                 "neutral HDR input should remain neutral after BT.2020 to BT.709 conversion: {blue}/{green}/{red}"
             );
-            assert_eq!(output[offset + 3], 255, "BGRA output alpha is opaque");
+            assert_eq!(alpha, 255, "BGRA output alpha is opaque");
             red
         };
         let black = gray_at(0);

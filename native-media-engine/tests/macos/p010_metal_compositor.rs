@@ -12,7 +12,7 @@ fn metal_compositor_converts_p010_tiles_directly_into_the_final_texture() {
 
     assert_eq!((report.width, report.height, report.tiles), (6, 2, 2));
     assert_eq!(report.gpu_blits, 0);
-    assert_eq!(report.cpu_readback_bytes, 48);
+    assert_eq!(report.adapter_cpu_copy_bytes, 0);
     assert!(
         report.left_white_bgra[..3]
             .iter()

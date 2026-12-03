@@ -611,8 +611,8 @@ fn run_metal_self_test() -> Result<(), String> {
         result.compute_dispatches
     );
     println!(
-        "Diagnostic CPU readback: {} bytes",
-        result.cpu_readback_bytes
+        "Diagnostic CPU copies: {} bytes",
+        result.adapter_cpu_copy_bytes
     );
     println!("Black BGRA: {:?}", result.black_pixel_bgra);
     println!("White BGRA: {:?}", result.white_pixel_bgra);

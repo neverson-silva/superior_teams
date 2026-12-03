@@ -20,7 +20,7 @@ fn metal_compute_converts_synthetic_p010_full_and_limited_range_to_bgra8() {
 
         assert_eq!((report.width, report.height), (2, 1));
         assert_eq!(report.compute_dispatches, 1);
-        assert_eq!(report.cpu_readback_bytes, 8);
+        assert_eq!(report.adapter_cpu_copy_bytes, 0);
         assert!(
             report.black_pixel_bgra[..3]
                 .iter()

@@ -42,7 +42,7 @@ use superiorteams_media_core::{
         EncodedVideoPacketQueueError, EncodedVideoPacketQueueMetrics,
         EncodedVideoPacketQueuePushErrorKind, EncodedVideoStreamConfig,
         EncodedVideoStreamConfigError, HardwareAccelerationPolicy, NativeEncodedPacketPayload,
-        VideoCodec, VideoCodecProfile, VideoEncoderConfig,
+        NativeEncodedVideoParameterSets, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
     },
     frame::VideoFrame,
 };
@@ -707,13 +707,11 @@ fn cache_stream_config(
         return Ok(());
     }
 
-    let (parameter_sets, nal_length_bytes) = match callbacks.codec {
-        VideoCodec::H264 => copy_parameter_sets(format_description, true)?,
-        VideoCodec::Hevc => copy_parameter_sets(format_description, false)?,
-    };
+    let (parameter_sets, nal_length_bytes) =
+        retain_parameter_sets(format_description, callbacks.codec)?;
     let nal_length_bytes = u8::try_from(nal_length_bytes)
         .map_err(|_| EncodedVideoStreamConfigError::InvalidNalLengthField)?;
-    let stream_config = EncodedVideoStreamConfig::new(
+    let stream_config = EncodedVideoStreamConfig::from_native(
         callbacks.codec,
         callbacks.width,
         callbacks.height,
@@ -724,12 +722,39 @@ fn cache_stream_config(
     Ok(())
 }
 
-fn copy_parameter_sets(
+pub(super) struct MacNativeCodecParameterSets {
+    format_description: CFRetained<CMFormatDescription>,
+    codec: VideoCodec,
+    count: usize,
+}
+
+impl NativeEncodedVideoParameterSets for MacNativeCodecParameterSets {
+    fn parameter_set_count(&self) -> usize {
+        self.count
+    }
+
+    fn parameter_set(&self, index: usize) -> Option<&[u8]> {
+        native_parameter_set(&self.format_description, self.codec, index)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl MacNativeCodecParameterSets {
+    pub(super) fn retained_format_description(&self) -> &CFRetained<CMFormatDescription> {
+        &self.format_description
+    }
+}
+
+fn retain_parameter_sets(
     format_description: &CMFormatDescription,
-    is_h264: bool,
-) -> Result<(Vec<Vec<u8>>, i32), EncodedVideoStreamConfigError> {
+    codec: VideoCodec,
+) -> Result<(Arc<dyn NativeEncodedVideoParameterSets>, i32), EncodedVideoStreamConfigError> {
     let mut parameter_set_count = 0;
     let mut nal_length_bytes = 0;
+    let is_h264 = codec == VideoCodec::H264;
     // SAFETY: `format_description` is retained throughout this function and
     // the query only writes the count and length field width.
     let status = unsafe {
@@ -757,45 +782,58 @@ fn copy_parameter_sets(
         return Err(EncodedVideoStreamConfigError::MissingParameterSets);
     }
 
-    let mut sets = Vec::with_capacity(parameter_set_count);
+    // SAFETY: The callback's format description is a live Core Foundation
+    // object. Retaining it keeps CoreMedia's parameter-set pointers valid for
+    // every clone of the stream config.
+    let format_description = unsafe { CFRetained::retain(NonNull::from(format_description)) };
+    let parameter_sets = Arc::new(MacNativeCodecParameterSets {
+        format_description,
+        codec,
+        count: parameter_set_count,
+    });
     for index in 0..parameter_set_count {
-        let mut parameter_set = ptr::null();
-        let mut parameter_set_size = 0;
-        // SAFETY: The retained format description owns the returned internal
-        // pointer until the bytes are copied below.
-        let status = unsafe {
-            if is_h264 {
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    format_description,
-                    index,
-                    &mut parameter_set,
-                    &mut parameter_set_size,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            } else {
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                    format_description,
-                    index,
-                    &mut parameter_set,
-                    &mut parameter_set_size,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            }
-        };
-        if status != 0 || parameter_set.is_null() || parameter_set_size == 0 {
+        if parameter_sets.parameter_set(index).is_none() {
             return Err(EncodedVideoStreamConfigError::MissingParameterSets);
         }
-        if parameter_set_size > 1024 * 1024 {
-            return Err(EncodedVideoStreamConfigError::ParameterSetTooLarge);
-        }
-        // SAFETY: CoreMedia guarantees this range remains valid while the
-        // retained format description is alive; ownership is copied at once.
-        let bytes = unsafe { std::slice::from_raw_parts(parameter_set, parameter_set_size) };
-        sets.push(bytes.to_vec());
     }
-    Ok((sets, nal_length_bytes))
+    Ok((parameter_sets, nal_length_bytes))
+}
+
+fn native_parameter_set<'a>(
+    format_description: &'a CMFormatDescription,
+    codec: VideoCodec,
+    index: usize,
+) -> Option<&'a [u8]> {
+    let mut parameter_set = ptr::null();
+    let mut parameter_set_size = 0;
+    // SAFETY: The caller retains format_description while this borrowed view
+    // is used. CoreMedia returns an immutable pointer into that description.
+    let status = unsafe {
+        match codec {
+            VideoCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format_description,
+                index,
+                &mut parameter_set,
+                &mut parameter_set_size,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            VideoCodec::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format_description,
+                index,
+                &mut parameter_set,
+                &mut parameter_set_size,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+        }
+    };
+    if status != 0 || parameter_set.is_null() || parameter_set_size == 0 {
+        return None;
+    }
+    // SAFETY: The retained CoreMedia format description owns this immutable
+    // range, and the returned slice cannot outlive its borrow.
+    Some(unsafe { std::slice::from_raw_parts(parameter_set, parameter_set_size) })
 }
 
 fn encoder_specification(policy: HardwareAccelerationPolicy) -> CFRetained<CFDictionary> {

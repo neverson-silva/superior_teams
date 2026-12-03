@@ -1,9 +1,27 @@
+use std::{any::Any, sync::Arc};
 use superiorteams_media_core::codec::{
     EncodedVideoPacket, EncodedVideoPacketError, EncodedVideoPacketMetadata,
     EncodedVideoPacketQueue, EncodedVideoPacketQueueError, EncodedVideoPacketQueuePushErrorKind,
     EncodedVideoStreamConfig, EncodedVideoStreamConfigError, HardwareAccelerationPolicy,
-    VideoCodec, VideoCodecProfile, VideoEncoderConfig, VideoEncoderConfigError,
+    NativeEncodedVideoParameterSets, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
+    VideoEncoderConfigError,
 };
+
+struct TestNativeParameterSets(Vec<Vec<u8>>);
+
+impl NativeEncodedVideoParameterSets for TestNativeParameterSets {
+    fn parameter_set_count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn parameter_set(&self, index: usize) -> Option<&[u8]> {
+        self.0.get(index).map(Vec::as_slice)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
 
 fn packet(sequence: u64, bytes: Vec<u8>) -> EncodedVideoPacket {
     EncodedVideoPacket::new(
@@ -41,6 +59,23 @@ fn encoded_video_stream_config_accepts_complete_avc_and_hevc_parameter_sets() {
     assert_eq!(avc.parameter_sets().len(), 2);
     assert_eq!(hevc.codec(), VideoCodec::Hevc);
     assert_eq!(hevc.parameter_sets().len(), 3);
+}
+
+#[test]
+fn native_video_parameter_sets_remain_borrowed_when_config_is_cloned() {
+    let native_sets = Arc::new(TestNativeParameterSets(vec![
+        vec![0x67, 0x64],
+        vec![0x68, 0xee],
+    ]));
+    let expected_sps = native_sets.0[0].as_ptr();
+    let config =
+        EncodedVideoStreamConfig::from_native(VideoCodec::H264, 1280, 720, 4, native_sets).unwrap();
+
+    let cloned = config.clone();
+    assert_eq!(config.parameter_set(0).unwrap().as_ptr(), expected_sps);
+    assert_eq!(cloned.parameter_set(0).unwrap().as_ptr(), expected_sps);
+    assert!(config.native_parameter_sets_owner().is_some());
+    assert_eq!(cloned.parameter_set(1), Some(&[0x68, 0xee][..]));
 }
 
 #[test]
@@ -308,7 +343,7 @@ fn encoded_packet_queue_bounds_count_and_packet_bytes() {
     queue.try_push(packet(1, vec![1, 2, 3])).unwrap();
     let full = queue.try_push(packet(2, vec![4])).unwrap_err();
     assert_eq!(full.kind, EncodedVideoPacketQueuePushErrorKind::Full);
-    assert_eq!(full.packet.into_data(), vec![4]);
+    assert_eq!(full.packet.data(), Some(&[4][..]));
 
     let oversized = queue.try_push(packet(3, vec![4, 5, 6, 7])).unwrap_err();
     assert_eq!(
@@ -318,7 +353,7 @@ fn encoded_packet_queue_bounds_count_and_packet_bytes() {
             maximum: 3,
         }
     );
-    assert_eq!(oversized.packet.into_data(), vec![4, 5, 6, 7]);
+    assert_eq!(oversized.packet.data(), Some(&[4, 5, 6, 7][..]));
     assert_eq!(queue.try_pop().unwrap().metadata.sequence, 1);
     assert!(queue.try_pop().is_none());
     assert_eq!(

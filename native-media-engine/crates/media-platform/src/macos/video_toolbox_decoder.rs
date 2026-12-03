@@ -312,12 +312,26 @@ impl Drop for MacVideoDecoder {
 fn create_video_format_description(
     config: &EncodedVideoStreamConfig,
 ) -> Result<CFRetained<CMFormatDescription>, MacVideoDecoderError> {
-    let parameter_sets = config.parameter_sets();
-    let pointers = parameter_sets
-        .iter()
-        .map(|set| NonNull::new(set.as_ptr().cast_mut()).expect("parameter sets are non-empty"))
-        .collect::<Vec<_>>();
-    let sizes = parameter_sets.iter().map(Vec::len).collect::<Vec<_>>();
+    if let Some(native) = config.native_parameter_sets_owner().and_then(|owner| {
+        owner
+            .as_any()
+            .downcast_ref::<super::video_toolbox::MacNativeCodecParameterSets>()
+    }) {
+        return Ok(native.retained_format_description().clone());
+    }
+
+    let parameter_set_count = config.parameter_set_count();
+    let mut pointers = Vec::with_capacity(parameter_set_count);
+    let mut sizes = Vec::with_capacity(parameter_set_count);
+    for index in 0..parameter_set_count {
+        let parameter_set = config
+            .parameter_set(index)
+            .expect("validated parameter sets remain available");
+        pointers.push(
+            NonNull::new(parameter_set.as_ptr().cast_mut()).expect("parameter sets are non-empty"),
+        );
+        sizes.push(parameter_set.len());
+    }
     let mut raw_description = ptr::null();
     let nal_length_bytes = i32::from(config.nal_unit_length_bytes());
     // SAFETY: The pointer and size arrays point into stable, non-empty slices
