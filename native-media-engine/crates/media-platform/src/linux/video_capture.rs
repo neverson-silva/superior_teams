@@ -1,34 +1,41 @@
 //! Explicit capture from a PipeWire video source node.
 //!
-//! This path accepts only mapped packed raw frames. DMA-BUF and planar formats
-//! are counted but not imported; accepted frames are copied to a bounded CPU
-//! queue and the report records that transfer.
+//! This path accepts mapped raw frames and retains PipeWire storage through
+//! native frame leases. DMA-BUF descriptors are surfaced for a validated GPU
+//! importer; current consumers can read the CPU-visible mapping without a
+//! payload copy.
 
 use std::{
-    cell::RefCell,
+    cell::{RefCell, UnsafeCell},
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
+use crossbeam_queue::ArrayQueue;
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use superiorteams_media_core::{
     frame::{
-        Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
+        Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
+        VideoFrameMetadata, VideoPlaneLayout,
     },
     video_queue::VideoFrameQueue,
 };
 
 use super::audio_capture::resolve_pipewire_timestamp;
 use super::screencast::{
-    PipeWireBufferDataCounts, PipeWireMemoryType, classify_pipewire_memory_type,
+    LinuxDmaBufPlaneDescriptor, NativeDmaBufPlaneDescriptor, PipeWireBufferDataCounts,
+    PipeWireMemoryType, classify_pipewire_memory_type,
 };
 
 const VIDEO_FRAME_QUEUE_CAPACITY: usize = 4;
+const VIDEO_BUFFER_COUNT: usize = 8;
 const VIDEO_STREAM_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Build an owned frame from mapped PipeWire data chunks. Packed formats use
@@ -174,6 +181,12 @@ pub struct LinuxPipeWireVideoCaptureMetrics {
     pub payload_bytes_received: u64,
     pub cpu_copy_bytes: u64,
     pub cpu_frames_copied: u64,
+    /// CPU-mapped source payload delivered without a Vulkan image import; this does not imply a payload copy.
+    pub cpu_mapped_frames: u64,
+    pub cpu_mapped_bytes: u64,
+    pub native_buffers_held: u64,
+    pub native_buffers_released: u64,
+    pub release_queue_overflows: u64,
     pub frame_copy_failures: u64,
     pub malformed_buffers: u64,
     pub queue_dropped_oldest: u64,
@@ -200,6 +213,11 @@ struct CaptureStats {
     payload_bytes_received: AtomicU64,
     cpu_copy_bytes: AtomicU64,
     cpu_frames_copied: AtomicU64,
+    cpu_mapped_frames: AtomicU64,
+    cpu_mapped_bytes: AtomicU64,
+    native_buffers_held: AtomicU64,
+    native_buffers_released: AtomicU64,
+    release_queue_overflows: AtomicU64,
     frame_copy_failures: AtomicU64,
     malformed_buffers: AtomicU64,
     timestamp_metadata_buffers: AtomicU64,
@@ -221,7 +239,181 @@ struct StreamUserData {
     negotiated_format: spa::param::video::VideoInfoRaw,
     stats: Arc<CaptureStats>,
     frames: Arc<VideoFrameQueue>,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding_buffers: Arc<AtomicUsize>,
+    native_buffers: Arc<AtomicUsize>,
     capture_started: Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativePlaneView {
+    data: usize,
+    length: usize,
+    row_stride: usize,
+    rows: usize,
+    dma_buf: Option<NativeDmaBufPlaneDescriptor>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeFrameView {
+    planes: [NativePlaneView; 2],
+    plane_count: usize,
+}
+
+/// PipeWire frame storage retained by `VideoFrame` leases. The pointers refer
+/// to mapped PipeWire-owned buffers and are valid only while a frame lease is
+/// held; the owning worker requeues the buffer after the final lease drops.
+pub struct LinuxPipeWireNativeVideoFrame {
+    view: UnsafeCell<NativeFrameView>,
+    buffer_id: usize,
+    leases: AtomicUsize,
+    release_queue: Arc<ArrayQueue<usize>>,
+    stats: Arc<CaptureStats>,
+    outstanding_buffers: Arc<AtomicUsize>,
+}
+
+impl LinuxPipeWireNativeVideoFrame {
+    fn new(
+        buffer_id: usize,
+        release_queue: Arc<ArrayQueue<usize>>,
+        stats: Arc<CaptureStats>,
+        outstanding_buffers: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            view: UnsafeCell::new(NativeFrameView::default()),
+            buffer_id,
+            leases: AtomicUsize::new(0),
+            release_queue,
+            stats,
+            outstanding_buffers,
+        }
+    }
+
+    /// Return one mapped plane while the caller retains the corresponding
+    /// `VideoFrame`. The returned slice borrows this native frame resource.
+    pub fn plane_bytes(&self, index: usize) -> Option<&[u8]> {
+        // SAFETY: a live VideoFrame lease prevents this buffer from being
+        // requeued and the worker updates the view only with zero leases.
+        let view = unsafe { *self.view.get() };
+        let plane = *view
+            .planes
+            .get(index)
+            .filter(|_| index < view.plane_count)?;
+        if plane.data == 0 {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(plane.data as *const u8, plane.length) })
+    }
+
+    pub fn plane_row_stride(&self, index: usize) -> Option<usize> {
+        // SAFETY: immutable while any VideoFrame lease exists.
+        let view = unsafe { *self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .map(|plane| plane.row_stride)
+    }
+
+    pub fn plane_count(&self) -> usize {
+        // SAFETY: the view is immutable while any VideoFrame lease exists.
+        unsafe { (*self.view.get()).plane_count }
+    }
+
+    pub fn dma_buf_plane(&self, index: usize) -> Option<LinuxDmaBufPlaneDescriptor<'_>> {
+        let view = unsafe { &*self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .and_then(|plane| plane.dma_buf.as_ref())
+            .map(|native| LinuxDmaBufPlaneDescriptor { native })
+    }
+
+    /// # Safety
+    /// The PipeWire buffer must be dequeued and this slot must have no frame
+    /// leases; the process callback enforces both conditions.
+    unsafe fn update(&self, view: NativeFrameView) {
+        // SAFETY: guaranteed by the caller's owner-only buffer lease.
+        unsafe { *self.view.get() = view };
+    }
+}
+
+// SAFETY: PipeWire will not mutate or reuse a dequeued buffer until the worker
+// requeues it after all VideoFrame leases have been released.
+unsafe impl Send for LinuxPipeWireNativeVideoFrame {}
+unsafe impl Sync for LinuxPipeWireNativeVideoFrame {}
+
+impl NativeFrameResource for LinuxPipeWireNativeVideoFrame {
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::Opaque
+    }
+
+    fn device_identity(&self) -> Option<&str> {
+        None
+    }
+
+    fn debug_label(&self) -> &str {
+        "PipeWire mapped video buffer"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retain_lease(&self) {
+        if self.leases.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.outstanding_buffers.fetch_add(1, Ordering::AcqRel);
+            self.stats
+                .native_buffers_held
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release_lease(&self) {
+        if self.leases.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        if self.release_queue.push(self.buffer_id).is_err() {
+            self.stats
+                .release_queue_overflows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct DequeuedPipeWireVideoBuffer<'a> {
+    stream: &'a pw::stream::Stream,
+    buffer_id: usize,
+    retained: bool,
+}
+
+impl<'a> DequeuedPipeWireVideoBuffer<'a> {
+    fn dequeue(stream: &'a pw::stream::Stream) -> Option<Self> {
+        // SAFETY: the guard returns this buffer unless ownership is transferred
+        // to a native VideoFrame lease.
+        let buffer = unsafe { stream.dequeue_raw_buffer() };
+        (!buffer.is_null()).then_some(Self {
+            stream,
+            buffer_id: buffer as usize,
+            retained: false,
+        })
+    }
+
+    fn raw(&self) -> *mut pw::sys::pw_buffer {
+        self.buffer_id as *mut pw::sys::pw_buffer
+    }
+
+    fn retain(&mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for DequeuedPipeWireVideoBuffer<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            // SAFETY: this buffer was dequeued from this still-live stream.
+            unsafe { self.stream.queue_raw_buffer(self.raw()) };
+        }
+    }
 }
 
 /// Capture packed frames from a named PipeWire `Video/Source` node.
@@ -241,6 +433,36 @@ pub fn capture_pipewire_video(
         return Err("PipeWire video target must be a node id, object serial, or node name".into());
     }
 
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let target_object = target_object.to_owned();
+    thread::Builder::new()
+        .name("superiorteams-pipewire-video".to_owned())
+        .spawn(move || capture_pipewire_video_worker(duration, target_object, sender))
+        .map_err(|error| format!("could not start PipeWire video worker: {error}"))?;
+    let timeout = duration
+        .saturating_add(VIDEO_STREAM_START_TIMEOUT)
+        .saturating_add(Duration::from_secs(2));
+    receiver.recv_timeout(timeout).map_err(|error| {
+        format!("PipeWire video worker did not return a capture result: {error}")
+    })?
+}
+
+fn capture_pipewire_video_worker(
+    duration: Duration,
+    target_object: String,
+    result_sender: mpsc::SyncSender<Result<LinuxPipeWireVideoCaptureResult, String>>,
+) {
+    let result = capture_pipewire_video_session(duration, &target_object, result_sender.clone());
+    if let Err(reason) = result {
+        let _ = result_sender.send(Err(reason));
+    }
+}
+
+fn capture_pipewire_video_session(
+    duration: Duration,
+    target_object: &str,
+    result_sender: mpsc::SyncSender<Result<LinuxPipeWireVideoCaptureResult, String>>,
+) -> Result<(), String> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|error| format!("PipeWire main loop creation failed: {error}"))?;
@@ -257,6 +479,9 @@ pub fn capture_pipewire_video(
             .map_err(|error| format!("could not create video frame queue: {error}"))?,
     );
     let capture_started = Instant::now();
+    let release_queue = Arc::new(ArrayQueue::new(VIDEO_BUFFER_COUNT * 2));
+    let outstanding_buffers = Arc::new(AtomicUsize::new(0));
+    let native_buffers = Arc::new(AtomicUsize::new(0));
     let stream = pw::stream::StreamRc::new(
         core,
         "SuperiorTeams Native Media Engine PipeWire camera capture",
@@ -274,7 +499,41 @@ pub fn capture_pipewire_video(
             negotiated_format: Default::default(),
             stats: Arc::clone(&stats),
             frames: Arc::clone(&frames),
+            release_queue: Arc::clone(&release_queue),
+            outstanding_buffers: Arc::clone(&outstanding_buffers),
+            native_buffers: Arc::clone(&native_buffers),
             capture_started,
+        })
+        .add_buffer(|_, user_data, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            // SAFETY: PipeWire owns this pw_buffer until remove_buffer. Its
+            // user_data is reserved here for the stable slot Arc.
+            unsafe {
+                let slot = Arc::new(LinuxPipeWireNativeVideoFrame::new(
+                    buffer as usize,
+                    Arc::clone(&user_data.release_queue),
+                    Arc::clone(&user_data.stats),
+                    Arc::clone(&user_data.outstanding_buffers),
+                ));
+                (*buffer).user_data = Arc::into_raw(slot) as *mut std::ffi::c_void;
+                user_data.native_buffers.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .remove_buffer(|_, user_data, buffer| {
+            if buffer.is_null() {
+                return;
+            }
+            // SAFETY: add_buffer installs exactly one persistent Arc pointer.
+            unsafe {
+                let raw = (*buffer).user_data as *const LinuxPipeWireNativeVideoFrame;
+                if !raw.is_null() {
+                    (*buffer).user_data = std::ptr::null_mut();
+                    drop(Arc::from_raw(raw));
+                    user_data.native_buffers.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
         })
         .state_changed(|_, user_data, _, state| {
             let state_code = match state {
@@ -359,28 +618,37 @@ pub fn capture_pipewire_video(
             }
         })
         .process(|stream, user_data| {
-            let Some(mut buffer) = stream.dequeue_buffer() else {
+            let Some(mut buffer) = DequeuedPipeWireVideoBuffer::dequeue(stream) else {
                 return;
             };
-            let header = buffer.find_meta::<spa::buffer::meta::MetaHeader>();
+            // SAFETY: the raw buffer is dequeued and owned by this callback.
+            let raw = unsafe { &mut *buffer.raw() };
+            let spa_buffer = unsafe { raw.buffer.as_ref() };
+            let header = spa_buffer.and_then(|spa_buffer| unsafe {
+                let metadata =
+                    spa::sys::spa_buffer_find_meta(spa_buffer, spa::sys::SPA_META_Header);
+                if metadata.is_null() || (*metadata).data.is_null() {
+                    None
+                } else {
+                    Some(&*((*metadata).data as *const spa::sys::spa_meta_header))
+                }
+            });
             if header.is_some() {
                 user_data
                     .stats
                     .timestamp_metadata_buffers
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if header.is_some_and(|header| {
-                header
-                    .flags()
-                    .contains(spa::buffer::meta::MetaHeaderFlags::CORRUPTED)
-            }) {
+            if header
+                .is_some_and(|header| header.flags & spa::sys::SPA_META_HEADER_FLAG_CORRUPTED != 0)
+            {
                 user_data
                     .stats
                     .malformed_buffers
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let header_pts_ns = header.map(spa::buffer::meta::MetaHeader::pts);
+            let header_pts_ns = header.map(|header| header.pts);
             let callback_timestamp_ns = user_data
                 .capture_started
                 .elapsed()
@@ -396,11 +664,16 @@ pub fn capture_pipewire_video(
             }
             let size = user_data.negotiated_format.size();
             let mut payload_bytes = 0_u64;
-            let plane_count = buffer.datas_mut().len();
-            let mut source_planes = Vec::with_capacity(plane_count);
-            let mut mapping_failed = false;
-            for data in buffer.datas_mut() {
-                let data_type = data.type_();
+            let plane_count = spa_buffer.map_or(0, |spa_buffer| spa_buffer.n_datas as usize);
+            let mut planes = [NativePlaneView::default(); 2];
+            let mut layouts = Vec::with_capacity(2);
+            let mut mapping_failed = spa_buffer.is_none() || plane_count == 0 || plane_count > 2;
+            for (index, plane) in planes.iter_mut().enumerate().take(plane_count.min(2)) {
+                let data = unsafe { &mut *spa_buffer.unwrap().datas.add(index) };
+                let data_type = spa::buffer::DataType::from_raw(data.type_);
+                let dma_buf_fd = (data_type == spa::buffer::DataType::DmaBuf)
+                    .then(|| i32::try_from(data.fd).ok())
+                    .flatten();
                 match classify_pipewire_memory_type(data_type) {
                     PipeWireMemoryType::Invalid => {
                         user_data
@@ -445,16 +718,14 @@ pub fn capture_pipewire_video(
                         );
                     }
                 }
-                let (chunk_offset, chunk_size, row_stride) = {
-                    let chunk = data.chunk();
-                    (chunk.offset(), chunk.size(), chunk.stride())
+                let Some(chunk) = (unsafe { data.chunk.as_ref() }) else {
+                    mapping_failed = true;
+                    continue;
                 };
+                let (chunk_offset, chunk_size, row_stride) =
+                    (chunk.offset, chunk.size, chunk.stride);
                 payload_bytes = payload_bytes.saturating_add(u64::from(chunk_size));
-                if data
-                    .chunk()
-                    .flags()
-                    .contains(spa::buffer::ChunkFlags::CORRUPTED)
-                {
+                if chunk.flags as u32 & spa::sys::SPA_CHUNK_FLAG_CORRUPTED != 0 {
                     user_data
                         .stats
                         .malformed_buffers
@@ -468,43 +739,200 @@ pub fn capture_pipewire_video(
                 }
                 if !matches!(
                     data_type,
-                    spa::buffer::DataType::MemPtr | spa::buffer::DataType::MemFd
+                    spa::buffer::DataType::MemPtr
+                        | spa::buffer::DataType::MemFd
+                        | spa::buffer::DataType::DmaBuf
                 ) {
                     mapping_failed = true;
                     continue;
                 }
-                let Some(source) = data.data() else {
+                if data_type == spa::buffer::DataType::DmaBuf && dma_buf_fd.is_none() {
                     mapping_failed = true;
                     continue;
+                }
+                if (data.data.is_null() && data_type != spa::buffer::DataType::DmaBuf)
+                    || row_stride <= 0
+                {
+                    mapping_failed = true;
+                    continue;
+                }
+                let offset = usize::try_from(chunk_offset).unwrap_or(usize::MAX);
+                let len = usize::try_from(chunk_size).unwrap_or(usize::MAX);
+                let end = offset.checked_add(len);
+                if end.is_none_or(|end| end > data.maxsize as usize) {
+                    mapping_failed = true;
+                    continue;
+                }
+                let start_ptr = if data.data.is_null() {
+                    std::ptr::null()
+                } else {
+                    unsafe { (data.data as *const u8).add(offset) }
                 };
-                source_planes.push((&*source, chunk_offset, chunk_size, row_stride));
+                let stride = row_stride as usize;
+                *plane = NativePlaneView {
+                    data: start_ptr as usize,
+                    length: len,
+                    row_stride: stride,
+                    rows: 0,
+                    dma_buf: (data_type == spa::buffer::DataType::DmaBuf)
+                        .then_some(dma_buf_fd)
+                        .flatten()
+                        .map(|fd| NativeDmaBufPlaneDescriptor {
+                            fd,
+                            offset: (data.mapoffset as usize).saturating_add(chunk_offset as usize),
+                            row_stride: stride,
+                            size: len,
+                            modifier: user_data.negotiated_format.modifier(),
+                        }),
+                };
+                layouts.push(VideoPlaneLayout {
+                    offset: None,
+                    row_stride: stride,
+                    rows: 0,
+                });
             }
-            if mapping_failed || source_planes.len() != plane_count {
+            if mapping_failed {
                 user_data
                     .stats
                     .frame_copy_failures
                     .fetch_add(1, Ordering::Relaxed);
-            } else if !source_planes.is_empty() {
+            } else if plane_count > 0 {
                 let sequence = user_data.stats.sequence.fetch_add(1, Ordering::Relaxed);
-                match copy_pipewire_video_frame(
-                    sequence,
-                    timestamp_ns,
+                let Some((pixel_format, bit_depth, rows_per_plane)) = pipewire_video_layout(
                     user_data.negotiated_format.format(),
                     size.width,
                     size.height,
-                    &source_planes,
+                    plane_count,
+                ) else {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let combined = plane_count == 1
+                    && matches!(pixel_format, PixelFormat::Nv12 | PixelFormat::P010);
+                if combined {
+                    let chroma_rows = rows_per_plane[1];
+                    let y_len = planes[0].row_stride.saturating_mul(size.height as usize);
+                    let uv_len = planes[0].row_stride.saturating_mul(chroma_rows);
+                    if y_len.saturating_add(uv_len) > planes[0].length {
+                        user_data
+                            .stats
+                            .frame_copy_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    let base = planes[0].data;
+                    let dma_buf_plane_0 = planes[0].dma_buf.map(|mut descriptor| {
+                        descriptor.size = y_len;
+                        descriptor
+                    });
+                    let dma_buf_plane_1 = planes[0].dma_buf.map(|mut descriptor| {
+                        descriptor.offset = descriptor.offset.saturating_add(y_len);
+                        descriptor.size = uv_len;
+                        descriptor
+                    });
+                    planes[1] = NativePlaneView {
+                        data: if base != 0 { base + y_len } else { 0 },
+                        length: uv_len,
+                        row_stride: planes[0].row_stride,
+                        rows: chroma_rows,
+                        dma_buf: dma_buf_plane_1,
+                    };
+                    planes[0].length = y_len;
+                    planes[0].dma_buf = dma_buf_plane_0;
+                    layouts[0].rows = size.height as usize;
+                    layouts.push(VideoPlaneLayout {
+                        offset: None,
+                        row_stride: planes[1].row_stride,
+                        rows: chroma_rows,
+                    });
+                } else {
+                    for index in 0..plane_count {
+                        let rows = rows_per_plane[index];
+                        let required = planes[index].row_stride.saturating_mul(rows);
+                        if required > planes[index].length {
+                            mapping_failed = true;
+                            break;
+                        }
+                        planes[index].length = required;
+                        planes[index].rows = rows;
+                        layouts[index].rows = rows;
+                    }
+                }
+                if mapping_failed {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let format = VideoFormat {
+                    pixel_format,
+                    width: size.width,
+                    height: size.height,
+                    planes: layouts,
+                    colorimetry: Colorimetry::default(),
+                    bit_depth,
+                };
+                if format.validate(None).is_err() {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let slot_ptr = raw.user_data as *const LinuxPipeWireNativeVideoFrame;
+                if slot_ptr.is_null() {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: add_buffer installed a persistent Arc until remove_buffer.
+                unsafe { Arc::increment_strong_count(slot_ptr) };
+                let slot = unsafe { Arc::from_raw(slot_ptr) };
+                if slot.leases.load(Ordering::Acquire) != 0 {
+                    user_data
+                        .stats
+                        .frame_copy_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                unsafe {
+                    slot.update(NativeFrameView {
+                        planes,
+                        plane_count: if combined { 2 } else { plane_count },
+                    })
+                };
+                let resource: Arc<dyn NativeFrameResource> = slot;
+                match VideoFrame::from_native(
+                    VideoFrameMetadata {
+                        sequence,
+                        timestamp_ns,
+                        format,
+                    },
+                    resource,
                 ) {
                     Ok(frame) => {
-                        let copied_bytes = frame.cpu_bytes().map_or(0, |bytes| bytes.len());
-                        user_data
-                            .stats
-                            .cpu_copy_bytes
-                            .fetch_add(copied_bytes as u64, Ordering::Relaxed);
-                        user_data
-                            .stats
-                            .cpu_frames_copied
-                            .fetch_add(1, Ordering::Relaxed);
+                        buffer.retain();
                         let _ = user_data.frames.push_latest(frame);
+                        if planes
+                            .iter()
+                            .take(if combined { 2 } else { plane_count })
+                            .all(|plane| plane.data != 0)
+                        {
+                            user_data
+                                .stats
+                                .cpu_mapped_frames
+                                .fetch_add(1, Ordering::Relaxed);
+                            user_data
+                                .stats
+                                .cpu_mapped_bytes
+                                .fetch_add(payload_bytes, Ordering::Relaxed);
+                        }
                     }
                     Err(_) => {
                         user_data
@@ -603,8 +1031,7 @@ pub fn capture_pipewire_video(
         }
     }
 
-    drop(listener);
-    drop(stream);
+    let _ = stream.set_active(false);
     let queue = frames.metrics();
     let unknown = stats.unknown_buffers.load(Ordering::Relaxed);
     let metrics = LinuxPipeWireVideoCaptureMetrics {
@@ -613,6 +1040,11 @@ pub fn capture_pipewire_video(
         payload_bytes_received: stats.payload_bytes_received.load(Ordering::Relaxed),
         cpu_copy_bytes: stats.cpu_copy_bytes.load(Ordering::Relaxed),
         cpu_frames_copied: stats.cpu_frames_copied.load(Ordering::Relaxed),
+        cpu_mapped_frames: stats.cpu_mapped_frames.load(Ordering::Relaxed),
+        cpu_mapped_bytes: stats.cpu_mapped_bytes.load(Ordering::Relaxed),
+        native_buffers_held: stats.native_buffers_held.load(Ordering::Relaxed),
+        native_buffers_released: stats.native_buffers_released.load(Ordering::Relaxed),
+        release_queue_overflows: stats.release_queue_overflows.load(Ordering::Relaxed),
         frame_copy_failures: stats.frame_copy_failures.load(Ordering::Relaxed),
         malformed_buffers: stats.malformed_buffers.load(Ordering::Relaxed),
         queue_dropped_oldest: queue.dropped_oldest,
@@ -633,16 +1065,41 @@ pub fn capture_pipewire_video(
         },
     };
     if metrics.frames_received == 0 {
-        return Err("PipeWire video stream was active but delivered no frames".into());
+        drop(listener);
+        drop(stream);
+        let _ = result_sender.send(Err(
+            "PipeWire video stream was active but delivered no frames".into(),
+        ));
+        return Ok(());
     }
     let mut captured_frames = Vec::with_capacity(queue.queued);
     while let Some(frame) = frames.try_pop() {
         captured_frames.push(frame);
     }
-    Ok(LinuxPipeWireVideoCaptureResult {
+    let result = LinuxPipeWireVideoCaptureResult {
         metrics,
         frames: captured_frames,
-    })
+    };
+    if let Err(error) = result_sender.send(Ok(result)) {
+        drop(error.0);
+    }
+    while outstanding_buffers.load(Ordering::Acquire) > 0 {
+        while let Some(buffer_id) = release_queue.pop() {
+            // SAFETY: all queued IDs came from this still-live stream and the
+            // matching pw_buffer lease reached zero before entering the queue.
+            unsafe { stream.queue_raw_buffer(buffer_id as *mut pw::sys::pw_buffer) };
+            outstanding_buffers.fetch_sub(1, Ordering::AcqRel);
+            stats
+                .native_buffers_released
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+    }
+    drop(listener);
+    drop(stream);
+    Ok(())
 }
 
 fn enumerate_target_video_formats(
@@ -753,9 +1210,42 @@ fn enumerate_target_video_formats(
     Ok((node_id, formats))
 }
 
-fn video_buffer_negotiation_params() -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn pipewire_video_layout(
+    source_format: spa::param::video::VideoFormat,
+    width: u32,
+    height: u32,
+    data_count: usize,
+) -> Option<(PixelFormat, u8, [usize; 2])> {
+    use spa::param::video::VideoFormat as Format;
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let height = usize::try_from(height).ok()?;
+    let chroma_rows = height / 2 + height % 2;
+    let (pixel_format, bit_depth, plane_count) = match source_format {
+        Format::BGRA => (PixelFormat::Bgra8, 8, 1),
+        Format::RGBA => (PixelFormat::Rgba8, 8, 1),
+        Format::YUY2 => (PixelFormat::Yuyv, 8, 1),
+        Format::NV12 => (PixelFormat::Nv12, 8, 2),
+        Format::P010_10LE => (PixelFormat::P010, 10, 2),
+        _ => return None,
+    };
+    let valid_data_count = if plane_count == 1 {
+        data_count == 1
+    } else {
+        data_count == 1 || data_count == 2
+    };
+    if !valid_data_count {
+        return None;
+    }
+    Some((pixel_format, bit_depth, [height, chroma_rows]))
+}
+
+pub(crate) fn video_buffer_negotiation_params() -> Result<Vec<Vec<u8>>, String> {
     let buffer_types = (1_i32 << spa::buffer::DataType::MemFd.as_raw())
-        | (1_i32 << spa::buffer::DataType::MemPtr.as_raw());
+        | (1_i32 << spa::buffer::DataType::MemPtr.as_raw())
+        | (1_i32 << spa::buffer::DataType::DmaBuf.as_raw());
     let buffer_param = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),

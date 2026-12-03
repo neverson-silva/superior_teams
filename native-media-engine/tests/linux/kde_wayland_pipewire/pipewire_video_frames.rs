@@ -10,24 +10,28 @@ use superiorteams_media_platform::{
 fn copies_a_mapped_packed_frame_with_offset_and_row_padding() {
     let source: Vec<u8> = (0..40).collect();
     let frame =
-        copy_pipewire_packed_video_frame(9, 1234, SpaVideoFormat::BGRx, 2, 2, &source, 4, 24, 12)
+        copy_pipewire_packed_video_frame(9, 1234, SpaVideoFormat::BGRA, 2, 2, &source, 4, 24, 12)
             .unwrap();
 
     assert_eq!(frame.metadata().sequence, 9);
     assert_eq!(frame.metadata().timestamp_ns, 1234);
     assert_eq!(frame.metadata().format.pixel_format, PixelFormat::Bgra8);
     assert_eq!(frame.metadata().format.planes[0].row_stride, 12);
-    let mut expected = source[4..28].to_vec();
-    for alpha in [3, 7, 15, 19] {
-        expected[alpha] = u8::MAX;
-    }
-    assert_eq!(frame.cpu_bytes(), Some(expected.as_slice()));
+    assert_eq!(frame.cpu_bytes(), Some(&source[4..28]));
+}
+
+#[test]
+fn rejects_packed_formats_with_an_undefined_alpha_padding_channel() {
+    assert!(matches!(
+        copy_pipewire_packed_video_frame(0, 0, SpaVideoFormat::BGRx, 2, 2, &[0; 16], 0, 16, 8),
+        Err(PipeWireVideoFrameError::UnsupportedFormat(_))
+    ));
 }
 
 #[test]
 fn rejects_data_outside_the_pipewire_buffer() {
     assert_eq!(
-        copy_pipewire_packed_video_frame(0, 0, SpaVideoFormat::BGRx, 2, 2, &[0; 20], 4, 24, 8,)
+        copy_pipewire_packed_video_frame(0, 0, SpaVideoFormat::BGRA, 2, 2, &[0; 20], 4, 24, 8,)
             .unwrap_err(),
         PipeWireVideoFrameError::ChunkOutOfBounds
     );

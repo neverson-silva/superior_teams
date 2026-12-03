@@ -95,6 +95,10 @@ name = "linux_vulkan_extensions"
 path = "linux/vulkan_extensions.rs"
 
 [[test]]
+name = "linux_vulkan_dmabuf_import"
+path = "linux/vulkan_dmabuf_import.rs"
+
+[[test]]
 name = "linux_v4l2_capture"
 path = "linux/v4l2_capture.rs"
 

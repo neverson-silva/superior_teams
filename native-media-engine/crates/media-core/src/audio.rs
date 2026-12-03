@@ -1,6 +1,13 @@
 //! Platform-neutral, bounded handoff for realtime audio blocks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    any::Any,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use crossbeam_queue::ArrayQueue;
 
@@ -46,12 +53,78 @@ pub struct AudioBlockMetadata {
     pub frames_per_channel: usize,
 }
 
-/// Owned canonical audio block. The sample vector can be recycled by the
-/// adapter after processing via [`AudioBlock::into_samples`].
-#[derive(Debug, PartialEq)]
+/// Adapter-owned sample storage that remains valid while an [`AudioBlock`]
+/// retains its native buffer. Implementations must keep the backing allocation
+/// immutable and alive for the full lifetime of every returned sample slice.
+/// `release_lease` is called once when the owning block is dropped; any
+/// thread-affine buffer return must be marshalled by the adapter.
+pub trait NativeAudioSamples: Any + Send + Sync {
+    fn samples(&self) -> &[f32];
+    fn as_any(&self) -> &dyn Any;
+
+    fn release_lease(&self) {}
+}
+
+enum AudioBlockStorage {
+    Owned(Vec<f32>),
+    Native(Arc<dyn NativeAudioSamples>),
+}
+
+impl AudioBlockStorage {
+    fn samples(&self) -> &[f32] {
+        match self {
+            Self::Owned(samples) => samples,
+            Self::Native(samples) => samples.samples(),
+        }
+    }
+}
+
+impl fmt::Debug for AudioBlockStorage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned(samples) => formatter
+                .debug_struct("Owned")
+                .field("sample_count", &samples.len())
+                .finish(),
+            Self::Native(samples) => formatter
+                .debug_struct("Native")
+                .field("sample_count", &samples.samples().len())
+                .finish(),
+        }
+    }
+}
+
+/// Audio block backed by owned canonical samples or a retained native buffer.
+/// `into_samples` explicitly materializes native storage when necessary;
+/// adapters should use `try_into_owned_samples` when they only recycle owned
+/// allocations.
 pub struct AudioBlock {
     metadata: AudioBlockMetadata,
-    samples: Vec<f32>,
+    storage: AudioBlockStorage,
+}
+
+impl fmt::Debug for AudioBlock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AudioBlock")
+            .field("metadata", &self.metadata)
+            .field("storage", &self.storage)
+            .finish()
+    }
+}
+
+impl PartialEq for AudioBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.metadata == other.metadata && self.samples() == other.samples()
+    }
+}
+
+impl Drop for AudioBlock {
+    fn drop(&mut self) {
+        if let AudioBlockStorage::Native(samples) = &self.storage {
+            samples.release_lease();
+        }
+    }
 }
 
 impl AudioBlock {
@@ -61,16 +134,8 @@ impl AudioBlock {
         format: AudioFormat,
         samples: Vec<f32>,
     ) -> Result<Self, AudioBlockError> {
-        if samples.is_empty() {
-            return Err(AudioBlockError::EmptySamples);
-        }
+        validate_samples(&samples, format)?;
         let channels = usize::from(format.channels);
-        if !samples.len().is_multiple_of(channels) {
-            return Err(AudioBlockError::IncompleteInterleavedFrame {
-                sample_count: samples.len(),
-                channels: format.channels,
-            });
-        }
         Ok(Self {
             metadata: AudioBlockMetadata {
                 sequence,
@@ -78,7 +143,29 @@ impl AudioBlock {
                 format,
                 frames_per_channel: samples.len() / channels,
             },
-            samples,
+            storage: AudioBlockStorage::Owned(samples),
+        })
+    }
+
+    pub fn from_native(
+        sequence: u64,
+        timestamp_ns: u64,
+        format: AudioFormat,
+        samples: Arc<dyn NativeAudioSamples>,
+    ) -> Result<Self, AudioBlockError> {
+        if let Err(error) = validate_samples(samples.samples(), format) {
+            samples.release_lease();
+            return Err(error);
+        }
+        let channels = usize::from(format.channels);
+        Ok(Self {
+            metadata: AudioBlockMetadata {
+                sequence,
+                timestamp_ns,
+                format,
+                frames_per_channel: samples.samples().len() / channels,
+            },
+            storage: AudioBlockStorage::Native(samples),
         })
     }
 
@@ -87,12 +174,53 @@ impl AudioBlock {
     }
 
     pub fn samples(&self) -> &[f32] {
-        &self.samples
+        self.storage.samples()
     }
 
     pub fn into_samples(self) -> Vec<f32> {
-        self.samples
+        match self.try_into_owned_samples() {
+            Ok(samples) => samples,
+            Err(block) => {
+                let samples = block.samples().to_vec();
+                drop(block);
+                samples
+            }
+        }
     }
+
+    pub fn try_into_owned_samples(self) -> Result<Vec<f32>, Self> {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` will not run `AudioBlock::drop`; the storage is moved
+        // exactly once, and in the native case is placed in the returned block.
+        match unsafe { std::ptr::read(&this.storage) } {
+            AudioBlockStorage::Owned(samples) => Ok(samples),
+            storage @ AudioBlockStorage::Native(_) => Err(Self {
+                metadata: this.metadata,
+                storage,
+            }),
+        }
+    }
+
+    pub fn native_samples(&self) -> Option<&dyn NativeAudioSamples> {
+        match &self.storage {
+            AudioBlockStorage::Owned(_) => None,
+            AudioBlockStorage::Native(samples) => Some(samples.as_ref()),
+        }
+    }
+}
+
+fn validate_samples(samples: &[f32], format: AudioFormat) -> Result<(), AudioBlockError> {
+    if samples.is_empty() {
+        return Err(AudioBlockError::EmptySamples);
+    }
+    let channels = usize::from(format.channels);
+    if !samples.len().is_multiple_of(channels) {
+        return Err(AudioBlockError::IncompleteInterleavedFrame {
+            sample_count: samples.len(),
+            channels: format.channels,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,11 +288,11 @@ impl AudioBlockQueue {
     /// When full, the queue preserves already queued audio and returns the new
     /// block to the caller. Oversized blocks are returned in the same way.
     pub fn try_push(&self, block: AudioBlock) -> Result<(), AudioBlockQueuePushError> {
-        if block.samples.len() > self.max_samples_per_block {
+        if block.samples().len() > self.max_samples_per_block {
             self.oversized_rejected.fetch_add(1, Ordering::Relaxed);
             return Err(AudioBlockQueuePushError {
                 kind: AudioBlockQueuePushErrorKind::BlockTooLarge {
-                    sample_count: block.samples.len(),
+                    sample_count: block.samples().len(),
                     maximum: self.max_samples_per_block,
                 },
                 block,

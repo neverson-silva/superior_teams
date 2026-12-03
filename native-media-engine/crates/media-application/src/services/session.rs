@@ -186,6 +186,16 @@ impl<S: CameraCaptureSessionPort> ManagedMediaSession<S> {
 }
 
 impl<S: TonePlaybackSessionPort> ManagedMediaSession<S> {
+    pub(crate) fn try_submit_generated(
+        &self,
+        frames_per_channel: usize,
+        channels: u16,
+        generate: &mut dyn FnMut(&mut [f32]),
+    ) -> Result<(), S::SubmitError> {
+        self.native
+            .try_submit_generated(frames_per_channel, channels, generate)
+    }
+
     pub(crate) fn playback_progress(&self) -> (u64, u64) {
         self.native.playback_progress()
     }

@@ -1,12 +1,14 @@
 //! Single-planar V4L2 camera streaming.
 //!
-//! V4L2 MMAP buffers are borrowed from the driver only until the next dequeue.
-//! This adapter copies each accepted frame into a bounded, owned CPU allocation
-//! and counts those bytes. It does not claim DMA-BUF import or a GPU path.
+//! V4L2 MMAP buffers remain leased from the driver until the last native frame
+//! reference drops. DMA-BUF export/import and a GPU path are separate gates.
 
 use std::{
-    io,
+    cell::UnsafeCell,
+    io, mem,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
+    ptr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -16,10 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossbeam_queue::ArrayQueue;
+
 use superiorteams_media_core::{
     frame::{
-        Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameError, VideoFrameMetadata,
-        VideoPlaneLayout,
+        Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
+        VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
     },
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
@@ -28,11 +32,13 @@ use v4l::{
     buffer::{Flags as BufferFlags, Type},
     capability::Flags as DeviceFlags,
     format::{Format, FourCC},
-    io::{mmap::Stream as MmapStream, traits::CaptureStream},
+    memory::Memory,
+    v4l_sys::{v4l2_buffer, v4l2_exportbuffer, v4l2_requestbuffers},
+    v4l2,
     video::Capture as _,
 };
 
-const MMAP_BUFFER_COUNT: u32 = 4;
+const MMAP_BUFFER_COUNT: u32 = 8;
 const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FORMAT_PREFERENCE: [[u8; 4]; 4] = [*b"NV12", *b"P010", *b"YUYV", *b"GREY"];
@@ -178,8 +184,8 @@ fn fourcc_string(fourcc: [u8; 4]) -> String {
     String::from_utf8_lossy(&fourcc).into_owned()
 }
 
-/// Active V4L2 capture. Frames are owned CPU buffers copied from temporary
-/// MMAP spans into a bounded queue.
+/// Active V4L2 capture. Frames retain their dequeued MMAP buffer until the
+/// final `VideoFrame` lease is released.
 pub struct LinuxV4l2Capture {
     path: PathBuf,
     format: VideoFormat,
@@ -266,6 +272,13 @@ impl LinuxV4l2Capture {
                 .driver_monotonic_timestamps
                 .load(Ordering::Relaxed),
             fallback_timestamps: self.metrics.fallback_timestamps.load(Ordering::Relaxed),
+            native_frames: self.metrics.native_frames.load(Ordering::Relaxed),
+            cpu_mapped_frames: self.metrics.cpu_mapped_frames.load(Ordering::Relaxed),
+            cpu_mapped_bytes: self.metrics.cpu_mapped_bytes.load(Ordering::Relaxed),
+            native_buffers_held: self.metrics.native_buffers_held.load(Ordering::Relaxed),
+            native_buffers_released: self.metrics.native_buffers_released.load(Ordering::Relaxed),
+            mmap_buffer_count: self.metrics.mmap_buffers.load(Ordering::Relaxed) as usize,
+            dmabuf_exported_buffers: self.metrics.dmabuf_exported_buffers.load(Ordering::Relaxed),
             queue: self.frames.metrics(),
         }
     }
@@ -295,10 +308,21 @@ impl Drop for LinuxV4l2Capture {
 pub struct LinuxV4l2CaptureMetrics {
     pub frames_received: u64,
     pub frames_rejected: u64,
-    /// Bytes copied from borrowed V4L2 MMAP frames into owned CPU frame storage.
+    /// Bytes copied from V4L2 MMAP frames into owned CPU frame storage. This
+    /// path keeps the value at zero and exposes buffers through native leases.
     pub owned_cpu_copy_bytes: u64,
     pub driver_monotonic_timestamps: u64,
     pub fallback_timestamps: u64,
+    /// Frames backed by retained V4L2 MMAP buffers; this does not prove that
+    /// the kernel or device performed no internal transfer.
+    pub native_frames: u64,
+    /// CPU-addressable bytes exposed through native MMAP leases without import.
+    pub cpu_mapped_frames: u64,
+    pub cpu_mapped_bytes: u64,
+    pub native_buffers_held: u64,
+    pub native_buffers_released: u64,
+    pub mmap_buffer_count: usize,
+    pub dmabuf_exported_buffers: u64,
     pub queue: VideoFrameQueueMetrics,
 }
 
@@ -309,6 +333,202 @@ struct CaptureStats {
     owned_cpu_copy_bytes: AtomicU64,
     driver_monotonic_timestamps: AtomicU64,
     fallback_timestamps: AtomicU64,
+    native_frames: AtomicU64,
+    cpu_mapped_frames: AtomicU64,
+    cpu_mapped_bytes: AtomicU64,
+    native_buffers_held: AtomicU64,
+    native_buffers_released: AtomicU64,
+    mmap_buffers: AtomicU64,
+    dmabuf_exported_buffers: AtomicU64,
+}
+
+struct V4l2BufferPoolOwner {
+    handle: Arc<v4l::device::Handle>,
+}
+
+impl Drop for V4l2BufferPoolOwner {
+    fn drop(&mut self) {
+        let mut request = v4l2_requestbuffers {
+            count: 0,
+            type_: Type::VideoCapture as u32,
+            memory: Memory::Mmap as u32,
+            ..unsafe { mem::zeroed() }
+        };
+        // SAFETY: the handle is alive and this pool owns the driver's MMAP
+        // allocation. REQBUFS(0) runs after its final frame lease is dropped.
+        let _ = unsafe {
+            v4l2::ioctl(
+                self.handle.fd(),
+                v4l2::vidioc::VIDIOC_REQBUFS,
+                &mut request as *mut _ as *mut std::ffi::c_void,
+            )
+        };
+    }
+}
+
+struct V4l2MappedBuffer {
+    address: usize,
+    length: usize,
+    dma_buf_fd: Option<OwnedFd>,
+    _handle: Arc<v4l::device::Handle>,
+}
+
+impl Drop for V4l2MappedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: address/length are the mapping returned for this buffer.
+        let _ = unsafe { v4l2::munmap(self.address as *mut std::ffi::c_void, self.length) };
+    }
+}
+
+struct V4l2StreamingGuard {
+    handle: Arc<v4l::device::Handle>,
+    active: bool,
+}
+
+impl V4l2StreamingGuard {
+    fn stop(&mut self) -> Result<(), LinuxV4l2CaptureError> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut stream_type = Type::VideoCapture as u32;
+        // SAFETY: STREAMOFF is valid for the active capture stream.
+        unsafe {
+            v4l2::ioctl(
+                self.handle.fd(),
+                v4l2::vidioc::VIDIOC_STREAMOFF,
+                &mut stream_type as *mut _ as *mut std::ffi::c_void,
+            )
+        }
+        .map_err(|error| map_io_error("MMAP stream stop", error))?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for V4l2StreamingGuard {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct V4l2PlaneView {
+    address: usize,
+    length: usize,
+    row_stride: usize,
+    rows: usize,
+    dma_buf: Option<super::screencast::NativeDmaBufPlaneDescriptor>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct V4l2FrameView {
+    planes: [V4l2PlaneView; 2],
+    plane_count: usize,
+}
+
+pub struct LinuxV4l2NativeVideoFrame {
+    index: usize,
+    mapping: V4l2MappedBuffer,
+    _pool: Arc<V4l2BufferPoolOwner>,
+    view: UnsafeCell<V4l2FrameView>,
+    leases: std::sync::atomic::AtomicUsize,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    stats: Arc<CaptureStats>,
+}
+
+// SAFETY: the mapping is shareable; the worker updates `view` only after DQBUF
+// and only when the per-frame lease count is zero.
+unsafe impl Send for LinuxV4l2NativeVideoFrame {}
+// SAFETY: consumers may read immutable mapped bytes while a VideoFrame lease
+// is alive; the driver cannot reuse this buffer until the lease is released.
+unsafe impl Sync for LinuxV4l2NativeVideoFrame {}
+
+impl LinuxV4l2NativeVideoFrame {
+    pub fn plane_bytes(&self, index: usize) -> Option<&[u8]> {
+        // SAFETY: a VideoFrame lease prevents the driver from reusing this
+        // buffer and the worker updates the view only with zero leases.
+        let view = unsafe { *self.view.get() };
+        let plane = *view
+            .planes
+            .get(index)
+            .filter(|_| index < view.plane_count)?;
+        Some(unsafe { std::slice::from_raw_parts(plane.address as *const u8, plane.length) })
+    }
+
+    pub fn plane_count(&self) -> usize {
+        unsafe { (*self.view.get()).plane_count }
+    }
+
+    pub fn dma_buf_plane(
+        &self,
+        index: usize,
+    ) -> Option<super::screencast::LinuxDmaBufPlaneDescriptor<'_>> {
+        let view = unsafe { &*self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .and_then(|plane| plane.dma_buf.as_ref())
+            .map(|native| super::screencast::LinuxDmaBufPlaneDescriptor { native })
+    }
+
+    pub fn plane_row_stride(&self, index: usize) -> Option<usize> {
+        let view = unsafe { *self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .map(|plane| plane.row_stride)
+    }
+
+    pub fn plane_rows(&self, index: usize) -> Option<usize> {
+        let view = unsafe { *self.view.get() };
+        view.planes
+            .get(index)
+            .filter(|_| index < view.plane_count)
+            .map(|plane| plane.rows)
+    }
+
+    unsafe fn update(&self, view: V4l2FrameView) {
+        // SAFETY: caller owns this DQBUF index and guarantees zero frame leases.
+        unsafe { *self.view.get() = view };
+    }
+}
+
+impl NativeFrameResource for LinuxV4l2NativeVideoFrame {
+    fn resource_kind(&self) -> NativeResourceKind {
+        NativeResourceKind::Opaque
+    }
+
+    fn device_identity(&self) -> Option<&str> {
+        None
+    }
+
+    fn debug_label(&self) -> &str {
+        "V4L2 mapped capture buffer"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retain_lease(&self) {
+        if self.leases.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.outstanding.fetch_add(1, Ordering::AcqRel);
+            self.stats
+                .native_buffers_held
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release_lease(&self) {
+        if self.leases.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.release_queue.push(self.index).is_err()
+        {
+            // Queue capacity equals the maximum buffer count; overflow would
+            // mean an ownership invariant was violated. Keep the buffer out
+            // of circulation rather than reusing memory still referenced.
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -482,72 +702,238 @@ fn capture_worker(
             return Err(error);
         }
     };
-    let mut stream = match create_mmap_stream(&device) {
-        Ok(stream) => stream,
+    let release_queue = Arc::new(ArrayQueue::new(MMAP_BUFFER_COUNT as usize * 2));
+    let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_pool_owner, buffers) = match create_mmap_buffers(
+        &device,
+        Arc::clone(&release_queue),
+        Arc::clone(&outstanding),
+        Arc::clone(&metrics),
+    ) {
+        Ok(buffers) => buffers,
         Err(error) => {
             let _ = ready_sender.send(Err(error.clone()));
             return Err(error);
         }
     };
     let stream_started = Instant::now();
-
-    // `next` queues the MMAP buffers and starts streaming on first use. A
-    // dequeue timeout still means the stream is initialized and can keep
-    // waiting for a camera that delivers its first frame later.
-    match next_owned_frame(&mut stream, &video_format, stream_started, &metrics) {
-        Ok(frame) => {
-            if ready_sender.send(Ok(video_format.clone())).is_err() {
-                return Ok(());
-            }
-            enqueue_frame(&frames, &metrics, frame);
-        }
-        Err(LinuxV4l2CaptureError::Timeout) => {
-            if ready_sender.send(Ok(video_format.clone())).is_err() {
-                return Ok(());
-            }
-            drop(stream);
-            stream = create_mmap_stream(&device)?;
-        }
-        Err(LinuxV4l2CaptureError::CorruptDriverFrame)
-        | Err(LinuxV4l2CaptureError::FrameBufferTruncated { .. })
-        | Err(LinuxV4l2CaptureError::InvalidFrameFormat(_)) => {
-            metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
-            if ready_sender.send(Ok(video_format.clone())).is_err() {
-                return Ok(());
-            }
-        }
-        Err(error) => {
-            let _ = ready_sender.send(Err(error.clone()));
-            return Err(error);
-        }
+    let handle = device.handle();
+    for index in 0..buffers.len() {
+        queue_v4l2_buffer(handle.fd(), index)?;
+    }
+    let mut stream_type = Type::VideoCapture as u32;
+    // SAFETY: the device is open and all allocated capture buffers are queued.
+    unsafe {
+        v4l2::ioctl(
+            handle.fd(),
+            v4l2::vidioc::VIDIOC_STREAMON,
+            &mut stream_type as *mut _ as *mut std::ffi::c_void,
+        )
+    }
+    .map_err(|error| map_io_error("MMAP stream start", error))?;
+    let mut stream_guard = V4l2StreamingGuard {
+        handle: Arc::clone(&handle),
+        active: true,
+    };
+    if ready_sender.send(Ok(video_format.clone())).is_err() {
+        stream_guard.stop()?;
+        return Ok(());
     }
 
+    let mut native_format = video_format.clone();
+    for plane in &mut native_format.planes {
+        plane.offset = None;
+    }
     loop {
+        while let Some(index) = release_queue.pop() {
+            if stream_guard.active {
+                queue_v4l2_buffer(handle.fd(), index)?;
+                outstanding.fetch_sub(1, Ordering::AcqRel);
+                metrics
+                    .native_buffers_released
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match stop_receiver.try_recv() {
-            Ok(()) | Err(TryRecvError::Disconnected) => return Ok(()),
+            Ok(()) | Err(TryRecvError::Disconnected) => {
+                stream_guard.stop()?;
+                return Ok(());
+            }
             Err(TryRecvError::Empty) => {}
         }
-        match next_owned_frame(&mut stream, &video_format, stream_started, &metrics) {
-            Ok(frame) => enqueue_frame(&frames, &metrics, frame),
-            Err(LinuxV4l2CaptureError::Timeout) => {
-                drop(stream);
-                stream = create_mmap_stream(&device)?;
+        match handle.poll(
+            libc::POLLIN,
+            DEQUEUE_TIMEOUT.as_millis().try_into().unwrap_or(i32::MAX),
+        ) {
+            Ok(0) => continue,
+            Ok(_) => {}
+            Err(error) => return Err(map_io_error("frame readiness poll", error)),
+        }
+        let mut raw = v4l2_buffer {
+            type_: Type::VideoCapture as u32,
+            memory: Memory::Mmap as u32,
+            ..unsafe { mem::zeroed() }
+        };
+        // SAFETY: raw has the required V4L2 buffer type and memory fields.
+        if let Err(error) = unsafe {
+            v4l2::ioctl(
+                handle.fd(),
+                v4l2::vidioc::VIDIOC_DQBUF,
+                &mut raw as *mut _ as *mut std::ffi::c_void,
+            )
+        } {
+            if error.raw_os_error() == Some(libc::EAGAIN) {
+                continue;
+            }
+            return Err(map_io_error("frame dequeue", error));
+        }
+        let index = raw.index as usize;
+        let Some(buffer) = buffers.get(index) else {
+            return Err(LinuxV4l2CaptureError::Io {
+                operation: "frame dequeue",
+                reason: format!("driver returned an out-of-range MMAP index {index}"),
+            });
+        };
+        match native_v4l2_frame(
+            raw,
+            buffer,
+            &video_format,
+            &native_format,
+            stream_started,
+            &metrics,
+        ) {
+            Ok(frame) => {
+                enqueue_frame(&frames, &metrics, frame);
             }
             Err(LinuxV4l2CaptureError::CorruptDriverFrame)
             | Err(LinuxV4l2CaptureError::FrameBufferTruncated { .. })
             | Err(LinuxV4l2CaptureError::InvalidFrameFormat(_)) => {
                 metrics.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                queue_v4l2_buffer(handle.fd(), index)?;
             }
             Err(error) => return Err(error),
         }
     }
 }
 
-fn create_mmap_stream(device: &Device) -> Result<MmapStream<'_>, LinuxV4l2CaptureError> {
-    let mut stream = MmapStream::with_buffers(device, Type::VideoCapture, MMAP_BUFFER_COUNT)
-        .map_err(|error| map_io_error("MMAP stream setup", error))?;
-    stream.set_timeout(DEQUEUE_TIMEOUT);
-    Ok(stream)
+fn create_mmap_buffers(
+    device: &Device,
+    release_queue: Arc<ArrayQueue<usize>>,
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    stats: Arc<CaptureStats>,
+) -> Result<
+    (
+        Arc<V4l2BufferPoolOwner>,
+        Vec<Arc<LinuxV4l2NativeVideoFrame>>,
+    ),
+    LinuxV4l2CaptureError,
+> {
+    let handle = device.handle();
+    let mut request = v4l2_requestbuffers {
+        count: MMAP_BUFFER_COUNT,
+        type_: Type::VideoCapture as u32,
+        memory: Memory::Mmap as u32,
+        ..unsafe { mem::zeroed() }
+    };
+    // SAFETY: request is initialized with the negotiated single-planar capture type.
+    unsafe {
+        v4l2::ioctl(
+            handle.fd(),
+            v4l2::vidioc::VIDIOC_REQBUFS,
+            &mut request as *mut _ as *mut std::ffi::c_void,
+        )
+    }
+    .map_err(|error| map_io_error("MMAP buffer allocation", error))?;
+    if request.count < 2 {
+        return Err(LinuxV4l2CaptureError::UnsupportedOperation {
+            operation: "MMAP capture buffer allocation",
+            reason: format!("driver returned only {} buffer(s)", request.count),
+        });
+    }
+    stats
+        .mmap_buffers
+        .store(u64::from(request.count), Ordering::Relaxed);
+    let pool = Arc::new(V4l2BufferPoolOwner {
+        handle: Arc::clone(&handle),
+    });
+    let mut buffers = Vec::with_capacity(request.count as usize);
+    for index in 0..request.count {
+        let mut raw = v4l2_buffer {
+            index,
+            type_: Type::VideoCapture as u32,
+            memory: Memory::Mmap as u32,
+            ..unsafe { mem::zeroed() }
+        };
+        // SAFETY: raw identifies one of the buffers allocated by REQBUFS.
+        unsafe {
+            v4l2::ioctl(
+                handle.fd(),
+                v4l2::vidioc::VIDIOC_QUERYBUF,
+                &mut raw as *mut _ as *mut std::ffi::c_void,
+            )
+        }
+        .map_err(|error| map_io_error("MMAP buffer query", error))?;
+        let length = raw.length as usize;
+        if length == 0 {
+            return Err(LinuxV4l2CaptureError::FrameLayoutOverflow);
+        }
+        // SAFETY: QUERYBUF supplied this buffer's mmap offset and length.
+        let address = unsafe {
+            v4l2::mmap(
+                ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                handle.fd(),
+                raw.m.offset as libc::off_t,
+            )
+        }
+        .map_err(|error| map_io_error("MMAP buffer mapping", error))?;
+        if address == libc::MAP_FAILED {
+            return Err(map_io_error(
+                "MMAP buffer mapping",
+                io::Error::last_os_error(),
+            ));
+        }
+        buffers.push(Arc::new(LinuxV4l2NativeVideoFrame {
+            index: index as usize,
+            mapping: V4l2MappedBuffer {
+                address: address as usize,
+                length,
+                dma_buf_fd: export_v4l2_dmabuf(&handle, index).inspect(|_| {
+                    stats
+                        .dmabuf_exported_buffers
+                        .fetch_add(1, Ordering::Relaxed);
+                }),
+                _handle: Arc::clone(&handle),
+            },
+            _pool: Arc::clone(&pool),
+            view: UnsafeCell::new(V4l2FrameView::default()),
+            leases: std::sync::atomic::AtomicUsize::new(0),
+            release_queue: Arc::clone(&release_queue),
+            outstanding: Arc::clone(&outstanding),
+            stats: Arc::clone(&stats),
+        }));
+    }
+    Ok((pool, buffers))
+}
+
+fn queue_v4l2_buffer(fd: i32, index: usize) -> Result<(), LinuxV4l2CaptureError> {
+    let mut raw = v4l2_buffer {
+        index: u32::try_from(index).map_err(|_| LinuxV4l2CaptureError::FrameLayoutOverflow)?,
+        type_: Type::VideoCapture as u32,
+        memory: Memory::Mmap as u32,
+        ..unsafe { mem::zeroed() }
+    };
+    // SAFETY: index is a buffer allocated by this stream and not currently queued.
+    unsafe {
+        v4l2::ioctl(
+            fd,
+            v4l2::vidioc::VIDIOC_QBUF,
+            &mut raw as *mut _ as *mut std::ffi::c_void,
+        )
+    }
+    .map_err(|error| map_io_error("MMAP buffer queue", error))
 }
 
 fn select_capture_format(
@@ -617,29 +1003,27 @@ fn select_capture_format(
     }
 }
 
-fn next_owned_frame(
-    stream: &mut MmapStream<'_>,
-    format: &VideoFormat,
+fn native_v4l2_frame(
+    metadata: v4l2_buffer,
+    buffer: &Arc<LinuxV4l2NativeVideoFrame>,
+    mapped_format: &VideoFormat,
+    frame_format: &VideoFormat,
     stream_started: Instant,
     metrics: &CaptureStats,
 ) -> Result<VideoFrame, LinuxV4l2CaptureError> {
-    let (payload, metadata) = match stream.next() {
-        Ok(frame) => frame,
-        Err(error) => return Err(map_io_error("frame dequeue", error)),
-    };
-    if metadata.flags.contains(BufferFlags::ERROR) {
+    if BufferFlags::from(metadata.flags).contains(BufferFlags::ERROR) {
         return Err(LinuxV4l2CaptureError::CorruptDriverFrame);
     }
 
     let bytes_used = usize::try_from(metadata.bytesused)
         .map_err(|_| LinuxV4l2CaptureError::FrameLayoutOverflow)?;
-    if bytes_used > payload.len() {
+    if bytes_used > buffer.mapping.length {
         return Err(LinuxV4l2CaptureError::FrameBufferTruncated {
             required: bytes_used,
-            actual: payload.len(),
+            actual: buffer.mapping.length,
         });
     }
-    let required = format
+    let required = mapped_format
         .planes
         .iter()
         .try_fold(0_usize, |end, plane| {
@@ -654,34 +1038,78 @@ fn next_owned_frame(
             actual: bytes_used,
         });
     }
-
-    let bytes: Arc<[u8]> = Arc::from(payload[..bytes_used].to_vec());
-    metrics
-        .owned_cpu_copy_bytes
-        .fetch_add(bytes_used as u64, Ordering::Relaxed);
-    let timestamp_ns = if metadata.flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
-        && metadata.timestamp.sec >= 0
-        && metadata.timestamp.usec >= 0
+    let mut planes = [V4l2PlaneView::default(); 2];
+    for (index, layout) in mapped_format.planes.iter().enumerate() {
+        let offset = layout
+            .offset
+            .ok_or(LinuxV4l2CaptureError::FrameLayoutOverflow)?;
+        let length = layout
+            .row_stride
+            .checked_mul(layout.rows)
+            .ok_or(LinuxV4l2CaptureError::FrameLayoutOverflow)?;
+        let end = offset
+            .checked_add(length)
+            .ok_or(LinuxV4l2CaptureError::FrameLayoutOverflow)?;
+        if end > bytes_used {
+            return Err(LinuxV4l2CaptureError::FrameBufferTruncated {
+                required: end,
+                actual: bytes_used,
+            });
+        }
+        planes[index] = V4l2PlaneView {
+            address: buffer.mapping.address + offset,
+            length,
+            row_stride: layout.row_stride,
+            rows: layout.rows,
+            dma_buf: buffer.mapping.dma_buf_fd.as_ref().map(|fd| {
+                super::screencast::NativeDmaBufPlaneDescriptor {
+                    fd: fd.as_raw_fd(),
+                    offset,
+                    row_stride: layout.row_stride,
+                    size: length,
+                    modifier: 0,
+                }
+            }),
+        };
+    }
+    // A dequeued buffer has no outstanding frame leases; it was re-queued
+    // only after the prior VideoFrame clone set released its final lease.
+    unsafe {
+        buffer.update(V4l2FrameView {
+            planes,
+            plane_count: mapped_format.planes.len(),
+        })
+    };
+    let flags = BufferFlags::from(metadata.flags);
+    let timestamp = v4l::timestamp::Timestamp::from(metadata.timestamp);
+    let timestamp_ns = if flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
+        && timestamp.sec >= 0
+        && timestamp.usec >= 0
     {
         metrics
             .driver_monotonic_timestamps
             .fetch_add(1, Ordering::Relaxed);
-        ((metadata.timestamp.sec as u128 * 1_000_000_000)
-            + (metadata.timestamp.usec as u128 * 1_000))
+        ((timestamp.sec as u128 * 1_000_000_000) + (timestamp.usec as u128 * 1_000))
             .min(u64::MAX as u128) as u64
     } else {
         metrics.fallback_timestamps.fetch_add(1, Ordering::Relaxed);
         stream_started.elapsed().as_nanos().min(u64::MAX as u128) as u64
     };
-    let frame = VideoFrame::from_cpu(
+    let resource: Arc<dyn NativeFrameResource> = buffer.clone();
+    let frame = VideoFrame::from_native(
         VideoFrameMetadata {
             sequence: u64::from(metadata.sequence),
             timestamp_ns,
-            format: format.clone(),
+            format: frame_format.clone(),
         },
-        bytes,
+        resource,
     )
     .map_err(LinuxV4l2CaptureError::InvalidFrameFormat)?;
+    metrics.native_frames.fetch_add(1, Ordering::Relaxed);
+    metrics.cpu_mapped_frames.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .cpu_mapped_bytes
+        .fetch_add(bytes_used as u64, Ordering::Relaxed);
     Ok(frame)
 }
 
@@ -709,4 +1137,24 @@ fn map_io_error(operation: &'static str, error: io::Error) -> LinuxV4l2CaptureEr
         }
         LinuxV4l2FailureClass::Other => LinuxV4l2CaptureError::Io { operation, reason },
     }
+}
+
+fn export_v4l2_dmabuf(handle: &Arc<v4l::device::Handle>, index: u32) -> Option<OwnedFd> {
+    let mut exported = v4l2_exportbuffer {
+        type_: Type::VideoCapture as u32,
+        index,
+        plane: 0,
+        flags: libc::O_CLOEXEC as u32,
+        ..unsafe { mem::zeroed() }
+    };
+    // SAFETY: the MMAP buffer was allocated for this capture handle/index.
+    unsafe {
+        v4l2::ioctl(
+            handle.fd(),
+            v4l2::vidioc::VIDIOC_EXPBUF,
+            &mut exported as *mut _ as *mut std::ffi::c_void,
+        )
+    }
+    .ok()?;
+    (exported.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(exported.fd) })
 }

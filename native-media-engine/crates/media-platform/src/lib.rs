@@ -25,17 +25,19 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
-    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics,
-    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, LinuxScreenCaptureMetrics,
-    LinuxScreenCaptureResult, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
-    LinuxV4l2FailureClass, PipeWireAudioChunkError, PipeWireAudioPlaybackSubmitError,
+    LinuxDmaBufPlaneDescriptor, LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture,
+    LinuxPipeWireAudioMetrics, LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
+    LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireNativeVideoFrame,
+    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, LinuxPortalNativeVideoFrame,
+    LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, LinuxV4l2Capture, LinuxV4l2CaptureError,
+    LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass, LinuxV4l2NativeVideoFrame,
+    LinuxVulkanDmaBufImage, LinuxVulkanDmaBufImporter, PipeWireAudioPlaybackSubmitError,
     PipeWireBufferDataCounts, PipeWireMemoryType, PipeWireVideoFrameError, capture_pipewire_audio,
     capture_pipewire_system_audio, capture_pipewire_video, capture_portal_screencast,
     capture_portal_screencast_with_wayland_parent, classify_linux_v4l2_failure,
-    classify_pipewire_memory_type, copy_pipewire_f32le_chunk, copy_pipewire_packed_video_frame,
-    copy_pipewire_video_frame, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
-    resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
+    classify_pipewire_memory_type, copy_pipewire_packed_video_frame, copy_pipewire_video_frame,
+    linux_v4l2_video_format, preferred_linux_v4l2_fourcc, resolve_pipewire_audio_timestamp,
+    resolve_pipewire_timestamp,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{

@@ -1,9 +1,9 @@
 # Matriz de paridade e checklist da Native Media Engine
 
 **Atualizado em:** 2026-12-03
-**Foco de implementação vigente:** macOS, decisão D-019.
+**Foco de implementação vigente:** Linux KDE + Wayland + PipeWire; evidências de macOS/Windows abaixo são históricas e não recebem mudanças nesta fatia.
 **Autoridade dos estados de feature:** este documento.
-**Escopo da atualização:** composition root, Application Services e encaminhamento dos fluxos existentes, mais gate macOS para IOSurface no caminho GPU/VideoToolbox.
+**Escopo da atualização:** auditoria de zero-copy e correções de ownership nas rotas Linux existentes de áudio, câmera/vídeo e tela.
 
 Este documento consolida o estado observado e o destino incremental da engine. A engine continua standalone, headless e separada do app Tauri. As seis colunas da matriz são ambientes de validação independentes: Windows 11, macOS e quatro combinações Linux. Código compartilhado pode atender mais de um ambiente, mas a evidência de um perfil não conclui os outros.
 
@@ -22,9 +22,9 @@ A meta final é comunicação audiovisual bidirecional de baixa latência, inclu
 
 Os perfis de áudio não substituem a identificação de sessão gráfica. Em cada perfil Linux registrar também Wayland, X11/Xorg, XWayland/mista ou headless. Para captura de tela, o Portal/PipeWire pode ser uma dependência de vídeo mesmo quando o servidor de áudio selecionado é PulseAudio; os dois eixos são detectados separadamente.
 
-## Evidência da reorganização hexagonal
+## Evidência da arquitetura hexagonal e foco vigente
 
-A [arquitetura](ARCHITECTURE.md) descreve os Application Services coesos, seus ports, os adapters e a composition root. A camada `media-application` não usa Use Case per Operation: as operações já existentes são métodos de `DeviceService`, `PermissionService`, `DiagnosticsService`, `AudioService`, `CameraService`, `VideoService` e `ScreenSharingService`; lifecycle permanece no objeto `ManagedMediaSession`. As classificações de feature nas tabelas abaixo preservam a evidência funcional histórica e não mudam por esta refatoração. Os quatro perfis Linux e o Windows aguardam compilação e execução nativas desta reorganização. O macOS é o único alvo autorizado para build e execução nesta fase. Modelos Linux executados no Mac só comprovam política testada com fixtures. Os caminhos existentes de áudio PipeWire e a detecção do servidor Pulse continuam capacidades distintas.
+A [arquitetura](ARCHITECTURE.md) descreve os Application Services coesos, seus ports, os adapters e a composition root. A camada `media-application` não usa Use Case per Operation: as operações já existentes são métodos de `DeviceService`, `PermissionService`, `DiagnosticsService`, `AudioService`, `CameraService`, `VideoService` e `ScreenSharingService`; lifecycle permanece no objeto `ManagedMediaSession`. As classificações de feature nas tabelas abaixo preservam a evidência funcional histórica e não mudam por esta correção. As mudanças e validações desta fatia ficam limitadas a Linux KDE + Wayland + PipeWire; código e evidências das demais plataformas são preservados, sem desenvolvimento nelas. Os caminhos existentes de áudio PipeWire e a detecção do servidor Pulse continuam capacidades distintas.
 
 ## Estados e regra de evidência
 
@@ -66,7 +66,7 @@ A tabela mostra o estado do caminho principal de cada capacidade, não o suporte
 | Testes E2E de chamada (`QA-004`) | `T` | `T` | `T` | `T` | `T` | `T` |
 | Estabilidade de chamada e recuperação (`FND-004`, `AUD-008`, `CAM-003`, `QA-005`) | `I` | `P` | `I` | `P` | `I` | `I` |
 
-**Leitura dos estados parciais:** o Mac tem captura/processamento/preview locais e codecs VideoToolbox acelerados neste dispositivo, mas não recebe mídia remota nem participa de chamada RTC. KDE+PipeWire tem captura local de tela, câmera e áudio exercitada na VM; frames de vídeo são copiados para CPU e faltam GPU/RTC. Windows tem APIs de câmera, MFTs e WGC implementadas, porém o caminho de câmera/tela física não foi iniciado e os MFTs observados foram software. `KDE PA` e ambos os perfis GNOME não têm execução registrada com a combinação completa desktop + servidor de áudio descrita na coluna.
+**Leitura dos estados parciais:** o Mac tem captura/processamento/preview locais e codecs VideoToolbox acelerados neste dispositivo, mas não recebe mídia remota nem participa de chamada RTC. KDE+PipeWire tem captura local de tela, câmera e áudio exercitada na VM; as rotas atuais mantêm buffers de origem sem cópia explícita no adapter, enquanto importação GPU/DMA-BUF e integração RTC seguem pendentes. Windows tem APIs de câmera, MFTs e WGC implementadas, porém o caminho de câmera/tela física não foi iniciado e os MFTs observados foram software. `KDE PA` e ambos os perfis GNOME não têm execução registrada com a combinação completa desktop + servidor de áudio descrita na coluna.
 
 ## Ordem de desenvolvimento e gates de fase
 
@@ -76,7 +76,7 @@ Uma fase só fecha quando o gate de saída estiver comprovado em cada perfil exi
 |---|---|---|---|---|
 | **0 — Foundation** | Devices, permissões, lifecycle, diagnóstico e detecção automática. | `FND-*`, `LIN-*`, `QA-001..003` | Inventário passivo correto; permissões explícitas; seleção e liberação determinísticas; os quatro perfis Linux reconhecidos sem depender só de env vars; contratos por alvo e por perfil. | Parcial; detecção Linux composta e as quatro validações de perfil ainda faltam. |
 | **1 — Áudio** | Captura e reprodução bidirecionais, clocks, buffers e processamento essencial. | `AUD-*`, `FND-004` | Microfone e saída ativos simultaneamente; áudio inteligível nos dois sentidos; formatos/canais e clock explícitos; sem crescimento de fila; AEC/feedback e recuperação aceitos conforme baseline medida. | Parcial no Mac e KDE+PipeWire; PulseAudio e Windows sem stream nativo. |
-| **2 — Câmera e vídeo** | Captura local, preview, encoder/decoder, envio e render do vídeo recebido. | `CAM-*`, `VID-001..007` | Captura→encode→loopback/transport→decode→render com timestamps e ownership; fallback reportado; teste com câmera real nos alvos; frames perdidos e latência medidos. | Parcial local no Mac; captura Linux em KDE+PipeWire com cópia CPU; Windows tem código de Source Reader/MFT mas sem captura física. Vídeo remoto pendente em todos. |
+| **2 — Câmera e vídeo** | Captura local, preview, encoder/decoder, envio e render do vídeo recebido. | `CAM-*`, `VID-001..007` | Captura→encode→loopback/transport→decode→render com timestamps e ownership; fallback reportado; teste com câmera real nos alvos; frames perdidos e latência medidos. | Parcial local no Mac; V4L2 Linux KDE+PipeWire mantém MMAP sem cópia explícita e exporta DMA-BUF, mas import GPU real ainda não foi possível nesta VM; Windows tem código de Source Reader/MFT mas sem captura física. Vídeo remoto pendente em todos. |
 | **3 — Compartilhamento** | Tela, janela e áudio do sistema selecionados pelo usuário e enviados com consentimento. | `SHR-*`, `AUD-003`, `RTC-*` | Monitor/janela capturados, audio associado quando selecionado, surface/encoder enviados e lifecycle de picker/consentimento/revogação coberto. | Captura local parcial em Mac e KDE+PipeWire; Windows WGC implementado sem captura real; transmissão pendente. |
 | **4 — Reuniões** | Múltiplos participantes, RTC/Teams e ciclo de vida de chamada. | `RTC-*`, `CALL-*`, `APP-001`, `QA-004` | Chamada individual e em grupo real; entrada/saída de participantes, controle de mídia, sincronização e recuperação; integração autorizada com signaling e aplicação. | Pendente na engine standalone. |
 | **5 — Hardening do MVP** | Regressão, recuperação, sessões longas, compatibilidade e performance. | `FND-004`, `QA-002..007` | Suítes por OS/perfil, E2E, falhas/hotplug, soak e baseline com metas aprovadas; nenhum vazamento/recurso não limitado; gates MVP fechados nos seis ambientes. | Parcial: soak de preview Mac, recuperação PipeWire KDE/Wayland e provas locais; sem estabilidade de chamada. |
@@ -241,13 +241,31 @@ Evidência runtime disponível: Fedora 45 `aarch64`, KDE Plasma/KWin, Wayland co
 |---|---|---|
 | Foundation | `FND-001=P`; `FND-002=P`; `FND-003=P`; `FND-004=P`; `FND-005=V` | Runtime/KWin/Portal/PipeWire e relatórios foram observados; permissão de tela inicial funciona. Falta lifecycle de permissão, devices e recuperação completos. |
 | Detecção Linux | `LIN-001=P`; `LIN-002=P`; `LIN-003=V`; `LIN-004=V`; `LIN-005=P`; `LIN-006=P`; `LIN-007=P`; `LIN-008=P` | KDE+Wayland/XWayland e PipeWire identificados; Portal real usado. PipeWire reiniciado durante stream de áudio/tela e houve recuperação. V4L2 é single-planar; GPU `llvmpipe`; seleção automática completa e X11 puro pendentes. |
-| Áudio | `AUD-001=P`; `AUD-002=P`; `AUD-003=P`; `AUD-004=P`; `AUD-005..007=T`; `AUD-008=P` | Microfone abriu stream, mas samples ficaram silenciosos; playback/monitor detectaram tom e trocaram 144.000 frames. A captura de sistema não está ligada à tela; falta mixagem, controle, AEC, codecs e medidas A/V longas. |
-| Câmera | `CAM-001=P`; `CAM-002=P`; `CAM-003=P`; `CAM-004=T`; `CAM-005=P`; `CAM-006=T` | UVC física foi capturada por V4L2 e PipeWire com cópias CPU e timestamps. Falta hotplug, busy, multi-planar, preview, import GPU e conexão ao encoder. |
-| Vídeo | `VID-001=P`; `VID-002..007=T` | Frames/filas limitados e métricas CPU existem; DMA-BUF import, codecs, vídeo remoto, composição e adaptação permanecem sem implementação/validação neste perfil. |
-| Compartilhamento | `SHR-001=P`; `SHR-002=P`; `SHR-003=I`; `SHR-004=I`; `SHR-005=P`; `SHR-006=T` | Portal entregou frames de tela reais e retomou após restart PipeWire; payload foi mapeado/copiado para CPU. Janela não foi comprovada separadamente. Áudio monitor testado isoladamente, não sincronizado/transmitido com screen track. |
+| Áudio | `AUD-001=P`; `AUD-002=P`; `AUD-003=P`; `AUD-004=P`; `AUD-005..007=T`; `AUD-008=P` | Captura PipeWire mantém F32LE nativo até drop e passou release/reuse/recuperação; a fonte de microfone permaneceu silenciosa. Playback producer-lease e tom do serviço passaram loopback com `staging_copy_bytes=0` e `output_copy_bytes=0`. Falta soak, AEC, codecs e integração A/V. |
+| Câmera | `CAM-001=P`; `CAM-002=P`; `CAM-003=P`; `CAM-004=T`; `CAM-005=P`; `CAM-006=T` | UVC física entregou frames V4L2 MMAP nativos retidos após stop com `owned_cpu_copy_bytes=0`; 8 buffers foram exportados com `VIDIOC_EXPBUF`. Captura PipeWire tem implementação de leases, mas não havia `Video/Source` node. Falta hotplug, busy, multi-planar, import GPU validado e conexão ao encoder. |
+| Vídeo | `VID-001=P`; `VID-002..007=T` | Frames/filas limitados e leases nativos existem; zero cópias explícitas validadas em V4L2 e Portal. Importador Vulkan DMA-BUF foi chamado com frame V4L2 real, mas llvmpipe foi corretamente recusado; GPU física/sync, codecs, vídeo remoto, composição e adaptação seguem pendentes. |
+| Compartilhamento | `SHR-001=P`; `SHR-002=P`; `SHR-003=I`; `SHR-004=I`; `SHR-005=P`; `SHR-006=T` | Portal KDE entregou frames reais após o retorno do snapshot, com planos válidos e `cpu_copy_bytes=0`. Janela não foi comprovada separadamente; revoke/restart com lease e integração A/V seguem pendentes. |
 | RTC | `RTC-001..004=T` | Sem transporte/peer/Teams. |
 | Aplicação/chamada | `APP-001=T`; `CALL-001..004=T` | Sem chamada e sem ponte Tauri. |
-| Qualidade | `QA-001=V`; `QA-002=P`; `QA-003=P`; `QA-004=T`; `QA-005=P`; `QA-006=P`; `QA-007=T` | Suíte Linux na VM passou; Portal, câmera UVC e recovery PipeWire ativos foram exercitados. É o único perfil Linux com runtime registrado. Perfil X11, demais desktops/áudio, GPU, E2E, baseline e CI seguem pendentes. |
+| Qualidade | `QA-001=V`; `QA-002=P`; `QA-003=P`; `QA-004=T`; `QA-005=P`; `QA-006=P`; `QA-007=T` | Suíte Linux na VM passou; Portal KDE, câmera UVC, audio loopback e recovery PipeWire foram exercitados. Só `llvmpipe` foi enumerado pelo Vulkan; importação GPU, E2E, soak e CI seguem pendentes. |
+
+### Gates sequenciais de zero-copy — KDE + Wayland + PipeWire
+
+Estes gates refinam a aceitação dos itens `AUD-*`, `CAM-*`, `VID-*`, `SHR-*` e `QA-*` para a prioridade atual. São estados adicionais de cópia/ownership; não promovem os estados funcionais existentes. Consultar a [auditoria de buffers](NATIVE_RENDERING.md#correção-de-rota-linux-kde--wayland--pipewire) para a inspeção do código e o ownership exigido.
+
+| Ordem | Rota existente | Estado atual | Condição sequencial de saída |
+|---:|---|---|---|
+| 1 | Contrato de áudio nativo no core | `V` | `AudioBlock` representa storage nativo e preserva APIs de amostra/metadata/fila sem impor tipo PipeWire ao core; testes comuns cobrem validação e release de lease. |
+| 2 | Lease/retorno de buffers PipeWire no adapter Linux | `P` | Captura retém buffers por lease e devolve no worker após drop; stop com bloco externo vivo e restart do PipeWire passaram. Falha/revogação mantendo lease e soak ainda precisam ser provados. |
+| 3 | PipeWire microphone e monitor | `P` | Stream de microfone entregou blocos F32LE (a fonte da VM está silenciosa); loopback de tom foi recebido no monitor. Falta prova acústica inteligível de microfone e soak sob pressão. |
+| 4 | V4L2 camera | `P` | Teste físico em `/dev/video0` manteve MMAP frames válidos após stop com zero bytes CPU copiados; export/import GPU permanece aberto. |
+| 5 | PipeWire camera Video/Source | `P` | Lease nativo e contrato compilam; runtime não apresentou node `Video/Source`, então falta captura física e métricas de frame nesse perfil. |
+| 6 | Portal ScreenCast | `P` | Seletor real consentido entregou frame legível depois do retorno, com zero cópias CPU e leases. Falta revoke/restart mantendo lease. |
+| 7 | PipeWire playback | `P` | Buffer lease e tom gerado passaram loopback com `staging_copy_bytes=0` e `output_copy_bytes=0`; API que recebe slice caller-owned contabiliza uma cópia de entrada. |
+| 8 | DMA-BUF → Vulkan/EGL | `T` | Exportação V4L2 e chamada do importador Vulkan passaram; o import foi recusado porque só há llvmpipe. Importação em GPU física, formato/modifier ativo, identidade do device e acquire/release fence ainda precisam de prova runtime. |
+| 9 | Matriz de cópias e estabilidade | `P` | Áudio, playback, V4L2 físico e Portal físico provaram zero cópias explícitas nos caminhos native/lease. Soak/recovery com leases, PipeWire Video/Source e GPU import continuam pendentes. |
+
+Não marcar um gate posterior como concluído enquanto o anterior estiver incompleto. Compilação, fixtures de contrato, tipo `DmaBuf` observado e handle mantido sem consumo não satisfazem os gates de execução.
 
 ### Linux GNOME + PulseAudio (`GNOME PA`)
 
@@ -397,14 +415,14 @@ A leitura estática dos crates, manifests, adapters, testes e documentos encontr
 
 - `media-core` possui contratos neutros para frames, capabilities, métricas, codec de vídeo, lifecycle e queues; `media-platform` mantém adapters condicionados por OS; `media-engine-lab` é o harness. A separação de OS já existe, mas isso não significa que exista integração RTC/orquestração de chamada.
 - **macOS tem a fatia local mais avançada:** AVFoundation, CoreAudio capture/playback/process tap, ScreenCaptureKit/picker, Metal import/process/compositor, VideoToolbox e preview de diagnóstico. Testes/evidências incluem formatos/FPS, 15 min preview, HDR sintético e encode/decode acelerado local. Permanecem os limites listados no ledger e em `KNOWN_LIMITATIONS.md`.
-- **Linux tem probes e streams PipeWire/V4L2**, Portal ScreenCast e capture/playback PipeWire, porém só KDE/Wayland+PipeWire possui validação de runtime nesta VM; vídeo copia para CPU, GPU DMA-BUF não foi importada. O `libpulse-binding` é usado para probe, não prova implementação de captura/playback PulseAudio.
+- **Linux tem probes e streams PipeWire/V4L2**, Portal ScreenCast e capture/playback PipeWire, porém só KDE/Wayland+PipeWire possui validação de runtime nesta VM; V4L2 MMAP e Portal retêm storage nativo sem cópia explícita. V4L2 exportou DMA-BUF, mas importação GPU foi recusada porque só há llvmpipe; o runtime não expôs node `Video/Source`. O `libpulse-binding` é usado para probe, não prova implementação de captura/playback PulseAudio.
 - **Windows tem mais que inventário:** Source Reader assíncrono e retenção IMFSample, sessões MFT H.264/HEVC e adapter Windows Graphics Capture com surfaces D3D11 estão implementados. O roundtrip ativo validado foi H.264 software com frames sintéticos; nenhum frame físico de câmera/tela nem aceleração MFT foi comprovado.
 - **Não há no workspace engine** adapter WASAPI, AEC, mixer por participantes, codec de áudio, recepção de vídeo RTC, RTP/RTCP/ICE/SDP, congestionamento/adaptação, signaling Teams, lifecycle de chamadas ou ponte Tauri de mídia. Os contratos de codec e frame locais não substituem esses fluxos.
 
 Reclassificações aplicadas nesta normalização:
 
 1. Antigos `[x]` de detecção/Portal sob “KDE + PulseAudio” foram reclassificados para **implementado ou fixture, execução KDE+PA pendente**. O registro live era Fedora KDE/Wayland + PipeWire, não PulseAudio nativo.
-2. O checklist KDE+PipeWire permanece o único com evidência de Portal/câmera/áudio em runtime; onde houve apenas `llvmpipe`, cópia CPU ou captura isolada, não foi promovido a GPU accelerated, zero-copy, mic inteligível ou screen-share enviado.
+2. O checklist KDE+PipeWire permanece o único com evidência de Portal/câmera/áudio em runtime; quando houve apenas `llvmpipe`, CPU-accessible buffers sem GPU import ou captura isolada, isso não foi promovido a GPU accelerated, importação GPU, mic inteligível ou screen-share enviado.
 3. Mac local capture/preview/codec que estava `[x]` continua concluído para a fatia local, mas a matriz de feature maior usa `P`/`T` se faltar envio remoto, call composition, permissões completas ou source física HDR.
 4. Windows MF/WGC não é tratado como completamente pendente: a implementação e os testes sintéticos/probes são preservados como `I`/`P`; hardware runtime e captura real continuam sem validação.
 5. Metadados/tone mapping PQ/HLG sintéticos são separados de HDR físico; a conversão está implementada, mas `CAM-005`/`VID-002` não se tornam end-to-end validado.
@@ -443,12 +461,12 @@ Os nomes de seção são mantidos como trilha de origem para que nenhum tópico 
 ### Estado específico do objetivo zero-copy/GPU-first
 
 - **macOS — parcial para o objetivo estrito:** AVFoundation NV12→VideoToolbox H.264 agora passou sem compute nem conversão: seis superfícies IOSurface nativas produziram seis pacotes no encoder de hardware, pelo caminho público de Application Services ([`run-04`](evidence/macos/iosurface-zero-copy-gate/2026-12-03/run-04.json)). A rota que exige transformação também passou: Metal escreveu seis frames no pool IOSurface da própria sessão VideoToolbox, sem readback CPU ([`run-03`](evidence/macos/iosurface-zero-copy-gate/2026-12-03/run-03.json)). Import Metal de câmera e ScreenCaptureKit e encode/decode H.264/HEVC permanecem cobertos pelas provas anteriores ([`run-01`](evidence/macos/iosurface-zero-copy-gate/2026-12-03/run-01.json)). O adapter não expõe flatten de packet nem readback para Vec: diagnósticos Metal usam MTLBuffer compartilhado e reportam zero bytes copiados. Transferências internas de frameworks/drivers ainda não foram provadas; conversão/composição escreve uma nova surface final porque transforma pixels.
-- **Linux — não atende ainda:** V4L2 `next_owned_frame` e PipeWire `copy_pipewire_video_frame` copiam pixels para armazenamento CPU e contam bytes; Portal só classifica `DmaBuf`, sem import Vulkan/EGL, fence, modifier ou device matching. Ver o mapa estático em `NATIVE_RENDERING.md`.
+- **Linux — gate zero-copy/GPU aberto:** V4L2 MMAP, PipeWire video e Portal retêm buffers/planos nativos; Portal e V4L2 passaram testes físicos sem cópia explícita pelo adapter. V4L2 exportou 8 DMA-BUFs e o importador Vulkan tentou importar um frame real, mas o único device enumerado é llvmpipe e foi recusado corretamente. GPU real, sincronização/fence, device matching e consumo pelo renderer permanecem sem prova; Portal negociou MemFd, não DMA_BUF. Contadores `cpu_mapped_frames/bytes` indicam acesso aos mesmos buffers via mapeamento CPU, não cópia de payload. Ver o mapa em `NATIVE_RENDERING.md`.
 - **Windows — parcial, sem prova ponta a ponta:** captura MF pode reter `IMFSample` com D3D11 e o encoder MFT aceita esse sample nativo após validar LUID; WGC retém `ID3D11Texture2D`. Porém saída encode→packet e packet→decoder fazem cópias via `copy_sample_buffers`/buffer MF, e ainda faltam integração GPU/RTC, profiling e teste físico câmera→encoder HW. Ver o mapa estático em `NATIVE_RENDERING.md`.
 - **Meta global — aberta:** “100% zero-copy” permanece não comprovada até fechar os três adapters e separar alias/import, transform GPU, cópia CPU, readback e transferências internas de cada framework/driver.
 
 - O fluxo de transporte RTC, codec de áudio, negociação, envio/recepção de vídeo, signaling Teams e integração ao app ainda precisam ser decididos/implementados; sem isso não existe chamada bidirecional ou E2E.
 - Adapter WASAPI e os streams PulseAudio nativos não existem. Os quatro perfis Linux ainda não são descobertos/validados como uma matriz: apenas KDE+PipeWire tem runtime registrado.
-- Linux não tem validação de importação GPU/DMA-BUF ou codec ativo nesta VM (`llvmpipe`); Windows não tem captura física Source Reader/WGC nem hardware MFT provado.
+- Linux não tem importação DMA-BUF bem-sucedida em GPU ou codec ativo nesta VM (`llvmpipe`); o teste real de V4L2 exportou e tentou importar um buffer, validando a recusa do device CPU. Windows não tem captura física Source Reader/WGC nem hardware MFT provado.
 - A validação física Mac de hotplug de câmera USB, câmera exclusiva, monitor externo e source/display HDR não foi possível com os devices disponíveis; esses fatores não bloqueiam desenvolvimento de outras partes, mas impedem fechar seus gates.
 - Não há teste E2E de chamada nem CI por OS/perfil; não existem budgets numéricos de desempenho aprovados. Esses gates precisam de decisões, ambientes e evidências próprias antes de declarar MVP.

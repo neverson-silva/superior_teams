@@ -85,8 +85,94 @@ fn pipewire_tone_playback_is_received_by_the_selected_sink_monitor() {
         "PipeWire emitted silence for at least 20% of requested playback frames"
     );
     assert_eq!(playback_metrics.output_buffer_failures, 0);
+    assert_eq!(playback_metrics.staging_copy_bytes, 0);
+    assert_eq!(playback_metrics.output_copy_bytes, 0);
     assert!(captured_blocks > 0);
     assert!(peak > 0.01, "sink monitor received only silent samples");
+}
+
+#[test]
+#[ignore = "requires PipeWire playback and monitor access; set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK to an Audio/Sink id or name"]
+fn producer_buffer_lease_reaches_the_pipewire_sink_monitor() {
+    let target = std::env::var("SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK")
+        .expect("set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK to an Audio/Sink id or name");
+    let engine = MediaEngine::for_host();
+    let mut capture = engine
+        .audio()
+        .start_system_audio_capture(
+            "test-direct-buffer-monitor",
+            LinuxPipeWireAudioCaptureRequest {
+                target_object: target.clone(),
+            },
+        )
+        .expect("PipeWire sink monitor should start");
+    let mut playback = engine
+        .audio()
+        .start_playback("test-direct-buffer-playback", Some(target))
+        .expect("PipeWire playback should start");
+    let mut peak = 0.0_f32;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut next_submit = Instant::now();
+    let mut phase = 0.0_f32;
+    let phase_step = std::f32::consts::TAU * 440.0 / 48_000.0;
+    while Instant::now() < deadline {
+        if let Some(wait) = next_submit.checked_duration_since(Instant::now()) {
+            thread::sleep(wait);
+        }
+        let acquire_deadline = Instant::now() + Duration::from_secs(2);
+        let mut buffer = loop {
+            match playback.try_acquire_buffer() {
+                Ok(buffer) => break buffer,
+                Err(PipeWireAudioPlaybackSubmitError::BufferPoolEmpty)
+                    if Instant::now() < acquire_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!(
+                    "producer should acquire a preallocated PipeWire playback buffer: {error}; metrics={:?}",
+                    playback.metrics()
+                ),
+            }
+        };
+        let samples = buffer.samples_mut();
+        for frame in 0..1200 {
+            let sample = phase.sin() * 0.12;
+            samples[frame * 2] = sample;
+            samples[frame * 2 + 1] = sample;
+            phase += phase_step;
+            if phase >= std::f32::consts::TAU {
+                phase -= std::f32::consts::TAU;
+            }
+        }
+        buffer
+            .submit(1200)
+            .expect("PipeWire should accept the leased block");
+        next_submit += Duration::from_millis(25);
+        while let Some(block) = capture
+            .next_audio_block(Duration::from_millis(5))
+            .expect("PipeWire sink monitor should remain active")
+        {
+            peak = block
+                .samples()
+                .iter()
+                .copied()
+                .filter(|sample| sample.is_finite())
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+    }
+    playback.finish_input();
+    let metrics = playback.metrics();
+    assert!(metrics.frames_submitted > 0);
+    assert!(metrics.frames_played > 0);
+    assert_eq!(metrics.staging_copy_bytes, 0);
+    assert_eq!(metrics.output_copy_bytes, 0);
+    assert!(peak > 0.01, "sink monitor received only silent samples");
+    playback
+        .stop()
+        .expect("PipeWire playback should stop cleanly");
+    capture
+        .stop()
+        .expect("PipeWire monitor should stop cleanly");
 }
 
 #[test]

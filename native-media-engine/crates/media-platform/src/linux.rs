@@ -34,29 +34,35 @@ mod audio_playback;
 mod screencast;
 mod v4l2_capture;
 mod video_capture;
+mod vulkan_dmabuf;
 pub use audio_capture::{
     LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
-    PipeWireAudioChunkError, capture_pipewire_audio, capture_pipewire_system_audio,
-    copy_pipewire_f32le_chunk, resolve_pipewire_audio_timestamp, resolve_pipewire_timestamp,
+    capture_pipewire_audio, capture_pipewire_system_audio, resolve_pipewire_audio_timestamp,
+    resolve_pipewire_timestamp,
 };
 pub(crate) use audio_playback::tone_profile;
 pub use audio_playback::{
-    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics, PipeWireAudioPlaybackSubmitError,
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
+    LinuxPipeWireAudioPlaybackMetrics, PipeWireAudioPlaybackSubmitError,
 };
 pub use screencast::{
-    LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, PipeWireBufferDataCounts,
-    PipeWireMemoryType, PipeWireVideoFrameError, capture_portal_screencast,
+    LinuxDmaBufPlaneDescriptor, LinuxPortalNativeVideoFrame, LinuxScreenCaptureMetrics,
+    LinuxScreenCaptureResult, PipeWireBufferDataCounts, PipeWireMemoryType,
+    PipeWireVideoFrameError, capture_portal_screencast,
     capture_portal_screencast_with_wayland_parent, classify_pipewire_memory_type,
     copy_pipewire_packed_video_frame,
 };
 pub use v4l2_capture::{
     LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass,
-    classify_linux_v4l2_failure, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+    LinuxV4l2NativeVideoFrame, classify_linux_v4l2_failure, linux_v4l2_video_format,
+    preferred_linux_v4l2_fourcc,
 };
 pub use video_capture::{
-    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, capture_pipewire_video,
-    copy_pipewire_video_frame,
+    LinuxPipeWireNativeVideoFrame, LinuxPipeWireVideoCaptureMetrics,
+    LinuxPipeWireVideoCaptureResult, capture_pipewire_video, copy_pipewire_video_frame,
 };
+pub use vulkan_dmabuf::LinuxVulkanDmaBufImage;
+pub use vulkan_dmabuf::LinuxVulkanDmaBufImporter;
 
 #[derive(Default)]
 struct WaylandRegistryState;

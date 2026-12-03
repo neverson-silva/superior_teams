@@ -105,17 +105,21 @@ impl<M, S, P> AudioService<M, S, P> {
                 AudioPlaybackStartError::Adapter(error) => error.to_string(),
                 AudioPlaybackStartError::Lifecycle(error) => error.to_string(),
             })?;
-        let mut samples = Vec::with_capacity(profile.frames_per_block * 2);
         let mut phase = 0.0_f32;
         let phase_step = std::f32::consts::TAU * 440.0 / profile.sample_rate_hz as f32;
-        for _ in 0..profile.frames_per_block {
-            let sample = phase.sin() * profile.amplitude;
-            samples.extend_from_slice(&[sample, sample]);
-            phase += phase_step;
-            if phase >= std::f32::consts::TAU {
-                phase -= std::f32::consts::TAU;
+        let channels = usize::from(profile.channels);
+        let mut generate_tone = |samples: &mut [f32]| {
+            for frame in 0..profile.frames_per_block {
+                let sample = phase.sin() * profile.amplitude;
+                for channel in 0..channels {
+                    samples[frame * channels + channel] = sample;
+                }
+                phase += phase_step;
+                if phase >= std::f32::consts::TAU {
+                    phase -= std::f32::consts::TAU;
+                }
             }
-        }
+        };
 
         let deadline = Instant::now() + duration;
         let mut next_submit = Instant::now();
@@ -124,7 +128,11 @@ impl<M, S, P> AudioService<M, S, P> {
                 break;
             }
             loop {
-                match session.try_submit_interleaved(&samples) {
+                match session.try_submit_generated(
+                    profile.frames_per_block,
+                    profile.channels,
+                    &mut generate_tone,
+                ) {
                     Ok(()) => break,
                     Err(error) if P::Session::is_backpressure(&error) => {
                         thread::sleep(Duration::from_millis(2));
@@ -138,7 +146,11 @@ impl<M, S, P> AudioService<M, S, P> {
             if let Some(wait) = next_submit.checked_duration_since(Instant::now()) {
                 thread::sleep(wait);
             }
-            match session.try_submit_interleaved(&samples) {
+            match session.try_submit_generated(
+                profile.frames_per_block,
+                profile.channels,
+                &mut generate_tone,
+            ) {
                 Ok(()) => next_submit += profile.block_period,
                 Err(error) if P::Session::is_backpressure(&error) => {
                     next_submit = Instant::now() + profile.block_period;
