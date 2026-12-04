@@ -1,0 +1,25 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4",
+    "target_display": "DELL U3425WE",
+    "target_resolution": "3440x1440",
+    "target_display_id": 3
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/screen_display_hotplug.rs",
+    "name": "active_display_capture_observes_external_monitor_removal_and_cleans_up",
+    "status": "failed_before_cleanup-fix",
+    "duration_seconds": 60.96
+  },
+  "observed": {
+    "display_removal_detected": true,
+    "complete_frames_before_removal": 1118,
+    "stream_failures": 1,
+    "stop_error": "ScreenCaptureKit reported that the stream had already stopped or no longer existed",
+    "cause": "stop() called stopCapture again after ScreenCaptureKit had already terminated the stream"
+  },
+  "follow_up": "Adapter cleanup now recognizes a stream that ended through its delegate and releases callbacks/frames without repeating native stop. The test now selects the lowest-resolution external display."
+}

@@ -1,0 +1,22 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/audio_partial_startup_failure.rs",
+    "name": "startup_failure_after_audio_unit_initialize_releases_input_and_reopens",
+    "command": "SUPERIORTEAMS_TEST_AUDIO_FAIL_AFTER_INITIALIZE=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --manifest-path native-media-engine/tests/Cargo.toml --test macos_audio_partial_startup_failure startup_failure_after_audio_unit_initialize_releases_input_and_reopens -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 1.76
+  },
+  "failure_injection": "after native AudioUnit initialize and callback installation, before start",
+  "cleanup_and_recovery": {
+    "same_default_microphone_reopened": true,
+    "audio_frames_rendered_after_reopen": 1024,
+    "render_failures": 0,
+    "stop": "clean"
+  }
+}

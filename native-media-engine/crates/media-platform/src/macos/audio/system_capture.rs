@@ -75,7 +75,7 @@ impl MacSystemAudioCapture {
         MacTimestampClockDomain::HostClockNanoseconds
     }
 
-    pub fn try_next_block(&self) -> Option<MacAudioBlock> {
+    pub fn try_next_block(&mut self) -> Option<MacAudioBlock> {
         self.capture.try_next_block()
     }
 

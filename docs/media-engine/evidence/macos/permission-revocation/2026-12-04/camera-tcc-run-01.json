@@ -1,0 +1,47 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "app": {
+    "name": "SuperiorTeams Screen TCC Test",
+    "bundle_identifier": "com.superiorteams.native-media-engine.screen-tcc-test",
+    "bundle_path": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "designated_requirement": "identifier com.superiorteams.native-media-engine.screen-tcc-test"
+  },
+  "permission_request": {
+    "mode": "camera-request",
+    "result": "granted=true"
+  },
+  "live_capture": {
+    "device": "HD Pro Webcam C920",
+    "device_unique_id": "0x3112000046d082d",
+    "user_reported_disabled_duration_seconds_at_least": 10,
+    "cumulative_frames_received": 1983,
+    "frames_rejected": 0,
+    "queue_drops": 6,
+    "deferred_release_overflows": 0,
+    "permission_query_at_stop": true,
+    "stop": "Ok",
+    "interpretation": "The running process kept reporting camera permission granted after the user disabled it. Counts are cumulative; no exact count during the disabled interval was recorded."
+  },
+  "fresh_process_denial": {
+    "permission_was_still_disabled": true,
+    "permission_query": false,
+    "start_result": "CameraPermission: camera access is not authorized (state: denied)",
+    "status": "passed"
+  },
+  "reconsent_recovery": {
+    "attempted": true,
+    "user_reenabled_test_app": true,
+    "preflight_result": true,
+    "capture_started": true,
+    "device_unique_id": "0x3112000046d082d",
+    "frames_received": 1,
+    "frames_rejected": 0,
+    "stop": "Ok",
+    "status": "passed"
+  }
+}

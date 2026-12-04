@@ -1,0 +1,30 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4",
+    "camera": "HD Pro Webcam C920",
+    "device_unique_id": "0x3112000046d082d"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/camera_partial_startup_failure.rs",
+    "name": "startup_failure_after_format_lease_restores_mode_and_reopens_camera",
+    "command": "SUPERIORTEAMS_TEST_CAMERA_FAIL_AFTER_FORMAT_LEASE=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --manifest-path native-media-engine/tests/Cargo.toml --test macos_camera_partial_startup_failure startup_failure_after_format_lease_restores_mode_and_reopens_camera -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 2.04
+  },
+  "failure_injection": {
+    "stage": "after AVFoundation applies alternate camera format, before capture session starts",
+    "returned_error": "SessionDidNotStart"
+  },
+  "cleanup_and_recovery": {
+    "requested_mode": "160x90 yuvs",
+    "previous_format_restored": true,
+    "previous_fps_restored": true,
+    "same_device_reopened": true,
+    "native_frames_after_reopen": 5,
+    "identity_matched": true,
+    "stop": "clean"
+  }
+}

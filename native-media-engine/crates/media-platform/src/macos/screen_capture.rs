@@ -1343,6 +1343,15 @@ impl MacScreenCapture {
     /// Stop the native ScreenCaptureKit stream while retaining its filter,
     /// output callback, synchronization clock and bounded queues for resume.
     pub fn pause(&mut self) -> Result<(), MacScreenCaptureError> {
+        if self.stream_has_failed() {
+            self.is_capturing = false;
+            self.capture_state_uncertain = false;
+            if let Some(callback_queue) = self.callback_queue.as_ref() {
+                callback_queue.exec_sync(|| {});
+            }
+            self.release_queued_frames();
+            return Ok(());
+        }
         if !self.is_capturing && !self.capture_state_uncertain {
             return Ok(());
         }
@@ -1362,6 +1371,13 @@ impl MacScreenCapture {
 
     /// Restart the retained ScreenCaptureKit stream after a pause.
     pub fn resume(&mut self) -> Result<(), MacScreenCaptureError> {
+        if self.stream_has_failed() {
+            self.is_capturing = false;
+            self.capture_state_uncertain = false;
+            return Err(MacScreenCaptureError::StreamTerminated(
+                self.stream_failure_message(),
+            ));
+        }
         if self.is_capturing {
             return Ok(());
         }
@@ -1379,6 +1395,11 @@ impl MacScreenCapture {
         match self.start_stream() {
             Ok(()) => {
                 self.is_capturing = true;
+                if inject_startup_failure_after_stream_start() {
+                    return Err(MacScreenCaptureError::StreamStart(
+                        "injected startup failure after native stream start".to_owned(),
+                    ));
+                }
                 Ok(())
             }
             Err(error) => {
@@ -1409,7 +1430,13 @@ impl MacScreenCapture {
         let mut first_error = None;
         if let Some(stream) = self.stream.take() {
             if self.is_capturing || self.capture_state_uncertain {
-                if let Err(error) = stop_stream(&stream) {
+                // ScreenCaptureKit can stop a stream itself after its display
+                // disappears. Calling stopCapture again then returns an error
+                // even though the native stream is already gone.
+                if !self.stream_has_failed()
+                    && let Err(error) = stop_stream(&stream)
+                    && !self.stream_has_failed()
+                {
                     first_error = Some(error);
                 }
             }
@@ -1425,7 +1452,8 @@ impl MacScreenCapture {
                 if let Err(error) = unsafe {
                     stream
                         .removeStreamOutput_type_error(output_protocol, SCStreamOutputType::Screen)
-                } {
+                } && !self.stream_has_failed()
+                {
                     first_error.get_or_insert_with(|| {
                         MacScreenCaptureError::StreamStop(error.localizedDescription().to_string())
                     });
@@ -1443,6 +1471,19 @@ impl MacScreenCapture {
             first_error.get_or_insert(MacScreenCaptureError::ReleaseWorkerPanicked);
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn stream_has_failed(&self) -> bool {
+        self.stats.stream_failures.load(Ordering::Acquire) > 0
+    }
+
+    fn stream_failure_message(&self) -> String {
+        self.stats
+            .last_stream_error
+            .lock()
+            .expect("screen capture error mutex poisoned")
+            .clone()
+            .unwrap_or_else(|| "ScreenCaptureKit ended the stream".to_owned())
     }
 
     fn start_stream(&mut self) -> Result<(), MacScreenCaptureError> {
@@ -1479,6 +1520,19 @@ impl MacScreenCapture {
 impl Drop for MacScreenCapture {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+fn inject_startup_failure_after_stream_start() -> bool {
+    #[cfg(feature = "test-fault-injection")]
+    {
+        static INJECTED: AtomicBool = AtomicBool::new(false);
+        return std::env::var_os("SUPERIORTEAMS_TEST_SCREEN_FAIL_AFTER_STREAM_START").is_some()
+            && !INJECTED.swap(true, Ordering::AcqRel);
+    }
+    #[cfg(not(feature = "test-fault-injection"))]
+    {
+        false
     }
 }
 
@@ -1751,6 +1805,7 @@ pub enum MacScreenCaptureError {
     StreamStart(String),
     StreamStartTimeout,
     StreamStartDisconnected,
+    StreamTerminated(String),
     StreamStop(String),
     StreamStopTimeout,
     StreamStopDisconnected,
@@ -1790,6 +1845,7 @@ impl fmt::Display for MacScreenCaptureError {
             Self::StreamStart(error) => write!(formatter, "ScreenCaptureKit could not start capture: {error}"),
             Self::StreamStartTimeout => formatter.write_str("ScreenCaptureKit capture start timed out"),
             Self::StreamStartDisconnected => formatter.write_str("ScreenCaptureKit capture start ended without a result"),
+            Self::StreamTerminated(error) => write!(formatter, "ScreenCaptureKit stream ended before it could be resumed: {error}"),
             Self::StreamStop(error) => write!(formatter, "ScreenCaptureKit could not stop capture: {error}"),
             Self::StreamStopTimeout => formatter.write_str("ScreenCaptureKit capture stop timed out"),
             Self::StreamStopDisconnected => formatter.write_str("ScreenCaptureKit capture stop ended without a result"),

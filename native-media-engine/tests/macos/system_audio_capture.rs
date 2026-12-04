@@ -126,7 +126,7 @@ fn play_tone_until_captured(
 
     let mut peak = 0.0_f32;
     while Instant::now() < deadline {
-        update_capture_peak(&rig.capture, &mut peak);
+        update_capture_peak(&mut rig.capture, &mut peak);
         let playback_frames = rig.playback.metrics().frames_from_queue;
         if peak > 0.001 && playback_frames >= target_frames {
             return Some(SystemAudioSignal {
@@ -139,7 +139,7 @@ fn play_tone_until_captured(
     None
 }
 
-fn update_capture_peak(capture: &MacSystemAudioCapture, peak: &mut f32) {
+fn update_capture_peak(capture: &mut MacSystemAudioCapture, peak: &mut f32) {
     while let Some(block) = capture.try_next_block() {
         *peak = block
             .samples()

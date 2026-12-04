@@ -39,6 +39,7 @@ struct PipelineSamples {
     max_frames_in_flight: usize,
     max_pending_submissions: usize,
     format_changes: u64,
+    plane_layout_changes: u64,
     last_format: Option<VideoFormat>,
     last_presentation_timestamp_ns: Option<u64>,
     presentation_intervals_seconds: Vec<f64>,
@@ -163,6 +164,21 @@ pub fn run_camera_benchmark(
         summarize_seconds_as_milliseconds(&measured.presentation_intervals_seconds);
     let presentation_fps = estimated_fps(&measured.presentation_intervals_seconds);
     let host = host_metadata(processor.device().name(), recommended_working_set_bytes);
+    let mut not_measured = vec![
+        "energy consumption and thermal throttling".to_owned(),
+        "Instruments GPU pipeline stalls or per-stage GPU counters".to_owned(),
+        "camera capture-to-present latency; this headless scenario has no presentation stage"
+            .to_owned(),
+        "other camera formats, codecs and resolutions".to_owned(),
+    ];
+    if measurement_seconds < 1_800 {
+        not_measured.push("long-duration soak behavior (at least 30 minutes)".to_owned());
+    }
+    let interpretation = if measurement_seconds >= 1_800 {
+        "one 30-minute hardware run provides reliability evidence for this camera and pipeline; it is not a broad performance baseline, so use matching repeated release samples before comparing implementations"
+    } else {
+        "one hardware run is exploratory evidence, not a performance baseline; use matching settings and repeated runs before comparing implementations"
+    };
     let report = json!({
         "schema": "superiorteams.native-media-engine.camera-benchmark.v1",
         "captured_at_unix_seconds": SystemTime::now()
@@ -195,6 +211,7 @@ pub fn run_camera_benchmark(
             "colorimetry": format!("{:?}", frame_format.colorimetry),
         },
         "scenario": {
+            "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
             "pipeline": format!(
                 "AVFoundation CVPixelBuffer {:?} -> CVMetalTextureCache import -> Metal compute -> private BGRA texture",
                 frame_format.pixel_format
@@ -204,7 +221,8 @@ pub fn run_camera_benchmark(
             "actual_measurement_seconds": measurement_elapsed_seconds,
             "warmup_frames_consumed": warmup.frames_consumed,
             "measured_frames": measured.frames_consumed,
-            "format_changes_during_measurement": measured.format_changes,
+            "native_format_changes_during_measurement": measured.format_changes,
+            "plane_layout_changes_during_measurement": measured.plane_layout_changes,
         },
         "capture": {
             "frames_received_callbacks": callback_count,
@@ -255,13 +273,8 @@ pub fn run_camera_benchmark(
                 .saturating_sub(process_usage_start.max_rss_bytes),
             "rss_scope": "process high-water mark, not interval peak working set"
         },
-        "not_measured": [
-            "energy consumption and thermal throttling",
-            "Instruments GPU pipeline stalls or per-stage GPU counters",
-            "camera capture-to-present latency; this headless scenario has no presentation stage",
-            "other camera formats, codecs, resolutions and long-duration soak behavior"
-        ],
-        "interpretation": "one hardware run is exploratory evidence, not a performance baseline; use matching settings and repeated runs before comparing implementations"
+        "not_measured": not_measured,
+        "interpretation": interpretation
     });
     let serialized = serde_json::to_string_pretty(&report)
         .map_err(|error| format!("could not serialize benchmark report: {error}"))?;
@@ -454,8 +467,16 @@ fn process_frame(
     let metadata = frame.metadata();
     let format = metadata.format.clone();
     if let Some(previous_format) = samples.last_format.as_ref() {
-        if previous_format != &format {
+        if previous_format.pixel_format != format.pixel_format
+            || previous_format.width != format.width
+            || previous_format.height != format.height
+            || previous_format.colorimetry != format.colorimetry
+            || previous_format.bit_depth != format.bit_depth
+        {
             samples.format_changes += 1;
+        }
+        if previous_format.planes != format.planes {
+            samples.plane_layout_changes += 1;
         }
     }
     samples.last_format = Some(format.clone());

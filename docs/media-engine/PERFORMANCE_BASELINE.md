@@ -2,9 +2,36 @@
 
 ## Estado atual
 
-Não há números de baseline auditados para CPU, GPU, energia, RAM, latência ou estabilidade do app. A auditoria encontrou conversões/cópias de frames entre Rust e WebView, mas leitura de código não mede custo nem comprova que uma implementação futura será melhor.
+Há uma baseline reproduzível **limitada ao Mac M4 + C920 1080p NV12 → Metal**, com três medições `release` e um soak `debug` de 30 minutos. Isso fecha a referência inicial dessa configuração da engine standalone; não mede o produto Tauri nem aprova compatibilidade/performance de todos os dispositivos, codecs e rotas.
 
-Há execuções exploratórias headless e séries repetidas de cenários específicos da engine, mas elas ainda não constituem uma baseline comparável de ponta a ponta. A primeira baseline auditada exige métricas complementares e separação entre engine standalone e app atual.
+Energia/termal, Instruments, stalls GPU por estágio e latência capture→present continuam sem medida. As métricas de memória Metal são device-wide e podem incluir outros processos.
+
+### Gate inicial do MVP standalone — Mac M4 + C920
+
+Estes limites são específicos da máquina/formato abaixo e não devem ser aplicados a Linux, Windows, outras câmeras ou a uma chamada RTC:
+
+| Medida | Limite inicial | Base observada |
+|---|---:|---:|
+| FPS consumido em `release` | ≥ 23,5 FPS | 23,996–23,998 FPS nas três rodadas |
+| P95 de compute Metal | ≤ 2 ms | 0,629–0,646 ms |
+| CPU do processo | ≤ 15% de um core | 7,12–8,60% |
+| RSS high-water | ≤ 192 MiB | 118–119 MiB |
+| PTS inválido, rejeição/drop da fila AVFoundation, mudança de formato nativo, backpressure GPU (`release`, 10 s) | 0 | zero em todas as rodadas |
+| Soak de 30 min | sem crash; sem drop/rejeição de captura, PTS inválido ou falha de stop; GPU backpressure ≤ 0,01% dos frames | aprovado no ensaio registrado abaixo; 2 eventos em 40.398 frames (0,00496%) |
+
+Reavaliar estes limites quando mudar o hardware-alvo ou o pipeline. A aprovação não cobre outros formatos, áudio, tela, codec, consumo de energia/termal ou integração de chamada.
+
+### Baseline repetível — C920 1920×1080 NV12, 04/12/2026
+
+Três execuções `release` equivalentes no MacBook Pro Mac16,1 / Apple M4 / macOS 27.2.1, warmup de 3 s e janela medida de 10 s. Cada uma consumiu 240 frames (~24 FPS), sem rejeições, drops de fila, backpressure GPU, timestamps não monotônicos, mudança de formato nativo ou mudança do layout dos planos. Medianas: p95 de compute Metal **0,635 ms**, CPU **8,53% de um core**, RSS high-water **124.190.720 bytes** (118,39 MiB); PTS p95 **42 ms**.
+
+Evidências brutas: [run 01](evidence/macos/engine-baseline/2026-12-04/c920-default-release-run-01.json), [run 02](evidence/macos/engine-baseline/2026-12-04/c920-default-release-run-02.json), [run 03](evidence/macos/engine-baseline/2026-12-04/c920-default-release-run-03.json).
+
+### Soak — C920 1920×1080 NV12, 30 min, 04/12/2026
+
+Uma execução `debug` do pipeline AVFoundation → `CVMetalTextureCache` → compute Metal consumiu **40.398 frames** em 1.800 s. Houve zero rejeições/drops da fila da câmera e zero PTS inválidos; dois eventos de backpressure GPU; p95 de compute **0,678 ms**; RSS high-water cresceu **14.123.008 bytes** entre o início e o fim da janela medida. O p95 dos intervalos PTS foi 66 ms, com máximo isolado de 632,7 ms. Metal reportou pico device-wide de 269.402.112 bytes, métrica que inclui alocações de outros processos.
+
+Este ensaio valida estabilidade prolongada sob o perfil `debug`, não é a referência de desempenho `release`. O JSON original contou 224 desigualdades de `VideoFormat` inteiro, que inclui layout/stride por plano; esse contador não prova 224 mudanças de modo da C920. O benchmark foi corrigido depois para separar mudanças de formato nativo de layout. Evidências: [relatório do soak](evidence/macos/engine-baseline/2026-12-04/c920-default-soak-30min.json) e [amostras externas de RSS/CPU](evidence/macos/engine-baseline/2026-12-04/c920-soak-process-samples.csv).
 
 ### Amostra exploratória atual — macOS
 
@@ -24,9 +51,9 @@ Em 02/12/2026 foram feitas três execuções equivalentes em build release, com 
 
 Os JSONs completos estão em [`evidence/macos/camera-benchmark/2026-12-02/`](evidence/macos/camera-benchmark/2026-12-02/). A repetição permite comparar esta configuração específica ao longo de mudanças futuras; ela não fecha uma baseline geral. Continua faltando medir preview/capture→present, perfis e resoluções adicionais, encode/decode, áudio, energia/termal, Instruments e sessões longas.
 
-### Repetição atual — C920 NV12 1920×1080
+### Repetição histórica — C920 NV12 1920×1080, 03/12/2026
 
-Em 03/12/2026, duas rodadas release com warmup de 3 s e janela medida de 10 s usaram a C920 em 1920×1080 NV12, sem forçar FPS. A fonte entregou aproximadamente 24 FPS nas duas: 240 frames consumidos por rodada, PTS monotônicos, zero rejeições, drops, backpressure ou overflow de liberação. O p95 de execução GPU foi 0,592 e 0,634 ms (mediana entre as duas rodadas: 0,613 ms); CPU foi 6,16% e 5,24% de um core (mediana: 5,70%); RSS high-water foi 124.223.488 e 124.239.872 bytes. O pico amostrado Metal device-wide foi 307.216.384 bytes nas duas rodadas; isso pode incluir outros processos. Evidências: [`c920-1080p-default-run-01.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-01.json) e [`c920-1080p-default-run-02.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-02.json).
+Em 03/12/2026, duas rodadas release com warmup de 3 s e janela medida de 10 s usaram a C920 em 1920×1080 NV12, sem forçar FPS. A fonte entregou aproximadamente 24 FPS nas duas: 240 frames consumidos por rodada, PTS monotônicos, zero rejeições, drops, backpressure ou overflow de liberação. O p95 de execução GPU foi 0,592 e 0,634 ms (mediana entre as duas rodadas: 0,613 ms); CPU foi 6,16% e 5,24% de um core (mediana: 5,70%); RSS high-water foi 124.223.488 e 124.239.872 bytes. O pico amostrado Metal device-wide foi 307.216.384 bytes nas duas rodadas; isso pode incluir outros processos. Estas amostras foram sucedidas pela série de três rodadas release de 04/12 acima. Evidências: [`c920-1080p-default-run-01.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-01.json) e [`c920-1080p-default-run-02.json`](evidence/macos/engine-baseline/2026-12-03/c920-1080p-default-run-02.json).
 
 Esta amostra ainda é exploratória: foram duas execuções equivalentes, não três, e não mede energia/termal, capture→present, memória ao longo de 30 min ou recuperação repetida. A terceira tentativa não iniciou: ao remover o monitor externo, a C920 também desapareceu do inventário AVFoundation, consistente com a webcam estar ligada pelo hub do monitor. Um pedido experimental de 30 FPS também não foi aceito com segurança; a faixa anunciada pela câmera contém `30.00003 FPS`, e o adapter exige correspondência exata do valor inteiro. Uma alteração temporária de tolerância permitiu chegar à configuração nativa, mas o processo terminou com exceção Objective-C não capturada; a alteração foi descartada. Não usar esse ensaio como validação de 30 FPS.
 
@@ -45,7 +72,7 @@ O teste físico opt-in `tests/macos/camera_yuyv_capture.rs` executou três rodad
 1. Câmera local: pipeline headless capture→import→compute; preview visual opcional; encode local loopback.
 2. Captura de tela/janela: fonte estática e movimento; áudio do sistema separado.
 3. Vídeo recebido sintético: 1, 3 e 6 tiles, 720p/1080p, layouts visíveis/ocultos.
-4. Sessão longa: pelo menos 30 min primeiro, depois soak prolongado definido pelo time. Existe um preview de 15 min ([evidência](evidence/macos/preview-window-lifecycle/2026-12-02/run-01.json)); ainda não satisfaz este critério.
+4. Sessão longa: pelo menos 30 min primeiro, depois soak prolongado definido pelo time. A C920 concluiu um soak headless de 30 min; preview com janela por 15 min continua como cenário distinto ([preview](evidence/macos/preview-window-lifecycle/2026-12-02/run-01.json), [soak C920](evidence/macos/engine-baseline/2026-12-04/c920-default-soak-30min.json)).
 5. Dispositivo: iniciar/parar repetidamente, troca, hotplug, permissões revogadas e sleep/resume.
 
 Cada cenário registra configuração exata: Mac modelo/SoC, macOS, resolução/refresh, câmera, GPU, formato, codec/profile/bitrate, número de streams, energia, resolução e build/commit.
@@ -76,4 +103,4 @@ No Mac, preparar Instruments (Time Profiler, Allocations, Metal System Trace) e 
 
 ## Critério de sucesso
 
-Não fixar percentuais antes da baseline. Exigir que cada caminho GPU-first prove o backend ativo, não aumente latência/stutter e reduza uma medida relevante (CPU, energia, cópias/readbacks ou custo de frame) sob comparação equivalente. Se a medição mostrar caminho CPU melhor ou mais estável para um formato/driver, registrar exceção por capacidade.
+Para Mac M4 + C920 1080p NV12, usar os limites iniciais aprovados acima e repetir a série após mudanças no caminho de captura/importação/compute. Para outros dispositivos, codecs, áudio, tela, plataformas e chamada integrada, levantar baseline equivalente antes de aprovar metas próprias. Cada caminho GPU-first deve provar o backend ativo e medir latência/stutter, recursos e cópias/readbacks sob comparação equivalente. Se a medição mostrar caminho CPU melhor ou mais estável para um formato/driver, registrar exceção por capacidade.

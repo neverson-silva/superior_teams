@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use objc2_core_graphics::CGDisplayIsBuiltin;
 use superiorteams_media_platform::{
-    MacScreenCapture, MacScreenCaptureConfig, discover_screen_displays,
+    MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureError, discover_screen_displays,
     screen_capture_access_granted,
 };
 
@@ -19,16 +20,20 @@ fn active_display_capture_observes_external_monitor_removal_and_cleans_up() {
     );
     let displays =
         discover_screen_displays().expect("ScreenCaptureKit display inventory should succeed");
-    assert!(
-        displays.len() >= 2,
-        "connect at least two shareable displays before testing display hotplug"
-    );
-    let (display_index, target) = displays
+    let external_displays: Vec<_> = displays
         .iter()
         .enumerate()
-        .max_by_key(|(_, display)| display.width_pixels)
+        .filter(|(_, display)| !CGDisplayIsBuiltin(display.display_id))
+        .collect();
+    assert!(
+        external_displays.len() >= 2,
+        "connect at least two external shareable displays before testing display hotplug"
+    );
+    let (display_index, target) = external_displays
+        .into_iter()
+        .min_by_key(|(_, display)| display.width_pixels.saturating_mul(display.height_pixels))
         .map(|(index, display)| (index, display.clone()))
-        .expect("display inventory is non-empty");
+        .expect("external display inventory is non-empty");
 
     let mut capture = MacScreenCapture::start_display(
         display_index,
@@ -56,7 +61,7 @@ fn active_display_capture_observes_external_monitor_removal_and_cleans_up() {
     drop(first_frame);
     assert!(capture.metrics().shows_cursor);
     eprintln!(
-        "SCREEN_DISPLAY_HOTPLUG_READY display_id={} resolution={}x{}; disconnect this monitor now",
+        "SCREEN_DISPLAY_HOTPLUG_READY display_id={} resolution={}x{}; disconnect this lowest-resolution external monitor now",
         target.display_id, target.width_pixels, target.height_pixels
     );
 
@@ -86,8 +91,11 @@ fn active_display_capture_observes_external_monitor_removal_and_cleans_up() {
     );
     let metrics_at_removal = capture.metrics();
     eprintln!(
-        "SCREEN_DISPLAY_REMOVED display_id={} frames_complete={} stream_failures={}",
-        target.display_id, metrics_at_removal.frames_complete, metrics_at_removal.stream_failures
+        "SCREEN_DISPLAY_REMOVED display_id={} frames_complete={} stream_failures={} last_stream_error={:?}",
+        target.display_id,
+        metrics_at_removal.frames_complete,
+        metrics_at_removal.stream_failures,
+        metrics_at_removal.last_stream_error
     );
 
     let settle_deadline = Instant::now() + SOURCE_LOSS_SETTLE;
@@ -106,15 +114,24 @@ fn active_display_capture_observes_external_monitor_removal_and_cleans_up() {
         metrics_after_loss.frames_complete,
         metrics_after_loss.stream_failures
     );
+    assert!(
+        matches!(
+            capture.resume(),
+            Err(MacScreenCaptureError::StreamTerminated(_))
+        ),
+        "a stream whose display disappeared must report terminal loss instead of claiming it resumed"
+    );
     capture.stop().expect(
-        "ScreenCaptureKit stream and native callback resources should clean up after display loss",
+        "cleanup should release callbacks and frames after ScreenCaptureKit has already stopped the stream",
     );
     let stopped = capture.metrics();
     assert!(!stopped.is_capturing);
     assert_eq!(stopped.frames_rejected, 0);
     eprintln!(
-        "SCREEN_DISPLAY_HOTPLUG_OK display_id={} complete_after_removal={} stream_failures={} last_stream_error={:?} stop=clean",
+        "SCREEN_DISPLAY_HOTPLUG_OK display_id={} resolution={}x{} complete_after_removal={} stream_failures={} last_stream_error={:?} resume=terminal stop=clean",
         target.display_id,
+        target.width_pixels,
+        target.height_pixels,
         completed_after_removal,
         stopped.stream_failures,
         stopped.last_stream_error

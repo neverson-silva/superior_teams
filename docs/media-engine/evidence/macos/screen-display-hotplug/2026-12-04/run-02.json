@@ -1,0 +1,34 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4",
+    "target_display": "DELL P2219H",
+    "target_resolution": "1920x1080",
+    "target_display_id": 3,
+    "remaining_display": "DELL U3425WE 3440x1440"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/screen_display_hotplug.rs",
+    "name": "active_display_capture_observes_external_monitor_removal_and_cleans_up",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --manifest-path native-media-engine/tests/Cargo.toml --test macos_screen_display_hotplug active_display_capture_observes_external_monitor_removal_and_cleans_up -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 20.14
+  },
+  "observed": {
+    "display_removal_detected": true,
+    "complete_frames_before_removal": 391,
+    "complete_frames_after_removal": 0,
+    "stream_failures": 1,
+    "last_stream_error": "Falha ao encontrar telas ou janelas para capturar",
+    "resume_after_source_loss": "StreamTerminated returned; no false success",
+    "stop_after_source_loss": "clean",
+    "frames_rejected": 0,
+    "cursor_visible": true
+  },
+  "restoration": {
+    "target_display_reconnected": true,
+    "both_external_displays_online_after_test": true
+  }
+}

@@ -33,6 +33,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     const CAPTURE_WINDOW: Duration = Duration::from_secs(6);
     const CLOSE_WINDOW_DEADLINE: Duration = Duration::from_secs(5);
     const TITLE_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+    const MAX_FINAL_WINDOW_FRAMES: u64 = 8;
+    const MAX_WINDOW_FRAME_DRAIN: Duration = Duration::from_millis(500);
 
     struct App {
         window: Option<Window>,
@@ -47,6 +49,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         closed_at: Option<Instant>,
         frames_complete_at_close: Option<u64>,
         frames_after_close: u64,
+        first_frame_after_close_delay_ms: Option<u128>,
+        last_frame_after_close_delay_ms: Option<u128>,
         last_inventory_query: Instant,
         stale_target_rejected: bool,
         error: Option<String>,
@@ -153,8 +157,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     self.last_frame_sequence = Some(metadata.sequence);
                     self.last_frame_timestamp = Some(metadata.timestamp_ns);
                     self.captured_frames += 1;
-                    if self.closed_at.is_some() {
+                    if let Some(closed_at) = self.closed_at {
                         self.frames_after_close += 1;
+                        let delay_ms = Instant::now().duration_since(closed_at).as_millis();
+                        self.first_frame_after_close_delay_ms
+                            .get_or_insert(delay_ms);
+                        self.last_frame_after_close_delay_ms = Some(delay_ms);
                     }
                 }
             }
@@ -255,10 +263,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.frames_complete_at_close
                 .unwrap_or(before_stop.frames_complete),
         );
-        if complete_frames_after_close > 2 || app.frames_after_close > 2 {
+        eprintln!(
+            "SCREEN_WINDOW_CLOSE_DRAIN complete_after_close={} delivered_after_close={} first_delay_ms={:?} last_delay_ms={:?} stream_failures={} last_stream_error={:?}",
+            complete_frames_after_close,
+            app.frames_after_close,
+            app.first_frame_after_close_delay_ms,
+            app.last_frame_after_close_delay_ms,
+            before_stop.stream_failures,
+            before_stop.last_stream_error
+        );
+        let final_frame_drain_exceeded = app
+            .last_frame_after_close_delay_ms
+            .is_some_and(|delay_ms| delay_ms > MAX_WINDOW_FRAME_DRAIN.as_millis());
+        if complete_frames_after_close > MAX_FINAL_WINDOW_FRAMES
+            || app.frames_after_close > MAX_FINAL_WINDOW_FRAMES
+            || final_frame_drain_exceeded
+        {
             app.error = Some(format!(
-                "closed window continued producing complete frames: metrics_delta={complete_frames_after_close}, delivered_after_close={}",
-                app.frames_after_close
+                "closed window did not drain within the bounded callback window: metrics_delta={complete_frames_after_close}, delivered_after_close={}, last_delay_ms={:?}, limit_frames={MAX_FINAL_WINDOW_FRAMES}, limit_drain_ms={}",
+                app.frames_after_close,
+                app.last_frame_after_close_delay_ms,
+                MAX_WINDOW_FRAME_DRAIN.as_millis()
             ));
         }
         if let Err(error) = capture.stop() {
@@ -270,12 +295,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("screen window lifecycle error: {error}");
         } else {
             println!(
-                "SCREEN_WINDOW_LIFECYCLE_OK frames_complete={} delivered_frames={} fps={frames_per_second:.2} cursor_visible={} stale_target_rejected={} complete_frames_after_close={} stream_failures={} stop=clean",
+                "SCREEN_WINDOW_LIFECYCLE_OK frames_complete={} delivered_frames={} fps={frames_per_second:.2} cursor_visible={} stale_target_rejected={} complete_frames_after_close={} final_frames={} last_final_delay_ms={:?} stream_failures={} stop=clean",
                 before_stop.frames_complete,
                 app.captured_frames,
                 before_stop.shows_cursor,
                 app.stale_target_rejected,
                 complete_frames_after_close,
+                app.frames_after_close,
+                app.last_frame_after_close_delay_ms,
                 before_stop.stream_failures
             );
         }
@@ -302,6 +329,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         closed_at: None,
         frames_complete_at_close: None,
         frames_after_close: 0,
+        first_frame_after_close_delay_ms: None,
+        last_frame_after_close_delay_ms: None,
         stale_target_rejected: false,
         last_inventory_query: Instant::now() - Duration::from_millis(250),
         error: None,

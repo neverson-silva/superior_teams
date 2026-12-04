@@ -10,8 +10,10 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use coreaudio::audio_unit::{
@@ -223,6 +225,8 @@ pub struct MacAudioCaptureMetrics {
     pub queued_blocks: usize,
     pub available_buffers: usize,
     pub buffer_capacity: usize,
+    /// True after macOS reports microphone permission revoked during capture.
+    pub permission_revoked: bool,
 }
 
 struct CallbackContext {
@@ -233,6 +237,7 @@ struct CallbackContext {
     pool: Arc<AudioBufferPool>,
     ready: Arc<ArrayQueue<MacAudioBlock>>,
     counters: Arc<CaptureCounters>,
+    capture_enabled: Arc<AtomicBool>,
 }
 
 struct AudioUnitSession {
@@ -354,6 +359,9 @@ pub struct MacAudioCapture {
     counters: Arc<CaptureCounters>,
     config: MacAudioCaptureConfig,
     format: AudioFormat,
+    capture_enabled: Arc<AtomicBool>,
+    permission_monitor_stop: Arc<AtomicBool>,
+    permission_monitor: Option<JoinHandle<()>>,
 }
 
 impl MacAudioCapture {
@@ -371,7 +379,7 @@ impl MacAudioCapture {
         if authorization != "authorized" {
             return Err(MacAudioCaptureError::MicrophonePermission(authorization));
         }
-        Self::start_device(device_id, config)
+        Self::start_device(device_id, config, true)
     }
 
     /// Start capture from an already-authorized native audio endpoint.
@@ -388,12 +396,13 @@ impl MacAudioCapture {
         // path as microphone capture. AudioUnitRender writes directly into a
         // preallocated pooled buffer, avoiding a copy from borrowed CoreAudio
         // callback storage.
-        Self::start_device(device_id, config)
+        Self::start_device(device_id, config, false)
     }
 
     fn start_device(
         device_id: u32,
         config: MacAudioCaptureConfig,
+        monitor_microphone_permission: bool,
     ) -> Result<Self, MacAudioCaptureError> {
         let mut session = AudioUnitSession::new(
             audio_unit_from_device_id_uninitialized(device_id, true)
@@ -477,6 +486,8 @@ impl MacAudioCapture {
         )?);
         let ready = Arc::new(ArrayQueue::new(config.queue_capacity));
         let counters = Arc::new(CaptureCounters::default());
+        let capture_enabled = Arc::new(AtomicBool::new(true));
+        let permission_monitor_stop = Arc::new(AtomicBool::new(false));
 
         session
             .unit()
@@ -496,12 +507,18 @@ impl MacAudioCapture {
             pool: Arc::clone(&pool),
             ready: Arc::clone(&ready),
             counters: Arc::clone(&counters),
+            capture_enabled: Arc::clone(&capture_enabled),
         });
         session.install_callback(context)?;
         session
             .unit()
             .initialize()
             .map_err(|error| MacAudioCaptureError::AudioUnit(error.to_string()))?;
+        if inject_startup_failure_after_initialize() {
+            return Err(MacAudioCaptureError::AudioUnit(
+                "injected startup failure after AudioUnit initialization".to_owned(),
+            ));
+        }
         session
             .unit()
             .start()
@@ -509,7 +526,7 @@ impl MacAudioCapture {
         session.started = true;
         let (unit, callback_context) = session.into_parts();
 
-        Ok(Self {
+        let mut capture = Self {
             unit: Some(unit),
             callback_context: Some(callback_context),
             pool,
@@ -517,14 +534,52 @@ impl MacAudioCapture {
             counters,
             config,
             format: audio_format,
-        })
+            capture_enabled: Arc::clone(&capture_enabled),
+            permission_monitor_stop: Arc::clone(&permission_monitor_stop),
+            permission_monitor: None,
+        };
+
+        if monitor_microphone_permission {
+            let enabled = Arc::clone(&capture_enabled);
+            let stop = Arc::clone(&permission_monitor_stop);
+            let monitor = thread::Builder::new()
+                .name("mac-microphone-tcc-monitor".into())
+                .spawn(move || {
+                    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+                    while !stop.load(Ordering::Acquire) {
+                        if super::microphone_authorization_label() != "authorized" {
+                                // This single atomic is both the callback gate
+                                // and the observable revocation state.
+                            enabled.store(false, Ordering::Release);
+                            break;
+                        }
+                        thread::sleep(POLL_INTERVAL);
+                    }
+                });
+            match monitor {
+                Ok(monitor) => capture.permission_monitor = Some(monitor),
+                Err(error) => {
+                    let _ = capture.stop();
+                    return Err(MacAudioCaptureError::PermissionMonitor(error.to_string()));
+                }
+            }
+        }
+
+        Ok(capture)
     }
 
     pub fn format(&self) -> AudioFormat {
         self.format
     }
 
-    pub fn try_next_block(&self) -> Option<MacAudioBlock> {
+    pub fn try_next_block(&mut self) -> Option<MacAudioBlock> {
+        if !self.capture_enabled.load(Ordering::Acquire) {
+            // Do not deliver blocks queued before revocation. Stop the native
+            // unit on this consumer/control thread, then recycle queued blocks.
+            let _ = self.stop();
+            while self.ready.pop().is_some() {}
+            return None;
+        }
         self.ready.pop()
     }
 
@@ -548,6 +603,7 @@ impl MacAudioCapture {
             queued_blocks: self.ready.len(),
             available_buffers: self.pool.free.len(),
             buffer_capacity: self.config.queue_capacity,
+            permission_revoked: !self.capture_enabled.load(Ordering::Acquire),
         }
     }
 
@@ -556,6 +612,10 @@ impl MacAudioCapture {
     }
 
     pub fn stop(&mut self) -> Result<(), MacAudioCaptureError> {
+        self.permission_monitor_stop.store(true, Ordering::Release);
+        if let Some(monitor) = self.permission_monitor.take() {
+            let _ = monitor.join();
+        }
         let stop_result = if let Some(mut unit) = self.unit.take() {
             let result = unit
                 .stop()
@@ -568,6 +628,19 @@ impl MacAudioCapture {
         };
         self.callback_context.take();
         stop_result
+    }
+}
+
+fn inject_startup_failure_after_initialize() -> bool {
+    #[cfg(feature = "test-fault-injection")]
+    {
+        static INJECTED: AtomicBool = AtomicBool::new(false);
+        return std::env::var_os("SUPERIORTEAMS_TEST_AUDIO_FAIL_AFTER_INITIALIZE").is_some()
+            && !INJECTED.swap(true, Ordering::AcqRel);
+    }
+    #[cfg(not(feature = "test-fault-injection"))]
+    {
+        false
     }
 }
 
@@ -598,6 +671,7 @@ pub enum MacAudioCaptureError {
     BufferAllocation(String),
     BufferSizeOverflow,
     BufferPoolInvariant,
+    PermissionMonitor(String),
 }
 
 impl fmt::Display for MacAudioCaptureError {
@@ -651,6 +725,12 @@ impl fmt::Display for MacAudioCaptureError {
             Self::BufferPoolInvariant => {
                 formatter.write_str("CoreAudio buffer pool initialization failed")
             }
+            Self::PermissionMonitor(error) => {
+                write!(
+                    formatter,
+                    "could not start microphone permission monitor: {error}"
+                )
+            }
         }
     }
 }
@@ -678,6 +758,13 @@ unsafe extern "C-unwind" fn audio_input_callback(
         .counters
         .last_render_frame_count
         .store(u64::from(frame_count), Ordering::Relaxed);
+
+    // TCC is polled by a non-realtime monitor thread. This atomic gate keeps
+    // AudioUnitRender from reading microphone data once revocation is observed
+    // without calling Objective-C or blocking in the realtime callback.
+    if !context.capture_enabled.load(Ordering::Acquire) {
+        return NO_ERROR;
+    }
 
     if frame_count > context.maximum_frames {
         context

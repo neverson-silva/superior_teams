@@ -280,8 +280,20 @@ fn microphone_authorization_label() -> &'static str {
         return status;
     }
 
+    let os_version = NSProcessInfo::processInfo().operatingSystemVersion();
+    if os_version.majorVersion >= 14 {
+        // SAFETY: AVAudioApplication is available from macOS 14; querying its
+        // record permission reads TCC state without opening a stream or prompt.
+        return match unsafe { AVAudioApplication::sharedInstance().recordPermission() } {
+            AVAudioApplicationRecordPermission::Undetermined => "not_determined",
+            AVAudioApplicationRecordPermission::Denied => "denied",
+            AVAudioApplicationRecordPermission::Granted => "authorized",
+            _ => "unknown",
+        };
+    }
+
     // SAFETY: AVMediaTypeAudio is an immutable AVFoundation media type. This
-    // reads TCC state only and never requests permission or opens a stream.
+    // legacy query reads TCC state only and never requests permission/opens a stream.
     let Some(media_type) = (unsafe { AVMediaTypeAudio }) else {
         return "unknown";
     };
