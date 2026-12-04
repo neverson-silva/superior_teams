@@ -49,6 +49,46 @@ fn authorized_microphone_delivers_bounded_blocks_and_stops() {
     }
 }
 
+#[test]
+#[ignore = "requires an authorized physical microphone; injects the runtime permission gate and verifies AudioUnit stop/queue cleanup"]
+fn revoked_microphone_gate_stops_capture_and_discards_pending_blocks() {
+    let mut capture = MacAudioCapture::start_default(MacAudioCaptureConfig::default())
+        .expect("grant microphone permission and connect an input device");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let first_block = loop {
+        if let Some(block) = capture.try_next_block() {
+            break block;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "authorized microphone did not deliver an initial block"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    drop(first_block);
+
+    capture.revoke_microphone_permission_for_test();
+    assert!(capture.try_next_block().is_none());
+    let stopped_metrics = capture.metrics();
+    assert!(stopped_metrics.permission_revoked);
+    assert_eq!(stopped_metrics.queued_blocks, 0);
+    assert_eq!(
+        stopped_metrics.available_buffers,
+        stopped_metrics.buffer_capacity
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let final_metrics = capture.metrics();
+    assert_eq!(final_metrics.callbacks, stopped_metrics.callbacks);
+    assert_eq!(
+        final_metrics.frames_rendered,
+        stopped_metrics.frames_rendered
+    );
+    capture
+        .stop()
+        .expect("revoked microphone AudioUnit should remain safely stoppable");
+}
+
 fn run_microphone_assertions() {
     let (mut capture, block) = support::retry_device_until_signal(
         "CoreAudio default microphone input",

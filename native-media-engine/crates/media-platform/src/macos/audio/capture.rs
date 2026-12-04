@@ -548,8 +548,8 @@ impl MacAudioCapture {
                     const POLL_INTERVAL: Duration = Duration::from_millis(100);
                     while !stop.load(Ordering::Acquire) {
                         if super::microphone_authorization_label() != "authorized" {
-                                // This single atomic is both the callback gate
-                                // and the observable revocation state.
+                            // This single atomic is both the callback gate
+                            // and the observable revocation state.
                             enabled.store(false, Ordering::Release);
                             break;
                         }
@@ -581,6 +581,14 @@ impl MacAudioCapture {
             return None;
         }
         self.ready.pop()
+    }
+
+    /// Exercise the same fail-closed gate used by the TCC monitor from the
+    /// external hardware integration tests. This API is absent from product
+    /// builds because the feature is enabled only by the tests package.
+    #[cfg(feature = "test-fault-injection")]
+    pub fn revoke_microphone_permission_for_test(&self) {
+        self.capture_enabled.store(false, Ordering::Release);
     }
 
     pub fn metrics(&self) -> MacAudioCaptureMetrics {
