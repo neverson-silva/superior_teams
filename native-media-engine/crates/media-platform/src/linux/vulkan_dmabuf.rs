@@ -78,6 +78,19 @@ pub struct LinuxVulkanDmaBufImporter {
     preferred_device_index: Arc<AtomicUsize>,
 }
 
+impl LinuxVulkanDmaBufImporter {
+    /// Initializes candidate Vulkan devices before a live producer starts.
+    /// This moves driver/queue startup latency out of the capture interval;
+    /// actual format/modifier import is still checked for each frame.
+    pub fn prepare(&self) -> Result<(), String> {
+        self.devices
+            .get_or_init(VulkanDmaBufDevice::open_all)
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+}
+
 impl NativeFrameImportPort for LinuxVulkanDmaBufImporter {
     type ImportedFrame = LinuxVulkanDmaBufImage;
     type Error = String;

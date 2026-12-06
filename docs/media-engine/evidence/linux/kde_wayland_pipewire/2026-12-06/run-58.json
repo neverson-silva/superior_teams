@@ -1,0 +1,87 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:22:43-03:00",
+  "test": "15-minute active Firefox window capture + PipeWire sink-monitor soak after cleanup diagnostics",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "elapsed_seconds": 902.70,
+  "result": "passed",
+  "portal_selection": {
+    "source_kind": "Window",
+    "window_geometry": "1280x972",
+    "pipewire_node_id": 107,
+    "pipewire_serial": 3280,
+    "frames_received": 30834,
+    "frames_consumed": 30833,
+    "payload_bytes_received": 153449717760,
+    "memory_type": "MemFd",
+    "cpu_mapped_frames": 30834,
+    "cpu_mapped_bytes": 153449717760,
+    "cpu_copy_bytes": 0,
+    "dma_buf_frames": 0,
+    "pipewire_graph_clock_frames": 8,
+    "host_monotonic_fallback_frames": 30826,
+    "queue_dropped_oldest": 0,
+    "frame_copy_failures": 0,
+    "native_buffers_held": 30834,
+    "native_buffers_released": 30834,
+    "recovery_attempts": 0,
+    "first_video_timestamp_ns": 83727033383038,
+    "latest_video_timestamp_ns": 84627048322659
+  },
+  "system_audio": {
+    "sink_node_id": 57,
+    "stream_node_id": 114,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_consumed": 21094,
+    "frames_per_channel": 43200512,
+    "peak_absolute_sample_f32": 0.42951417,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "malformed_buffers": 0,
+    "native_buffers_held": 21094,
+    "native_buffers_released": 21094,
+    "pipewire_graph_clock_blocks": 21094,
+    "host_monotonic_fallback_blocks": 0,
+    "first_audio_timestamp_ns": 83727061377845,
+    "latest_audio_timestamp_ns": 84627033983584
+  },
+  "synchronization": {
+    "pairs_observed": 30832,
+    "unknown_clock_samples": 0,
+    "clock_domain_mismatches": 0,
+    "timestamp_regressions": 0,
+    "last_signed_skew_ns": -14339075,
+    "max_absolute_skew_ns": 198660657,
+    "mean_absolute_skew_ns": 20406197,
+    "max_jitter_ns": 217860455,
+    "acceptance_limits_ns": {
+      "max_absolute_skew": 500000000,
+      "max_jitter": 500000000
+    }
+  },
+  "resource_samples": {
+    "before": {"resident_kib": 10056, "threads": 2, "descriptors": 4},
+    "active_300_seconds": {"resident_kib": 26692, "threads": 6, "descriptors": 48},
+    "active_600_seconds": {"resident_kib": 26696, "threads": 6, "descriptors": 48},
+    "active_900_seconds": {"resident_kib": 26696, "threads": 6, "descriptors": 48},
+    "after_stop_and_drop": {"resident_kib": 19000, "threads": 2, "descriptors": 7},
+    "worker_thread_names_returned_to_baseline": true,
+    "rss_delta_kib": 8944
+  },
+  "cleanup": {
+    "release_queue_overflows": 0,
+    "audio_release_queue_overflows": 0,
+    "screen_and_audio_buffers_balanced": true,
+    "screen_and_audio_workers_returned_to_baseline": true,
+    "additional_portal_session_descriptors": 0
+  },
+  "media_saved": false,
+  "profile_status": "partial",
+  "remaining_gates": [
+    "Camera Portal consent and scoped-remote capture: installed KDE backend does not implement the Camera portal interface",
+    "hosted Linux CI runner result",
+    "physical external camera/monitor hotplug is unavailable on this host",
+    "DMA-BUF ScreenCast capture/GPU-resident screen encode path and hardware H.264 codec are not available on this host"
+  ]
+}

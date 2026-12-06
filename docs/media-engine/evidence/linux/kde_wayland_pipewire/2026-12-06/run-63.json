@@ -1,0 +1,37 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:50:24-03:00",
+  "test": "workspace revalidation after correcting Linux camera-roundtrip GPU-path reporting and require-Vulkan routing",
+  "commands": {
+    "workspace_tests": "cargo test --workspace --all-targets --locked --offline",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "format": "cargo fmt --all -- --check",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "targets": 107,
+    "passed": 258,
+    "failed": 0,
+    "ignored": 28
+  },
+  "checks": {
+    "clippy": "passed",
+    "release_build": "passed",
+    "format": "passed",
+    "diff_check": "passed"
+  },
+  "implementation_changes": [
+    "The diagnostic initializes its Vulkan upload processor before opening the camera, keeping initialization time out of the active capture interval.",
+    "--require-vulkan accepts a successful direct DMA-BUF import/compute route even when the separate upload processor is unavailable; it fails if no Vulkan route accepts a frame.",
+    "The lab reports the direct DMA-BUF processing adapter separately from an available-but-unused upload fallback adapter."
+  ],
+  "runtime_evidence": "run-62.json",
+  "profile_status": "partial",
+  "remaining_gates": [
+    "KDE backend has no Camera Portal implementation, so scoped Camera Portal consent/revocation remains unavailable on this host.",
+    "External camera and monitor hotplug cannot be physically exercised because those devices are unavailable.",
+    "The hosted GitHub Actions workflow has not been run.",
+    "Portal screen capture negotiates MemFd, and this host has no usable H.264 hardware codec route; screen GPU-resident and end-to-end zero-copy encode remain unproven."
+  ]
+}

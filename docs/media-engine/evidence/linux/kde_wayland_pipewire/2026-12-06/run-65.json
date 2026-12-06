@@ -1,0 +1,30 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T11:08:12-03:00",
+  "test": "repeat the live KDE window Portal + PipeWire sink-monitor soak for 15 minutes",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "attempts": [
+    {
+      "result": "failed_before_capture",
+      "elapsed_seconds": 120,
+      "portal_selection_returned": false,
+      "error": "Portal Timeout failed: timed out waiting for the system ScreenCast picker"
+    },
+    {
+      "result": "failed_before_capture",
+      "elapsed_seconds": 120,
+      "portal_selection_returned": false,
+      "error": "Portal Timeout failed: timed out waiting for the system ScreenCast picker"
+    }
+  ],
+  "screen_frames_received": 0,
+  "system_audio_blocks_received": 0,
+  "sink_id_at_launch": "57",
+  "current_default_sink_discovered_after_attempts": "68",
+  "notes": [
+    "The Portal did not return a source selection in either attempt, so the screen stream and subsequent sink-monitor stream did not start.",
+    "Sink ID 57 belonged to an earlier PipeWire graph. The live graph now reports the default speaker sink as ID 68.",
+    "These attempts do not supersede the previously passing 15-minute soak in run-58 or the passing 30-second confirmation in run-61."
+  ],
+  "profile_status": "partial"
+}

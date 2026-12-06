@@ -1,0 +1,47 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:54:57-03:00",
+  "test": "30-frame live integrated webcam -> direct DMA-BUF Vulkan compute -> H.264 encode/decode after Vulkan pre-initialization",
+  "command": "cargo run --locked --offline -p superiorteams-media-engine-lab -- camera-roundtrip --require-vulkan --frames 30 --seconds 15",
+  "result": "passed",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV 8-bit",
+    "frames_submitted_to_pipeline": 30,
+    "frames_received_by_v4l2": 40,
+    "capture_queue_drops": 9,
+    "camera_content_saved": false
+  },
+  "gpu": {
+    "processing_path": "direct DMA-BUF import as VkBuffer -> Vulkan compute YUYV to NV12",
+    "direct_dma_buf_adapter": "Intel Iris Xe Graphics (TGL GT2)",
+    "direct_frames_processed": 30,
+    "direct_frame_refusals": 0,
+    "cpu_source_read_bytes": 0,
+    "dma_buf_shader_input_bytes": 55296000,
+    "row_pack_bytes_copied": 0,
+    "upload_bytes": 0,
+    "readback_bytes": 41472000,
+    "upload_fallback_processor_available_but_unused": "NVIDIA GeForce MX450, driver 620.73.04"
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_packets": 30,
+    "decoded_frames": 30,
+    "hardware_encoder_fallback": "NVENC returned unsupported device; Intel VA-API has no advertised H.264 encode profile; FFmpeg Vulkan Video devices lack VK_KHR_video_encode_queue",
+    "hardware_decoder_fallback": "FFmpeg has no native H.264 or h264_cuvid decoder; libopenh264 is available",
+    "encoder_source_bytes_read": 41472000,
+    "encoder_conversion_bytes_written": 41472000,
+    "hardware_input_bytes_written": 0,
+    "encoded_packet_bytes_copied": 187792,
+    "encoder_queue_drops": 0,
+    "decoder_frames_dropped": 0
+  },
+  "limitations": [
+    "This proves a camera-to-codec-to-decoder roundtrip with the software fallback, not zero-copy through encode/decode.",
+    "The camera DMA-BUF is imported and processed by Vulkan without CPU source read, row packing or upload; readback and I420 conversion are required by OpenH264.",
+    "The direct DMA-BUF path ran on Intel Iris Xe. The NVIDIA Vulkan upload fallback processor was available but unused.",
+    "The V4L2 capture queue reported 9 dropped frames during this bounded 30-frame diagnostic."
+  ]
+}

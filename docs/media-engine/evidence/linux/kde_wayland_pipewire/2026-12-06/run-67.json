@@ -1,0 +1,38 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T11:08:12-03:00",
+  "test": "workspace validation after Vulkan DMA-BUF importer pre-initialization and direct-import harness fix",
+  "commands": {
+    "workspace_tests": "cargo test --workspace --all-targets --locked --offline",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "format": "cargo fmt --all -- --check",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "targets": 107,
+    "passed": 258,
+    "failed": 0,
+    "ignored": 28
+  },
+  "checks": {
+    "clippy": "passed",
+    "release_build": "passed",
+    "format": "passed",
+    "diff_check": "passed"
+  },
+  "runtime_evidence": {
+    "camera_roundtrip": "run-64.json",
+    "vulkan_and_codec_probe": "run-66.json",
+    "portal_soak_attempts": "run-65.json"
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "The KDE backend installed on this host does not implement Camera Portal, so scoped Camera Portal grant and revocation remain unvalidated.",
+    "The two latest Portal picker requests timed out without a user selection; the last passing 15-minute A/V soak remains run-58.json.",
+    "An external camera and monitor are unavailable for physical hotplug validation.",
+    "The hosted GitHub Actions workflow has not been run.",
+    "KWin negotiated MemFd for screen capture; screen GPU-resident processing and end-to-end zero-copy through an accelerated codec are not proven.",
+    "This host has functional Vulkan compute but no usable H.264 hardware encoder or decoder; OpenH264 is the tested fallback."
+  ]
+}

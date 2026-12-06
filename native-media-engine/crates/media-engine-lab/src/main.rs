@@ -1926,6 +1926,18 @@ fn run_linux_camera_roundtrip(
         }
     })?;
     let path = PathBuf::from(path);
+    let importer = (!cpu_only).then(LinuxVulkanDmaBufImporter::default);
+    let importer_prepare_error = importer
+        .as_ref()
+        .and_then(|importer| importer.prepare().err());
+    let (processor, processor_open_error) = if cpu_only {
+        (None, Some("disabled by --cpu-only".to_owned()))
+    } else {
+        match engine.video().open_processor() {
+            Ok(processor) => (Some(processor), None),
+            Err(error) => (None, Some(error)),
+        }
+    };
     let mut capture = engine
         .camera()
         .start_capture(
@@ -1937,24 +1949,6 @@ fn run_linux_camera_roundtrip(
             },
         )
         .map_err(|error| format!("could not start {}: {error}", path.display()))?;
-
-    let importer = (!cpu_only).then(LinuxVulkanDmaBufImporter::default);
-    let (processor, processor_open_error) = if cpu_only {
-        (None, Some("disabled by --cpu-only".to_owned()))
-    } else {
-        match engine.video().open_processor() {
-            Ok(processor) => (Some(processor), None),
-            Err(error) => (None, Some(error)),
-        }
-    };
-    if require_vulkan && processor.is_none() {
-        return Err(format!(
-            "Vulkan processing was required but could not be opened: {}",
-            processor_open_error
-                .as_deref()
-                .unwrap_or("no Vulkan device")
-        ));
-    }
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut encoder = None;
     let mut decoder = None;
@@ -1963,7 +1957,7 @@ fn run_linux_camera_roundtrip(
     let mut decoded_count = 0_u64;
     let mut import_succeeded = 0_u64;
     let mut import_failed = 0_u64;
-    let mut last_import_error = None;
+    let mut last_import_error = importer_prepare_error;
     let mut gpu_processed_frames = 0_u64;
     let mut gpu_process_failures = 0_u64;
     let mut gpu_source_bytes_read = 0_u64;
@@ -1981,7 +1975,7 @@ fn run_linux_camera_roundtrip(
                 break;
             };
             saw_frame = true;
-            let native_submission = importer.as_ref().and_then(|importer| {
+            let native_submission = if let Some(importer) = importer.as_ref() {
                 match engine.video().submit_native_processing(importer, &frame) {
                     Ok(submission) => {
                         import_succeeded += 1;
@@ -1989,11 +1983,19 @@ fn run_linux_camera_roundtrip(
                     }
                     Err(error) => {
                         import_failed += 1;
-                        last_import_error = Some(error);
+                        last_import_error = Some(error.clone());
+                        if require_vulkan && processor.is_none() {
+                            return Err(format!(
+                                "required Vulkan processing could not import camera frame {}: {error}",
+                                input_frames + 1
+                            ));
+                        }
                         None
                     }
                 }
-            });
+            } else {
+                None
+            };
             let encode_frame = if let Some(submission) = native_submission {
                 gpu_dmabuf_adapter.get_or_insert_with(|| {
                     (
@@ -2038,6 +2040,15 @@ fn run_linux_camera_roundtrip(
                     }
                 }
             } else {
+                if require_vulkan {
+                    return Err(format!(
+                        "Vulkan processing was required but no native importer or upload processor accepted camera frame {}: {}",
+                        input_frames + 1,
+                        processor_open_error
+                            .as_deref()
+                            .unwrap_or("no compatible Vulkan adapter")
+                    ));
+                }
                 frame
             };
             if encoder.is_none() {
@@ -2143,9 +2154,28 @@ fn run_linux_camera_roundtrip(
     }
     if cpu_only {
         println!("Video processing path: CPU-only (--cpu-only)");
+    } else if gpu_upload_bytes > 0 {
+        if let Some(processor) = processor.as_ref() {
+            println!(
+                "Vulkan upload fallback processor used: {} ({}; {})",
+                processor.adapter_name(),
+                processor.adapter_driver(),
+                processor.adapter_backend()
+            );
+        }
+    } else if import_succeeded > 0 {
+        println!("Vulkan processing path used: direct DMA-BUF import and compute");
+        if let Some(processor) = processor.as_ref() {
+            println!(
+                "Vulkan upload fallback processor available but unused: {} ({}; {})",
+                processor.adapter_name(),
+                processor.adapter_driver(),
+                processor.adapter_backend()
+            );
+        }
     } else if let Some(processor) = processor.as_ref() {
         println!(
-            "Vulkan processor: {} ({}; {})",
+            "Vulkan upload fallback processor available: {} ({}; {})",
             processor.adapter_name(),
             processor.adapter_driver(),
             processor.adapter_backend()

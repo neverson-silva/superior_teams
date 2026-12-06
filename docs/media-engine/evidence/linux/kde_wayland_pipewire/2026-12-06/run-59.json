@@ -1,0 +1,37 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:22:43-03:00",
+  "test": "Camera Portal backend inspection and integrated V4L2 webcam capture",
+  "camera_portal": {
+    "portal_is_camera_present": true,
+    "kde_backend_package": "xdg-desktop-portal-kde-6.8.4-1.fc45",
+    "kde_backend_interface_list_contains_camera": false,
+    "access_camera_dbus_response_code": 1,
+    "access_camera_result": "Cancelled immediately by the Portal; no consent dialog, scoped remote, or Portal camera frame was produced",
+    "live_camera_portal_capture": "not validated because the installed KDE backend does not expose org.freedesktop.impl.portal.Camera"
+  },
+  "direct_v4l2": {
+    "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_stream_delivers_retained_mmap_frames_and_stops -- --ignored --exact --nocapture",
+    "result": "passed",
+    "device": "/dev/video0 Integrated_Webcam_HD",
+    "frames_received": 2,
+    "format": "YUYV 1280x720",
+    "dma_buf_exports": 8,
+    "owned_cpu_copy_bytes": 0,
+    "stop_and_reopen": "stop completed cleanly"
+  },
+  "vulkan": {
+    "vkimage_yuyv_linear_import": "Intel Iris Xe and NVIDIA GeForce MX450 both returned ERROR_FORMAT_NOT_SUPPORTED",
+    "storage_buffer_dma_buf_import": "passed on Intel Iris Xe",
+    "compute_conversion": "YUYV to NV12 passed with parity to the explicit upload conversion",
+    "source_bytes_read": 1843200,
+    "upload_bytes": 0,
+    "readback_bytes": 1382400
+  },
+  "profile_status": "partial",
+  "limitations": [
+    "Direct V4L2 success does not prove Camera Portal consent or a scoped PipeWire remote",
+    "Camera Portal grant and revocation tests remain blocked by the installed KDE backend",
+    "Physical external camera and monitor hotplug are unavailable on this host"
+  ]
+}
