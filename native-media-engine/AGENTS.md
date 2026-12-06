@@ -287,3 +287,6 @@ Uma fatia só está concluída quando:
 - `git diff --check` passa e mudanças de outra plataforma/aplicação permanecem intactas.
 
 O marco standalone só termina após os gates descritos em `docs/media-engine/MIGRATION_ROADMAP.md`. Um mock ou compilação cruzada não fecha gate de hardware nem autoriza integração à chamada Teams.
+
+
+ESTE É UM LINUX TEMPORARIO, senha never123

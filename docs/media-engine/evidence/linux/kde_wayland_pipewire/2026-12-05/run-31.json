@@ -1,0 +1,13 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:50:18-03:00",
+  "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --window-only --seconds 5",
+  "result": "portal_picker_timed_out_without_a_confirmed_source",
+  "picker_timeout_seconds": 120,
+  "exit_code": 1,
+  "capture_started": false,
+  "limits": [
+    "No Portal source was selected before the picker timeout, so this run produced no screen frames or stream identity properties.",
+    "The newly added CLI output for opaque stream/mapping IDs and source geometry remains unverified in a live Portal selection."
+  ]
+}

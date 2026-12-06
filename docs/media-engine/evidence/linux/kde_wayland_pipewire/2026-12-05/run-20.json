@@ -1,0 +1,32 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T14:39:21-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "camera": "/dev/video0",
+    "camera_format": "1280x720 YUYV 8-bit"
+  },
+  "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_reopens_after_repeated_clean_stops -- --ignored --exact --nocapture",
+  "cycles": 5,
+  "result": "passed_clean_stop_reopen_cycles",
+  "per_cycle": {
+    "frames_received": 2,
+    "rejected_frames": 0,
+    "owned_cpu_copy_bytes": 0,
+    "native_frames": 2,
+    "mapped_bytes": 3686400,
+    "mmap_buffers": 8,
+    "dma_buf_exports": 8,
+    "dropped_queue_frames": 0,
+    "native_buffers_held": 2,
+    "native_buffers_released_while_streaming": 1
+  },
+  "limits": [
+    "This validates five clean stop, drop and reopen cycles with the currently attached internal camera.",
+    "It does not simulate device removal, physical hotplug, recovery after source loss, or external-camera reconnection.",
+    "Buffers destroyed when the MMAP pool is torn down after STREAMOFF are not counted as requeued releases."
+  ]
+}

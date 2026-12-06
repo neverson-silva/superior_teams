@@ -1,12 +1,42 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_platform::linux_model::{
     AudioProbe, AudioServer, CameraProbe, CodecProbe, Desktop, DmaBufProbe, GpuProbe,
-    LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PipeWireServerIdentity, PortalCaptureOutcome,
-    Probe, build_report, classify_session, session_environment_diagnostics,
+    LinuxMediaProfile, LinuxRuntimeSnapshot, LinuxSession, PipeWireNode, PipeWireServerIdentity,
+    PortalCaptureOutcome, Probe, build_report, classify_session, select_linux_media_profile,
+    session_environment_diagnostics,
 };
 
 fn connected() -> Probe<()> {
     Probe::Connected(())
+}
+
+fn live_profile_snapshot(desktop: Desktop, audio_server: AudioServer) -> LinuxRuntimeSnapshot {
+    LinuxRuntimeSnapshot {
+        wayland_connection: connected(),
+        x11_connection: Probe::Unavailable("no X11 display connection".into()),
+        desktop_hint: desktop,
+        environment_hints: [
+            ("XDG_SESSION_TYPE".into(), "wayland".into()),
+            (
+                "XDG_CURRENT_DESKTOP".into(),
+                match desktop {
+                    Desktop::Kde => "KDE",
+                    Desktop::Gnome => "GNOME",
+                    _ => "OTHER",
+                }
+                .into(),
+            ),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+        ]
+        .into_iter()
+        .collect(),
+        compositor_probe: Probe::Connected(desktop),
+        audio: AudioProbe {
+            server: Probe::Connected(audio_server),
+            ..LinuxRuntimeSnapshot::default().audio
+        },
+        ..Default::default()
+    }
 }
 
 fn record<'a>(
@@ -28,6 +58,115 @@ fn classifies_wayland_from_a_live_connection() {
         ..Default::default()
     };
     assert_eq!(classify_session(&snapshot), LinuxSession::Wayland);
+}
+
+#[test]
+fn selects_kde_pipewire_from_live_compositor_and_native_server_probes() {
+    let snapshot = live_profile_snapshot(Desktop::Kde, AudioServer::PipeWireNative);
+    assert_eq!(
+        select_linux_media_profile(&snapshot),
+        Probe::Connected(LinuxMediaProfile::KdePipeWire)
+    );
+
+    let report = build_report(&snapshot, "x86_64");
+    let session = record(&report, ResourceKind::Session, "linux-session-probe");
+    assert_eq!(session.facts["media_profile"], "kde_pipewire");
+    assert_eq!(session.facts["media_profile_selection"], "selected");
+}
+
+#[test]
+fn classifies_pipewire_pulse_compatibility_as_a_pipewire_profile() {
+    let snapshot = live_profile_snapshot(Desktop::Kde, AudioServer::PipeWirePulse);
+    assert_eq!(
+        select_linux_media_profile(&snapshot),
+        Probe::Connected(LinuxMediaProfile::KdePipeWire)
+    );
+}
+
+#[test]
+fn selects_gnome_pulseaudio_only_from_live_native_pulse_identity() {
+    let snapshot = live_profile_snapshot(Desktop::Gnome, AudioServer::PulseAudio);
+    assert_eq!(
+        select_linux_media_profile(&snapshot),
+        Probe::Connected(LinuxMediaProfile::GnomePulseAudio)
+    );
+}
+
+#[test]
+fn classifies_all_four_supported_desktop_and_audio_profiles() {
+    for (desktop, server, expected) in [
+        (
+            Desktop::Kde,
+            AudioServer::PipeWireNative,
+            LinuxMediaProfile::KdePipeWire,
+        ),
+        (
+            Desktop::Kde,
+            AudioServer::PulseAudio,
+            LinuxMediaProfile::KdePulseAudio,
+        ),
+        (
+            Desktop::Gnome,
+            AudioServer::PipeWireNative,
+            LinuxMediaProfile::GnomePipeWire,
+        ),
+        (
+            Desktop::Gnome,
+            AudioServer::PulseAudio,
+            LinuxMediaProfile::GnomePulseAudio,
+        ),
+    ] {
+        assert_eq!(
+            select_linux_media_profile(&live_profile_snapshot(desktop, server)),
+            Probe::Connected(expected)
+        );
+    }
+}
+
+#[test]
+fn refuses_profile_selection_when_live_probes_conflict_with_environment_hints() {
+    let mut snapshot = live_profile_snapshot(Desktop::Kde, AudioServer::PipeWireNative);
+    snapshot.desktop_hint = Desktop::Gnome;
+    assert!(matches!(
+        select_linux_media_profile(&snapshot),
+        Probe::Failed(reason) if reason.contains("XDG_CURRENT_DESKTOP")
+    ));
+
+    let report = build_report(&snapshot, "x86_64");
+    let session = record(&report, ResourceKind::Session, "linux-session-probe");
+    assert_eq!(session.facts["media_profile"], "unselected:failed");
+    assert!(session.facts["media_profile_reason"].contains("XDG_CURRENT_DESKTOP"));
+}
+
+#[test]
+fn does_not_select_profile_from_environment_hints_or_unidentified_audio() {
+    let hinted_only = LinuxRuntimeSnapshot {
+        environment_hints: [
+            ("XDG_SESSION_TYPE".into(), "wayland".into()),
+            ("XDG_CURRENT_DESKTOP".into(), "KDE".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_linux_media_profile(&hinted_only),
+        Probe::Unavailable(_)
+    ));
+
+    let mut unknown_audio = live_profile_snapshot(Desktop::Kde, AudioServer::PipeWireNative);
+    unknown_audio.audio.server = Probe::Advertised(AudioServer::PipeWireNative);
+    assert!(matches!(
+        select_linux_media_profile(&unknown_audio),
+        Probe::Unavailable(_)
+    ));
+
+    let unsupported_audio = live_profile_snapshot(Desktop::Kde, AudioServer::PulseCompatible);
+    assert!(matches!(
+        select_linux_media_profile(&unsupported_audio),
+        Probe::Unavailable(_)
+    ));
 }
 
 #[test]

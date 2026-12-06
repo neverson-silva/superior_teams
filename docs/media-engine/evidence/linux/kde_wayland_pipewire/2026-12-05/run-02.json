@@ -1,0 +1,111 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T11:40:04-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "kernel": "7.3.6-300.fc45.x86_64",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "portal": "xdg-desktop-portal-kde, ScreenCast v6",
+    "external_monitor_connected": false,
+    "external_camera_connected": false
+  },
+  "toolchain": {
+    "rustc": "1.100.0",
+    "cargo": "1.100.0",
+    "rustfmt_installed": true,
+    "clippy_installed": true
+  },
+  "gpus_and_codecs": {
+    "vulkan_instance": "1.4.363",
+    "devices": [
+      {
+        "name": "Intel Iris Xe Graphics (TGL GT2)",
+        "driver": "Intel Mesa 26.2.8",
+        "vaapi_driver": "iHD 26.3.5",
+        "vaapi_h264_encode": "no H.264 encode entrypoint advertised"
+      },
+      {
+        "name": "NVIDIA GeForce MX450",
+        "driver": "proprietary NVIDIA 620.73.04",
+        "vaapi": "vaInitialize failed with error -1",
+        "nvenc_h264_smoke": "failed: unsupported device; no capable devices found"
+      },
+      {
+        "name": "llvmpipe",
+        "type": "CPU fallback"
+      }
+    ],
+    "vulkan_video_encode_decode_extensions": "not advertised by the enumerated devices"
+  },
+  "build_and_tests": {
+    "workspace_check": "cargo check --locked --workspace passed",
+    "linux_clippy": "cargo clippy -p superiorteams-media-platform -p superiorteams-media-engine-lab --all-targets --locked -- -D warnings passed",
+    "workspace_tests": {
+      "command": "cargo test --workspace --all-targets --locked --quiet",
+      "result": "passed",
+      "test_binaries": 95,
+      "passed": 186,
+      "failed": 0,
+      "ignored": 12
+    },
+    "format_check": "rustfmt --edition 2024 --check on changed Rust files passed",
+    "known_build_warning": "Cargo warns that the existing superiorteams-media-platform dependency in tests/Cargo.toml appears unused during workspace check."
+  },
+  "camera_h264_roundtrip": {
+    "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-roundtrip --frames 5 --seconds 15",
+    "device": "/dev/video0",
+    "capture_frames_submitted": 5,
+    "v4l2_frames_received": 8,
+    "capture_queue_drops": 0,
+    "dma_buf_imports_accepted": 0,
+    "dma_buf_imports_refused": 5,
+    "last_vulkan_import_error": "Intel Iris Xe and NVIDIA GeForce MX450 both refused the camera DMA-BUF format/modifier",
+    "gpu_processing": "not performed; this command only attempted DMA-BUF import",
+    "encoder_backend": "OpenH264 software",
+    "encoded_packets": 5,
+    "decoded_frames": 5,
+    "source_bytes_read": 9216000,
+    "i420_conversion_bytes_written": 6912000,
+    "encoded_payload_bytes_copied": 20956,
+    "codec_queue_drops": 0,
+    "result": "camera capture to H.264 software encode/decode passed; GPU processing and hardware encoding remain unproven"
+  },
+  "screen_and_system_audio": {
+    "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --system-audio --device 57 --seconds 3",
+    "selected_source": "internal display eDP-1",
+    "screen_frames_received": 3,
+    "resolution": "1920x1080",
+    "screen_pipewire_memory": "MemFd",
+    "screen_cpu_copy_bytes": 0,
+    "screen_timestamp_source": {
+      "buffer_metadata": 3,
+      "graph_clock": 0,
+      "local_fallback": 0
+    },
+    "system_audio_sink": 57,
+    "audio_blocks_received": 2057,
+    "audio_format": "48000 Hz, 2 channels",
+    "audio_timestamp_source": {
+      "buffer_metadata": 0,
+      "graph_clock": 2057,
+      "local_fallback": 0
+    },
+    "nearest_screen_audio_timestamp_delta_ms": {
+      "median": 2.73,
+      "maximum": 6.604
+    },
+    "audio_queue_overflows": 0,
+    "interpretation": "raw nearest numeric PTS delta over a 3 s concurrent capture; screen timestamps came from buffer metadata and audio timestamps from PipeWire graph clock, but their shared clock origin was not verified. This does not establish synchronized playout or acoustic/display end-to-end latency."
+  },
+  "remaining_profile_limits": [
+    "Vulkan DMA-BUF import of the camera's negotiated modifier fails on both enumerated GPUs; no Vulkan video extensions are available.",
+    "Linux hardware codec adapter selection is not implemented; PreferHardware currently reports and uses the OpenH264 software backend.",
+    "Window selection is available in the KDE Portal picker but was not selected in this run.",
+    "Portal/video recovery was not rerun after the proprietary NVIDIA driver change.",
+    "No external camera or monitor was connected, so their hotplug remains TODO by user agreement.",
+    "The new GitHub Actions workflow has not run on a hosted runner."
+  ]
+}

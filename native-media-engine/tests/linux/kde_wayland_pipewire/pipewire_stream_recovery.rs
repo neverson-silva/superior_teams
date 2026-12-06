@@ -1,8 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use superiorteams_media_platform::linux_model::{
-    MAX_PIPEWIRE_PORTAL_RECOVERIES, PipeWireFailureKind, PipeWireRecoveryAction,
-    PipeWireStreamLifecycle, PipeWireStreamState, choose_pipewire_recovery,
+    MAX_PIPEWIRE_PORTAL_RECOVERIES, MAX_PIPEWIRE_VIDEO_RECOVERIES, PipeWireFailureKind,
+    PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
+    PipeWireVideoRecoveryAction, choose_pipewire_recovery, choose_pipewire_video_recovery,
 };
 
 #[test]
@@ -68,6 +69,37 @@ fn portal_recovery_is_limited_to_one_interruption_retry() {
         assert_eq!(
             choose_pipewire_recovery(failure, 0),
             PipeWireRecoveryAction::Stop,
+            "failure {failure:?}"
+        );
+    }
+}
+
+#[test]
+fn explicit_pipewire_video_recovery_is_bounded_and_never_reuses_camera_portal_grants() {
+    assert_eq!(MAX_PIPEWIRE_VIDEO_RECOVERIES, 1);
+    assert_eq!(
+        choose_pipewire_video_recovery(PipeWireFailureKind::StreamInterrupted, 0, true),
+        PipeWireVideoRecoveryAction::RecreateStream
+    );
+    assert_eq!(
+        choose_pipewire_video_recovery(PipeWireFailureKind::StreamInterrupted, 1, true),
+        PipeWireVideoRecoveryAction::Stop
+    );
+    assert_eq!(
+        choose_pipewire_video_recovery(PipeWireFailureKind::StreamInterrupted, 0, false),
+        PipeWireVideoRecoveryAction::Stop,
+        "a one-use Camera Portal remote or unstable numeric node id must not be reused"
+    );
+    for failure in [
+        PipeWireFailureKind::FailedBeforeFirstFrame,
+        PipeWireFailureKind::NoFrames,
+        PipeWireFailureKind::UserCancelled,
+        PipeWireFailureKind::PermissionDenied,
+        PipeWireFailureKind::SetupFailed,
+    ] {
+        assert_eq!(
+            choose_pipewire_video_recovery(failure, 0, true),
+            PipeWireVideoRecoveryAction::Stop,
             "failure {failure:?}"
         );
     }

@@ -71,6 +71,30 @@ pub enum Desktop {
     Unknown,
 }
 
+/// The composed Linux desktop and audio-server profile selected from live
+/// compositor and server probes. `PipeWirePulse` is classified as PipeWire
+/// because it is a PulseAudio-protocol compatibility server backed by the
+/// PipeWire graph, not a native PulseAudio daemon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxMediaProfile {
+    KdePipeWire,
+    KdePulseAudio,
+    GnomePipeWire,
+    GnomePulseAudio,
+}
+
+impl LinuxMediaProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KdePipeWire => "kde_pipewire",
+            Self::KdePulseAudio => "kde_pulseaudio",
+            Self::GnomePipeWire => "gnome_pipewire",
+            Self::GnomePulseAudio => "gnome_pulseaudio",
+        }
+    }
+}
+
 /// Runtime compositor-family evidence. This is kept separate from desktop
 /// environment hints because a name in an environment variable is not proof
 /// that the corresponding compositor is active.
@@ -190,6 +214,32 @@ pub fn choose_pipewire_recovery(
         PipeWireRecoveryAction::RecreatePortalSession
     } else {
         PipeWireRecoveryAction::Stop
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeWireVideoRecoveryAction {
+    RecreateStream,
+    Stop,
+}
+
+pub const MAX_PIPEWIRE_VIDEO_RECOVERIES: u8 = 1;
+
+/// Retry a selected PipeWire video source once only after an active stream
+/// is interrupted. The caller must permit recovery only when it can preserve
+/// the source identity and reuse does not bypass a permission grant.
+pub fn choose_pipewire_video_recovery(
+    failure: PipeWireFailureKind,
+    recoveries_attempted: u8,
+    recovery_permitted: bool,
+) -> PipeWireVideoRecoveryAction {
+    if failure == PipeWireFailureKind::StreamInterrupted
+        && recoveries_attempted < MAX_PIPEWIRE_VIDEO_RECOVERIES
+        && recovery_permitted
+    {
+        PipeWireVideoRecoveryAction::RecreateStream
+    } else {
+        PipeWireVideoRecoveryAction::Stop
     }
 }
 
@@ -465,6 +515,11 @@ pub struct GpuProbe {
 pub const VK_KHR_EXTERNAL_MEMORY_FD: &str = "VK_KHR_external_memory_fd";
 pub const VK_EXT_EXTERNAL_MEMORY_DMA_BUF: &str = "VK_EXT_external_memory_dma_buf";
 pub const VK_EXT_IMAGE_DRM_FORMAT_MODIFIER: &str = "VK_EXT_image_drm_format_modifier";
+pub const VK_KHR_VIDEO_QUEUE: &str = "VK_KHR_video_queue";
+pub const VK_KHR_VIDEO_ENCODE_QUEUE: &str = "VK_KHR_video_encode_queue";
+pub const VK_KHR_VIDEO_DECODE_QUEUE: &str = "VK_KHR_video_decode_queue";
+pub const VK_KHR_VIDEO_ENCODE_H264: &str = "VK_KHR_video_encode_h264";
+pub const VK_KHR_VIDEO_DECODE_H264: &str = "VK_KHR_video_decode_h264";
 
 /// This reports only that the extension set needed for a DMA-BUF image import
 /// is advertised. Format/modifier support, handles, device compatibility,
@@ -584,6 +639,83 @@ pub fn classify_session(snapshot: &LinuxRuntimeSnapshot) -> LinuxSession {
         }
         _ => LinuxSession::Unknown,
     }
+}
+
+/// Select one of the supported KDE/GNOME × PipeWire/PulseAudio profiles only
+/// when both desktop and audio-server identities come from live probes.
+/// Environment hints can reject contradictory evidence, but cannot select a
+/// profile on their own.
+pub fn select_linux_media_profile(snapshot: &LinuxRuntimeSnapshot) -> Probe<LinuxMediaProfile> {
+    let session = classify_session(snapshot);
+    if matches!(session, LinuxSession::Unknown | LinuxSession::Headless) {
+        return Probe::Unavailable(format!(
+            "a connected graphical session is required; observed {session:?}"
+        ));
+    }
+
+    let desktop = match &snapshot.compositor_probe {
+        Probe::Connected(desktop) => *desktop,
+        Probe::Advertised(_) => {
+            return Probe::Unavailable(
+                "compositor family is only advertised, not confirmed by a live probe".into(),
+            );
+        }
+        Probe::NotAttempted => return Probe::NotAttempted,
+        Probe::Unavailable(reason) => return Probe::Unavailable(reason.clone()),
+        Probe::Denied(reason) => return Probe::Denied(reason.clone()),
+        Probe::Cancelled => return Probe::Cancelled,
+        Probe::Failed(reason) => return Probe::Failed(reason.clone()),
+    };
+    if !matches!(desktop, Desktop::Kde | Desktop::Gnome) {
+        return Probe::Unavailable(format!(
+            "the live compositor {desktop:?} is outside the KDE/GNOME media profiles"
+        ));
+    }
+
+    let diagnostics = session_environment_diagnostics(snapshot);
+    let contradictions = diagnostics
+        .iter()
+        .filter(|(_, status)| status.starts_with("mismatch"))
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    if !contradictions.is_empty() {
+        return Probe::Failed(format!(
+            "environment hints contradict live session probes: {}",
+            contradictions.join(", ")
+        ));
+    }
+
+    let audio_server = match &snapshot.audio.server {
+        Probe::Connected(server) => *server,
+        Probe::Advertised(_) => {
+            return Probe::Unavailable(
+                "audio server is only advertised, not confirmed by a live identity query".into(),
+            );
+        }
+        Probe::NotAttempted => return Probe::NotAttempted,
+        Probe::Unavailable(reason) => return Probe::Unavailable(reason.clone()),
+        Probe::Denied(reason) => return Probe::Denied(reason.clone()),
+        Probe::Cancelled => return Probe::Cancelled,
+        Probe::Failed(reason) => return Probe::Failed(reason.clone()),
+    };
+    let pipewire = match audio_server {
+        AudioServer::PipeWireNative | AudioServer::PipeWirePulse => true,
+        AudioServer::PulseAudio => false,
+        AudioServer::PulseCompatible | AudioServer::Alsa | AudioServer::Jack => {
+            return Probe::Unavailable(format!(
+                "audio backend {audio_server:?} does not identify a KDE/GNOME PipeWire or PulseAudio profile"
+            ));
+        }
+    };
+
+    let profile = match (desktop, pipewire) {
+        (Desktop::Kde, true) => LinuxMediaProfile::KdePipeWire,
+        (Desktop::Kde, false) => LinuxMediaProfile::KdePulseAudio,
+        (Desktop::Gnome, true) => LinuxMediaProfile::GnomePipeWire,
+        (Desktop::Gnome, false) => LinuxMediaProfile::GnomePulseAudio,
+        (Desktop::Wlroots | Desktop::Other | Desktop::Unknown, _) => unreachable!(),
+    };
+    Probe::Connected(profile)
 }
 
 /// Compare session environment hints with live connection and compositor probes.
@@ -981,6 +1113,31 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
         "xwayland_extension",
         probe_description(&snapshot.xwayland_server_marker),
     );
+    let profile_selection = select_linux_media_profile(snapshot);
+    let profile_name = match &profile_selection {
+        Probe::Connected(profile) => profile.as_str().to_owned(),
+        Probe::Advertised(profile) => format!("advertised:{}", profile.as_str()),
+        Probe::NotAttempted => "unselected:not_attempted".to_owned(),
+        Probe::Unavailable(_) => "unselected:unavailable".to_owned(),
+        Probe::Denied(_) => "unselected:denied".to_owned(),
+        Probe::Cancelled => "unselected:cancelled".to_owned(),
+        Probe::Failed(_) => "unselected:failed".to_owned(),
+    };
+    let profile_selection_status = match &profile_selection {
+        Probe::Connected(_) => "selected",
+        Probe::Advertised(_) => "advertised",
+        Probe::NotAttempted => "not_attempted",
+        Probe::Unavailable(_) => "unavailable",
+        Probe::Denied(_) => "denied",
+        Probe::Cancelled => "cancelled",
+        Probe::Failed(_) => "failed",
+    };
+    session_record = session_record
+        .with_fact("media_profile", profile_name)
+        .with_fact("media_profile_selection", profile_selection_status);
+    if let Some(reason) = profile_selection.failure_reason() {
+        session_record = session_record.with_fact("media_profile_reason", reason);
+    }
     let environment_diagnostics = session_environment_diagnostics(snapshot);
     let inconsistent_hints = environment_diagnostics
         .iter()
@@ -1200,6 +1357,12 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
         if let Probe::Connected(extensions) | Probe::Advertised(extensions) =
             &gpu.vulkan_device_extensions
         {
+            let extension_is_advertised = |name: &str| {
+                extensions
+                    .iter()
+                    .any(|extension| extension.as_str() == name)
+                    .to_string()
+            };
             gpu_record = gpu_record
                 .with_fact("device_extension_count", extensions.len().to_string())
                 .with_fact(
@@ -1219,6 +1382,26 @@ pub fn build_report(snapshot: &LinuxRuntimeSnapshot, architecture: &str) -> Capa
                         .iter()
                         .any(|extension| extension == "VK_KHR_external_fence_fd")
                         .to_string(),
+                )
+                .with_fact(
+                    "vulkan_video_queue_advertised",
+                    extension_is_advertised(VK_KHR_VIDEO_QUEUE),
+                )
+                .with_fact(
+                    "vulkan_video_encode_queue_advertised",
+                    extension_is_advertised(VK_KHR_VIDEO_ENCODE_QUEUE),
+                )
+                .with_fact(
+                    "vulkan_video_decode_queue_advertised",
+                    extension_is_advertised(VK_KHR_VIDEO_DECODE_QUEUE),
+                )
+                .with_fact(
+                    "vulkan_video_h264_encode_advertised",
+                    extension_is_advertised(VK_KHR_VIDEO_ENCODE_H264),
+                )
+                .with_fact(
+                    "vulkan_video_h264_decode_advertised",
+                    extension_is_advertised(VK_KHR_VIDEO_DECODE_H264),
                 );
         }
         report.push(gpu_record);

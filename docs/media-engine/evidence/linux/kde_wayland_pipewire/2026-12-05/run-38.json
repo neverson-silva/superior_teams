@@ -1,0 +1,70 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T19:06:14-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "implementation": {
+    "portal_buffer_lifecycle": "returned released frame leases to the live PipeWire stream loop; buffers are no longer returned only at session shutdown",
+    "screen_pause_resume": "LinuxPortalScreenCaptureSession implements ScreenCapturePausePort using PipeWire stream active state; Portal session and consent remain alive; stream_paused is exposed in metrics",
+    "live_integration_tests": [
+      "managed session must recycle buffers and receive more than four frames",
+      "pause must stop frame delivery; resume must continue delivery"
+    ],
+    "live_integration_status": "ignored pending a user-selected Portal source"
+  },
+  "checks": [
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 216,
+      "tests_failed": 0,
+      "tests_ignored": 20
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "unit_tests": {
+    "intentional_pause_does_not_mark_stream_interrupted": "passed",
+    "unrequested_pipewire_pause_is_treated_as_interruption": "passed",
+    "managed_screen_capture_pause_resume_contracts": "passed"
+  },
+  "live_portal_validation": {
+    "result": "not_run",
+    "reason": "the KDE picker timed out without a user-selected source; a subsequent source choice is needed to exercise the live session",
+    "frames_captured": 0
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "live managed Portal buffer-recycle and pause/resume integration",
+    "live Camera Portal grant and capture through the scoped remote",
+    "runtime permission denial, cancellation and revocation behavior",
+    "sustained screen-plus-system-audio clock synchronization and sink-monitor/Portal soak",
+    "DMA-BUF import compatibility and a zero-copy camera-to-GPU path",
+    "physical camera-source loss recovery and independent-source clock drift validation",
+    "preview occlusion and confirmed fullscreen/minimize lifecycle",
+    "hosted Linux CI execution and performance baseline",
+    "external camera/monitor hotplug, unavailable on this host by agreement"
+  ]
+}

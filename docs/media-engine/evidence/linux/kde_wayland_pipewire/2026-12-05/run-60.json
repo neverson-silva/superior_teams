@@ -1,0 +1,80 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T23:40:00-03:00",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=30 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "passed: 30-second active Firefox window + sink-monitor diagnostic with advancing shared monotonic timestamps, non-silent audio, bounded skew, no queue loss, balanced native buffer release, and no surviving capture worker threads",
+  "portal_selection": {
+    "returned_source_kind": "Window",
+    "window_geometry": "1280x972",
+    "frames_received": 970,
+    "frames_consumed": 969,
+    "memory_type": "MemFd",
+    "cpu_mapped_frames": 970,
+    "cpu_copy_bytes": 0,
+    "dma_buf_frames": 0,
+    "pipewire_graph_clock_frames": 9,
+    "host_monotonic_fallback_frames": 961,
+    "timestamp_fallbacks": 961,
+    "queue_dropped_oldest": 0,
+    "frame_copy_failures": 0,
+    "native_buffers_held": 970,
+    "native_buffers_released": 970,
+    "first_video_timestamp_ns": 46116007143153,
+    "latest_video_timestamp_ns": 46146014588178
+  },
+  "system_audio": {
+    "sink_node_id": 57,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_received": 703,
+    "peak_absolute_sample_f32": 0.5179088115692139,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "native_buffers_held": 704,
+    "native_buffers_released": 704,
+    "pipewire_graph_clock_blocks": 704,
+    "host_monotonic_fallback_blocks": 0,
+    "first_audio_timestamp_ns": 46116026620600,
+    "latest_audio_timestamp_ns": 46145978824668
+  },
+  "synchronization": {
+    "pairs_observed": 968,
+    "clock_domain_mismatches": 0,
+    "timestamp_regressions": 0,
+    "last_signed_skew_ns": -35763510,
+    "max_absolute_skew_ns": 232811168,
+    "mean_absolute_skew_ns": 21446344,
+    "max_jitter_ns": 274302498,
+    "acceptance_limits_ns": {
+      "max_absolute_skew": 500000000,
+      "max_jitter": 500000000
+    }
+  },
+  "resource_sample": {
+    "before": {
+      "resident_kib": 9564,
+      "threads": 2,
+      "descriptors": 4
+    },
+    "active": {
+      "resident_kib": 24684,
+      "threads": 6,
+      "descriptors": 47
+    },
+    "after_drop": {
+      "resident_kib": 17040,
+      "threads": 2,
+      "descriptors": 7,
+      "retained_process_global_descriptors": [
+        "anon_inode:[eventfd]",
+        "anon_inode:[eventpoll]",
+        "socket (process-global async runtime; dynamic fd id)"
+      ]
+    },
+    "worker_thread_names_returned_to_baseline": true,
+    "rss_delta_kib": 7476
+  },
+  "media_storage": "No audio/video media was saved; only timestamps and bounded metrics were retained.",
+  "profile_status": "partial",
+  "remaining_gate": "Repeat the same active window/sink test for 15 minutes, then run workspace tests, strict Clippy, and release build after the timestamp fix."
+}

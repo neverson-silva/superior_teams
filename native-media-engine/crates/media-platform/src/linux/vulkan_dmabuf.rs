@@ -1,7 +1,10 @@
-use std::sync::{Arc, OnceLock};
 use std::{
     collections::HashSet,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use ash::{Entry, vk};
@@ -16,7 +19,8 @@ use super::{
 /// Linux importer adapter for the existing hexagonal video import port.
 #[derive(Clone, Default)]
 pub struct LinuxVulkanDmaBufImporter {
-    device: Arc<OnceLock<Result<Arc<VulkanDmaBufDevice>, String>>>,
+    devices: Arc<OnceLock<Result<Vec<Arc<VulkanDmaBufDevice>>, String>>>,
+    preferred_device_index: Arc<AtomicUsize>,
 }
 
 impl NativeFrameImportPort for LinuxVulkanDmaBufImporter {
@@ -49,19 +53,38 @@ impl NativeFrameImportPort for LinuxVulkanDmaBufImporter {
         if descriptors.len() != frame.metadata().format.planes.len() {
             return Err("native VideoFrame does not expose a DMA-BUF for every plane".into());
         }
-        let device = self
-            .device
-            .get_or_init(VulkanDmaBufDevice::open)
+        let devices = self
+            .devices
+            .get_or_init(VulkanDmaBufDevice::open_all)
             .as_ref()
-            .map(Arc::clone)
             .map_err(Clone::clone)?;
-        LinuxVulkanDmaBufImage::import_planes_on_device(
-            device,
-            frame,
-            &descriptors,
-            frame.metadata().format.width,
-            frame.metadata().format.height,
-        )
+        let start_index = self.preferred_device_index.load(Ordering::Relaxed);
+        let start_index = if start_index < devices.len() {
+            start_index
+        } else {
+            0
+        };
+        let mut failures = Vec::new();
+        for offset in 0..devices.len() {
+            let index = (start_index + offset) % devices.len();
+            match LinuxVulkanDmaBufImage::import_planes_on_device(
+                Arc::clone(&devices[index]),
+                frame,
+                &descriptors,
+                frame.metadata().format.width,
+                frame.metadata().format.height,
+            ) {
+                Ok(image) => {
+                    self.preferred_device_index.store(index, Ordering::Relaxed);
+                    return Ok(image);
+                }
+                Err(error) => failures.push(format!("{}: {error}", devices[index].device_name)),
+            }
+        }
+        Err(format!(
+            "all Vulkan devices refused DMA-BUF import: {}",
+            failures.join("; ")
+        ))
     }
 }
 
@@ -74,9 +97,13 @@ pub struct LinuxVulkanDmaBufImage {
     source_frame: VideoFrame,
 }
 
-struct VulkanDmaBufDevice {
+struct VulkanContext {
     _entry: Entry,
     instance: ash::Instance,
+}
+
+struct VulkanDmaBufDevice {
+    context: Arc<VulkanContext>,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -84,7 +111,7 @@ struct VulkanDmaBufDevice {
 }
 
 impl VulkanDmaBufDevice {
-    fn open() -> Result<Arc<Self>, String> {
+    fn open_all() -> Result<Vec<Arc<Self>>, String> {
         let entry = unsafe { Entry::load() }
             .map_err(|error| format!("Vulkan loader unavailable: {error}"))?;
         let app_name = std::ffi::CString::new("SuperiorTeams DMA-BUF importer")
@@ -100,31 +127,33 @@ impl VulkanDmaBufDevice {
             )
         }
         .map_err(|error| format!("Vulkan instance creation failed: {error:?}"))?;
-        let physical_devices = match unsafe { instance.enumerate_physical_devices() } {
-            Ok(devices) => devices,
-            Err(error) => {
-                unsafe { instance.destroy_instance(None) };
-                return Err(format!(
-                    "Vulkan physical-device enumeration failed: {error:?}"
-                ));
-            }
-        };
+        let context = Arc::new(VulkanContext {
+            _entry: entry,
+            instance,
+        });
+        let physical_devices = unsafe { context.instance.enumerate_physical_devices() }
+            .map_err(|error| format!("Vulkan physical-device enumeration failed: {error:?}"))?;
+        let mut devices = Vec::new();
         for physical_device in physical_devices {
-            let properties = unsafe { instance.get_physical_device_properties(physical_device) };
+            let properties = unsafe {
+                context
+                    .instance
+                    .get_physical_device_properties(physical_device)
+            };
             if matches!(
                 properties.device_type,
                 vk::PhysicalDeviceType::CPU | vk::PhysicalDeviceType::OTHER
             ) {
                 continue;
             }
-            let extensions =
-                match unsafe { instance.enumerate_device_extension_properties(physical_device) } {
-                    Ok(extensions) => extensions,
-                    Err(error) => {
-                        unsafe { instance.destroy_instance(None) };
-                        return Err(format!("Vulkan extension enumeration failed: {error:?}"));
-                    }
-                };
+            let extensions = match unsafe {
+                context
+                    .instance
+                    .enumerate_device_extension_properties(physical_device)
+            } {
+                Ok(extensions) => extensions,
+                Err(_) => continue,
+            };
             let extension_names: Vec<_> = extensions
                 .iter()
                 .map(|extension| unsafe {
@@ -142,8 +171,11 @@ impl VulkanDmaBufDevice {
             {
                 continue;
             }
-            let queue_families =
-                unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+            let queue_families = unsafe {
+                context
+                    .instance
+                    .get_physical_device_queue_family_properties(physical_device)
+            };
             let Some((queue_family_index, _)) =
                 queue_families.iter().enumerate().find(|(_, family)| {
                     family.queue_count > 0 && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
@@ -164,7 +196,7 @@ impl VulkanDmaBufDevice {
                 ash::ext::image_drm_format_modifier::NAME.as_ptr(),
             ];
             let device = match unsafe {
-                instance.create_device(
+                context.instance.create_device(
                     physical_device,
                     &vk::DeviceCreateInfo::default()
                         .queue_create_infos(std::slice::from_ref(&queue_info))
@@ -180,17 +212,25 @@ impl VulkanDmaBufDevice {
                 .device_name_as_c_str()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "unnamed Vulkan device".into());
-            return Ok(Arc::new(Self {
-                _entry: entry,
-                instance,
+            devices.push(Arc::new(Self {
+                context: Arc::clone(&context),
                 physical_device,
                 device,
                 queue,
                 device_name,
             }));
         }
-        unsafe { instance.destroy_instance(None) };
-        Err("no hardware Vulkan device advertises DMA-BUF import extensions".into())
+        if devices.is_empty() {
+            Err("no hardware Vulkan device advertises DMA-BUF import extensions".into())
+        } else {
+            Ok(devices)
+        }
+    }
+}
+
+impl Drop for VulkanContext {
+    fn drop(&mut self) {
+        unsafe { self.instance.destroy_instance(None) };
     }
 }
 
@@ -199,7 +239,6 @@ impl Drop for VulkanDmaBufDevice {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
     }
 }
@@ -225,8 +264,24 @@ impl LinuxVulkanDmaBufImage {
         height: u32,
     ) -> Result<Self, String> {
         validate_import(source_frame, descriptors, width, height)?;
-        let device = VulkanDmaBufDevice::open()?;
-        Self::import_planes_on_device(device, source_frame, descriptors, width, height)
+        let devices = VulkanDmaBufDevice::open_all()?;
+        let mut failures = Vec::new();
+        for device in devices {
+            match Self::import_planes_on_device(
+                Arc::clone(&device),
+                source_frame,
+                descriptors,
+                width,
+                height,
+            ) {
+                Ok(image) => return Ok(image),
+                Err(error) => failures.push(format!("{}: {error}", device.device_name)),
+            }
+        }
+        Err(format!(
+            "all Vulkan devices refused DMA-BUF import: {}",
+            failures.join("; ")
+        ))
     }
 
     fn import_planes_on_device(
@@ -262,25 +317,39 @@ impl LinuxVulkanDmaBufImage {
         let mut external_properties = vk::ExternalImageFormatProperties::default();
         let mut image_properties =
             vk::ImageFormatProperties2::default().push_next(&mut external_properties);
-        if unsafe {
+        let import_properties_result = unsafe {
             device
+                .context
                 .instance
                 .get_physical_device_image_format_properties2(
                     physical_device,
                     &format_info,
                     &mut image_properties,
                 )
+        };
+        if let Err(error) = import_properties_result {
+            return Err(format!(
+                "Vulkan device {} rejected DMA-BUF format {format:?} with DRM modifier {:#018x}: {error:?}",
+                device.device_name,
+                first.modifier()
+            ));
         }
-        .is_err()
-            || !external_properties
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-        {
-            return Err("Vulkan device cannot import this DMA-BUF format/modifier".into());
+        let external_features = external_properties
+            .external_memory_properties
+            .external_memory_features;
+        if !external_features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) {
+            return Err(format!(
+                "Vulkan device {} does not mark DMA-BUF format {format:?} with DRM modifier {:#018x} importable (external features: {external_features:?})",
+                device.device_name,
+                first.modifier()
+            ));
         }
-        let modifier_plane_count =
-            drm_modifier_plane_count(&device.instance, physical_device, format, first.modifier())?;
+        let modifier_plane_count = drm_modifier_plane_count(
+            &device.context.instance,
+            physical_device,
+            format,
+            first.modifier(),
+        )?;
         if modifier_plane_count as usize != descriptors.len() {
             return Err(format!(
                 "DMA-BUF exposes {} planes but DRM modifier requires {modifier_plane_count} memory planes",
@@ -329,6 +398,7 @@ impl LinuxVulkanDmaBufImage {
             .map_err(|error| format!("Vulkan DMA-BUF image creation failed: {error:?}"))?;
         let memory_properties = unsafe {
             device
+                .context
                 .instance
                 .get_physical_device_memory_properties(physical_device)
         };
@@ -560,7 +630,8 @@ fn import_dma_buf_memory(
     requirements: vk::MemoryRequirements,
     memory_properties: &vk::PhysicalDeviceMemoryProperties,
 ) -> Result<vk::DeviceMemory, String> {
-    let fd_loader = ash::khr::external_memory_fd::Device::new(&device.instance, &device.device);
+    let fd_loader =
+        ash::khr::external_memory_fd::Device::new(&device.context.instance, &device.device);
     let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
     // SAFETY: fd is borrowed from a retained frame lease and remains valid
     // through this query; only a duplicate is transferred to Vulkan.

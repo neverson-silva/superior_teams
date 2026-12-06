@@ -4,6 +4,24 @@
 
 Há uma baseline reproduzível **limitada ao Mac M4 + C920 1080p NV12 → Metal**, com três medições `release` e um soak `debug` de 30 minutos. Isso fecha a referência inicial dessa configuração da engine standalone; não mede o produto Tauri nem aprova compatibilidade/performance de todos os dispositivos, codecs e rotas.
 
+### Amostra exploratória — Linux KDE + PipeWire, 05/12/2026
+
+Três processos `release` no Fedora 45 x86_64 / Dell Inspiron 15 5510 / MX450 (driver 620.73.04) capturaram 100 frames cada da câmera integrada `/dev/video0` em 1280×720 YUYV. O fluxo executado foi V4L2 → Vulkan compute YUYV→NV12 → H.264 OpenH264 software encode/decode. Cada rodada decodificou 100/100 frames, sem drops nem fallback do compute. A mediana foi **12,06 s**, **8,29 FPS**, **25% de um core** e **344.884 KiB (336,8 MiB) de RSS máximo**.
+
+Por rodada, a rota reportou 184.320.000 bytes lidos, empacotados e enviados por upload, e 138.240.000 bytes de readback. Nenhum dos 100 DMA-BUFs foi importado em cada execução: Intel e NVIDIA recusaram o formato/modifier negociado pela câmera. A aceleração H.264 por hardware também não abriu sessão neste host; o fallback OpenH264 foi o backend medido.
+
+Esta é uma amostra exploratória, não uma meta aprovada. O harness não usou janela separada de warmup e não mediu captura→apresentação, latência acústica, energia, termal ou soak. Para repetir no mesmo host, gere o build release e execute três vezes:
+
+```sh
+/usr/bin/time -f 'elapsed=%e s user=%U s system=%S s cpu=%P max_rss=%M KiB' target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 100 --seconds 30
+```
+
+Resultados completos: [run-41](evidence/linux/kde_wayland_pipewire/2026-12-05/run-41.json). A baseline Apple continua sendo a única configuração com limites de performance aprovados.
+
+O laboratório agora tem benchmark Linux próprio, com warmup separado e relatório JSON. Em 05/12, uma rodada `release` com 1 s de warmup e 3 s medidos capturou 30 frames 1280×720 YUYV (~9,94 FPS), processou 30 por Vulkan compute e completou encode/decode OpenH264 30/30, sem drops ou fallback Vulkan. P50/P95: compute por frame **2,93/8,53 ms**; submissão do frame até drenagem do packet **19,76/30,31 ms**. CPU **18,88% de um core**, RSS máximo **333.152.256 bytes** (317,8 MiB). Foram medidos 55.296.000 bytes de source read, row-pack e upload cada, e 41.472.000 bytes de readback; cinco frames que já estavam na fila ao encerrar o warmup foram descartados antes do início da janela medida.
+
+Reprodução no mesmo host: `cargo run --release --locked -p superiorteams-media-engine-lab -- camera-benchmark --warmup-seconds 3 --seconds 30 --require-vulkan --output /tmp/native-media-engine-linux-camera-benchmark.json`. O harness registra também motivo do fallback de hardware e intervalos de PTS; a rodada em [run-42](evidence/linux/kde_wayland_pipewire/2026-12-05/run-42.json) é exploratória, não fixa metas para Linux. DMA-BUF não é tentado neste benchmark, pois o caminho atual da câmera não é importável; a rota Vulkan medida usa upload CPU.
+
 Energia/termal, Instruments, stalls GPU por estágio e latência capture→present continuam sem medida. As métricas de memória Metal são device-wide e podem incluir outros processos.
 
 ### Gate inicial do MVP standalone — Mac M4 + C920

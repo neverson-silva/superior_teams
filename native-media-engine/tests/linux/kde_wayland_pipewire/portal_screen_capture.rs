@@ -1,15 +1,71 @@
 #![cfg(target_os = "linux")]
 
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    fs,
+    time::{Duration, Instant},
+};
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_core::frame::NativeResourceKind;
+use superiorteams_media_engine::{
+    CameraAccess, LinuxCameraPermissionOutcome, LinuxPipeWireAudioCaptureRequest,
+    LinuxPortalCameraCaptureRequest, LinuxPortalScreenCaptureRequest, LinuxPortalSourceSelection,
+    MediaEngine, MicrophoneAccess, NativePlatformAdapters,
+};
 use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report,
 };
 use superiorteams_media_platform::{
     LinuxPortalNativeVideoFrame, LinuxVulkanDmaBufImage, capture_portal_screencast,
 };
+
+#[test]
+fn linux_microphone_permission_result_does_not_claim_pre_authorization() {
+    let engine = MediaEngine::for_host();
+    let decision = engine
+        .permissions()
+        .request_permission(MicrophoneAccess)
+        .expect("PipeWire microphone policy can be queried without opening a stream");
+    assert_eq!(
+        decision,
+        superiorteams_media_engine::LinuxMicrophonePermissionDecision::EnforcedWhenPipeWireStreamStarts
+    );
+}
+
+#[test]
+#[ignore = "opens the KDE Camera portal consent dialog; allow camera access to exercise the granted PipeWire remote"]
+fn camera_portal_permission_captures_through_its_scoped_pipewire_remote() {
+    let engine = MediaEngine::for_host();
+    let receiver = engine
+        .permissions()
+        .request_permission(CameraAccess)
+        .expect("camera permission worker should start");
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(125))
+        .expect("Camera portal should return a decision within its timeout");
+    let grant = match outcome {
+        LinuxCameraPermissionOutcome::Granted(grant) => grant,
+        LinuxCameraPermissionOutcome::DeniedOrCancelled(reason) => {
+            panic!("camera portal denied/cancelled permission: {reason}");
+        }
+        LinuxCameraPermissionOutcome::Failed(reason) => {
+            panic!("camera portal request failed: {reason}");
+        }
+    };
+    let target_object = std::env::var("SUPERIORTEAMS_CAMERA_PIPEWIRE_TARGET")
+        .unwrap_or_else(|_| "v4l2_input.pci-0000_00_14.0-usb-0_6_1.0".to_owned());
+    let result = engine
+        .video()
+        .capture_source(LinuxPortalCameraCaptureRequest {
+            duration: Duration::from_secs(3),
+            target_object,
+            access: grant,
+        })
+        .expect("camera frames should be captured through the granted Camera portal remote");
+    assert!(result.metrics.frames_received > 0);
+    assert!(!result.frames.is_empty());
+}
 
 #[test]
 fn dbus_unavailable_and_unsupported_screencast_interface_fail_closed() {
@@ -201,6 +257,396 @@ fn portal_picker_connects_pipewire_and_delivers_real_screen_frames() {
             "DMA-BUF frames retain import metadata"
         );
     }
+}
+
+#[test]
+#[ignore = "opens the system ScreenCast picker and exercises a live managed Portal session"]
+fn portal_managed_session_delivers_frames_until_stopped() {
+    use std::{thread, time::Instant};
+
+    let engine = MediaEngine::for_host();
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture(
+            "linux-portal-session-test",
+            LinuxPortalScreenCaptureRequest {
+                selection: LinuxPortalSourceSelection::MonitorOrWindow,
+            },
+        )
+        .expect("select a screen/window in the system picker and allow capture");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut frames = 0_u64;
+    while Instant::now() < deadline {
+        match capture
+            .try_next_screen_frame()
+            .expect("Portal session remains connected")
+        {
+            Some(_) => frames += 1,
+            None => thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    let metrics = capture.metrics();
+    capture.stop().expect("Portal session stops cleanly");
+    assert!(
+        frames > 4,
+        "Portal PipeWire buffers should be returned and reused throughout the managed session: {frames} frames"
+    );
+    assert!(metrics.frames_received >= frames);
+    assert!(metrics.native_buffers_released > 0, "{metrics:?}");
+    assert_ne!(capture.screen_source().pipewire_node_id, 0);
+}
+
+#[test]
+#[ignore = "opens the system ScreenCast picker and validates live PipeWire pause/resume"]
+fn portal_managed_session_pauses_without_ending_portal_consent_and_resumes_frames() {
+    use std::{thread, time::Instant};
+
+    let engine = MediaEngine::for_host();
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture(
+            "linux-portal-pause-resume-test",
+            LinuxPortalScreenCaptureRequest {
+                selection: LinuxPortalSourceSelection::MonitorOrWindow,
+            },
+        )
+        .expect("select a screen/window in the system picker and allow capture");
+    let first_frame_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < first_frame_deadline
+        && capture
+            .try_next_screen_frame()
+            .expect("Portal session remains connected")
+            .is_none()
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(capture.metrics().frames_received > 0);
+
+    capture
+        .pause()
+        .expect("PipeWire screen stream should pause");
+    assert!(capture.metrics().stream_paused);
+    let paused_frames = capture.metrics().frames_received;
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(capture.metrics().frames_received, paused_frames);
+    assert!(
+        capture
+            .try_next_screen_frame()
+            .expect("paused Portal session stays available")
+            .is_none()
+    );
+
+    capture
+        .resume()
+        .expect("PipeWire screen stream should resume");
+    assert!(!capture.metrics().stream_paused);
+    let resumed_frame_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < resumed_frame_deadline
+        && capture.metrics().frames_received <= paused_frames
+    {
+        let _ = capture
+            .try_next_screen_frame()
+            .expect("resumed Portal session remains connected");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(capture.metrics().frames_received > paused_frames);
+    capture
+        .stop()
+        .expect("Portal session stops cleanly after resume");
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PortalAudioSoakFootprint {
+    resident_kib: u64,
+    threads: usize,
+    descriptors: usize,
+    thread_names: Vec<String>,
+    descriptor_targets: Vec<String>,
+}
+
+fn portal_audio_soak_footprint() -> PortalAudioSoakFootprint {
+    let status = fs::read_to_string("/proc/self/status")
+        .expect("Linux process status should be readable during the Portal/audio soak");
+    let resident_kib = status
+        .lines()
+        .find_map(|line| {
+            let value = line.strip_prefix("VmRSS:")?;
+            value.split_whitespace().next()?.parse().ok()
+        })
+        .expect("Linux process status should report VmRSS");
+    let mut thread_names = fs::read_dir("/proc/self/task")
+        .expect("Linux process thread table should be readable")
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_to_string(entry.path().join("comm")).ok())
+        .map(|name| name.trim().to_owned())
+        .collect::<Vec<_>>();
+    thread_names.sort();
+    let threads = thread_names.len();
+    let mut descriptor_targets = fs::read_dir("/proc/self/fd")
+        .expect("Linux process descriptor table should be readable")
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .filter(|target| target != "/proc/self/fd")
+        .collect::<Vec<_>>();
+    descriptor_targets.sort();
+    let descriptors = descriptor_targets.len();
+    PortalAudioSoakFootprint {
+        resident_kib,
+        threads,
+        descriptors,
+        thread_names,
+        descriptor_targets,
+    }
+}
+
+fn portal_session_added_descriptors(
+    before: &PortalAudioSoakFootprint,
+    after: &PortalAudioSoakFootprint,
+) -> Vec<String> {
+    let mut unmatched_before = before.descriptor_targets.clone();
+    let mut added = Vec::new();
+    for target in &after.descriptor_targets {
+        if let Some(index) = unmatched_before
+            .iter()
+            .position(|baseline| baseline == target)
+        {
+            unmatched_before.remove(index);
+        } else {
+            added.push(target.clone());
+        }
+    }
+    assert!(
+        unmatched_before.is_empty(),
+        "capture closed a descriptor that predated the session: {unmatched_before:?}"
+    );
+    added
+}
+
+#[test]
+#[ignore = "15-minute live KDE window Portal + PipeWire sink-monitor soak; select one window in the Portal and set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK"]
+fn portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync() {
+    use std::thread;
+
+    let sink = std::env::var("SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK")
+        .expect("set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK to an Audio/Sink id or name");
+    let soak_seconds = std::env::var("SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS must be an integer")
+        })
+        .unwrap_or(15 * 60);
+    assert!(
+        soak_seconds > 0,
+        "screen/audio soak duration must be greater than zero"
+    );
+
+    let engine = MediaEngine::for_host();
+    let adapters = NativePlatformAdapters;
+    let before = portal_audio_soak_footprint();
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture_with_system_audio(
+            &adapters,
+            "linux-portal-window-system-audio-soak",
+            LinuxPortalScreenCaptureRequest {
+                selection: LinuxPortalSourceSelection::Window,
+            },
+            LinuxPipeWireAudioCaptureRequest {
+                target_object: sink.clone(),
+            },
+        )
+        .expect("select a window in the KDE picker to start the synchronized soak");
+
+    let deadline = Instant::now() + Duration::from_secs(soak_seconds);
+    let mut next_report = Instant::now() + Duration::from_secs(soak_seconds.min(300));
+    let mut audio_timestamps = VecDeque::with_capacity(64);
+    let mut frames_consumed = 0_u64;
+    let mut blocks_consumed = 0_u64;
+    let mut sync_pairs_observed = 0_u64;
+    let mut first_audio_timestamp_ns = None;
+    let mut latest_audio_timestamp_ns = None;
+    let mut first_video_timestamp_ns = None;
+    let mut latest_video_timestamp_ns = None;
+    let mut footprint_samples = vec![before.clone()];
+
+    eprintln!(
+        "PORTAL_AUDIO_SOAK_STARTED sink={sink:?} seconds={soak_seconds} footprint={before:?}"
+    );
+    while Instant::now() < deadline {
+        let mut consumed_media = false;
+        while let Some(block) = capture.try_next_system_audio_block() {
+            let metadata = block.metadata();
+            first_audio_timestamp_ns.get_or_insert(metadata.timestamp_ns);
+            latest_audio_timestamp_ns = Some(metadata.timestamp_ns);
+            audio_timestamps.push_back(metadata);
+            if audio_timestamps.len() > 64 {
+                audio_timestamps.pop_front();
+            }
+            blocks_consumed += 1;
+            consumed_media = true;
+            drop(block);
+        }
+
+        if let Some(frame) = capture
+            .try_next_screen_frame()
+            .expect("Portal window session should stay connected during the soak")
+        {
+            let metadata = frame.metadata().clone();
+            first_video_timestamp_ns.get_or_insert(metadata.timestamp_ns);
+            latest_video_timestamp_ns = Some(metadata.timestamp_ns);
+            if let Some(audio) = audio_timestamps.back().copied()
+                && capture
+                    .observe_synchronization_pair(audio, &metadata)
+                    .is_ok()
+            {
+                sync_pairs_observed += 1;
+            }
+            frames_consumed += 1;
+            consumed_media = true;
+            drop(frame);
+        }
+
+        if !consumed_media {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if Instant::now() >= next_report {
+            let footprint = portal_audio_soak_footprint();
+            footprint_samples.push(footprint.clone());
+            eprintln!(
+                "PORTAL_AUDIO_SOAK_SAMPLE elapsed_seconds={} frames={frames_consumed} audio_blocks={blocks_consumed} sync_pairs={sync_pairs_observed} audio_timestamps_ns={first_audio_timestamp_ns:?}..{latest_audio_timestamp_ns:?} video_timestamps_ns={first_video_timestamp_ns:?}..{latest_video_timestamp_ns:?} screen={:?} audio={:?} sync={:?} footprint={footprint:?}",
+                soak_seconds - deadline.saturating_duration_since(Instant::now()).as_secs(),
+                capture.screen().metrics(),
+                capture.system_audio().metrics(),
+                capture.synchronization_metrics()
+            );
+            next_report += Duration::from_secs(soak_seconds.min(300));
+        }
+    }
+
+    capture
+        .stop()
+        .expect("Portal and PipeWire streams should stop cleanly after the soak");
+    while let Some(block) = capture.try_next_system_audio_block() {
+        drop(block);
+    }
+    while let Some(frame) = capture
+        .try_next_screen_frame()
+        .expect("stopped Portal session should remain drainable")
+    {
+        drop(frame);
+    }
+
+    let screen_metrics = capture.screen().metrics();
+    let audio_metrics = capture.system_audio().metrics();
+    let sync_metrics = capture.synchronization_metrics();
+    drop(capture);
+    let after = portal_audio_soak_footprint();
+    footprint_samples.push(after.clone());
+    let rss_delta_kib = i128::from(after.resident_kib) - i128::from(before.resident_kib);
+    eprintln!(
+        "PORTAL_AUDIO_SOAK_FINISHED frames={frames_consumed} audio_blocks={blocks_consumed} sync_pairs={sync_pairs_observed} rss_delta_kib={rss_delta_kib} screen={screen_metrics:?} audio={audio_metrics:?} sync={sync_metrics:?} footprint_samples={footprint_samples:?}"
+    );
+
+    assert!(frames_consumed > 0, "screen={screen_metrics:?}");
+    assert!(blocks_consumed > 0, "audio={audio_metrics:?}");
+    assert!(sync_pairs_observed > 0, "sync={sync_metrics:?}");
+    assert_eq!(screen_metrics.queue_dropped_oldest, 0, "{screen_metrics:?}");
+    assert_eq!(
+        screen_metrics.release_queue_overflows, 0,
+        "{screen_metrics:?}"
+    );
+    assert_eq!(screen_metrics.frame_copy_failures, 0, "{screen_metrics:?}");
+    assert_eq!(
+        screen_metrics.native_buffers_held, screen_metrics.native_buffers_released,
+        "{screen_metrics:?}"
+    );
+    assert_eq!(
+        screen_metrics.timestamp_pipewire_clock_buffers
+            + screen_metrics.timestamp_host_monotonic_fallback_buffers,
+        screen_metrics.frames_received,
+        "every Portal frame must use a timestamp in the shared monotonic domain: {screen_metrics:?}"
+    );
+    assert_eq!(audio_metrics.queue_overflows, 0, "{audio_metrics:?}");
+    assert_eq!(
+        audio_metrics.buffer_pool_starvations, 0,
+        "{audio_metrics:?}"
+    );
+    assert_eq!(
+        audio_metrics.release_queue_overflows, 0,
+        "{audio_metrics:?}"
+    );
+    assert_eq!(audio_metrics.malformed_buffers, 0, "{audio_metrics:?}");
+    assert_eq!(
+        audio_metrics.native_buffers_held, audio_metrics.native_buffers_released,
+        "{audio_metrics:?}"
+    );
+    assert!(
+        sync_metrics.clock_domain_mismatches == 0,
+        "screen/audio timestamps were reported in different clock domains: {sync_metrics:?}"
+    );
+    assert_eq!(
+        sync_metrics.timestamp_regressions, 0,
+        "audio/video timestamps regressed: {sync_metrics:?}"
+    );
+    assert!(
+        sync_metrics.max_absolute_skew_ns <= 500_000_000,
+        "audio/video skew exceeded 500 ms: {sync_metrics:?}"
+    );
+    assert!(
+        sync_metrics.max_jitter_ns <= 500_000_000,
+        "audio/video skew jitter exceeded 500 ms: {sync_metrics:?}"
+    );
+    let minimum_timestamp_advance_ns = soak_seconds.saturating_mul(800_000_000);
+    assert!(
+        latest_video_timestamp_ns
+            .unwrap_or_default()
+            .saturating_sub(first_video_timestamp_ns.unwrap_or_default())
+            >= minimum_timestamp_advance_ns,
+        "Portal video timestamp did not advance with the soak duration: {first_video_timestamp_ns:?}..{latest_video_timestamp_ns:?}"
+    );
+    assert!(
+        latest_audio_timestamp_ns
+            .unwrap_or_default()
+            .saturating_sub(first_audio_timestamp_ns.unwrap_or_default())
+            >= minimum_timestamp_advance_ns,
+        "PipeWire audio timestamp did not advance with the soak duration: {first_audio_timestamp_ns:?}..{latest_audio_timestamp_ns:?}"
+    );
+    assert_eq!(
+        before.thread_names, after.thread_names,
+        "{footprint_samples:?}"
+    );
+    let added_descriptors = portal_session_added_descriptors(&before, &after);
+    assert_eq!(
+        added_descriptors
+            .iter()
+            .filter(|target| target.as_str() == "anon_inode:[eventfd]")
+            .count(),
+        1,
+        "the first Portal request may initialize one process-global async eventfd: {added_descriptors:?}"
+    );
+    assert_eq!(
+        added_descriptors
+            .iter()
+            .filter(|target| target.as_str() == "anon_inode:[eventpoll]")
+            .count(),
+        1,
+        "the first Portal request may initialize one process-global async poller: {added_descriptors:?}"
+    );
+    assert_eq!(
+        added_descriptors
+            .iter()
+            .filter(|target| target.starts_with("socket:["))
+            .count(),
+        1,
+        "the first Portal request may retain one process-global socket: {added_descriptors:?}"
+    );
+    assert_eq!(
+        added_descriptors.len(),
+        3,
+        "unexpected session descriptors remained after Portal/PipeWire shutdown: {added_descriptors:?}"
+    );
 }
 
 #[test]

@@ -1,0 +1,48 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T12:58:33-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "validation_after_preview_lifecycle_changes": {
+    "format": {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    "workspace_check": {
+      "command": "cargo check --workspace --locked",
+      "result": "passed"
+    },
+    "workspace_tests": {
+      "command": "cargo test --workspace --all-targets --locked --quiet",
+      "test_groups": 96,
+      "passed": 186,
+      "failed": 0,
+      "ignored": 13
+    },
+    "workspace_build": {
+      "command": "cargo build --workspace --locked",
+      "result": "passed"
+    },
+    "strict_clippy": {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    }
+  },
+  "related_runtime_evidence": {
+    "preview_window_lifecycle_partial": "run-07.json",
+    "portal_picker_retries_without_selection": "run-08.json"
+  },
+  "result": "All local workspace checks passed after adding Linux preview lifecycle automation. This validates compile-time/test-suite health, not every Linux KDE + PipeWire acceptance gate.",
+  "still_open": [
+    "Portal window selection and actual permission denial/revocation",
+    "Camera-source recovery and physical external camera/monitor hotplug; external hotplug remains TODO by agreement",
+    "Confirmed fullscreen/minimize/restore state, occlusion, and manual close lifecycle",
+    "Long soak and approved performance baseline",
+    "Hosted CI run, multi-source composition, and Linux hardware codec adapter"
+  ]
+}

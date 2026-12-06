@@ -26,6 +26,7 @@ fn video_service_routes_native_import_to_the_linux_port_adapter() {
         VideoFrameMetadata {
             sequence: 0,
             timestamp_ns: 0,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format,
         },
         Arc::from([0_u8; 4]),

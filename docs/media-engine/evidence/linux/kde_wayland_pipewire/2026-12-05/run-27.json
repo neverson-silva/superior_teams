@@ -1,0 +1,52 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:23:00-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "gpu_driver": "NVIDIA 620.73.04; Intel iHD 26.3.5"
+  },
+  "checks": [
+    {
+      "command": "vulkaninfo --summary",
+      "result": "nvidia_and_intel_vulkan_devices_initialized",
+      "scope": "NVIDIA Vulkan 1.4.357 and Intel Vulkan 1.4.354 devices enumerate; this is compute/device initialization evidence, not video encode support."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=128x96:rate=30 -frames:v 3 -c:v h264_nvenc -f null -",
+      "exit_code": 187,
+      "result": "nvenc_session_rejected_as_unsupported_device",
+      "scope": "The installed FFmpeg build contains h264_nvenc, but the MX450 does not open an NVENC session."
+    },
+    {
+      "command": "vainfo --display drm --device /dev/dri/renderD128",
+      "result": "iHD_initialized_without_h264_profile",
+      "scope": "The active Intel iHD driver lists no H.264 profile/entrypoint."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel error -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -f lavfi -i testsrc2=size=128x96:rate=30 -frames:v 3 -vf format=nv12,hwupload -c:v h264_vaapi -f null -",
+      "exit_code": 218,
+      "result": "vaapi_h264_encode_profile_unavailable",
+      "scope": "The Intel VA-API session opens, but no usable H.264 encoding profile is found."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel error -init_hw_device vulkan=vk:1 -filter_hw_device vk -f lavfi -i testsrc2=size=128x96:rate=30 -frames:v 3 -vf format=nv12,hwupload -c:v h264_vulkan -f null -",
+      "exit_code": 218,
+      "result": "vulkan_video_encode_queue_extension_missing_on_nvidia",
+      "scope": "FFmpeg's Vulkan H.264 encoder requires VK_KHR_video_encode_queue, which the NVIDIA MX450 device does not expose."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel error -init_hw_device vulkan=vk:0 -filter_hw_device vk -f lavfi -i testsrc2=size=128x96:rate=30 -frames:v 3 -vf format=nv12,hwupload -c:v h264_vulkan -f null -",
+      "exit_code": 218,
+      "result": "vulkan_video_encode_queue_extension_missing_on_intel",
+      "scope": "FFmpeg's Vulkan H.264 encoder also fails to initialize on the Intel Iris Xe because VK_KHR_video_encode_queue is absent."
+    }
+  ],
+  "result": "vulkan_compute_available_hardware_h264_encode_unavailable_software_fallback_required",
+  "limits": [
+    "These FFmpeg commands probe this host's active routes; the engine does not yet integrate VA-API, NVENC, V4L2 M2M, or Vulkan Video codec sessions.",
+    "Successful Vulkan compute does not imply Vulkan Video support or an H.264 hardware encoder."
+  ]
+}

@@ -33,6 +33,10 @@ use superiorteams_media_core::frame::{
 use superiorteams_media_core::video_queue::VideoFrameQueue;
 
 const SCREEN_FRAME_QUEUE_CAPACITY: usize = 4;
+const PORTAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const PORTAL_PICKER_TIMEOUT: Duration = Duration::from_secs(120);
+const PORTAL_STREAM_CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const PORTAL_STREAM_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PipeWireVideoFrameError {
@@ -123,6 +127,7 @@ pub fn copy_pipewire_packed_video_frame(
         VideoFrameMetadata {
             sequence,
             timestamp_ns,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format,
         },
         std::sync::Arc::from(owned_bytes),
@@ -227,10 +232,20 @@ impl PipeWireBufferDataCounts {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxScreenCaptureMetrics {
     pub pipewire_node_id: u32,
     pub pipewire_serial: Option<u64>,
+    /// Source category returned by the XDG Portal for the user's selection.
+    pub selected_source_kind: Option<LinuxPortalSourceKind>,
+    /// Opaque source identifier returned by the Portal, when provided.
+    pub portal_stream_id: Option<String>,
+    /// Portal mapping identifier; not a human-readable window title.
+    pub portal_mapping_id: Option<String>,
+    /// Source position in compositor coordinates, only when the Portal provides it.
+    pub source_position: Option<(i32, i32)>,
+    /// Source size in compositor coordinates, only when the Portal provides it.
+    pub source_size: Option<(i32, i32)>,
     pub frames_received: u64,
     pub payload_bytes_received: u64,
     /// Bytes copied from mapped MemPtr/MemFd buffers into owned CPU frames.
@@ -244,6 +259,8 @@ pub struct LinuxScreenCaptureMetrics {
     pub release_queue_overflows: u64,
     pub frame_copy_failures: u64,
     pub queue_dropped_oldest: u64,
+    /// True while the managed PipeWire screen stream is intentionally paused.
+    pub stream_paused: bool,
     pub width: u32,
     pub height: u32,
     pub video_format_raw: u32,
@@ -251,12 +268,316 @@ pub struct LinuxScreenCaptureMetrics {
     pub buffer_data: PipeWireBufferDataCounts,
     /// Number of bounded Portal session recreations after a PipeWire interruption.
     pub recovery_attempts: u8,
+    /// PipeWire header PTS buffers delivered by the Portal capture stream.
+    pub timestamp_metadata_buffers: u64,
+    /// Capture timestamps normalized using PipeWire graph time and stream delay.
+    pub timestamp_pipewire_clock_buffers: u64,
+    /// Frames timestamped using host monotonic time because the PipeWire graph clock was stale.
+    pub timestamp_host_monotonic_fallback_buffers: u64,
+    /// Frames whose timestamp could not use graph time and fell back to buffer PTS or local time.
+    pub timestamp_fallbacks: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxPortalSourceKind {
+    Monitor,
+    Window,
+    Virtual,
+    Other,
+}
+
+fn portal_source_kind(source_type: Option<SourceType>) -> Option<LinuxPortalSourceKind> {
+    source_type.map(|source_type| {
+        if source_type == SourceType::MONITOR {
+            LinuxPortalSourceKind::Monitor
+        } else if source_type == SourceType::WINDOW {
+            LinuxPortalSourceKind::Window
+        } else if source_type == SourceType::VIRTUAL {
+            LinuxPortalSourceKind::Virtual
+        } else {
+            LinuxPortalSourceKind::Other
+        }
+    })
+}
+
+fn capture_source(stream: &ScreenCastStream) -> LinuxScreenCaptureSource {
+    LinuxScreenCaptureSource {
+        pipewire_node_id: stream.pipe_wire_node_id(),
+        pipewire_serial: stream.pipewire_serial(),
+        selected_source_kind: portal_source_kind(stream.source_type()),
+        portal_stream_id: stream.id().map(str::to_owned),
+        portal_mapping_id: stream.mapping_id().map(str::to_owned),
+        source_position: stream.position(),
+        source_size: stream.size(),
+    }
+}
+
+fn capture_metrics(
+    source: &LinuxScreenCaptureSource,
+    stats: &CaptureStats,
+    frames: &VideoFrameQueue,
+    recovery_attempts: u8,
+) -> LinuxScreenCaptureMetrics {
+    LinuxScreenCaptureMetrics {
+        pipewire_node_id: source.pipewire_node_id,
+        pipewire_serial: source.pipewire_serial,
+        selected_source_kind: source.selected_source_kind,
+        portal_stream_id: source.portal_stream_id.clone(),
+        portal_mapping_id: source.portal_mapping_id.clone(),
+        source_position: source.source_position,
+        source_size: source.source_size,
+        frames_received: stats.frames_received.load(Ordering::Relaxed),
+        payload_bytes_received: stats.payload_bytes_received.load(Ordering::Relaxed),
+        cpu_copy_bytes: stats.cpu_copy_bytes.load(Ordering::Relaxed),
+        cpu_frames_copied: stats.cpu_frames_copied.load(Ordering::Relaxed),
+        cpu_mapped_frames: stats.cpu_mapped_frames.load(Ordering::Relaxed),
+        cpu_mapped_bytes: stats.cpu_mapped_bytes.load(Ordering::Relaxed),
+        native_buffers_held: stats.native_buffers_held.load(Ordering::Relaxed),
+        native_buffers_released: stats.native_buffers_released.load(Ordering::Relaxed),
+        release_queue_overflows: stats.release_queue_overflows.load(Ordering::Relaxed),
+        frame_copy_failures: stats.frame_copy_failures.load(Ordering::Relaxed),
+        queue_dropped_oldest: frames.metrics().dropped_oldest,
+        stream_paused: stats.stream_paused.load(Ordering::Acquire),
+        width: stats.width.load(Ordering::Relaxed),
+        height: stats.height.load(Ordering::Relaxed),
+        video_format_raw: stats.video_format_raw.load(Ordering::Relaxed),
+        buffer_data: stats.buffer_data.snapshot(),
+        recovery_attempts,
+        timestamp_metadata_buffers: stats.timestamp_metadata_buffers.load(Ordering::Relaxed),
+        timestamp_pipewire_clock_buffers: stats
+            .timestamp_pipewire_clock_buffers
+            .load(Ordering::Relaxed),
+        timestamp_host_monotonic_fallback_buffers: stats
+            .timestamp_host_monotonic_fallback_buffers
+            .load(Ordering::Relaxed),
+        timestamp_fallbacks: stats.timestamp_fallbacks.load(Ordering::Relaxed),
+    }
+}
+
+impl LinuxPortalSourceSelection {
+    fn portal_source_types(self) -> SourceType {
+        match self {
+            Self::Monitor => SourceType::MONITOR,
+            Self::Window => SourceType::WINDOW,
+            Self::MonitorOrWindow => SourceType::MONITOR | SourceType::WINDOW,
+        }
+    }
+}
+
+pub fn start_portal_screen_capture(
+    request: LinuxPortalScreenCaptureRequest,
+) -> Result<LinuxPortalScreenCaptureSession, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not create Portal runtime: {error}"))?;
+    let (proxy, portal_session, portal_stream, remote_fd) = runtime.block_on(
+        open_portal_session(None, request.selection.portal_source_types()),
+    )?;
+    let source = capture_source(&portal_stream);
+    let shared = Arc::new(PipeWireCaptureShared::new()?);
+    let (control_sender, control_receiver) = mpsc::channel();
+    let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+    let startup_sender = ready_sender.clone();
+    let worker_shared = Arc::clone(&shared);
+    let terminal_shared = Arc::clone(&shared);
+    let worker = thread::Builder::new()
+        .name("superiorteams-portal-screen-session".to_owned())
+        .spawn(move || {
+            let result = receive_pipewire_stream_session_worker(
+                portal_stream,
+                remote_fd,
+                control_receiver,
+                ready_sender,
+                worker_shared,
+            );
+            if let Err(error) = &result {
+                if let Ok(mut terminal_error) = terminal_shared.terminal_error.lock() {
+                    *terminal_error = Some(error.to_string());
+                }
+                let _ = startup_sender.send(Err(error.to_string()));
+            }
+            drop((portal_session, proxy));
+            result
+        })
+        .map_err(|error| format!("could not start Portal capture worker: {error}"))?;
+
+    match ready_receiver.recv_timeout(PORTAL_CONTROL_TIMEOUT) {
+        Ok(Ok(())) => Ok(LinuxPortalScreenCaptureSession {
+            source,
+            shared,
+            control_sender: Some(control_sender),
+            worker: Some(worker),
+            stopped: false,
+        }),
+        Ok(Err(error)) => {
+            let _ = control_sender.send(PipeWireScreenCaptureControl::Stop);
+            let _ = worker.join();
+            Err(error)
+        }
+        Err(error) => {
+            let _ = control_sender.send(PipeWireScreenCaptureControl::Stop);
+            let _ = worker.join();
+            Err(format!(
+                "Portal PipeWire stream did not become active: {error}"
+            ))
+        }
+    }
 }
 
 pub struct LinuxScreenCaptureResult {
     pub metrics: LinuxScreenCaptureMetrics,
     /// At most `SCREEN_FRAME_QUEUE_CAPACITY` recent mapped packed frames.
     pub frames: Vec<VideoFrame>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxScreenCaptureSource {
+    pub pipewire_node_id: u32,
+    pub pipewire_serial: Option<u64>,
+    pub selected_source_kind: Option<LinuxPortalSourceKind>,
+    pub portal_stream_id: Option<String>,
+    pub portal_mapping_id: Option<String>,
+    pub source_position: Option<(i32, i32)>,
+    pub source_size: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LinuxPortalSourceSelection {
+    Monitor,
+    Window,
+    #[default]
+    MonitorOrWindow,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LinuxPortalScreenCaptureRequest {
+    pub selection: LinuxPortalSourceSelection,
+}
+
+#[derive(Debug)]
+pub struct LinuxScreenCaptureError(pub String);
+
+impl std::fmt::Display for LinuxScreenCaptureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LinuxScreenCaptureError {}
+
+pub struct LinuxPortalScreenCaptureSession {
+    source: LinuxScreenCaptureSource,
+    shared: Arc<PipeWireCaptureShared>,
+    control_sender: Option<mpsc::Sender<PipeWireScreenCaptureControl>>,
+    worker: Option<thread::JoinHandle<Result<(), PipeWireReceiveError>>>,
+    stopped: bool,
+}
+
+impl LinuxPortalScreenCaptureSession {
+    pub fn source(&self) -> &LinuxScreenCaptureSource {
+        &self.source
+    }
+
+    pub fn metrics(&self) -> LinuxScreenCaptureMetrics {
+        capture_metrics(&self.source, &self.shared.stats, &self.shared.frames, 0)
+    }
+
+    pub fn try_next_screen_frame(&mut self) -> Result<Option<VideoFrame>, LinuxScreenCaptureError> {
+        if let Some(frame) = self.shared.frames.try_pop() {
+            return Ok(Some(frame));
+        }
+        if let Some(error) = self
+            .shared
+            .terminal_error
+            .lock()
+            .ok()
+            .and_then(|error| error.clone())
+        {
+            return Err(LinuxScreenCaptureError(error));
+        }
+        Ok(None)
+    }
+
+    pub fn stop(&mut self) -> Result<(), LinuxScreenCaptureError> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        while self.shared.frames.try_pop().is_some() {}
+        if let Some(control) = self.control_sender.take() {
+            let _ = control.send(PipeWireScreenCaptureControl::Stop);
+        }
+        if let Some(worker) = self.worker.take() {
+            match worker.join() {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(LinuxScreenCaptureError(error.to_string())),
+                Err(_) => Err(LinuxScreenCaptureError(
+                    "Portal PipeWire capture worker panicked".into(),
+                )),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn pause(&mut self) -> Result<(), LinuxScreenCaptureError> {
+        self.set_paused(true)
+    }
+
+    pub fn resume(&mut self) -> Result<(), LinuxScreenCaptureError> {
+        self.set_paused(false)
+    }
+
+    fn set_paused(&mut self, paused: bool) -> Result<(), LinuxScreenCaptureError> {
+        if self.stopped {
+            return Err(LinuxScreenCaptureError(
+                "cannot pause or resume a stopped Portal session".into(),
+            ));
+        }
+        if self.shared.stats.stream_interrupted.load(Ordering::Acquire) {
+            let reason = self
+                .shared
+                .terminal_error
+                .lock()
+                .ok()
+                .and_then(|error| error.clone())
+                .unwrap_or_else(|| "PipeWire screen stream was interrupted".to_owned());
+            return Err(LinuxScreenCaptureError(reason));
+        }
+        if self.shared.stats.stream_paused.load(Ordering::Acquire) == paused {
+            return Ok(());
+        }
+        let (response_sender, response_receiver) = mpsc::sync_channel(1);
+        self.control_sender
+            .as_ref()
+            .ok_or_else(|| LinuxScreenCaptureError("Portal control channel is closed".into()))?
+            .send(PipeWireScreenCaptureControl::SetPaused {
+                paused,
+                response: response_sender,
+            })
+            .map_err(|error| {
+                LinuxScreenCaptureError(format!("could not send PipeWire pause command: {error}"))
+            })?;
+        match response_receiver.recv_timeout(PORTAL_STREAM_CONTROL_RESPONSE_TIMEOUT) {
+            Ok(Ok(())) => {
+                if paused {
+                    while self.shared.frames.try_pop().is_some() {}
+                }
+                Ok(())
+            }
+            Ok(Err(error)) => Err(LinuxScreenCaptureError(error)),
+            Err(error) => Err(LinuxScreenCaptureError(format!(
+                "PipeWire stream did not confirm the requested pause state: {error}"
+            ))),
+        }
+    }
+}
+
+impl Drop for LinuxPortalScreenCaptureSession {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -406,14 +727,40 @@ struct CaptureStats {
     native_buffers_released: AtomicU64,
     release_queue_overflows: AtomicU64,
     frame_copy_failures: AtomicU64,
+    timestamp_metadata_buffers: AtomicU64,
+    timestamp_pipewire_clock_buffers: AtomicU64,
+    timestamp_host_monotonic_fallback_buffers: AtomicU64,
+    timestamp_fallbacks: AtomicU64,
     sequence: AtomicU64,
     width: AtomicU32,
     height: AtomicU32,
     video_format_raw: AtomicU32,
     buffer_data: AtomicPipeWireBufferDataCounts,
     stream_interrupted: AtomicBool,
+    stream_streaming: AtomicBool,
+    stream_paused: AtomicBool,
+    pause_requested: AtomicBool,
     startup_failed: AtomicBool,
     startup_error: Mutex<Option<String>>,
+}
+
+struct PipeWireCaptureShared {
+    frames: Arc<VideoFrameQueue>,
+    stats: Arc<CaptureStats>,
+    terminal_error: Arc<Mutex<Option<String>>>,
+}
+
+impl PipeWireCaptureShared {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            frames: Arc::new(
+                VideoFrameQueue::new(SCREEN_FRAME_QUEUE_CAPACITY)
+                    .map_err(|error| error.to_string())?,
+            ),
+            stats: Arc::new(CaptureStats::default()),
+            terminal_error: Arc::new(Mutex::new(None)),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -514,6 +861,34 @@ enum PipeWireReceiveError {
     Failed(String),
 }
 
+impl std::fmt::Display for PipeWireReceiveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Interrupted { reason, .. } | Self::Failed(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+enum PipeWireCaptureMode {
+    Snapshot {
+        duration: Duration,
+        result_sender: mpsc::SyncSender<Result<LinuxScreenCaptureResult, PipeWireReceiveError>>,
+    },
+    Session {
+        control_receiver: mpsc::Receiver<PipeWireScreenCaptureControl>,
+        ready_sender: mpsc::SyncSender<Result<(), String>>,
+        ready_notified: bool,
+    },
+}
+
+enum PipeWireScreenCaptureControl {
+    Stop,
+    SetPaused {
+        paused: bool,
+        response: mpsc::SyncSender<Result<(), String>>,
+    },
+}
+
 impl From<String> for PipeWireReceiveError {
     fn from(reason: String) -> Self {
         Self::Failed(reason)
@@ -530,7 +905,15 @@ impl From<&str> for PipeWireReceiveError {
 /// PipeWire remote for a bounded duration. Returned frames retain their mapped
 /// PipeWire buffers without copying until their final lease is dropped.
 pub fn capture_portal_screencast(duration: Duration) -> Result<LinuxScreenCaptureResult, String> {
-    capture_portal_screencast_inner(duration, None)
+    capture_portal_screencast_inner(duration, None, SourceType::MONITOR | SourceType::WINDOW)
+}
+
+/// Open the XDG ScreenCast picker restricted to windows. The Portal backend
+/// remains responsible for listing allowed windows and collecting consent.
+pub fn capture_portal_window_screencast(
+    duration: Duration,
+) -> Result<LinuxScreenCaptureResult, String> {
+    capture_portal_screencast_inner(duration, None, SourceType::WINDOW)
 }
 
 /// Open the Portal picker parented to a native Wayland window. This is used by
@@ -555,7 +938,11 @@ where
         return Err("Portal picker parent must be a native Wayland surface".into());
     };
 
-    capture_portal_screencast_inner(duration, Some((window_handle, display_handle)))
+    capture_portal_screencast_inner(
+        duration,
+        Some((window_handle, display_handle)),
+        SourceType::MONITOR | SourceType::WINDOW,
+    )
 }
 
 fn capture_portal_screencast_inner(
@@ -564,6 +951,7 @@ fn capture_portal_screencast_inner(
         raw_window_handle::WaylandWindowHandle,
         raw_window_handle::WaylandDisplayHandle,
     )>,
+    source_types: SourceType,
 ) -> Result<LinuxScreenCaptureResult, String> {
     if duration.is_zero() {
         return Err("screen capture duration must be greater than zero".into());
@@ -588,17 +976,7 @@ fn capture_portal_screencast_inner(
             } else {
                 None
             };
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                open_portal_session(parent.as_ref()),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "Portal {:?} failed: timed out waiting for the system ScreenCast picker",
-                    PortalCaptureFailureStage::Timeout
-                )
-            })?
+            open_portal_session(parent.as_ref(), source_types).await
         })?;
 
         match receive_pipewire_stream(stream, remote_fd, capture_time_remaining, proxy, session) {
@@ -634,33 +1012,49 @@ fn capture_portal_screencast_inner(
 
 async fn open_portal_session(
     parent: Option<&WindowIdentifier>,
+    source_types: SourceType,
 ) -> Result<(Screencast, Session<Screencast>, ScreenCastStream, OwnedFd), String> {
-    let proxy = Screencast::new()
+    let proxy = tokio::time::timeout(PORTAL_CONTROL_TIMEOUT, Screencast::new())
         .await
+        .map_err(|_| "timed out connecting to the XDG ScreenCast portal".to_owned())?
         .map_err(|error| format!("XDG ScreenCast portal is unavailable: {error}"))?;
-    let session = proxy
-        .create_session(Default::default())
-        .await
-        .map_err(|error| format!("could not create Portal session: {error}"))?;
-    proxy
-        .select_sources(
+    let session = tokio::time::timeout(
+        PORTAL_CONTROL_TIMEOUT,
+        proxy.create_session(Default::default()),
+    )
+    .await
+    .map_err(|_| "timed out creating the Portal session".to_owned())?
+    .map_err(|error| format!("could not create Portal session: {error}"))?;
+    tokio::time::timeout(
+        PORTAL_CONTROL_TIMEOUT,
+        proxy.select_sources(
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(CursorMode::EMBEDDED)
-                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                .set_sources(source_types)
                 .set_multiple(false)
                 .set_restore_token(None)
                 .set_persist_mode(PersistMode::DoNot),
-        )
-        .await
-        .map_err(|error| format!("could not configure Portal sources: {error}"))?;
+        ),
+    )
+    .await
+    .map_err(|_| "timed out configuring Portal ScreenCast sources".to_owned())?
+    .map_err(|error| format!("could not configure Portal sources: {error}"))?;
 
-    let response = proxy
-        .start(&session, parent, Default::default())
-        .await
-        .map_err(|error| format!("ScreenCast picker failed or was cancelled: {error}"))?
-        .response()
-        .map_err(|error| format!("ScreenCast request was not accepted: {error}"))?;
+    let response = tokio::time::timeout(
+        PORTAL_PICKER_TIMEOUT,
+        proxy.start(&session, parent, Default::default()),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Portal {:?} failed: timed out waiting for the system ScreenCast picker",
+            PortalCaptureFailureStage::Timeout
+        )
+    })?
+    .map_err(|error| format!("ScreenCast picker failed or was cancelled: {error}"))?
+    .response()
+    .map_err(|error| format!("ScreenCast request was not accepted: {error}"))?;
     let stream = response
         .streams()
         .first()
@@ -670,10 +1064,13 @@ async fn open_portal_session(
         return Err("Portal returned an invalid PipeWire node id (0)".into());
     }
 
-    let remote_fd = proxy
-        .open_pipe_wire_remote(&session, Default::default())
-        .await
-        .map_err(|error| format!("Portal did not provide a PipeWire remote FD: {error}"))?;
+    let remote_fd = tokio::time::timeout(
+        PORTAL_CONTROL_TIMEOUT,
+        proxy.open_pipe_wire_remote(&session, Default::default()),
+    )
+    .await
+    .map_err(|_| "timed out opening the Portal PipeWire remote".to_owned())?
+    .map_err(|error| format!("Portal did not provide a PipeWire remote FD: {error}"))?;
     Ok((proxy, session, stream, remote_fd))
 }
 
@@ -685,11 +1082,20 @@ fn receive_pipewire_stream(
     portal_session: Session<Screencast>,
 ) -> Result<LinuxScreenCaptureResult, PipeWireReceiveError> {
     let (sender, receiver) = mpsc::sync_channel(1);
+    let shared = Arc::new(PipeWireCaptureShared::new().map_err(PipeWireReceiveError::Failed)?);
+    let worker_shared = Arc::clone(&shared);
     thread::Builder::new()
         .name("superiorteams-portal-screencast".to_owned())
         .spawn(move || {
-            let result =
-                receive_pipewire_stream_worker(portal_stream, remote_fd, duration, sender.clone());
+            let result = receive_pipewire_stream_worker(
+                portal_stream,
+                remote_fd,
+                PipeWireCaptureMode::Snapshot {
+                    duration,
+                    result_sender: sender.clone(),
+                },
+                worker_shared,
+            );
             if let Err(error) = result {
                 let _ = sender.send(Err(error));
             }
@@ -709,11 +1115,30 @@ fn receive_pipewire_stream(
         })?
 }
 
+fn receive_pipewire_stream_session_worker(
+    portal_stream: ScreenCastStream,
+    remote_fd: OwnedFd,
+    control_receiver: mpsc::Receiver<PipeWireScreenCaptureControl>,
+    ready_sender: mpsc::SyncSender<Result<(), String>>,
+    shared: Arc<PipeWireCaptureShared>,
+) -> Result<(), PipeWireReceiveError> {
+    receive_pipewire_stream_worker(
+        portal_stream,
+        remote_fd,
+        PipeWireCaptureMode::Session {
+            control_receiver,
+            ready_sender,
+            ready_notified: false,
+        },
+        shared,
+    )
+}
+
 fn receive_pipewire_stream_worker(
     portal_stream: ScreenCastStream,
     remote_fd: OwnedFd,
-    duration: Duration,
-    result_sender: mpsc::SyncSender<Result<LinuxScreenCaptureResult, PipeWireReceiveError>>,
+    mut mode: PipeWireCaptureMode,
+    shared: Arc<PipeWireCaptureShared>,
 ) -> Result<(), PipeWireReceiveError> {
     let pipewire_node_id = portal_stream.pipe_wire_node_id();
     if pipewire_node_id == 0 {
@@ -727,11 +1152,8 @@ fn receive_pipewire_stream_worker(
     let core = context
         .connect_fd(remote_fd, None)
         .map_err(|error| format!("could not connect to Portal PipeWire remote: {error}"))?;
-    let stats = Arc::new(CaptureStats::default());
-    let frames = Arc::new(
-        VideoFrameQueue::new(SCREEN_FRAME_QUEUE_CAPACITY)
-            .map_err(|error| PipeWireReceiveError::Failed(error.to_string()))?,
-    );
+    let stats = Arc::clone(&shared.stats);
+    let frames = Arc::clone(&shared.frames);
     let release_queue = Arc::new(ArrayQueue::new(16));
     let outstanding_buffers = Arc::new(AtomicUsize::new(0));
     let capture_started = Instant::now();
@@ -800,19 +1222,11 @@ fn receive_pipewire_stream_worker(
                     PipeWireStreamState::Failed
                 }
             };
-            user_data.stream_lifecycle.observe(state);
-            if user_data.stream_lifecycle.was_interrupted() {
-                user_data
-                    .stats
-                    .stream_interrupted
-                    .store(true, Ordering::Relaxed);
-            }
-            if user_data.stream_lifecycle.failed_before_first_frame() {
-                user_data
-                    .stats
-                    .startup_failed
-                    .store(true, Ordering::Relaxed);
-            }
+            observe_screen_stream_state(
+                &user_data.stats,
+                &mut user_data.stream_lifecycle,
+                state,
+            );
         })
         .param_changed(|_, user_data, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
@@ -859,6 +1273,66 @@ fn receive_pipewire_stream_worker(
                     .frame_copy_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return;
+            }
+            let header = unsafe {
+                let metadata =
+                    spa::sys::spa_buffer_find_meta(spa_buffer, spa::sys::SPA_META_Header);
+                if metadata.is_null() || (*metadata).data.is_null() {
+                    None
+                } else {
+                    Some(&*((*metadata).data as *const spa::sys::spa_meta_header))
+                }
+            };
+            if header.is_some() {
+                user_data
+                    .stats
+                    .timestamp_metadata_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if header
+                .is_some_and(|header| header.flags & spa::sys::SPA_META_HEADER_FLAG_CORRUPTED != 0)
+            {
+                user_data
+                    .stats
+                    .frame_copy_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let callback_timestamp_ns = user_data
+                .capture_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            let graph_time = super::audio_capture::sample_pipewire_graph_time(stream);
+            let (timestamp_ns, timestamp_source) =
+                super::audio_capture::resolve_pipewire_capture_timestamp(
+                    header.map(|header| header.pts),
+                    graph_time,
+                    callback_timestamp_ns,
+                );
+            if timestamp_source == super::audio_capture::PipeWireTimestampSource::GraphClock {
+                user_data
+                    .stats
+                    .timestamp_pipewire_clock_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if timestamp_source
+                == super::audio_capture::PipeWireTimestampSource::HostMonotonicFallback
+            {
+                user_data
+                    .stats
+                    .timestamp_host_monotonic_fallback_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if matches!(
+                timestamp_source,
+                super::audio_capture::PipeWireTimestampSource::HostMonotonicFallback
+                    | super::audio_capture::PipeWireTimestampSource::LocalFallback
+            ) {
+                user_data
+                    .stats
+                    .timestamp_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
             }
             let size = user_data.negotiated_format.size();
             let planar = matches!(
@@ -1121,11 +1595,26 @@ fn receive_pipewire_stream_worker(
             let frame = VideoFrame::from_native(
                 VideoFrameMetadata {
                     sequence,
-                    timestamp_ns: user_data
-                        .capture_started
-                        .elapsed()
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64,
+                    timestamp_ns,
+                    clock_domain: match timestamp_source {
+                        super::audio_capture::PipeWireTimestampSource::BufferMetadata => {
+                            let node_id = stream.node_id();
+                            if node_id == u32::MAX {
+                                superiorteams_media_core::clock::TimestampClockDomain::Unknown
+                            } else {
+                                superiorteams_media_core::clock::TimestampClockDomain::StreamPresentation(
+                                    u64::from(node_id),
+                                )
+                            }
+                        }
+                        super::audio_capture::PipeWireTimestampSource::GraphClock
+                        | super::audio_capture::PipeWireTimestampSource::HostMonotonicFallback => {
+                            superiorteams_media_core::clock::TimestampClockDomain::SystemMonotonic
+                        }
+                        super::audio_capture::PipeWireTimestampSource::LocalFallback => {
+                            superiorteams_media_core::clock::TimestampClockDomain::Unknown
+                        }
+                    },
                     format,
                 },
                 slot,
@@ -1169,7 +1658,7 @@ fn receive_pipewire_stream_worker(
         .map_err(|error| format!("could not register PipeWire stream callbacks: {error}"))?;
 
     let mut params_bytes = vec![video_format_pod_bytes()?];
-    params_bytes.extend(super::video_capture::video_buffer_negotiation_params()?);
+    params_bytes.extend(super::video_capture::video_buffer_negotiation_params(None)?);
     let mut params = params_bytes
         .iter()
         .map(|bytes| {
@@ -1186,82 +1675,164 @@ fn receive_pipewire_stream_worker(
         )
         .map_err(|error| format!("could not connect to Portal PipeWire node: {error}"))?;
 
-    let deadline = capture_started + duration;
-    while Instant::now() < deadline {
-        let wait = (deadline - Instant::now()).min(Duration::from_millis(50));
-        if mainloop.loop_().iterate(pw::loop_::Timeout::Finite(wait)) < 0 {
-            return Err(PipeWireReceiveError::Interrupted {
+    let mut failure = None;
+    'capture: loop {
+        return_released_pipewire_buffers(&stream, &release_queue, &outstanding_buffers, &stats);
+        let timeout = match &mut mode {
+            PipeWireCaptureMode::Snapshot { duration, .. } => {
+                let remaining = duration.saturating_sub(capture_started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                remaining.min(Duration::from_millis(50))
+            }
+            PipeWireCaptureMode::Session {
+                control_receiver, ..
+            } => {
+                loop {
+                    match control_receiver.try_recv() {
+                        Ok(PipeWireScreenCaptureControl::Stop)
+                        | Err(mpsc::TryRecvError::Disconnected) => break 'capture,
+                        Ok(PipeWireScreenCaptureControl::SetPaused { paused, response }) => {
+                            let result = if stats.stream_interrupted.load(Ordering::Acquire) {
+                                Err("cannot pause or resume an interrupted PipeWire stream".into())
+                            } else {
+                                stats.pause_requested.store(paused, Ordering::Release);
+                                match stream.set_active(!paused) {
+                                    Ok(()) => {
+                                        let deadline =
+                                            Instant::now() + PORTAL_STREAM_CONTROL_TIMEOUT;
+                                        let mut result = Ok(());
+                                        while stats.stream_paused.load(Ordering::Acquire) != paused
+                                        {
+                                            if stats.stream_interrupted.load(Ordering::Acquire) {
+                                                result = Err(
+                                                    "PipeWire stream was interrupted while changing pause state".into(),
+                                                );
+                                                break;
+                                            }
+                                            if Instant::now() >= deadline {
+                                                result = Err(format!(
+                                                    "PipeWire stream did not enter the requested {} state",
+                                                    if paused { "paused" } else { "streaming" }
+                                                ));
+                                                break;
+                                            }
+                                            if mainloop.loop_().iterate(pw::loop_::Timeout::Finite(
+                                                Duration::from_millis(10),
+                                            )) < 0
+                                            {
+                                                result = Err(
+                                                    "PipeWire main loop failed while changing pause state".into(),
+                                                );
+                                                break;
+                                            }
+                                        }
+                                        result
+                                    }
+                                    Err(error) => Err(format!(
+                                        "could not change PipeWire stream active state: {error}"
+                                    )),
+                                }
+                            };
+                            if result.is_err() {
+                                stats.pause_requested.store(
+                                    stats.stream_paused.load(Ordering::Acquire),
+                                    Ordering::Release,
+                                );
+                            }
+                            let _ = response.send(result);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+                Duration::from_millis(50)
+            }
+        };
+        if mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(timeout))
+            < 0
+        {
+            failure = Some(PipeWireReceiveError::Interrupted {
                 reason: "PipeWire main loop failed while receiving frames".into(),
                 elapsed: capture_started.elapsed(),
             });
+            break;
         }
         if stats.stream_interrupted.load(Ordering::Relaxed) {
-            return Err(PipeWireReceiveError::Interrupted {
+            failure = Some(PipeWireReceiveError::Interrupted {
                 reason: "PipeWire stream stopped after it had become active".into(),
                 elapsed: capture_started.elapsed(),
             });
+            break;
         }
         if stats.startup_failed.load(Ordering::Relaxed) {
-            return Err(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
+            failure = Some(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
+            break;
         }
-    }
-    if stats.stream_interrupted.load(Ordering::Relaxed) {
-        return Err(PipeWireReceiveError::Interrupted {
-            reason: "PipeWire stream stopped after it had become active".into(),
-            elapsed: capture_started.elapsed(),
-        });
-    }
-    if stats.startup_failed.load(Ordering::Relaxed) {
-        return Err(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
+        if let PipeWireCaptureMode::Session {
+            ready_sender,
+            ready_notified,
+            ..
+        } = &mut mode
+            && !*ready_notified
+            && stats.stream_streaming.load(Ordering::Acquire)
+        {
+            let _ = ready_sender.send(Ok(()));
+            *ready_notified = true;
+        }
     }
 
+    if failure.is_none() {
+        if stats.stream_interrupted.load(Ordering::Relaxed) {
+            failure = Some(PipeWireReceiveError::Interrupted {
+                reason: "PipeWire stream stopped after it had become active".into(),
+                elapsed: capture_started.elapsed(),
+            });
+        } else if stats.startup_failed.load(Ordering::Relaxed) {
+            failure = Some(PipeWireReceiveError::Failed(startup_failure_reason(&stats)));
+        }
+    }
     let _ = stream.set_active(false);
-    let metrics = LinuxScreenCaptureMetrics {
-        pipewire_node_id: portal_stream.pipe_wire_node_id(),
-        pipewire_serial: portal_stream.pipewire_serial(),
-        frames_received: stats.frames_received.load(Ordering::Relaxed),
-        payload_bytes_received: stats.payload_bytes_received.load(Ordering::Relaxed),
-        cpu_copy_bytes: stats.cpu_copy_bytes.load(Ordering::Relaxed),
-        cpu_frames_copied: stats.cpu_frames_copied.load(Ordering::Relaxed),
-        cpu_mapped_frames: stats.cpu_mapped_frames.load(Ordering::Relaxed),
-        cpu_mapped_bytes: stats.cpu_mapped_bytes.load(Ordering::Relaxed),
-        native_buffers_held: stats.native_buffers_held.load(Ordering::Relaxed),
-        native_buffers_released: stats.native_buffers_released.load(Ordering::Relaxed),
-        release_queue_overflows: stats.release_queue_overflows.load(Ordering::Relaxed),
-        frame_copy_failures: stats.frame_copy_failures.load(Ordering::Relaxed),
-        queue_dropped_oldest: frames.metrics().dropped_oldest,
-        width: stats.width.load(Ordering::Relaxed),
-        height: stats.height.load(Ordering::Relaxed),
-        video_format_raw: stats.video_format_raw.load(Ordering::Relaxed),
-        buffer_data: stats.buffer_data.snapshot(),
-        recovery_attempts: 0,
-    };
-    if metrics.frames_received == 0 {
-        return Err(PipeWireReceiveError::Failed(
-            "PipeWire stream started but delivered no frame during the interval".into(),
-        ));
+    if let Some(error) = failure {
+        while frames.try_pop().is_some() {}
+        while outstanding_buffers.load(Ordering::Acquire) > 0 {
+            return_released_pipewire_buffers(&stream, &release_queue, &outstanding_buffers, &stats);
+            let _ = mainloop
+                .loop_()
+                .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+        }
+        drop(listener);
+        drop(stream);
+        return Err(error);
     }
-    let mut captured_frames = Vec::with_capacity(frames.metrics().queued);
-    while let Some(frame) = frames.try_pop() {
-        captured_frames.push(frame);
-    }
-    let result = LinuxScreenCaptureResult {
-        metrics,
-        frames: captured_frames,
-    };
-    if let Err(error) = result_sender.send(Ok(result)) {
-        drop(error.0);
+
+    match mode {
+        PipeWireCaptureMode::Snapshot { result_sender, .. } => {
+            let source = capture_source(&portal_stream);
+            let metrics = capture_metrics(&source, &stats, &frames, 0);
+            if metrics.frames_received == 0 {
+                return Err(PipeWireReceiveError::Failed(
+                    "PipeWire stream started but delivered no frame during the interval".into(),
+                ));
+            }
+            let mut captured_frames = Vec::with_capacity(frames.metrics().queued);
+            while let Some(frame) = frames.try_pop() {
+                captured_frames.push(frame);
+            }
+            let result = LinuxScreenCaptureResult {
+                metrics,
+                frames: captured_frames,
+            };
+            if let Err(error) = result_sender.send(Ok(result)) {
+                drop(error.0);
+            }
+        }
+        PipeWireCaptureMode::Session { .. } => while frames.try_pop().is_some() {},
     }
     while outstanding_buffers.load(Ordering::Acquire) > 0 {
-        while let Some(buffer_id) = release_queue.pop() {
-            // SAFETY: the raw buffer is still owned by this live stream and
-            // its final VideoFrame lease has ended before entering the queue.
-            unsafe { stream.queue_raw_buffer(buffer_id as *mut pw::sys::pw_buffer) };
-            outstanding_buffers.fetch_sub(1, Ordering::AcqRel);
-            stats
-                .native_buffers_released
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        return_released_pipewire_buffers(&stream, &release_queue, &outstanding_buffers, &stats);
         let _ = mainloop
             .loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
@@ -1269,6 +1840,23 @@ fn receive_pipewire_stream_worker(
     drop(listener);
     drop(stream);
     Ok(())
+}
+
+fn return_released_pipewire_buffers(
+    stream: &pw::stream::Stream,
+    release_queue: &ArrayQueue<usize>,
+    outstanding_buffers: &AtomicUsize,
+    stats: &CaptureStats,
+) {
+    while let Some(buffer_id) = release_queue.pop() {
+        // SAFETY: the raw buffer is still owned by this live stream and its
+        // final VideoFrame lease has ended before entering the release queue.
+        unsafe { stream.queue_raw_buffer(buffer_id as *mut pw::sys::pw_buffer) };
+        outstanding_buffers.fetch_sub(1, Ordering::AcqRel);
+        stats
+            .native_buffers_released
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn startup_failure_reason(stats: &CaptureStats) -> String {
@@ -1282,6 +1870,31 @@ fn startup_failure_reason(stats: &CaptureStats) -> String {
             format!("PipeWire stream entered an error state before becoming active: {detail}")
         }
         _ => "PipeWire stream entered an error state before becoming active".to_owned(),
+    }
+}
+
+fn observe_screen_stream_state(
+    stats: &CaptureStats,
+    lifecycle: &mut PipeWireStreamLifecycle,
+    state: PipeWireStreamState,
+) {
+    if state == PipeWireStreamState::Streaming {
+        stats.stream_streaming.store(true, Ordering::Release);
+        stats.stream_paused.store(false, Ordering::Release);
+    } else if state == PipeWireStreamState::Paused {
+        stats.stream_streaming.store(false, Ordering::Release);
+        stats.stream_paused.store(true, Ordering::Release);
+    }
+    let intentional_pause =
+        state == PipeWireStreamState::Paused && stats.pause_requested.load(Ordering::Acquire);
+    if !intentional_pause {
+        lifecycle.observe(state);
+    }
+    if lifecycle.was_interrupted() {
+        stats.stream_interrupted.store(true, Ordering::Relaxed);
+    }
+    if lifecycle.failed_before_first_frame() {
+        stats.startup_failed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1349,4 +1962,38 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
     .0
     .into_inner();
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod stream_state_tests {
+    use super::*;
+
+    #[test]
+    fn intentional_pause_and_resume_do_not_mark_the_stream_interrupted() {
+        let stats = CaptureStats::default();
+        let mut lifecycle = PipeWireStreamLifecycle::default();
+        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
+        stats.pause_requested.store(true, Ordering::Release);
+
+        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Paused);
+        assert!(stats.stream_paused.load(Ordering::Acquire));
+        assert!(!stats.stream_streaming.load(Ordering::Acquire));
+        assert!(!stats.stream_interrupted.load(Ordering::Acquire));
+
+        stats.pause_requested.store(false, Ordering::Release);
+        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
+        assert!(!stats.stream_paused.load(Ordering::Acquire));
+        assert!(stats.stream_streaming.load(Ordering::Acquire));
+        assert!(!stats.stream_interrupted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unrequested_pipewire_pause_remains_a_stream_interruption() {
+        let stats = CaptureStats::default();
+        let mut lifecycle = PipeWireStreamLifecycle::default();
+        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
+        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Paused);
+        assert!(stats.stream_paused.load(Ordering::Acquire));
+        assert!(stats.stream_interrupted.load(Ordering::Acquire));
+    }
 }

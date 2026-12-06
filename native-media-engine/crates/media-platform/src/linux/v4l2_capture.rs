@@ -5,12 +5,12 @@
 
 use std::{
     cell::UnsafeCell,
-    io, mem,
+    fs, io, mem,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     ptr,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
@@ -21,9 +21,11 @@ use std::{
 use crossbeam_queue::ArrayQueue;
 
 use superiorteams_media_core::{
+    clock::TimestampClockDomain,
     frame::{
-        Colorimetry, NativeFrameResource, NativeResourceKind, PixelFormat, VideoFormat, VideoFrame,
-        VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
+        ColorPrimaries, ColorRange, Colorimetry, FrameRotation, FrameTransform, MatrixCoefficients,
+        NativeFrameResource, NativeResourceKind, PixelFormat, TransferFunction, VideoFormat,
+        VideoFrame, VideoFrameError, VideoFrameMetadata, VideoPlaneLayout,
     },
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
@@ -32,15 +34,24 @@ use v4l::{
     buffer::{Flags as BufferFlags, Type},
     capability::Flags as DeviceFlags,
     format::{Format, FourCC},
+    frameinterval::FrameIntervalEnum,
+    framesize::FrameSizeEnum,
     memory::Memory,
-    v4l_sys::{v4l2_buffer, v4l2_exportbuffer, v4l2_requestbuffers},
+    v4l_sys::{
+        V4L2_CID_HFLIP, V4L2_CID_ROTATE, v4l2_buffer, v4l2_exportbuffer, v4l2_format,
+        v4l2_format__bindgen_ty_1, v4l2_requestbuffers, v4l2_streamparm,
+        v4l2_streamparm__bindgen_ty_1,
+    },
     v4l2,
     video::Capture as _,
+    video::capture::Parameters as CaptureParameters,
 };
 
 const MMAP_BUFFER_COUNT: u32 = 8;
 const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCONNECT_RECOVERY_ATTEMPTS: u32 = 5;
+const DISCONNECT_RECOVERY_BASE_DELAY: Duration = Duration::from_millis(250);
 const FORMAT_PREFERENCE: [[u8; 4]; 4] = [*b"NV12", *b"P010", *b"YUYV", *b"GREY"];
 
 /// Failure categories used in reports and tests. They preserve common Linux
@@ -88,6 +99,361 @@ pub fn preferred_linux_v4l2_fourcc(current: [u8; 4], supported: &[[u8; 4]]) -> O
     FORMAT_PREFERENCE
         .into_iter()
         .find(|candidate| supported.contains(candidate))
+}
+
+/// Translate V4L2's resolved color fields into the engine's explicit color
+/// metadata. Unsupported or vendor-specific encodings remain `Unknown`.
+pub fn linux_v4l2_colorimetry(
+    colorspace: u32,
+    ycbcr_encoding: u32,
+    quantization: u32,
+    transfer_function: u32,
+) -> Colorimetry {
+    let primaries = match colorspace {
+        1 => ColorPrimaries::Bt601,
+        3 => ColorPrimaries::Bt709,
+        5 => ColorPrimaries::SmpteC,
+        6 => ColorPrimaries::Ebu3213,
+        7 | 8 => ColorPrimaries::Bt709,
+        10 => ColorPrimaries::Bt2020,
+        12 => ColorPrimaries::DciP3,
+        _ => ColorPrimaries::Unknown,
+    };
+    let transfer = match transfer_function {
+        0 => match colorspace {
+            1 | 3 | 5 | 6 | 10 => TransferFunction::Bt709,
+            2 => TransferFunction::Smpte240M,
+            7 | 8 => TransferFunction::Srgb,
+            11 => TransferFunction::Linear,
+            12 => TransferFunction::Smpte428,
+            _ => TransferFunction::Unknown,
+        },
+        1 => TransferFunction::Bt709,
+        2 => TransferFunction::Srgb,
+        4 => TransferFunction::Smpte240M,
+        5 => TransferFunction::Linear,
+        6 => TransferFunction::Smpte428,
+        7 => TransferFunction::Pq,
+        _ => TransferFunction::Unknown,
+    };
+    let matrix = match ycbcr_encoding {
+        0 => match colorspace {
+            3 | 12 => MatrixCoefficients::Bt709,
+            10 => MatrixCoefficients::Bt2020,
+            2 => MatrixCoefficients::Unknown,
+            _ => MatrixCoefficients::Bt601,
+        },
+        1 | 5 => MatrixCoefficients::Bt601,
+        2 => MatrixCoefficients::Bt709,
+        6 => MatrixCoefficients::Bt2020,
+        _ => MatrixCoefficients::Unknown,
+    };
+    let range = match quantization {
+        1 => ColorRange::Full,
+        2 => ColorRange::Limited,
+        0 if colorspace == 7 => ColorRange::Full,
+        0 => ColorRange::Limited,
+        _ => ColorRange::Unknown,
+    };
+    Colorimetry {
+        primaries,
+        transfer,
+        matrix,
+        range,
+    }
+}
+
+/// Non-streaming inventory result for one V4L2 video-capture node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxCameraDeviceInfo {
+    /// Stable `/dev/v4l/by-id` or sysfs device/index identity when available.
+    pub stable_id: Option<String>,
+    pub path: PathBuf,
+    pub label: Option<String>,
+    pub driver: Option<String>,
+    pub bus_info: Option<String>,
+    pub access: LinuxCameraDeviceAccess,
+    pub single_planar_capture: bool,
+    pub multi_planar_capture: bool,
+    pub streaming_io: bool,
+    pub formats: Vec<String>,
+    pub formats_error: Option<String>,
+    /// Advertised raw/compressed pixel formats with discrete sizes and frame
+    /// intervals where the driver reports them. Entries retain stepwise ranges.
+    pub supported_modes: Vec<String>,
+    pub supported_modes_error: Option<String>,
+}
+
+/// Requested single-planar V4L2 capture mode. The driver may negotiate a
+/// nearby supported size or frame rate; inspect `LinuxV4l2Capture::mode()` for
+/// the actual result. The original device mode is restored when the session's
+/// final MMAP frame lease is released.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinuxV4l2CaptureModeRequest {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: [u8; 4],
+    pub frame_rate_numerator: u32,
+    pub frame_rate_denominator: u32,
+}
+
+/// Actual single-planar V4L2 mode accepted by the driver. Frame interval uses
+/// V4L2's seconds-per-frame fraction; `None` means the driver did not expose it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinuxV4l2NegotiatedMode {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: [u8; 4],
+    pub frame_interval_numerator: Option<u32>,
+    pub frame_interval_denominator: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LinuxCameraDeviceAccess {
+    Available,
+    PermissionDenied(String),
+    Busy(String),
+    Disconnected(String),
+    Unsupported(String),
+    Failed(String),
+}
+
+/// Enumerates V4L2 capture nodes without starting streams or changing device
+/// state. Inaccessible nodes remain in the result with their failure category.
+pub fn discover_v4l2_cameras() -> io::Result<Vec<LinuxCameraDeviceInfo>> {
+    let mut paths = fs::read_dir("/dev")?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("video"))
+                .is_some_and(|index| {
+                    !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+
+    let mut devices = Vec::new();
+    for path in paths {
+        let stable_id = stable_v4l2_id(&path);
+        let fallback_label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let device = match Device::with_path(&path) {
+            Ok(device) => device,
+            Err(error) => {
+                devices.push(LinuxCameraDeviceInfo {
+                    stable_id,
+                    path,
+                    label: fallback_label,
+                    driver: None,
+                    bus_info: None,
+                    access: classify_inventory_io_error(error),
+                    single_planar_capture: false,
+                    multi_planar_capture: false,
+                    streaming_io: false,
+                    formats: Vec::new(),
+                    formats_error: None,
+                    supported_modes: Vec::new(),
+                    supported_modes_error: None,
+                });
+                continue;
+            }
+        };
+        let capabilities = match device.query_caps() {
+            Ok(capabilities) => capabilities,
+            Err(error) => {
+                devices.push(LinuxCameraDeviceInfo {
+                    stable_id,
+                    path,
+                    label: fallback_label,
+                    driver: None,
+                    bus_info: None,
+                    access: classify_inventory_io_error(error),
+                    single_planar_capture: false,
+                    multi_planar_capture: false,
+                    streaming_io: false,
+                    formats: Vec::new(),
+                    formats_error: None,
+                    supported_modes: Vec::new(),
+                    supported_modes_error: None,
+                });
+                continue;
+            }
+        };
+        let single_planar_capture = capabilities
+            .capabilities
+            .contains(DeviceFlags::VIDEO_CAPTURE);
+        let multi_planar_capture = capabilities
+            .capabilities
+            .contains(DeviceFlags::VIDEO_CAPTURE_MPLANE);
+        if !single_planar_capture && !multi_planar_capture {
+            continue;
+        }
+        let (formats, formats_error) = match device.enum_formats() {
+            Ok(formats) => (
+                formats
+                    .into_iter()
+                    .map(|format| format!("{} ({})", format.description, format.fourcc))
+                    .collect(),
+                None,
+            ),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let (supported_modes, supported_modes_error) =
+            enumerate_supported_modes(&device, &capabilities.card);
+        devices.push(LinuxCameraDeviceInfo {
+            stable_id,
+            path,
+            label: Some(capabilities.card),
+            driver: Some(capabilities.driver),
+            bus_info: Some(capabilities.bus),
+            access: LinuxCameraDeviceAccess::Available,
+            single_planar_capture,
+            multi_planar_capture,
+            streaming_io: capabilities.capabilities.contains(DeviceFlags::STREAMING),
+            formats,
+            formats_error,
+            supported_modes,
+            supported_modes_error,
+        });
+    }
+    Ok(devices)
+}
+
+fn enumerate_supported_modes(device: &Device, label: &str) -> (Vec<String>, Option<String>) {
+    let formats = match device.enum_formats() {
+        Ok(formats) => formats,
+        Err(error) => return (Vec::new(), Some(error.to_string())),
+    };
+    let mut modes = Vec::new();
+    let mut failures = Vec::new();
+    for format in formats {
+        let sizes = match device.enum_framesizes(format.fourcc) {
+            Ok(sizes) => sizes,
+            Err(error) => {
+                failures.push(format!("{} sizes: {error}", format.fourcc));
+                continue;
+            }
+        };
+        for size in sizes {
+            match size.size {
+                FrameSizeEnum::Discrete(discrete) => {
+                    let resolution = format!("{}x{}", discrete.width, discrete.height);
+                    match device.enum_frameintervals(format.fourcc, discrete.width, discrete.height)
+                    {
+                        Ok(intervals) if !intervals.is_empty() => {
+                            for interval in intervals {
+                                let detail = match interval.interval {
+                                    FrameIntervalEnum::Discrete(interval) => format!(
+                                        "{} {resolution} interval={}/{}s",
+                                        format.fourcc, interval.numerator, interval.denominator
+                                    ),
+                                    FrameIntervalEnum::Stepwise(interval) => format!(
+                                        "{} {resolution} interval={}/{}..{}/{}s step={}/{}s",
+                                        format.fourcc,
+                                        interval.min.numerator,
+                                        interval.min.denominator,
+                                        interval.max.numerator,
+                                        interval.max.denominator,
+                                        interval.step.numerator,
+                                        interval.step.denominator
+                                    ),
+                                };
+                                modes.push(detail);
+                            }
+                        }
+                        Ok(_) => modes.push(format!("{} {resolution}", format.fourcc)),
+                        Err(error) => {
+                            failures
+                                .push(format!("{} {resolution} intervals: {error}", format.fourcc));
+                            modes.push(format!("{} {resolution}", format.fourcc));
+                        }
+                    }
+                }
+                FrameSizeEnum::Stepwise(stepwise) => {
+                    let size_range = format!(
+                        "{} {}x{}..{}x{} step={}x{}",
+                        format.fourcc,
+                        stepwise.min_width,
+                        stepwise.min_height,
+                        stepwise.max_width,
+                        stepwise.max_height,
+                        stepwise.step_width,
+                        stepwise.step_height
+                    );
+                    match device.enum_frameintervals(
+                        format.fourcc,
+                        stepwise.min_width,
+                        stepwise.min_height,
+                    ) {
+                        Ok(intervals) if !intervals.is_empty() => {
+                            for interval in intervals {
+                                let detail = match interval.interval {
+                                    FrameIntervalEnum::Discrete(interval) => format!(
+                                        "{size_range} interval={}/{}s at minimum size",
+                                        interval.numerator, interval.denominator
+                                    ),
+                                    FrameIntervalEnum::Stepwise(interval) => format!(
+                                        "{size_range} interval={}/{}..{}/{}s step={}/{}s at minimum size",
+                                        interval.min.numerator,
+                                        interval.min.denominator,
+                                        interval.max.numerator,
+                                        interval.max.denominator,
+                                        interval.step.numerator,
+                                        interval.step.denominator
+                                    ),
+                                };
+                                modes.push(detail);
+                            }
+                        }
+                        Ok(_) => modes.push(format!("{size_range} (no frame interval reported)")),
+                        Err(error) => {
+                            failures.push(format!("{size_range} intervals: {error}"));
+                            modes.push(size_range);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let error = (!failures.is_empty()).then(|| format!("{label}: {}", failures.join("; ")));
+    (modes, error)
+}
+
+fn stable_v4l2_id(path: &Path) -> Option<String> {
+    let canonical_path = path.canonicalize().ok()?;
+    if let Ok(aliases) = fs::read_dir("/dev/v4l/by-id") {
+        for alias in aliases.filter_map(Result::ok) {
+            if alias.path().canonicalize().ok().as_ref() == Some(&canonical_path)
+                && let Some(name) = alias.file_name().to_str()
+            {
+                return Some(format!("v4l2:by-id:{name}"));
+            }
+        }
+    }
+
+    let node = path.file_name()?.to_str()?;
+    let sysfs_node = Path::new("/sys/class/video4linux").join(node);
+    let device = fs::canonicalize(sysfs_node.join("device")).ok()?;
+    let index = fs::read_to_string(sysfs_node.join("index")).ok()?;
+    Some(format!("v4l2:{}:{}", device.display(), index.trim()))
+}
+
+fn classify_inventory_io_error(error: io::Error) -> LinuxCameraDeviceAccess {
+    let detail = error.to_string();
+    match classify_linux_v4l2_failure(error.kind(), error.raw_os_error()) {
+        LinuxV4l2FailureClass::PermissionDenied => {
+            LinuxCameraDeviceAccess::PermissionDenied(detail)
+        }
+        LinuxV4l2FailureClass::Busy => LinuxCameraDeviceAccess::Busy(detail),
+        LinuxV4l2FailureClass::Disconnected => LinuxCameraDeviceAccess::Disconnected(detail),
+        LinuxV4l2FailureClass::Unsupported => LinuxCameraDeviceAccess::Unsupported(detail),
+        LinuxV4l2FailureClass::Other => LinuxCameraDeviceAccess::Failed(detail),
+    }
 }
 
 /// Convert a single-planar V4L2 pixel format into the core's explicit plane
@@ -176,8 +542,100 @@ pub fn linux_v4l2_video_format(
     Ok(video_format)
 }
 
+fn capture_colorimetry(device: &Device) -> Result<Colorimetry, LinuxV4l2CaptureError> {
+    let mut raw = v4l2_format {
+        type_: Type::VideoCapture as u32,
+        ..unsafe { mem::zeroed() }
+    };
+    // SAFETY: raw requests the active single-planar VIDEO_CAPTURE format.
+    unsafe {
+        v4l2::ioctl(
+            device.handle().fd(),
+            v4l2::vidioc::VIDIOC_G_FMT,
+            &mut raw as *mut _ as *mut std::ffi::c_void,
+        )
+    }
+    .map_err(|error| map_io_error("capture colorimetry query", error))?;
+    // SAFETY: G_FMT was called with VIDEO_CAPTURE, so the driver filled `pix`.
+    let pixel = unsafe { raw.fmt.pix };
+    // SAFETY: supported capture formats are YUV/greyscale, so this union member
+    // is the V4L2 YCbCr encoding value rather than HSV encoding.
+    let ycbcr_encoding = unsafe { pixel.__bindgen_anon_1.ycbcr_enc };
+    Ok(linux_v4l2_colorimetry(
+        pixel.colorspace,
+        ycbcr_encoding,
+        pixel.quantization,
+        pixel.xfer_func,
+    ))
+}
+
+fn v4l2_frame_transform(
+    rotation_degrees: Option<i64>,
+    mirrored: Option<bool>,
+) -> Option<FrameTransform> {
+    let rotation = match rotation_degrees? {
+        0 => FrameRotation::Degrees0,
+        90 => FrameRotation::Degrees90,
+        180 => FrameRotation::Degrees180,
+        270 => FrameRotation::Degrees270,
+        _ => return None,
+    };
+    Some(FrameTransform {
+        rotation,
+        mirrored: mirrored?,
+    })
+}
+
+fn query_frame_transform(device: &Device) -> Option<FrameTransform> {
+    let rotation = match device.control(V4L2_CID_ROTATE).ok()?.value {
+        v4l::control::Value::Integer(value) => Some(value),
+        _ => None,
+    };
+    let mirrored = match device.control(V4L2_CID_HFLIP).ok()?.value {
+        v4l::control::Value::Boolean(value) => Some(value),
+        v4l::control::Value::Integer(value) => Some(value != 0),
+        _ => None,
+    };
+    v4l2_frame_transform(rotation, mirrored)
+}
+
 fn is_supported_fourcc(fourcc: [u8; 4]) -> bool {
     FORMAT_PREFERENCE.contains(&fourcc)
+}
+
+fn validate_mode_request(
+    request: LinuxV4l2CaptureModeRequest,
+) -> Result<(), LinuxV4l2CaptureError> {
+    if request.width == 0
+        || request.height == 0
+        || request.frame_rate_numerator == 0
+        || request.frame_rate_denominator == 0
+    {
+        return Err(LinuxV4l2CaptureError::InvalidModeRequest);
+    }
+    if !is_supported_fourcc(request.pixel_format) {
+        return Err(LinuxV4l2CaptureError::UnsupportedPixelFormat(
+            fourcc_string(request.pixel_format),
+        ));
+    }
+    linux_v4l2_video_format(request.pixel_format, request.width, request.height, 0)?;
+    Ok(())
+}
+
+fn negotiated_v4l2_mode(
+    format: Format,
+    params: Option<CaptureParameters>,
+) -> LinuxV4l2NegotiatedMode {
+    let interval = params
+        .map(|params| params.interval)
+        .filter(|interval| interval.numerator > 0 && interval.denominator > 0);
+    LinuxV4l2NegotiatedMode {
+        width: format.width,
+        height: format.height,
+        pixel_format: format.fourcc.repr,
+        frame_interval_numerator: interval.map(|interval| interval.numerator),
+        frame_interval_denominator: interval.map(|interval| interval.denominator),
+    }
 }
 
 fn fourcc_string(fourcc: [u8; 4]) -> String {
@@ -189,8 +647,10 @@ fn fourcc_string(fourcc: [u8; 4]) -> String {
 pub struct LinuxV4l2Capture {
     path: PathBuf,
     format: VideoFormat,
+    mode: LinuxV4l2NegotiatedMode,
     frames: Arc<VideoFrameQueue>,
     metrics: Arc<CaptureStats>,
+    mode_restore: Arc<ModeRestoreTracker>,
     stop_sender: Option<SyncSender<()>>,
     worker: Option<JoinHandle<Result<(), LinuxV4l2CaptureError>>>,
 }
@@ -203,7 +663,26 @@ impl LinuxV4l2Capture {
         path: impl AsRef<Path>,
         queue_capacity: usize,
     ) -> Result<Self, LinuxV4l2CaptureError> {
-        let path = path.as_ref().to_path_buf();
+        Self::start_internal(path.as_ref(), queue_capacity, None)
+    }
+
+    /// Start capture after requesting a resolution, raw pixel format, and
+    /// frame rate. The negotiated mode is reported by `mode()`.
+    pub fn start_with_mode(
+        path: impl AsRef<Path>,
+        queue_capacity: usize,
+        requested_mode: LinuxV4l2CaptureModeRequest,
+    ) -> Result<Self, LinuxV4l2CaptureError> {
+        validate_mode_request(requested_mode)?;
+        Self::start_internal(path.as_ref(), queue_capacity, Some(requested_mode))
+    }
+
+    fn start_internal(
+        requested_path: &Path,
+        queue_capacity: usize,
+        requested_mode: Option<LinuxV4l2CaptureModeRequest>,
+    ) -> Result<Self, LinuxV4l2CaptureError> {
+        let path = requested_path.to_path_buf();
         let frames =
             Arc::new(VideoFrameQueue::new(queue_capacity).map_err(LinuxV4l2CaptureError::Queue)?);
         let metrics = Arc::new(CaptureStats::default());
@@ -211,32 +690,95 @@ impl LinuxV4l2Capture {
         let (stop_sender, stop_receiver) = mpsc::sync_channel(1);
         let worker_frames = Arc::clone(&frames);
         let worker_metrics = Arc::clone(&metrics);
+        let mode_restore = Arc::new(ModeRestoreTracker::default());
+        mode_restore.complete(Ok(()));
+        let worker_mode_restore = Arc::clone(&mode_restore);
         let worker_path = path.clone();
         let worker = thread::Builder::new()
             .name("superiorteams-v4l2-camera".to_owned())
             .spawn(move || {
-                capture_worker(
-                    worker_path,
-                    worker_frames,
-                    worker_metrics,
+                let control = V4l2CaptureWorkerControl {
                     stop_receiver,
                     ready_sender,
-                )
+                    requested_mode,
+                    mode_restore: worker_mode_restore,
+                    stored_identity: Mutex::new(None),
+                    started_once: std::sync::atomic::AtomicBool::new(false),
+                    fault_injection: V4l2TestFaultInjection::from_environment(),
+                };
+                let mut consecutive_recovery_attempts = 0_u32;
+                loop {
+                    let successful_recoveries_before =
+                        worker_metrics.successful_recoveries.load(Ordering::Relaxed);
+                    let result = capture_worker(
+                        worker_path.clone(),
+                        Arc::clone(&worker_frames),
+                        Arc::clone(&worker_metrics),
+                        control.requested_mode,
+                        &control,
+                    );
+                    let successful_recoveries_after =
+                        worker_metrics.successful_recoveries.load(Ordering::Relaxed);
+                    if successful_recoveries_after > successful_recoveries_before {
+                        consecutive_recovery_attempts = 0;
+                    }
+                    let Err(error) = result else {
+                        return Ok(());
+                    };
+
+                    let attempts = worker_metrics.recovery_attempts.load(Ordering::Relaxed);
+                    let completed_attempts = worker_metrics
+                        .successful_recoveries
+                        .load(Ordering::Relaxed)
+                        .saturating_add(worker_metrics.recovery_failures.load(Ordering::Relaxed));
+                    if attempts > completed_attempts {
+                        worker_metrics
+                            .recovery_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !control.started_once.load(Ordering::Acquire)
+                        || !is_disconnect_recovery_error(&error)
+                        || consecutive_recovery_attempts >= DISCONNECT_RECOVERY_ATTEMPTS
+                    {
+                        return Err(error);
+                    }
+
+                    while worker_frames.try_pop().is_some() {
+                        worker_metrics
+                            .recovery_stale_frames_flushed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    control.mode_restore.wait(Duration::from_secs(3))?;
+                    worker_metrics
+                        .recovery_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    let delay = disconnect_recovery_delay(consecutive_recovery_attempts);
+                    consecutive_recovery_attempts += 1;
+                    match control.stop_receiver.recv_timeout(delay) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
             })
             .map_err(|error| LinuxV4l2CaptureError::WorkerStart(error.to_string()))?;
 
         match ready_receiver.recv_timeout(STARTUP_TIMEOUT) {
-            Ok(Ok(format)) => Ok(Self {
+            Ok(Ok((format, mode))) => Ok(Self {
                 path,
                 format,
+                mode,
                 frames,
                 metrics,
+                mode_restore,
                 stop_sender: Some(stop_sender),
                 worker: Some(worker),
             }),
             Ok(Err(error)) => {
                 let _ = worker.join();
-                Err(error)
+                match mode_restore.wait(Duration::from_secs(3)) {
+                    Ok(()) => Err(error),
+                    Err(restore_error) => Err(restore_error),
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 drop(stop_sender);
@@ -256,6 +798,11 @@ impl LinuxV4l2Capture {
 
     pub fn format(&self) -> &VideoFormat {
         &self.format
+    }
+
+    /// The actual format, resolution, and frame interval selected by V4L2.
+    pub fn mode(&self) -> LinuxV4l2NegotiatedMode {
+        self.mode
     }
 
     pub fn try_next_frame(&self) -> Option<VideoFrame> {
@@ -279,6 +826,13 @@ impl LinuxV4l2Capture {
             native_buffers_released: self.metrics.native_buffers_released.load(Ordering::Relaxed),
             mmap_buffer_count: self.metrics.mmap_buffers.load(Ordering::Relaxed) as usize,
             dmabuf_exported_buffers: self.metrics.dmabuf_exported_buffers.load(Ordering::Relaxed),
+            recovery_attempts: self.metrics.recovery_attempts.load(Ordering::Relaxed),
+            successful_recoveries: self.metrics.successful_recoveries.load(Ordering::Relaxed),
+            recovery_failures: self.metrics.recovery_failures.load(Ordering::Relaxed),
+            recovery_stale_frames_flushed: self
+                .metrics
+                .recovery_stale_frames_flushed
+                .load(Ordering::Relaxed),
             queue: self.frames.metrics(),
         }
     }
@@ -289,12 +843,15 @@ impl LinuxV4l2Capture {
         if let Some(sender) = self.stop_sender.take() {
             let _ = sender.send(());
         }
-        match self.worker.take() {
+        let worker_result = match self.worker.take() {
             Some(worker) => worker
                 .join()
                 .map_err(|_| LinuxV4l2CaptureError::WorkerPanicked)?,
             None => Ok(()),
-        }
+        };
+        while self.frames.try_pop().is_some() {}
+        self.mode_restore.wait(Duration::from_secs(3))?;
+        worker_result
     }
 }
 
@@ -319,10 +876,22 @@ pub struct LinuxV4l2CaptureMetrics {
     /// CPU-addressable bytes exposed through native MMAP leases without import.
     pub cpu_mapped_frames: u64,
     pub cpu_mapped_bytes: u64,
+    /// Total number of native-frame leases acquired for V4L2 buffers.
     pub native_buffers_held: u64,
+    /// Leases returned and requeued while STREAMON is active. Leases dropped
+    /// after STREAMOFF are destroyed with the MMAP pool instead of being
+    /// requeued, so they do not increment this counter.
     pub native_buffers_released: u64,
     pub mmap_buffer_count: usize,
     pub dmabuf_exported_buffers: u64,
+    /// Number of bounded reopen attempts after an active stream disconnects.
+    pub recovery_attempts: u64,
+    /// Number of reopened streams that reached STREAMON for the same device identity.
+    pub successful_recoveries: u64,
+    /// Reopen attempts that failed before the bounded retry budget ended.
+    pub recovery_failures: u64,
+    /// Queued frames discarded after disconnect so stale frames do not cross recovery.
+    pub recovery_stale_frames_flushed: u64,
     pub queue: VideoFrameQueueMetrics,
 }
 
@@ -340,10 +909,233 @@ struct CaptureStats {
     native_buffers_released: AtomicU64,
     mmap_buffers: AtomicU64,
     dmabuf_exported_buffers: AtomicU64,
+    recovery_attempts: AtomicU64,
+    successful_recoveries: AtomicU64,
+    recovery_failures: AtomicU64,
+    recovery_stale_frames_flushed: AtomicU64,
+}
+
+struct V4l2TestFaultInjection {
+    #[cfg(feature = "test-fault-injection")]
+    disconnect_after_frames: Option<u64>,
+    #[cfg(feature = "test-fault-injection")]
+    disconnect_injected: std::sync::atomic::AtomicBool,
+}
+
+impl V4l2TestFaultInjection {
+    fn from_environment() -> Self {
+        #[cfg(feature = "test-fault-injection")]
+        {
+            Self {
+                disconnect_after_frames: std::env::var(
+                    "SUPERIORTEAMS_V4L2_TEST_DISCONNECT_AFTER_FRAMES",
+                )
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|frames| *frames > 0),
+                disconnect_injected: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+        #[cfg(not(feature = "test-fault-injection"))]
+        {
+            Self {}
+        }
+    }
+
+    fn take_disconnect_fault(&self, frames_received: u64) -> bool {
+        #[cfg(feature = "test-fault-injection")]
+        {
+            self.disconnect_after_frames
+                .is_some_and(|after| frames_received >= after)
+                && !self.disconnect_injected.swap(true, Ordering::AcqRel)
+        }
+        #[cfg(not(feature = "test-fault-injection"))]
+        {
+            let _ = frames_received;
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModeRestoreTracker {
+    result: Mutex<Option<Result<(), String>>>,
+    changed: Condvar,
+}
+
+impl ModeRestoreTracker {
+    fn reset(&self) {
+        if let Ok(mut result) = self.result.lock() {
+            *result = None;
+        }
+    }
+
+    fn complete(&self, result: Result<(), String>) {
+        if let Ok(mut state) = self.result.lock() {
+            *state = Some(result);
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<(), LinuxV4l2CaptureError> {
+        let state = self.result.lock().map_err(|_| {
+            LinuxV4l2CaptureError::ModeRestore("restore status lock poisoned".into())
+        })?;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| state.is_none())
+            .map_err(|_| {
+                LinuxV4l2CaptureError::ModeRestore("restore status lock poisoned".into())
+            })?;
+        match state.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(reason)) => Err(LinuxV4l2CaptureError::ModeRestore(reason.clone())),
+            None => Err(LinuxV4l2CaptureError::ModeRestorePending),
+        }
+    }
+}
+
+struct V4l2ModeRestore {
+    handle: Arc<v4l::device::Handle>,
+    original_format: Format,
+    original_params: Option<CaptureParameters>,
+    restore_format: bool,
+    restore_params: bool,
+    tracker: Arc<ModeRestoreTracker>,
+}
+
+impl V4l2ModeRestore {
+    fn new(
+        handle: Arc<v4l::device::Handle>,
+        original_format: Format,
+        original_params: Option<CaptureParameters>,
+        tracker: Arc<ModeRestoreTracker>,
+    ) -> Self {
+        Self {
+            handle,
+            original_format,
+            original_params,
+            restore_format: false,
+            restore_params: false,
+            tracker,
+        }
+    }
+
+    fn mark_changed_mode(&mut self) -> Result<(), LinuxV4l2CaptureError> {
+        if !self
+            .original_params
+            .is_some_and(|params| params.interval.numerator > 0 && params.interval.denominator > 0)
+        {
+            return Err(LinuxV4l2CaptureError::UnsupportedOperation {
+                operation: "restore the previous V4L2 frame interval",
+                reason:
+                    "the device did not provide a valid capture interval before mode negotiation"
+                        .into(),
+            });
+        }
+        self.restore_format = true;
+        self.restore_params = true;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        if self.restore_format {
+            let mut raw = v4l2_format {
+                type_: Type::VideoCapture as u32,
+                fmt: v4l2_format__bindgen_ty_1 {
+                    pix: self.original_format.into(),
+                },
+            };
+            // SAFETY: raw contains a valid single-planar format snapshot for this device.
+            match unsafe {
+                v4l2::ioctl(
+                    self.handle.fd(),
+                    v4l2::vidioc::VIDIOC_S_FMT,
+                    &mut raw as *mut _ as *mut std::ffi::c_void,
+                )
+            } {
+                Err(error) => failures.push(format!("format restore failed: {error}")),
+                Ok(()) => {
+                    // SAFETY: S_FMT was called with VIDEO_CAPTURE, so the driver
+                    // wrote the active single-planar `pix` union member.
+                    let restored = unsafe { raw.fmt.pix };
+                    let original = v4l::v4l_sys::v4l2_pix_format::from(self.original_format);
+                    if restored.width != original.width
+                        || restored.height != original.height
+                        || restored.pixelformat != original.pixelformat
+                        || restored.bytesperline != original.bytesperline
+                    {
+                        failures.push(format!(
+                            "driver negotiated {}x{} {:?} stride {} instead of {}x{} {:?} stride {}",
+                            restored.width,
+                            restored.height,
+                            String::from_utf8_lossy(&restored.pixelformat.to_ne_bytes()),
+                            restored.bytesperline,
+                            original.width,
+                            original.height,
+                            self.original_format.fourcc.repr,
+                            original.bytesperline
+                        ));
+                    }
+                }
+            }
+        }
+        if self.restore_params
+            && let Some(params) = self.original_params
+        {
+            let mut raw = v4l2_streamparm {
+                type_: Type::VideoCapture as u32,
+                parm: v4l2_streamparm__bindgen_ty_1 {
+                    capture: params.into(),
+                },
+            };
+            // SAFETY: raw contains the saved single-planar capture parameters.
+            match unsafe {
+                v4l2::ioctl(
+                    self.handle.fd(),
+                    v4l2::vidioc::VIDIOC_S_PARM,
+                    &mut raw as *mut _ as *mut std::ffi::c_void,
+                )
+            } {
+                Err(error) => failures.push(format!("frame interval restore failed: {error}")),
+                Ok(()) => {
+                    // SAFETY: S_PARM was called with VIDEO_CAPTURE, selecting
+                    // the single-planar capture parameter union member.
+                    let restored = unsafe { raw.parm.capture.timeperframe };
+                    if restored.numerator != params.interval.numerator
+                        || restored.denominator != params.interval.denominator
+                    {
+                        failures.push(format!(
+                            "driver negotiated frame interval {}/{}s instead of {}/{}s",
+                            restored.numerator,
+                            restored.denominator,
+                            params.interval.numerator,
+                            params.interval.denominator
+                        ));
+                    }
+                }
+            }
+        }
+        self.restore_format = false;
+        self.restore_params = false;
+        match failures.is_empty() {
+            true => Ok(()),
+            false => Err(failures.join("; ")),
+        }
+    }
+}
+
+impl Drop for V4l2ModeRestore {
+    fn drop(&mut self) {
+        let tracker = Arc::clone(&self.tracker);
+        tracker.complete(self.restore());
+    }
 }
 
 struct V4l2BufferPoolOwner {
     handle: Arc<v4l::device::Handle>,
+    mode_restore: Option<V4l2ModeRestore>,
 }
 
 impl Drop for V4l2BufferPoolOwner {
@@ -363,6 +1155,9 @@ impl Drop for V4l2BufferPoolOwner {
                 &mut request as *mut _ as *mut std::ffi::c_void,
             )
         };
+        if let Some(restore) = self.mode_restore.take() {
+            drop(restore);
+        }
     }
 }
 
@@ -435,6 +1230,7 @@ pub struct LinuxV4l2NativeVideoFrame {
     release_queue: Arc<ArrayQueue<usize>>,
     outstanding: Arc<std::sync::atomic::AtomicUsize>,
     stats: Arc<CaptureStats>,
+    frame_transform: Option<FrameTransform>,
 }
 
 // SAFETY: the mapping is shareable; the worker updates `view` only after DQBUF
@@ -507,6 +1303,10 @@ impl NativeFrameResource for LinuxV4l2NativeVideoFrame {
         "V4L2 mapped capture buffer"
     }
 
+    fn frame_transform(&self) -> Option<FrameTransform> {
+        self.frame_transform
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -545,6 +1345,9 @@ pub enum LinuxV4l2CaptureError {
     StreamingIoNotSupported,
     FormatQuery(String),
     FormatNegotiation(String),
+    InvalidModeRequest,
+    ModeRestore(String),
+    ModeRestorePending,
     UnsupportedPixelFormat(String),
     InvalidFrameFormat(VideoFrameError),
     FrameLayoutOverflow,
@@ -564,6 +1367,11 @@ pub enum LinuxV4l2CaptureError {
     DeviceDisconnected {
         operation: &'static str,
         reason: String,
+    },
+    DeviceIdentityUnavailable,
+    DeviceIdentityChanged {
+        expected: String,
+        actual: String,
     },
     UnsupportedOperation {
         operation: &'static str,
@@ -597,6 +1405,9 @@ impl std::fmt::Display for LinuxV4l2CaptureError {
             ),
             Self::FormatQuery(reason) => write!(formatter, "V4L2 format query failed: {reason}"),
             Self::FormatNegotiation(reason) => write!(formatter, "V4L2 format negotiation failed: {reason}"),
+            Self::InvalidModeRequest => formatter.write_str("V4L2 capture mode dimensions and frame rate must be non-zero and the raw pixel format must be supported"),
+            Self::ModeRestore(reason) => write!(formatter, "V4L2 could not restore the device's previous capture mode: {reason}"),
+            Self::ModeRestorePending => formatter.write_str("V4L2 mode restore is still pending because a captured frame lease is retained"),
             Self::UnsupportedPixelFormat(format) => {
                 write!(formatter, "V4L2 pixel format {format} is unsupported by the current raw-frame adapter")
             }
@@ -610,6 +1421,8 @@ impl std::fmt::Display for LinuxV4l2CaptureError {
             Self::DeviceBusy { operation, reason } => write!(formatter, "V4L2 device busy during {operation}: {reason}"),
             Self::PermissionDenied { operation, reason } => write!(formatter, "permission denied during V4L2 {operation}: {reason}"),
             Self::DeviceDisconnected { operation, reason } => write!(formatter, "V4L2 device disconnected during {operation}: {reason}"),
+            Self::DeviceIdentityUnavailable => formatter.write_str("V4L2 reconnect refused because the device did not report a stable bus identity"),
+            Self::DeviceIdentityChanged { expected, actual } => write!(formatter, "V4L2 reconnect refused because the device identity changed (expected {expected}, found {actual})"),
             Self::UnsupportedOperation { operation, reason } => write!(formatter, "V4L2 does not support {operation}: {reason}"),
             Self::Io { operation, reason } => write!(formatter, "V4L2 I/O failed during {operation}: {reason}"),
             Self::Timeout => formatter.write_str("timed out waiting for a V4L2 frame"),
@@ -623,13 +1436,87 @@ impl std::fmt::Display for LinuxV4l2CaptureError {
 
 impl std::error::Error for LinuxV4l2CaptureError {}
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct V4l2DeviceIdentity {
+    driver: String,
+    card: String,
+    bus: String,
+}
+
+impl V4l2DeviceIdentity {
+    fn from_capabilities(capabilities: &v4l::capability::Capabilities) -> Self {
+        Self {
+            driver: capabilities.driver.clone(),
+            card: capabilities.card.clone(),
+            bus: capabilities.bus.clone(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} / {} / {}", self.driver, self.card, self.bus)
+    }
+}
+
+fn validate_or_store_device_identity(
+    stored_identity: &Mutex<Option<V4l2DeviceIdentity>>,
+    capabilities: &v4l::capability::Capabilities,
+) -> Result<bool, LinuxV4l2CaptureError> {
+    let actual = V4l2DeviceIdentity::from_capabilities(capabilities);
+    let mut stored = stored_identity
+        .lock()
+        .map_err(|_| LinuxV4l2CaptureError::DeviceIdentityUnavailable)?;
+    match stored.as_ref() {
+        None => {
+            *stored = Some(actual);
+            Ok(false)
+        }
+        Some(expected) if expected.bus.trim().is_empty() || actual.bus.trim().is_empty() => {
+            Err(LinuxV4l2CaptureError::DeviceIdentityUnavailable)
+        }
+        Some(expected) if expected != &actual => {
+            Err(LinuxV4l2CaptureError::DeviceIdentityChanged {
+                expected: expected.describe(),
+                actual: actual.describe(),
+            })
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+fn is_disconnect_recovery_error(error: &LinuxV4l2CaptureError) -> bool {
+    matches!(
+        error,
+        LinuxV4l2CaptureError::DeviceDisconnected { .. }
+            | LinuxV4l2CaptureError::DeviceOpen {
+                class: LinuxV4l2FailureClass::Disconnected,
+                ..
+            }
+    )
+}
+
+fn disconnect_recovery_delay(attempt: u32) -> Duration {
+    DISCONNECT_RECOVERY_BASE_DELAY.saturating_mul(1_u32 << attempt.min(3))
+}
+
+struct V4l2CaptureWorkerControl {
+    stop_receiver: Receiver<()>,
+    ready_sender: SyncSender<Result<(VideoFormat, LinuxV4l2NegotiatedMode), LinuxV4l2CaptureError>>,
+    requested_mode: Option<LinuxV4l2CaptureModeRequest>,
+    mode_restore: Arc<ModeRestoreTracker>,
+    stored_identity: Mutex<Option<V4l2DeviceIdentity>>,
+    started_once: std::sync::atomic::AtomicBool,
+    fault_injection: V4l2TestFaultInjection,
+}
+
 fn capture_worker(
     path: PathBuf,
     frames: Arc<VideoFrameQueue>,
     metrics: Arc<CaptureStats>,
-    stop_receiver: Receiver<()>,
-    ready_sender: SyncSender<Result<VideoFormat, LinuxV4l2CaptureError>>,
+    requested_mode: Option<LinuxV4l2CaptureModeRequest>,
+    control: &V4l2CaptureWorkerControl,
 ) -> Result<(), LinuxV4l2CaptureError> {
+    let stop_receiver = &control.stop_receiver;
+    let ready_sender = &control.ready_sender;
     let device = match Device::with_path(&path) {
         Ok(device) => device,
         Err(error) => {
@@ -650,6 +1537,7 @@ fn capture_worker(
             return Err(capture_error);
         }
     };
+    let is_recovery = validate_or_store_device_identity(&control.stored_identity, &capabilities)?;
     if capabilities
         .capabilities
         .contains(DeviceFlags::VIDEO_CAPTURE_MPLANE)
@@ -683,14 +1571,69 @@ fn capture_worker(
             return Err(capture_error);
         }
     };
-    let selected_format = match select_capture_format(&device, current_format) {
-        Ok(format) => format,
-        Err(error) => {
-            let _ = ready_sender.send(Err(error.clone()));
-            return Err(error);
+    let original_params = if requested_mode.is_some() {
+        match device.params() {
+            Ok(params) => Some(params),
+            Err(error) => {
+                let error = map_io_error("current frame interval query", error);
+                let _ = ready_sender.send(Err(error.clone()));
+                return Err(error);
+            }
         }
+    } else {
+        device.params().ok()
     };
-    let video_format = match linux_v4l2_video_format(
+    control.mode_restore.reset();
+    let mut mode_restore = V4l2ModeRestore::new(
+        device.handle(),
+        current_format,
+        original_params,
+        Arc::clone(&control.mode_restore),
+    );
+    let (selected_format, negotiated_params) = match requested_mode {
+        Some(request) => {
+            if let Err(error) = mode_restore.mark_changed_mode() {
+                let _ = ready_sender.send(Err(error.clone()));
+                return Err(error);
+            }
+            let selected = match device.set_format(&Format::new(
+                request.width,
+                request.height,
+                FourCC::new(&request.pixel_format),
+            )) {
+                Ok(format) => format,
+                Err(error) => {
+                    let error = map_io_error("requested raw capture mode", error);
+                    let _ = ready_sender.send(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+            let selected_params =
+                match device.set_params(&CaptureParameters::new(v4l::fraction::Fraction::new(
+                    request.frame_rate_denominator,
+                    request.frame_rate_numerator,
+                ))) {
+                    Ok(params) => params,
+                    Err(error) => {
+                        let error = LinuxV4l2CaptureError::FormatNegotiation(format!(
+                            "requested frame rate {}/{} could not be applied: {error}",
+                            request.frame_rate_numerator, request.frame_rate_denominator
+                        ));
+                        let _ = ready_sender.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                };
+            (selected, Some(selected_params))
+        }
+        None => match select_capture_format(&device, current_format, &mut mode_restore) {
+            Ok(format) => (format, device.params().ok()),
+            Err(error) => {
+                let _ = ready_sender.send(Err(error.clone()));
+                return Err(error);
+            }
+        },
+    };
+    let mut video_format = match linux_v4l2_video_format(
         selected_format.fourcc.repr,
         selected_format.width,
         selected_format.height,
@@ -702,6 +1645,21 @@ fn capture_worker(
             return Err(error);
         }
     };
+    video_format.colorimetry = match capture_colorimetry(&device) {
+        Ok(colorimetry) => colorimetry,
+        Err(error) => {
+            let _ = ready_sender.send(Err(error.clone()));
+            return Err(error);
+        }
+    };
+    let negotiated_mode = negotiated_v4l2_mode(selected_format, negotiated_params);
+    let frame_transform = query_frame_transform(&device);
+    let restore_for_pool = if mode_restore.restore_format || mode_restore.restore_params {
+        Some(mode_restore)
+    } else {
+        control.mode_restore.complete(Ok(()));
+        None
+    };
     let release_queue = Arc::new(ArrayQueue::new(MMAP_BUFFER_COUNT as usize * 2));
     let outstanding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (_pool_owner, buffers) = match create_mmap_buffers(
@@ -709,6 +1667,8 @@ fn capture_worker(
         Arc::clone(&release_queue),
         Arc::clone(&outstanding),
         Arc::clone(&metrics),
+        restore_for_pool,
+        frame_transform,
     ) {
         Ok(buffers) => buffers,
         Err(error) => {
@@ -735,9 +1695,19 @@ fn capture_worker(
         handle: Arc::clone(&handle),
         active: true,
     };
-    if ready_sender.send(Ok(video_format.clone())).is_err() {
-        stream_guard.stop()?;
-        return Ok(());
+    if !control.started_once.load(Ordering::Acquire) {
+        if ready_sender
+            .send(Ok((video_format.clone(), negotiated_mode)))
+            .is_err()
+        {
+            stream_guard.stop()?;
+            return Ok(());
+        }
+        control.started_once.store(true, Ordering::Release);
+    } else if is_recovery {
+        metrics
+            .successful_recoveries
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     let mut native_format = video_format.clone();
@@ -804,6 +1774,15 @@ fn capture_worker(
         ) {
             Ok(frame) => {
                 enqueue_frame(&frames, &metrics, frame);
+                if control
+                    .fault_injection
+                    .take_disconnect_fault(metrics.frames_received.load(Ordering::Relaxed))
+                {
+                    return Err(LinuxV4l2CaptureError::DeviceDisconnected {
+                        operation: "test fault injection",
+                        reason: "injected one-time disconnect after a captured frame".into(),
+                    });
+                }
             }
             Err(LinuxV4l2CaptureError::CorruptDriverFrame)
             | Err(LinuxV4l2CaptureError::FrameBufferTruncated { .. })
@@ -821,6 +1800,8 @@ fn create_mmap_buffers(
     release_queue: Arc<ArrayQueue<usize>>,
     outstanding: Arc<std::sync::atomic::AtomicUsize>,
     stats: Arc<CaptureStats>,
+    mode_restore: Option<V4l2ModeRestore>,
+    frame_transform: Option<FrameTransform>,
 ) -> Result<
     (
         Arc<V4l2BufferPoolOwner>,
@@ -855,6 +1836,7 @@ fn create_mmap_buffers(
         .store(u64::from(request.count), Ordering::Relaxed);
     let pool = Arc::new(V4l2BufferPoolOwner {
         handle: Arc::clone(&handle),
+        mode_restore,
     });
     let mut buffers = Vec::with_capacity(request.count as usize);
     for index in 0..request.count {
@@ -913,6 +1895,7 @@ fn create_mmap_buffers(
             release_queue: Arc::clone(&release_queue),
             outstanding: Arc::clone(&outstanding),
             stats: Arc::clone(&stats),
+            frame_transform,
         }));
     }
     Ok((pool, buffers))
@@ -939,6 +1922,7 @@ fn queue_v4l2_buffer(fd: i32, index: usize) -> Result<(), LinuxV4l2CaptureError>
 fn select_capture_format(
     device: &Device,
     current: Format,
+    mode_restore: &mut V4l2ModeRestore,
 ) -> Result<Format, LinuxV4l2CaptureError> {
     if linux_v4l2_video_format(
         current.fourcc.repr,
@@ -971,6 +1955,7 @@ fn select_capture_format(
         if linux_v4l2_video_format(candidate, current.width, current.height, 0).is_err() {
             continue;
         }
+        mode_restore.mark_changed_mode()?;
         match device.set_format(&Format::new(
             current.width,
             current.height,
@@ -1082,24 +2067,31 @@ fn native_v4l2_frame(
     };
     let flags = BufferFlags::from(metadata.flags);
     let timestamp = v4l::timestamp::Timestamp::from(metadata.timestamp);
-    let timestamp_ns = if flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
+    let (timestamp_ns, clock_domain) = if flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
         && timestamp.sec >= 0
         && timestamp.usec >= 0
     {
         metrics
             .driver_monotonic_timestamps
             .fetch_add(1, Ordering::Relaxed);
-        ((timestamp.sec as u128 * 1_000_000_000) + (timestamp.usec as u128 * 1_000))
-            .min(u64::MAX as u128) as u64
+        (
+            ((timestamp.sec as u128 * 1_000_000_000) + (timestamp.usec as u128 * 1_000))
+                .min(u64::MAX as u128) as u64,
+            TimestampClockDomain::SystemMonotonic,
+        )
     } else {
         metrics.fallback_timestamps.fetch_add(1, Ordering::Relaxed);
-        stream_started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        (
+            stream_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            TimestampClockDomain::Unknown,
+        )
     };
     let resource: Arc<dyn NativeFrameResource> = buffer.clone();
     let frame = VideoFrame::from_native(
         VideoFrameMetadata {
             sequence: u64::from(metadata.sequence),
             timestamp_ns,
+            clock_domain,
             format: frame_format.clone(),
         },
         resource,
@@ -1157,4 +2149,110 @@ fn export_v4l2_dmabuf(handle: &Arc<v4l::device::Handle>, index: u32) -> Option<O
     }
     .ok()?;
     (exported.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(exported.fd) })
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn capabilities(bus: &str) -> v4l::capability::Capabilities {
+        v4l::capability::Capabilities {
+            driver: "uvcvideo".into(),
+            card: "Integrated Camera".into(),
+            bus: bus.into(),
+            version: (1, 0, 0),
+            capabilities: DeviceFlags::empty(),
+        }
+    }
+
+    #[test]
+    fn reconnect_requires_the_same_stable_v4l2_bus_identity() {
+        let stored = Mutex::new(None);
+        assert!(!validate_or_store_device_identity(&stored, &capabilities("usb-1-2")).unwrap());
+        assert!(validate_or_store_device_identity(&stored, &capabilities("usb-1-2")).unwrap());
+        assert!(matches!(
+            validate_or_store_device_identity(&stored, &capabilities("usb-1-3")),
+            Err(LinuxV4l2CaptureError::DeviceIdentityChanged { .. })
+        ));
+        assert!(matches!(
+            validate_or_store_device_identity(&stored, &capabilities("")),
+            Err(LinuxV4l2CaptureError::DeviceIdentityUnavailable)
+        ));
+    }
+
+    #[test]
+    fn disconnect_recovery_is_limited_to_disconnected_errors() {
+        assert!(is_disconnect_recovery_error(
+            &LinuxV4l2CaptureError::DeviceDisconnected {
+                operation: "poll",
+                reason: "device removed".into(),
+            }
+        ));
+        assert!(is_disconnect_recovery_error(
+            &LinuxV4l2CaptureError::DeviceOpen {
+                path: "/dev/video0".into(),
+                class: LinuxV4l2FailureClass::Disconnected,
+                reason: "not found".into(),
+            }
+        ));
+        assert!(!is_disconnect_recovery_error(
+            &LinuxV4l2CaptureError::DeviceBusy {
+                operation: "open",
+                reason: "busy".into(),
+            }
+        ));
+    }
+
+    #[test]
+    fn disconnect_retry_backoff_is_bounded() {
+        assert_eq!(disconnect_recovery_delay(0), Duration::from_millis(250));
+        assert_eq!(disconnect_recovery_delay(1), Duration::from_millis(500));
+        assert_eq!(disconnect_recovery_delay(2), Duration::from_secs(1));
+        assert_eq!(disconnect_recovery_delay(3), Duration::from_secs(2));
+        assert_eq!(disconnect_recovery_delay(4), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn v4l2_colorimetry_resolves_standard_yuv_and_hdr_metadata() {
+        let rec709 = linux_v4l2_colorimetry(3, 0, 0, 0);
+        assert_eq!(rec709.primaries, ColorPrimaries::Bt709);
+        assert_eq!(rec709.transfer, TransferFunction::Bt709);
+        assert_eq!(rec709.matrix, MatrixCoefficients::Bt709);
+        assert_eq!(rec709.range, ColorRange::Limited);
+
+        let jpeg = linux_v4l2_colorimetry(7, 1, 0, 0);
+        assert_eq!(jpeg.primaries, ColorPrimaries::Bt709);
+        assert_eq!(jpeg.transfer, TransferFunction::Srgb);
+        assert_eq!(jpeg.matrix, MatrixCoefficients::Bt601);
+        assert_eq!(jpeg.range, ColorRange::Full);
+
+        let hdr = linux_v4l2_colorimetry(10, 6, 2, 7);
+        assert_eq!(hdr.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(hdr.transfer, TransferFunction::Pq);
+        assert_eq!(hdr.matrix, MatrixCoefficients::Bt2020);
+        assert_eq!(hdr.range, ColorRange::Limited);
+
+        let unknown = linux_v4l2_colorimetry(99, 99, 99, 99);
+        assert_eq!(unknown, Colorimetry::default());
+    }
+
+    #[test]
+    fn v4l2_orientation_is_reported_only_for_resolved_rotation_and_flip_controls() {
+        assert_eq!(
+            v4l2_frame_transform(Some(90), Some(true)),
+            Some(FrameTransform {
+                rotation: FrameRotation::Degrees90,
+                mirrored: true,
+            })
+        );
+        assert_eq!(
+            v4l2_frame_transform(Some(180), Some(false)),
+            Some(FrameTransform {
+                rotation: FrameRotation::Degrees180,
+                mirrored: false,
+            })
+        );
+        assert_eq!(v4l2_frame_transform(Some(45), Some(false)), None);
+        assert_eq!(v4l2_frame_transform(Some(0), None), None);
+    }
 }

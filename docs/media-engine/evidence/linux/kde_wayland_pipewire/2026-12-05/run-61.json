@@ -1,0 +1,98 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T23:54:42-03:00",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "elapsed_seconds": 902.25,
+  "result": "passed: 15-minute active Firefox window capture and PipeWire sink monitor shared monotonic timestamps with bounded skew; no queue losses, malformed buffers, timestamp regressions, or surviving capture workers",
+  "portal_selection": {
+    "returned_source_kind": "Window",
+    "window_geometry": "1280x972",
+    "frames_received": 32929,
+    "frames_consumed": 32928,
+    "memory_type": "MemFd",
+    "cpu_mapped_frames": 32929,
+    "cpu_mapped_bytes": 163875778560,
+    "cpu_copy_bytes": 0,
+    "dma_buf_frames": 0,
+    "pipewire_graph_clock_frames": 8,
+    "host_monotonic_fallback_frames": 32921,
+    "timestamp_fallbacks": 32921,
+    "queue_dropped_oldest": 0,
+    "frame_copy_failures": 0,
+    "native_buffers_held": 32929,
+    "native_buffers_released": 32929,
+    "recovery_attempts": 0,
+    "first_video_timestamp_ns": 46155443435265,
+    "latest_video_timestamp_ns": 47055450536998
+  },
+  "system_audio": {
+    "sink_node_id": 57,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "callbacks": 21161,
+    "blocks_received": 21161,
+    "frames_per_channel": 43198464,
+    "peak_absolute_sample_f32": 1.0247138738632202,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "malformed_buffers": 0,
+    "native_buffers_held": 21161,
+    "native_buffers_released": 21161,
+    "pipewire_graph_clock_blocks": 21161,
+    "host_monotonic_fallback_blocks": 0,
+    "timestamp_fallbacks": 0,
+    "first_audio_timestamp_ns": 46155493574784,
+    "latest_audio_timestamp_ns": 47055423449074
+  },
+  "synchronization": {
+    "pairs_observed": 32926,
+    "unknown_clock_samples": 0,
+    "clock_domain_mismatches": 0,
+    "timestamp_regressions": 0,
+    "last_signed_skew_ns": -27087924,
+    "max_absolute_skew_ns": 220809204,
+    "mean_absolute_skew_ns": 20412325,
+    "max_jitter_ns": 227410829,
+    "acceptance_limits_ns": {
+      "max_absolute_skew": 500000000,
+      "max_jitter": 500000000
+    }
+  },
+  "resource_sample": {
+    "before": {
+      "resident_kib": 9840,
+      "threads": 2,
+      "descriptors": 4
+    },
+    "active_300_seconds": {
+      "resident_kib": 24944,
+      "threads": 6,
+      "descriptors": 47
+    },
+    "active_600_and_900_seconds": {
+      "resident_kib": 24948,
+      "threads": 6,
+      "descriptors": 47
+    },
+    "after_stop_and_drop": {
+      "resident_kib": 17240,
+      "threads": 2,
+      "descriptors": 7,
+      "retained_process_global_descriptors": [
+        "anon_inode:[eventfd]",
+        "anon_inode:[eventpoll]",
+        "socket (process-global async runtime; dynamic fd id)"
+      ]
+    },
+    "worker_thread_names_returned_to_baseline": true,
+    "rss_delta_kib": 7400
+  },
+  "media_storage": "No audio/video media was saved; only timestamps and bounded metrics were retained.",
+  "profile_status": "partial",
+  "remaining_gates": [
+    "Camera Portal consent and scoped-remote capture",
+    "physical external camera/monitor hotplug is unavailable on this host",
+    "hosted Linux CI runner result",
+    "DMA-BUF import on a compatible capture format/device and GPU-resident end-to-end path"
+  ]
+}

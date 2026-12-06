@@ -1,0 +1,33 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T14:19:00-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "portal": "KDE ScreenCast v6"
+  },
+  "result": "picker_timed_out_without_source",
+  "command": "target/debug/media-engine-lab screen-capture --window-only --seconds 15",
+  "checks": [
+    {
+      "name": "KDE window picker visibility",
+      "result": "visible",
+      "options_observed": [
+        "video_codec.rs - superior_teams - Visual Studio Code",
+        "native-media-engine : codex - Konsole"
+      ],
+      "screenshot_file": "not retained"
+    },
+    {
+      "name": "Portal source and PipeWire stream",
+      "result": "timed_out",
+      "detail": "The request ended with Portal Timeout: timed out waiting for the system ScreenCast picker; no selected source or stream was returned to the engine."
+    }
+  ],
+  "limits": [
+    "This verifies that the window-only dialog opens and exposes window choices, not that a window capture succeeds.",
+    "The engine did not receive a source, so no window frame, PipeWire node, or capture metrics are available from this run."
+  ]
+}

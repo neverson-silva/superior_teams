@@ -1,0 +1,40 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T12:52:52-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland",
+    "portal_services": [
+      "org.freedesktop.portal.Desktop",
+      "org.freedesktop.impl.portal.desktop.kde"
+    ],
+    "kde_portal_unit": "plasma-xdg-desktop-portal-kde.service active"
+  },
+  "attempts": [
+    {
+      "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --pick --seconds 5",
+      "result": "timed out after 120 seconds without a returned selection",
+      "portal_log": "error creating screencast: could not find window id {73d0e712-6670-4183-b076-ea9eed8a90f6}; PipeWire remote error: no global 106"
+    },
+    {
+      "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --seconds 5",
+      "result": "timed out after 120 seconds without a returned selection",
+      "portal_log": "no corresponding service log entry observed during this attempt"
+    },
+    {
+      "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --pick --seconds 5",
+      "result": "timed out after 120 seconds without a returned selection",
+      "portal_log": "KDE could not find the exported parent window id; PipeWire reported no global 108",
+      "harness_change": "Kept the Winit event loop responsive while the parented Portal request ran on a worker thread"
+    },
+    {
+      "command": "cargo run --locked -p superiorteams-media-engine-lab -- screen-capture --pick --seconds 5",
+      "result": "timed out after 120 seconds without a returned selection",
+      "portal_log": "KDE logged a window-id lookup error and PipeWire reported no global 107; this unparented API call did not receive a source or stream, and the UUID was not attributable to an exported application parent",
+      "harness_change": "Kept the Winit event loop responsive and omitted the parent handle"
+    }
+  ],
+  "window_capture": "not verified; no source type or frame was returned",
+  "conclusion": "The portal daemons and KDE backend were active. Parentless and parented requests both timed out without returning a selection. The parented path logged an invalid exported-parent lookup; making the harness responsive and omitting the parent did not yet produce a usable stream. No successful window capture or permission result can be claimed."
+}

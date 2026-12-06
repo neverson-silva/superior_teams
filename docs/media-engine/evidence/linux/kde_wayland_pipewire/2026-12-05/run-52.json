@@ -1,0 +1,53 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T22:05:50-03:00",
+  "command": "target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 5 --seconds 15",
+  "result": "passed: real camera frames completed Vulkan compute and H.264 software encode/decode",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV 8-bit",
+    "frames_submitted": 5,
+    "frames_received": 18,
+    "capture_queue_drops": 9
+  },
+  "vulkan_compute": {
+    "device": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "operation": "YUYV to NV12",
+    "frames_processed": 5,
+    "fallbacks": 0,
+    "source_bytes_read": 9216000,
+    "row_pack_copy_bytes": 9216000,
+    "upload_bytes": 9216000,
+    "readback_bytes": 6912000
+  },
+  "dmabuf_import": {
+    "accepted": 0,
+    "refused": 5,
+    "reason": "the negotiated format/modifier was refused by Intel Iris Xe and NVIDIA GeForce MX450"
+  },
+  "h264": {
+    "encoder_backend": "OpenH264Software",
+    "packets": 5,
+    "decoded_frames": 5,
+    "encoder_fallback_reasons": [
+      "NVENC reported unsupported device on the MX450",
+      "Intel VA-API has no H.264 encode profile; NVIDIA VA-API failed to initialize",
+      "FFmpeg h264_vulkan reported that VK_KHR_video_encode_queue is unsupported on both hardware Vulkan devices"
+    ],
+    "decoder_backend": "OpenH264Software",
+    "decoder_fallback_reason": "FFmpeg provides no native H.264 or h264_cuvid decoder in this installation"
+  },
+  "verification": {
+    "workspace_tests": "passed with zero failures",
+    "clippy": "passed with warnings denied",
+    "release_build_all_targets": "passed"
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "Vulkan Video H.264 encode/decode requires driver and FFmpeg codec support not present on this host",
+    "DMA-BUF import remains unsupported for the negotiated camera format/modifier",
+    "Portal window plus system-audio common-clock soak still requires a returned user selection",
+    "Camera Portal consent and scoped-remote capture still await user authorization"
+  ]
+}

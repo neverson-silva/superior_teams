@@ -304,7 +304,10 @@ fn run_assertions() {
             "process tap did not capture playback tone"
         );
         assert!(timestamps_overlap(&audio_timestamps, &screen_timestamps));
-        assert!(timestamps_overlap(&microphone_timestamps, &screen_timestamps));
+        assert!(timestamps_overlap(
+            &microphone_timestamps,
+            &screen_timestamps
+        ));
         assert!(timestamps_overlap(&camera_timestamps, &screen_timestamps));
 
         let (median_nearest_skew_ms, p95_nearest_skew_ms) =
@@ -313,8 +316,7 @@ fn run_assertions() {
             nearest_timestamp_skew_ms(&camera_timestamps, &screen_timestamps);
         let (microphone_screen_skew_median_ms, microphone_screen_skew_p95_ms) =
             nearest_timestamp_skew_ms(&microphone_timestamps, &screen_timestamps);
-        let microphone_rms =
-            (microphone_sum_squared / microphone_sample_count as f64).sqrt();
+        let microphone_rms = (microphone_sum_squared / microphone_sample_count as f64).sqrt();
 
         playback.stop().expect("playback should stop cleanly");
         share
@@ -411,7 +413,10 @@ fn run_assertions() {
 
 fn start_camera_capture(
     camera: &MacCameraDeviceInfo,
-) -> (MacCameraCapture, superiorteams_media_core::frame::VideoFrame) {
+) -> (
+    MacCameraCapture,
+    superiorteams_media_core::frame::VideoFrame,
+) {
     support::retry_device_until_signal(
         "AVFoundation external camera",
         support::SignalRetryPolicy::for_device(Duration::from_secs(1)),

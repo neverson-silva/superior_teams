@@ -48,6 +48,7 @@ fn metadata(format: VideoFormat) -> VideoFrameMetadata {
     VideoFrameMetadata {
         sequence: 42,
         timestamp_ns: 123_456_789,
+        clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
         format,
     }
 }

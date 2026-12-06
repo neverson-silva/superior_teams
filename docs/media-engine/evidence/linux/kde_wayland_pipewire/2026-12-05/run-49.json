@@ -1,0 +1,41 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T21:29:49-03:00",
+  "test": "pipewire_sink_monitor_soak_releases_buffers_and_cleans_up_resources",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_pipewire_audio_capture pipewire_sink_monitor_soak_releases_buffers_and_cleans_up_resources -- --ignored --exact --nocapture",
+  "result": "passed",
+  "duration_seconds": 900.04,
+  "sink": {
+    "node_id": 57,
+    "node_name": "Speaker",
+    "capture_mode": "passive sink monitor; no playback generated and no media saved",
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_received": 42184,
+    "frames_per_channel": 43196416,
+    "peak_absolute_sample": 0
+  },
+  "stream_metrics": {
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "native_buffers_held": 42184,
+    "native_buffers_released": 42184,
+    "release_queue_overflows": 0,
+    "malformed_buffers": 0,
+    "pipewire_clock_timestamps": 42184,
+    "timestamp_fallbacks": 0,
+    "recovery_attempts": 0
+  },
+  "process_footprint": {
+    "before": {"resident_kib": 8540, "threads": 2, "descriptors": 4},
+    "samples_during_capture": [
+      {"resident_kib": 13212, "threads": 4, "descriptors": 23},
+      {"resident_kib": 13216, "threads": 4, "descriptors": 23},
+      {"resident_kib": 13220, "threads": 4, "descriptors": 23}
+    ],
+    "after_stop": {"resident_kib": 11132, "threads": 2, "descriptors": 4},
+    "rss_delta_after_stop_kib": 2592
+  },
+  "profile_status": "partial",
+  "remaining_gate": "combined Portal window plus sink-monitor soak still requires a user-selected KDE window"
+}

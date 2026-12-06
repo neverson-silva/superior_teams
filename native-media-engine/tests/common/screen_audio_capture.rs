@@ -4,7 +4,11 @@ use superiorteams_media_application::{
     AudioCaptureSessionPort, ManagedMediaSessionPort, ScreenCapturePort, ScreenCaptureSessionPort,
     ScreenSharingService, SystemAudioCapturePort,
 };
-use superiorteams_media_core::{audio::AudioFormat, frame::VideoFrame};
+use superiorteams_media_core::{
+    audio::{AudioBlockMetadata, AudioFormat},
+    clock::TimestampClockDomain,
+    frame::{PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout},
+};
 
 #[derive(Default)]
 struct Counters {
@@ -137,4 +141,43 @@ fn combined_share_keeps_native_formats_and_attempts_both_stops() {
     assert!(stopped.screen.is_none());
     assert_eq!(adapter.0.audio_stops.get(), 1);
     assert_eq!(adapter.0.screen_stops.get(), 1);
+}
+
+#[test]
+fn combined_share_reports_skew_for_explicitly_paired_common_clock_timestamps() {
+    let adapter = FixtureAdapter::default();
+    let service = ScreenSharingService::new(adapter.clone(), ());
+    let mut share = service
+        .start_capture_with_system_audio(&adapter, "share", (), ())
+        .unwrap();
+    let domain = TimestampClockDomain::SystemMonotonic;
+    let audio = AudioBlockMetadata {
+        sequence: 1,
+        timestamp_ns: 15_000_000,
+        clock_domain: domain,
+        format: AudioFormat::new(48_000, 2).unwrap(),
+        frames_per_channel: 480,
+    };
+    let screen = VideoFrameMetadata {
+        sequence: 1,
+        timestamp_ns: 12_000_000,
+        clock_domain: domain,
+        format: VideoFormat {
+            pixel_format: PixelFormat::Gray8,
+            width: 2,
+            height: 2,
+            planes: vec![VideoPlaneLayout {
+                offset: Some(0),
+                row_stride: 2,
+                rows: 2,
+            }],
+            colorimetry: Default::default(),
+            bit_depth: 8,
+        },
+    };
+
+    let observation = share.observe_synchronization_pair(audio, &screen).unwrap();
+    assert_eq!(observation.signed_skew_ns, 3_000_000);
+    assert_eq!(share.synchronization_metrics().samples, 1);
+    share.stop().unwrap();
 }

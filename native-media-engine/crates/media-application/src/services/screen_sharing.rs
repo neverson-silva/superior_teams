@@ -1,6 +1,11 @@
-use std::{error::Error, fmt};
+use std::{collections::VecDeque, error::Error, fmt, thread, time::Duration};
 
 use superiorteams_media_core::session::InvalidSessionTransition;
+use superiorteams_media_core::{
+    audio::AudioBlockMetadata,
+    clock::{AvSyncError, AvSyncMonitor, AvSyncMonitorMetrics, AvSyncObservation},
+    frame::VideoFrameMetadata,
+};
 
 use crate::{
     ports::audio::{AudioCaptureSessionPort, SystemAudioCapturePort},
@@ -11,7 +16,7 @@ use crate::{
     services::session::ManagedMediaSession,
 };
 
-/// Coordinates existing native capture and Portal snapshot operations.
+/// Coordinates managed screen sessions, system audio, and bounded Portal snapshots.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenSharingService<C, S> {
     capture: C,
@@ -42,6 +47,7 @@ impl<C, S> ScreenSharingService<C, S> {
     /// Starts screen capture and, when explicitly selected by the caller,
     /// system-audio capture as one share operation. If the second adapter
     /// fails, the already-started screen stream is stopped before returning.
+    #[allow(clippy::type_complexity)] // Keeps native adapter and cleanup error types intact.
     pub fn start_capture_with_system_audio<A>(
         &self,
         system_audio: &A,
@@ -84,7 +90,11 @@ impl<C, S> ScreenSharingService<C, S> {
                 }
             };
 
-        Ok(ManagedScreenAudioCapture { screen, audio })
+        Ok(ManagedScreenAudioCapture {
+            screen,
+            audio,
+            synchronization: AvSyncMonitor::default(),
+        })
     }
 
     pub fn capture_snapshot<R>(&self, request: R) -> Result<S::Output, S::Error>
@@ -92,6 +102,93 @@ impl<C, S> ScreenSharingService<C, S> {
         S: ScreenCaptureSnapshotPort<R>,
     {
         self.snapshot.capture_screen_snapshot(request)
+    }
+
+    /// Captures a bounded Portal/screen snapshot while draining system audio
+    /// into a bounded ring. Audio is stopped on success, adapter failure, or a
+    /// panicking snapshot worker. The caller receives the newest blocks when
+    /// its limit is reached.
+    #[allow(clippy::type_complexity)]
+    pub fn capture_snapshot_with_system_audio<A, R>(
+        &self,
+        system_audio: &A,
+        session_id: impl Into<String>,
+        screen_request: R,
+        audio_request: A::Request,
+        max_audio_blocks: usize,
+    ) -> Result<
+        ScreenAudioSnapshotCapture<
+            S::Output,
+            <A::Session as AudioCaptureSessionPort>::Block,
+            <A::Session as ManagedMediaSessionPort>::Metrics,
+        >,
+        ScreenAudioSnapshotError<
+            S::Error,
+            A::Error,
+            <A::Session as ManagedMediaSessionPort>::Error,
+        >,
+    >
+    where
+        S: ScreenCaptureSnapshotPort<R> + Sync,
+        S::Output: Send,
+        S::Error: Send,
+        R: Send,
+        A: SystemAudioCapturePort,
+        A::Session: AudioCaptureSessionPort,
+    {
+        if max_audio_blocks == 0 {
+            return Err(ScreenAudioSnapshotError::ZeroAudioBlockCapacity);
+        }
+        let audio = system_audio
+            .start_system_audio(audio_request)
+            .map_err(ScreenAudioSnapshotError::AudioAdapter)?;
+        let mut audio =
+            ManagedMediaSession::from_started(format!("{}:system-audio", session_id.into()), audio)
+                .map_err(ScreenAudioSnapshotError::AudioLifecycle)?;
+
+        let mut audio_blocks = VecDeque::with_capacity(max_audio_blocks);
+        let mut audio_blocks_dropped = 0_u64;
+        let snapshot = &self.snapshot;
+        let screen_result = thread::scope(|scope| {
+            let screen_worker = scope.spawn(|| snapshot.capture_screen_snapshot(screen_request));
+            while !screen_worker.is_finished() {
+                drain_audio_blocks(
+                    &mut audio,
+                    &mut audio_blocks,
+                    max_audio_blocks,
+                    &mut audio_blocks_dropped,
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            screen_worker
+                .join()
+                .map_err(|_| ScreenAudioSnapshotCaptureFailure::ScreenWorkerPanicked)
+                .and_then(|result| result.map_err(ScreenAudioSnapshotCaptureFailure::ScreenAdapter))
+        });
+
+        drain_audio_blocks(
+            &mut audio,
+            &mut audio_blocks,
+            max_audio_blocks,
+            &mut audio_blocks_dropped,
+        );
+        let audio_metrics = audio.metrics();
+        let audio_cleanup = audio.stop().err();
+        match (screen_result, audio_cleanup) {
+            (Ok(screen), None) => Ok(ScreenAudioSnapshotCapture {
+                screen,
+                audio_blocks: audio_blocks.into_iter().collect(),
+                audio_metrics,
+                audio_blocks_dropped,
+            }),
+            (Ok(_), Some(cleanup)) => Err(ScreenAudioSnapshotError::AudioStop(cleanup)),
+            (Err(ScreenAudioSnapshotCaptureFailure::ScreenAdapter(source)), cleanup) => {
+                Err(ScreenAudioSnapshotError::ScreenAdapter { source, cleanup })
+            }
+            (Err(ScreenAudioSnapshotCaptureFailure::ScreenWorkerPanicked), cleanup) => {
+                Err(ScreenAudioSnapshotError::ScreenWorkerPanicked { cleanup })
+            }
+        }
     }
 
     /// Polls a picker session created and driven by the host's native UI loop.
@@ -116,6 +213,93 @@ impl<C, S> ScreenSharingService<C, S> {
     }
 }
 
+fn drain_audio_blocks<S>(
+    audio: &mut ManagedMediaSession<S>,
+    blocks: &mut VecDeque<S::Block>,
+    capacity: usize,
+    dropped: &mut u64,
+) where
+    S: AudioCaptureSessionPort,
+{
+    // Bound one polling pass so a continuously replenished live audio queue
+    // cannot starve the screen worker or make the final drain unbounded.
+    let batch_limit = capacity.saturating_mul(8).clamp(64, 4096);
+    for _ in 0..batch_limit {
+        let Some(block) = audio.try_next_block() else {
+            break;
+        };
+        if blocks.len() == capacity {
+            blocks.pop_front();
+            *dropped = dropped.saturating_add(1);
+        }
+        blocks.push_back(block);
+    }
+}
+
+#[derive(Debug)]
+enum ScreenAudioSnapshotCaptureFailure<E> {
+    ScreenAdapter(E),
+    ScreenWorkerPanicked,
+}
+
+/// Bounded audio blocks accompanying one screen snapshot.
+#[derive(Debug)]
+pub struct ScreenAudioSnapshotCapture<O, B, M> {
+    pub screen: O,
+    pub audio_blocks: Vec<B>,
+    pub audio_metrics: M,
+    pub audio_blocks_dropped: u64,
+}
+
+#[derive(Debug)]
+pub enum ScreenAudioSnapshotError<SE, AE, ASE> {
+    ZeroAudioBlockCapacity,
+    AudioAdapter(AE),
+    AudioLifecycle(InvalidSessionTransition),
+    ScreenAdapter {
+        source: SE,
+        cleanup: Option<super::session::ManagedMediaSessionStopError<ASE>>,
+    },
+    ScreenWorkerPanicked {
+        cleanup: Option<super::session::ManagedMediaSessionStopError<ASE>>,
+    },
+    AudioStop(super::session::ManagedMediaSessionStopError<ASE>),
+}
+
+impl<SE: fmt::Display, AE: fmt::Display, ASE: fmt::Display> fmt::Display
+    for ScreenAudioSnapshotError<SE, AE, ASE>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroAudioBlockCapacity => {
+                formatter.write_str("screen/audio snapshot requires non-zero audio block capacity")
+            }
+            Self::AudioAdapter(error) => write!(formatter, "system-audio start failed: {error}"),
+            Self::AudioLifecycle(error) => fmt::Display::fmt(error, formatter),
+            Self::ScreenAdapter { source, cleanup } => {
+                write!(formatter, "screen snapshot failed: {source}")?;
+                if let Some(cleanup) = cleanup {
+                    write!(formatter, "; system-audio cleanup also failed: {cleanup}")?;
+                }
+                Ok(())
+            }
+            Self::ScreenWorkerPanicked { cleanup } => {
+                formatter.write_str("screen snapshot worker panicked")?;
+                if let Some(cleanup) = cleanup {
+                    write!(formatter, "; system-audio cleanup also failed: {cleanup}")?;
+                }
+                Ok(())
+            }
+            Self::AudioStop(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl<SE: Error + 'static, AE: Error + 'static, ASE: Error + 'static> Error
+    for ScreenAudioSnapshotError<SE, AE, ASE>
+{
+}
+
 pub type ManagedScreenCapture<S> = ManagedMediaSession<S>;
 
 /// Two native streams owned by one explicit screen-sharing operation.
@@ -124,6 +308,7 @@ pub type ManagedScreenCapture<S> = ManagedMediaSession<S>;
 pub struct ManagedScreenAudioCapture<S: ManagedMediaSessionPort, A: ManagedMediaSessionPort> {
     screen: ManagedMediaSession<S>,
     audio: ManagedMediaSession<A>,
+    synchronization: AvSyncMonitor,
 }
 
 impl<S: ManagedMediaSessionPort, A: ManagedMediaSessionPort> ManagedScreenAudioCapture<S, A> {
@@ -162,6 +347,20 @@ where
     S: crate::ports::screen_sharing::ScreenCaptureSessionPort,
     A: AudioCaptureSessionPort,
 {
+    /// Records the pair chosen by the consumer for presentation or encoding.
+    /// The monitor rejects unknown or mismatched clocks and never changes media.
+    pub fn observe_synchronization_pair(
+        &mut self,
+        audio: AudioBlockMetadata,
+        screen: &VideoFrameMetadata,
+    ) -> Result<AvSyncObservation, AvSyncError> {
+        self.synchronization.observe_pair(audio, screen)
+    }
+
+    pub fn synchronization_metrics(&self) -> AvSyncMonitorMetrics {
+        self.synchronization.metrics()
+    }
+
     pub fn try_next_screen_frame(
         &mut self,
     ) -> Result<Option<superiorteams_media_core::frame::VideoFrame>, S::Error> {

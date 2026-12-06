@@ -1,0 +1,38 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T14:54:07-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "rust_toolchain": "installed host toolchain"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --locked",
+      "result": "passed",
+      "duration_seconds": 5.4
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 186,
+      "tests_failed": 0,
+      "tests_ignored": 16
+    }
+  ],
+  "result": "local_workspace_validation_passed",
+  "limits": [
+    "This is local validation on Fedora x86_64; the hosted GitHub Actions workflow still awaits a runner result.",
+    "Ignored device and permission tests require their corresponding hardware, desktop session, or user consent and are reported in separate runtime evidence."
+  ]
+}

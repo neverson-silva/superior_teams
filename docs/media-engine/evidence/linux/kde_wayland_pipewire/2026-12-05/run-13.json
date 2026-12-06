@@ -1,0 +1,59 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T13:29:40-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "camera": "/dev/video0"
+  },
+  "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-preview --seconds 900",
+  "duration_seconds": 900,
+  "camera": {
+    "format": "1280x720 YUYV 8-bit",
+    "frames_received": 8991,
+    "frames_processed": 8990,
+    "frames_presented": 8991,
+    "queue_drops": 0,
+    "v4l2_owned_cpu_copy_bytes": 0
+  },
+  "vulkan": {
+    "processor_adapter": "NVIDIA GeForce MX450",
+    "presentation_adapter": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "backend": "Vulkan",
+    "source_bytes_read": 16570368000,
+    "cpu_row_pack_copy_bytes": 16570368000,
+    "upload_bytes": 16570368000,
+    "nv12_readback_bytes": 12427776000,
+    "presentation_texture_upload_bytes": 12427776000
+  },
+  "resource_samples": [
+    {
+      "elapsed_seconds": 410,
+      "rss_kib": 357520,
+      "threads": 15,
+      "open_file_descriptors": 85
+    },
+    {
+      "elapsed_seconds": 684,
+      "rss_kib": 357520,
+      "threads": 15,
+      "open_file_descriptors": 85
+    },
+    {
+      "elapsed_seconds": 870,
+      "rss_kib": 357520,
+      "threads": 15,
+      "open_file_descriptors": 85
+    }
+  ],
+  "result": "The 15-minute local camera-to-Vulkan-preview soak completed without camera queue drops, process error, RSS growth in the three samples, or file-descriptor growth in those samples.",
+  "limits": [
+    "This covers one V4L2 camera preview route on one host; it does not cover audio, Portal, recovery, reconnect cycles, or other devices.",
+    "This is a stability run, not a performance baseline.",
+    "The route uses CPU row packing, Vulkan upload, compute, readback, and presentation texture upload; it is not zero-copy."
+  ]
+}

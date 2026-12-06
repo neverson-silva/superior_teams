@@ -35,7 +35,8 @@ pub use services::camera::{CameraCaptureStartError, CameraService, ManagedCamera
 pub use services::foundation::{DeviceService, DiagnosticsService, PermissionService};
 pub use services::screen_sharing::{
     ManagedScreenAudioCapture, ManagedScreenCapture, ScreenAudioCaptureStartError,
-    ScreenAudioCaptureStopError, ScreenCaptureStartError, ScreenSharingService,
+    ScreenAudioCaptureStopError, ScreenAudioSnapshotCapture, ScreenAudioSnapshotError,
+    ScreenCaptureStartError, ScreenSharingService,
 };
 pub use services::session::{
     ManagedMediaSession, ManagedMediaSessionControlError, ManagedMediaSessionStopError,

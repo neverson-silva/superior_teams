@@ -25,19 +25,33 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    LinuxDmaBufPlaneDescriptor, LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture,
-    LinuxPipeWireAudioMetrics, LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
+    LinuxCameraAccessGrant, LinuxCameraDeviceAccess, LinuxCameraDeviceInfo,
+    LinuxCameraPermissionOutcome, LinuxDmaBufPlaneDescriptor, LinuxMicrophonePermissionDecision,
+    LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
     LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireNativeVideoFrame,
-    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult, LinuxPortalNativeVideoFrame,
-    LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, LinuxV4l2Capture, LinuxV4l2CaptureError,
-    LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass, LinuxV4l2NativeVideoFrame,
-    LinuxVulkanDmaBufImage, LinuxVulkanDmaBufImporter, PipeWireAudioPlaybackSubmitError,
-    PipeWireBufferDataCounts, PipeWireMemoryType, PipeWireVideoFrameError, capture_pipewire_audio,
-    capture_pipewire_system_audio, capture_pipewire_video, capture_portal_screencast,
-    capture_portal_screencast_with_wayland_parent, classify_linux_v4l2_failure,
-    classify_pipewire_memory_type, copy_pipewire_packed_video_frame, copy_pipewire_video_frame,
-    linux_v4l2_video_format, preferred_linux_v4l2_fourcc, resolve_pipewire_audio_timestamp,
-    resolve_pipewire_timestamp,
+    LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult,
+    LinuxPipeWireVideoFrameFailureStage, LinuxPortalCameraCaptureRequest,
+    LinuxPortalNativeVideoFrame, LinuxPortalScreenCaptureRequest, LinuxPortalScreenCaptureSession,
+    LinuxPortalSourceKind, LinuxPortalSourceSelection, LinuxScreenCaptureError,
+    LinuxScreenCaptureMetrics, LinuxScreenCaptureResult, LinuxScreenCaptureSource,
+    LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2CaptureModeRequest,
+    LinuxV4l2FailureClass, LinuxV4l2NativeVideoFrame, LinuxV4l2NegotiatedMode,
+    LinuxVideoCodecBackend, LinuxVideoCodecMetrics, LinuxVideoDecoder, LinuxVideoDecoderMetrics,
+    LinuxVideoDecoderRequest, LinuxVideoEncoder, LinuxVideoEncoderError, LinuxVideoEncoderRequest,
+    LinuxVulkanCompositionMetrics, LinuxVulkanCompositionRect, LinuxVulkanCompositionSubmission,
+    LinuxVulkanCompositionTile, LinuxVulkanDmaBufImage, LinuxVulkanDmaBufImporter,
+    LinuxVulkanVideoProcessRequest, LinuxVulkanVideoProcessSubmission, LinuxVulkanVideoProcessor,
+    LinuxVulkanVideoProcessorMetrics, PipeWireAudioPlaybackSubmitError, PipeWireBufferDataCounts,
+    PipeWireGraphTime, PipeWireMemoryType, PipeWireTimestampSource, PipeWireVideoFrameError,
+    capture_pipewire_audio, capture_pipewire_system_audio, capture_pipewire_video,
+    capture_pipewire_video_with_camera_access, capture_portal_screencast,
+    capture_portal_screencast_with_wayland_parent, capture_portal_window_screencast,
+    classify_linux_v4l2_failure, classify_pipewire_memory_type, copy_pipewire_packed_video_frame,
+    copy_pipewire_video_frame, discover_linux_pipewire_audio_sources, discover_v4l2_cameras,
+    linux_v4l2_colorimetry, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+    request_camera_access, resolve_pipewire_audio_timestamp, resolve_pipewire_capture_timestamp,
+    resolve_pipewire_timestamp, resolve_pipewire_timestamp_with_clock, start_portal_screen_capture,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
@@ -211,10 +225,11 @@ pub fn select_linux_audio_backend(
 }
 
 pub use linux_model::{
-    AudioProbe, AudioServer, CameraProbe, CompositorProbe, Desktop, GpuProbe, LinuxRuntimeSnapshot,
-    LinuxScreenCaptureBackend, LinuxSession, PipeWireNode, PipeWireRecoveryAction,
-    PipeWireServerIdentity, PipeWireStreamLifecycle, PipeWireStreamState, PortalBackend,
-    PortalBackendCandidate, PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report,
-    choose_pipewire_recovery, classify_linux_compositor, classify_session,
-    select_screencast_portal_backend,
+    AudioProbe, AudioServer, CameraProbe, CompositorProbe, Desktop, GpuProbe, LinuxMediaProfile,
+    LinuxRuntimeSnapshot, LinuxScreenCaptureBackend, LinuxSession, MAX_PIPEWIRE_VIDEO_RECOVERIES,
+    PipeWireNode, PipeWireRecoveryAction, PipeWireServerIdentity, PipeWireStreamLifecycle,
+    PipeWireStreamState, PipeWireVideoRecoveryAction, PortalBackend, PortalBackendCandidate,
+    PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report, choose_pipewire_recovery,
+    choose_pipewire_video_recovery, classify_linux_compositor, classify_session,
+    select_linux_media_profile, select_screencast_portal_backend,
 };

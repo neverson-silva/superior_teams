@@ -11,6 +11,8 @@ use std::{
 
 use crossbeam_queue::ArrayQueue;
 
+use crate::clock::TimestampClockDomain;
+
 /// Canonical audio sample description used at the core boundary.
 ///
 /// Samples in [`AudioBlock`] are interleaved `f32`; platform adapters convert
@@ -212,6 +214,9 @@ pub struct AudioBlockMetadata {
     pub sequence: u64,
     /// Monotonic capture/playout timestamp in nanoseconds.
     pub timestamp_ns: u64,
+    /// Clock origin for `timestamp_ns`; unknown timestamps must not be paired
+    /// with another stream for synchronization.
+    pub clock_domain: TimestampClockDomain,
     pub format: AudioFormat,
     pub frames_per_channel: usize,
 }
@@ -297,12 +302,29 @@ impl AudioBlock {
         format: AudioFormat,
         samples: Vec<f32>,
     ) -> Result<Self, AudioBlockError> {
+        Self::new_with_clock_domain(
+            sequence,
+            timestamp_ns,
+            TimestampClockDomain::Unknown,
+            format,
+            samples,
+        )
+    }
+
+    pub fn new_with_clock_domain(
+        sequence: u64,
+        timestamp_ns: u64,
+        clock_domain: TimestampClockDomain,
+        format: AudioFormat,
+        samples: Vec<f32>,
+    ) -> Result<Self, AudioBlockError> {
         validate_samples(&samples, format)?;
         let channels = usize::from(format.channels);
         Ok(Self {
             metadata: AudioBlockMetadata {
                 sequence,
                 timestamp_ns,
+                clock_domain,
                 format,
                 frames_per_channel: samples.len() / channels,
             },
@@ -316,6 +338,22 @@ impl AudioBlock {
         format: AudioFormat,
         samples: Arc<dyn NativeAudioSamples>,
     ) -> Result<Self, AudioBlockError> {
+        Self::from_native_with_clock_domain(
+            sequence,
+            timestamp_ns,
+            TimestampClockDomain::Unknown,
+            format,
+            samples,
+        )
+    }
+
+    pub fn from_native_with_clock_domain(
+        sequence: u64,
+        timestamp_ns: u64,
+        clock_domain: TimestampClockDomain,
+        format: AudioFormat,
+        samples: Arc<dyn NativeAudioSamples>,
+    ) -> Result<Self, AudioBlockError> {
         if let Err(error) = validate_samples(samples.samples(), format) {
             samples.release_lease();
             return Err(error);
@@ -325,6 +363,7 @@ impl AudioBlock {
             metadata: AudioBlockMetadata {
                 sequence,
                 timestamp_ns,
+                clock_domain,
                 format,
                 frames_per_channel: samples.samples().len() / channels,
             },

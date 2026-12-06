@@ -1,0 +1,32 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:03:44-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "command": "target/debug/media-engine-lab capabilities",
+  "result": "live_profile_selected",
+  "selection": {
+    "profile": "kde_pipewire",
+    "status": "selected",
+    "compositor_family": "Kde",
+    "audio_server": "PipeWireNative",
+    "pipewire_server_name": "pipewire-0",
+    "pipewire_server_version": "1.6.12",
+    "session": "XWayland",
+    "environment_consistency": "consistent"
+  },
+  "tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_runtime_detection",
+    "passed": 34,
+    "failed": 0
+  },
+  "limits": [
+    "The live run verifies selection of KDE + PipeWire on this host; the other three profile combinations are covered by model tests, not live desktop runs.",
+    "Profile selection identifies the desktop and server; it does not claim capture streams, hardware codecs, or GPU imports are active."
+  ]
+}

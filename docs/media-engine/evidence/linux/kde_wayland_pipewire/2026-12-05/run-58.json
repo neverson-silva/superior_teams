@@ -1,0 +1,48 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T22:54:05-03:00",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "inconclusive: test stopped after its first 300-second sample because the selected window and sink had no active media; this is not a completed soak",
+  "portal_selection": {
+    "selector_reopened": true,
+    "returned_source_kind": "Window",
+    "window_geometry": "911x580",
+    "window_identity_confirmed_by_user": false,
+    "frames_received_after_301_seconds": 1,
+    "payload_bytes": 2113520,
+    "memory_type": "MemFd",
+    "cpu_copy_bytes": 0,
+    "native_buffers_held": 1,
+    "native_buffers_released": 1
+  },
+  "system_audio": {
+    "sink_node_id": "57",
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_received_after_301_seconds": 14058,
+    "peak_absolute_sample": 0,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "timestamp_domain": "PipeWire graph clock"
+  },
+  "synchronization": {
+    "pairs_observed": 0,
+    "reason": "only one screen frame arrived; sink samples were digital silence"
+  },
+  "resource_sample": {
+    "before": {
+      "resident_kib": 9896,
+      "threads": 2,
+      "descriptors": 4
+    },
+    "at_301_seconds": {
+      "resident_kib": 26084,
+      "threads": 6,
+      "descriptors": 47
+    },
+    "after_stop": "not measured because the test was interrupted before its normal stop and drain assertions"
+  },
+  "media_storage": "no audio/video media was saved; the test retained timestamps and counters only",
+  "follow_up": "repeat the 15-minute test after the user selects the intended moving window and plays non-silent audio through the selected sink",
+  "profile_status": "partial"
+}

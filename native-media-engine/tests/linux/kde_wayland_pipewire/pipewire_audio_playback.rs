@@ -6,7 +6,7 @@ use std::{
 };
 
 use superiorteams_media_engine::{LinuxPipeWireAudioCaptureRequest, MediaEngine};
-use superiorteams_media_platform::PipeWireAudioPlaybackSubmitError;
+use superiorteams_media_platform::{PipeWireAudioPlaybackSubmitError, capture_pipewire_audio};
 
 #[test]
 fn rejects_invalid_playback_requests_before_connecting_to_pipewire() {
@@ -71,6 +71,9 @@ fn pipewire_tone_playback_is_received_by_the_selected_sink_monitor() {
     capture
         .stop()
         .expect("PipeWire monitor should stop cleanly");
+    println!(
+        "PipeWire playback metrics: {playback_metrics:?}; monitor_blocks={captured_blocks}; monitor_peak={peak}"
+    );
 
     assert_eq!(playback_metrics.sample_rate_hz, 48_000);
     assert_eq!(playback_metrics.channels, 2);
@@ -89,6 +92,54 @@ fn pipewire_tone_playback_is_received_by_the_selected_sink_monitor() {
     assert_eq!(playback_metrics.output_copy_bytes, 0);
     assert!(captured_blocks > 0);
     assert!(peak > 0.01, "sink monitor received only silent samples");
+}
+
+#[test]
+#[ignore = "captures a selected PipeWire microphone while playing through a selected sink; set SUPERIORTEAMS_PIPEWIRE_AUDIO_TARGET and SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK"]
+fn pipewire_microphone_capture_and_playback_run_simultaneously() {
+    let microphone = std::env::var("SUPERIORTEAMS_PIPEWIRE_AUDIO_TARGET")
+        .expect("set SUPERIORTEAMS_PIPEWIRE_AUDIO_TARGET to an Audio/Source id or name");
+    let sink = std::env::var("SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK")
+        .expect("set SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK to an Audio/Sink id or name");
+    let duration = Duration::from_secs(3);
+    let (capture_result, playback_result) = thread::scope(|scope| {
+        let capture = scope.spawn(|| capture_pipewire_audio(duration, &microphone));
+        let playback = scope.spawn(|| {
+            MediaEngine::for_host()
+                .audio()
+                .play_diagnostic_tone(duration, Some(sink))
+        });
+        (
+            capture.join().expect("microphone worker must not panic"),
+            playback.join().expect("playback worker must not panic"),
+        )
+    });
+    let capture_metrics = capture_result.expect("PipeWire microphone should remain active");
+    let playback_metrics = playback_result.expect("PipeWire playback should remain active");
+    println!(
+        "Simultaneous PipeWire metrics: microphone={capture_metrics:?}; playback={playback_metrics:?}"
+    );
+
+    assert!(capture_metrics.blocks_received > 0);
+    assert!(
+        capture_metrics.peak() > 0.001,
+        "microphone delivered only silence"
+    );
+    assert_eq!(capture_metrics.queue_overflows, 0);
+    assert_eq!(capture_metrics.buffer_pool_starvations, 0);
+    assert_eq!(
+        capture_metrics.native_buffers_held,
+        capture_metrics.native_buffers_released
+    );
+    assert!(playback_metrics.frames_submitted > 0);
+    assert_eq!(
+        playback_metrics.frames_played,
+        playback_metrics.frames_submitted
+    );
+    assert_eq!(playback_metrics.callback_underflows, 0);
+    assert_eq!(playback_metrics.queue_overflows, 0);
+    assert_eq!(playback_metrics.staging_copy_bytes, 0);
+    assert_eq!(playback_metrics.output_copy_bytes, 0);
 }
 
 #[test]

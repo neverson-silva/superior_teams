@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use superiorteams_media_platform::{
-    LinuxPipeWireNativeVideoFrame, capture_pipewire_video, resolve_pipewire_timestamp,
+    LinuxPipeWireNativeVideoFrame, MAX_PIPEWIRE_VIDEO_RECOVERIES, PipeWireGraphTime,
+    PipeWireTimestampSource, capture_pipewire_video, resolve_pipewire_capture_timestamp,
+    resolve_pipewire_timestamp, resolve_pipewire_timestamp_with_clock,
 };
 
 #[test]
@@ -14,6 +16,78 @@ fn video_frames_use_pipewire_pts_or_monotonic_fallback() {
     );
     assert_eq!(resolve_pipewire_timestamp(None, 99), (99, true));
     assert_eq!(resolve_pipewire_timestamp(Some(-1), 99), (99, true));
+}
+
+#[test]
+fn video_and_audio_can_share_pipewire_graph_clock_when_buffer_pts_is_absent() {
+    assert_eq!(
+        resolve_pipewire_timestamp_with_clock(Some(1_234), Some(9_999), 88),
+        (1_234, PipeWireTimestampSource::BufferMetadata)
+    );
+    assert_eq!(
+        resolve_pipewire_timestamp_with_clock(None, Some(9_999), 88),
+        (9_999, PipeWireTimestampSource::GraphClock)
+    );
+    assert_eq!(
+        resolve_pipewire_timestamp_with_clock(None, None, 88),
+        (88, PipeWireTimestampSource::LocalFallback)
+    );
+    assert_eq!(
+        resolve_pipewire_timestamp_with_clock(Some(-1), Some(-1), 88),
+        (88, PipeWireTimestampSource::LocalFallback)
+    );
+}
+
+#[test]
+fn capture_timestamps_are_normalized_from_stream_delay_into_the_graph_clock() {
+    let graph_time = PipeWireGraphTime {
+        graph_now_ns: 2_000_000_000,
+        host_now_ns: Some(2_000_000_010),
+        delay_ticks: 48_000,
+        rate_num: 1,
+        rate_denom: 48_000,
+    };
+    assert_eq!(
+        resolve_pipewire_capture_timestamp(Some(1234), Some(graph_time), 88),
+        (1_000_000_000, PipeWireTimestampSource::GraphClock)
+    );
+}
+
+#[test]
+fn capture_timestamp_falls_back_to_stream_pts_only_if_graph_time_is_invalid() {
+    let invalid_graph_time = PipeWireGraphTime {
+        graph_now_ns: 2_000_000_000,
+        host_now_ns: None,
+        delay_ticks: 48_000,
+        rate_num: 1,
+        rate_denom: 0,
+    };
+    assert_eq!(
+        resolve_pipewire_capture_timestamp(Some(1234), Some(invalid_graph_time), 88),
+        (1234, PipeWireTimestampSource::BufferMetadata)
+    );
+    assert_eq!(
+        resolve_pipewire_capture_timestamp(None, None, 88),
+        (88, PipeWireTimestampSource::LocalFallback)
+    );
+}
+
+#[test]
+fn stale_pipewire_video_clock_falls_back_to_host_monotonic_and_keeps_capture_delay() {
+    let stale_graph_time = PipeWireGraphTime {
+        graph_now_ns: 2_000_000_000,
+        host_now_ns: Some(32_000_000_000),
+        delay_ticks: 48_000,
+        rate_num: 1,
+        rate_denom: 48_000,
+    };
+    assert_eq!(
+        resolve_pipewire_capture_timestamp(Some(1234), Some(stale_graph_time), 88),
+        (
+            31_000_000_000,
+            PipeWireTimestampSource::HostMonotonicFallback
+        )
+    );
 }
 
 #[test]
@@ -43,8 +117,14 @@ fn captures_bounded_frames_from_the_selected_pipewire_source() {
         .expect("set SUPERIORTEAMS_PIPEWIRE_VIDEO_TARGET to a Video/Source target");
     let result = capture_pipewire_video(Duration::from_secs(2), &target)
         .expect("PipeWire should deliver mapped video frames");
+    println!("PipeWire video capture metrics: {:?}", result.metrics);
 
     assert_ne!(result.metrics.stream_node_id, u32::MAX);
+    assert!(
+        result.metrics.recovery_attempts <= u64::from(MAX_PIPEWIRE_VIDEO_RECOVERIES),
+        "recovery attempts must remain bounded: {:?}",
+        result.metrics
+    );
     assert!(result.metrics.frames_received > 0);
     assert_eq!(result.metrics.cpu_frames_copied, 0);
     assert!(result.metrics.payload_bytes_received > 0);

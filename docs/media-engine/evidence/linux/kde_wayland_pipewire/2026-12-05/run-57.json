@@ -1,0 +1,109 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T23:04:15-03:00",
+  "commands": [
+    "target/release/media-engine-lab capabilities --json",
+    "target/release/media-engine-lab camera-roundtrip --frames 30 --seconds 15 --require-vulkan",
+    "cargo build --locked --offline -p superiorteams-media-engine-lab --release",
+    "target/release/media-engine-lab camera-roundtrip --frames 5 --seconds 15 --require-vulkan",
+    "cargo fmt --all -- --check",
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked",
+    "git diff --check"
+  ],
+  "result": "passed: real camera frames used the NVIDIA Vulkan compute path and completed H.264 software encode/decode; direct Vulkan DMA-BUF import was attempted first and refused by both hardware devices",
+  "host": {
+    "os": "Fedora 45 x86_64",
+    "session": "KDE Wayland/XWayland",
+    "pipewire": "1.6.12",
+    "portal": "KDE v6",
+    "vulkan_devices": [
+      {
+        "name": "NVIDIA GeForce MX450",
+        "driver": "620.73.04",
+        "api": "1.4.357",
+        "logical_device_probe": "present",
+        "vulkan_video_encode_queue": false,
+        "vulkan_video_decode_queue": false
+      },
+      {
+        "name": "Intel(R) Iris(R) Xe Graphics (TGL GT2)",
+        "api": "1.4.354",
+        "logical_device_probe": "present",
+        "vulkan_video_encode_queue": false,
+        "vulkan_video_decode_queue": false
+      }
+    ]
+  },
+  "camera_roundtrip_30_frames": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV 8-bit",
+    "submitted": 30,
+    "received": 40,
+    "capture_queue_drops": 9,
+    "dmabuf_import": {
+      "attempted": 30,
+      "accepted": 0,
+      "refused": 30,
+      "format": "G8B8G8R8_422_UNORM",
+      "modifier": "0x0000000000000000",
+      "device_error_from_follow_up_probe": "The later 5-frame diagnostic probe for the same YUYV/modifier/device combination returned ERROR_FORMAT_NOT_SUPPORTED on Intel Iris Xe and NVIDIA GeForce MX450"
+    },
+    "vulkan_compute": {
+      "device": "NVIDIA GeForce MX450",
+      "operation": "YUYV to NV12",
+      "frames_processed": 30,
+      "fallbacks": 0,
+      "source_bytes_read": 55296000,
+      "row_pack_copy_bytes": 55296000,
+      "upload_bytes": 55296000,
+      "readback_bytes": 41472000
+    },
+    "h264": {
+      "encoder_backend": "OpenH264Software",
+      "packets": 30,
+      "decoded_frames": 30,
+      "decoder_backend": "OpenH264Software",
+      "hardware_codec_fallback_reasons": [
+        "MX450 NVENC probe returned unsupported device; NVIDIA's encode/decode matrix lists zero NVENC engines for GeForce MX450",
+        "Intel VA-API exposes no H.264 encode profile",
+        "FFmpeg Vulkan Video probe reports VK_KHR_video_encode_queue unsupported on both physical GPUs",
+        "FFmpeg installation has no native H.264 or h264_cuvid decoder"
+      ]
+    }
+  },
+  "dma_buf_import_diagnostic": {
+    "probe_frames": 5,
+    "accepted": 0,
+    "refused": 5,
+    "intel_result": "ERROR_FORMAT_NOT_SUPPORTED",
+    "nvidia_result": "ERROR_FORMAT_NOT_SUPPORTED",
+    "change": "Vulkan adapter now reports VkResult, VkFormat, DRM modifier, and device identity for import refusals"
+  },
+  "verification": {
+    "release_lab_build": "passed",
+    "workspace_tests": "passed, zero failures",
+    "strict_clippy": "passed with warnings denied",
+    "release_build_all_targets": "passed",
+    "rustfmt": "passed",
+    "git_diff_check": "passed",
+    "camera_vulkan_compute": "30/30 frames processed; --require-vulkan passed",
+    "h264_roundtrip": "30 packets and 30 decoded frames",
+    "zero_copy_claim": "not proven; DMABUF import refused, and CPU read/row-pack, GPU upload, and readback are explicitly measured"
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "Vulkan Video H.264 encode/decode is unavailable on the physical GPUs in this host report; continue probing actual hardware before choosing a fallback",
+    "DMA-BUF import for the camera's negotiated YUYV format and modifier is refused with ERROR_FORMAT_NOT_SUPPORTED",
+    "15-minute Portal window plus active system-audio common-clock soak needs a moving selected window and non-silent sink activity",
+    "Camera Portal consent and scoped-remote capture",
+    "physical external camera/monitor hotplug is unavailable on this host",
+    "hosted Linux CI runner result"
+  ],
+  "references": {
+    "nvidia_encode_decode_matrix": "https://developer.nvidia.com/video-encode-decode-support-matrix",
+    "nvidia_matrix_mx450_encode": "GeForce MX450 row reports zero NVENC engines and no H.264 encode support",
+    "nvidia_matrix_mx450_decode": "GeForce MX450 row reports zero NVDEC engines and no listed decode support"
+  }
+}

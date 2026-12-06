@@ -205,6 +205,7 @@ pub(super) fn frame_from_pixel_buffer_with_transform(
     let metadata = VideoFrameMetadata {
         sequence,
         timestamp_ns,
+        clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
         format: VideoFormat {
             pixel_format,
             width,

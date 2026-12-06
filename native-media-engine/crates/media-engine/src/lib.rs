@@ -1,6 +1,6 @@
 //! Public inbound API and composition root for the native media engine.
 
-use superiorteams_media_platform::NativePlatformAdapters;
+pub use superiorteams_media_platform::NativePlatformAdapters;
 
 /// Architecture-neutral domain contracts used by the engine API.
 pub use superiorteams_media_core as core;
@@ -13,7 +13,7 @@ pub mod host {
         pub use superiorteams_media_platform::linux_model::{LinuxRuntimeSnapshot, build_report};
     }
     #[cfg(target_os = "linux")]
-    pub use superiorteams_media_platform::LinuxScreenCaptureResult;
+    pub use superiorteams_media_platform::{LinuxScreenCaptureResult, LinuxV4l2Capture};
 
     #[cfg(target_os = "macos")]
     pub use superiorteams_media_platform::{
@@ -38,7 +38,8 @@ pub use superiorteams_media_application::{
     ManagedMediaSessionControlError, ManagedMediaSessionPort, ManagedMediaSessionStopError,
     ManagedScreenAudioCapture, ManagedScreenCapture, MicrophoneCapturePort, NativeFrameImportPort,
     PermissionPort, PermissionService, ScreenAudioCaptureStartError, ScreenAudioCaptureStopError,
-    ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
+    ScreenAudioSnapshotCapture, ScreenAudioSnapshotError, ScreenCapturePausePort,
+    ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
     ScreenCaptureStartError, ScreenPickerCapturePort, ScreenSharingService, SystemAudioCapturePort,
     TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
     VideoCompositorPort, VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort,
@@ -48,7 +49,19 @@ pub use superiorteams_media_application::{
 
 #[cfg(target_os = "linux")]
 pub use superiorteams_media_platform::{
-    LinuxCameraCaptureRequest, LinuxPipeWireAudioCaptureRequest,
+    LinuxCameraAccessGrant, LinuxCameraCaptureRequest, LinuxCameraDeviceAccess,
+    LinuxCameraDeviceInfo, LinuxCameraPermissionOutcome, LinuxMicrophonePermissionDecision,
+    LinuxPipeWireAudioCaptureRequest, LinuxPortalCameraCaptureRequest,
+    LinuxPortalScreenCaptureRequest, LinuxPortalSourceSelection, LinuxScreenCaptureSource,
+    LinuxV4l2CaptureModeRequest, LinuxV4l2NegotiatedMode, LinuxVideoCodecBackend,
+    LinuxVideoCodecMetrics, LinuxVideoDecoder, LinuxVideoDecoderMetrics, LinuxVideoDecoderRequest,
+    LinuxVideoEncoder, LinuxVideoEncoderRequest, LinuxVulkanCompositionMetrics,
+    LinuxVulkanCompositionRect, LinuxVulkanCompositionSubmission, LinuxVulkanCompositionTile,
+    LinuxVulkanDmaBufImporter, LinuxVulkanVideoProcessRequest, LinuxVulkanVideoProcessSubmission,
+    LinuxVulkanVideoProcessor, LinuxVulkanVideoProcessorMetrics, capture_pipewire_video,
+    capture_pipewire_video_with_camera_access, capture_portal_window_screencast,
+    discover_linux_pipewire_audio_sources, discover_v4l2_cameras, linux_v4l2_colorimetry,
+    request_camera_access, start_portal_screen_capture,
 };
 #[cfg(target_os = "macos")]
 pub use superiorteams_media_platform::{
