@@ -21,7 +21,7 @@ use superiorteams_media_core::frame::{
 
 use super::{
     LinuxPipeWireNativeVideoFrame, LinuxPortalNativeVideoFrame, LinuxV4l2NativeVideoFrame,
-    LinuxVulkanDmaBufImporter,
+    LinuxVulkanDmaBufImporter, LinuxVulkanDmaBufVideoFrame,
 };
 
 const YUYV_TO_NV12_SHADER: &str = r#"
@@ -70,7 +70,71 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
 }
 "#;
 
-const NV12_COMPOSITION_SHADER: &str = r#"
+const BGRA_TO_NV12_SHADER: &str = r#"
+struct Parameters {
+    width: u32,
+    height: u32,
+    words_per_row: u32,
+    _padding: u32,
+};
+
+@group(0) @binding(0) var<storage, read> input_words: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output_words: array<u32>;
+@group(0) @binding(2) var<uniform> parameters: Parameters;
+
+fn channel(pixel: u32, shift: u32) -> u32 {
+    return (pixel >> shift) & 0xffu;
+}
+
+fn luma(pixel: u32) -> u32 {
+    let red = i32(channel(pixel, 16u));
+    let green = i32(channel(pixel, 8u));
+    let blue = i32(channel(pixel, 0u));
+    return u32(clamp(16 + ((47 * red + 157 * green + 16 * blue + 128) >> 8), 16, 235));
+}
+
+fn chroma(pixel0: u32, pixel1: u32, pixel2: u32, pixel3: u32) -> vec2<u32> {
+    let red = i32((channel(pixel0, 16u) + channel(pixel1, 16u) + channel(pixel2, 16u) + channel(pixel3, 16u) + 2u) / 4u);
+    let green = i32((channel(pixel0, 8u) + channel(pixel1, 8u) + channel(pixel2, 8u) + channel(pixel3, 8u) + 2u) / 4u);
+    let blue = i32((channel(pixel0, 0u) + channel(pixel1, 0u) + channel(pixel2, 0u) + channel(pixel3, 0u) + 2u) / 4u);
+    let u = 128 + ((-26 * red - 87 * green + 112 * blue + 128) >> 8);
+    let v = 128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8);
+    return vec2<u32>(u32(clamp(u, 16, 240)), u32(clamp(v, 16, 240)));
+}
+
+@compute @workgroup_size(16, 8, 1)
+fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let group_x = invocation.x;
+    let row = invocation.y;
+    let groups_per_row = parameters.width / 4u;
+    if group_x >= groups_per_row || row >= parameters.height {
+        return;
+    }
+
+    let input_index = row * parameters.words_per_row + group_x * 4u;
+    let pixel0 = input_words[input_index];
+    let pixel1 = input_words[input_index + 1u];
+    let pixel2 = input_words[input_index + 2u];
+    let pixel3 = input_words[input_index + 3u];
+    let luma_index = row * groups_per_row + group_x;
+    output_words[luma_index] = luma(pixel0) | (luma(pixel1) << 8u) | (luma(pixel2) << 16u) | (luma(pixel3) << 24u);
+
+    if (row & 1u) == 0u {
+        let next_index = input_index + parameters.words_per_row;
+        let next0 = input_words[next_index];
+        let next1 = input_words[next_index + 1u];
+        let next2 = input_words[next_index + 2u];
+        let next3 = input_words[next_index + 3u];
+        let uv0 = chroma(pixel0, pixel1, next0, next1);
+        let uv1 = chroma(pixel2, pixel3, next2, next3);
+        let chroma_base = parameters.width * parameters.height / 4u;
+        let chroma_index = chroma_base + (row / 2u) * groups_per_row + group_x;
+        output_words[chroma_index] = uv0.x | (uv0.y << 8u) | (uv1.x << 16u) | (uv1.y << 24u);
+    }
+}
+"#;
+
+pub(super) const NV12_COMPOSITION_SHADER: &str = r#"
 struct Tile {
     source_width: u32,
     source_height: u32,
@@ -84,6 +148,10 @@ struct Tile {
     uv_stride: u32,
     matrix: u32,
     full_range: u32,
+    transfer: u32,
+    primaries: u32,
+    _padding1: u32,
+    _padding2: u32,
 };
 
 struct Parameters {
@@ -105,6 +173,78 @@ fn load_byte(index: u32) -> u32 {
 
 fn clamp_byte(value: i32) -> u32 {
     return u32(clamp(value, 0, 255));
+}
+
+fn decode_sdr_transfer(value: f32, transfer: u32) -> f32 {
+    if transfer == 0u {
+        if value <= 0.04045 {
+            return value / 12.92;
+        }
+        return pow((value + 0.055) / 1.055, 2.4);
+    }
+    if value < 0.081 {
+        return value / 4.5;
+    }
+    return pow((value + 0.099) / 1.099, 1.0 / 0.45);
+}
+
+fn encode_srgb_transfer(value: f32) -> f32 {
+    let bounded = clamp(value, 0.0, 1.0);
+    if bounded <= 0.0031308 {
+        return bounded * 12.92;
+    }
+    return 1.055 * pow(bounded, 1.0 / 2.4) - 0.055;
+}
+
+fn convert_to_bt709_primaries(rgb: vec3<f32>, primaries: u32) -> vec3<f32> {
+    if primaries == 1u {
+        return vec3<f32>(
+            dot(vec3<f32>(0.939543, 0.050181, 0.010276), rgb),
+            dot(vec3<f32>(0.017771, 0.965793, 0.016435), rgb),
+            dot(vec3<f32>(-0.001622, -0.004370, 1.005992), rgb),
+        );
+    }
+    if primaries == 2u {
+        return vec3<f32>(
+            dot(vec3<f32>(1.044044, -0.044043, 0.0), rgb),
+            rgb.y,
+            dot(vec3<f32>(0.0, 0.011793, 0.988207), rgb),
+        );
+    }
+    if primaries == 3u {
+        return vec3<f32>(
+            dot(vec3<f32>(1.660491, -0.587641, -0.072850), rgb),
+            dot(vec3<f32>(-0.124551, 1.132900, -0.008349), rgb),
+            dot(vec3<f32>(-0.018151, -0.100579, 1.118730), rgb),
+        );
+    }
+    if primaries == 4u {
+        return vec3<f32>(
+            dot(vec3<f32>(1.224940, -0.224940, 0.0), rgb),
+            dot(vec3<f32>(-0.042057, 1.042057, 0.0), rgb),
+            dot(vec3<f32>(-0.019638, -0.078636, 1.098274), rgb),
+        );
+    }
+    if primaries == 5u {
+        return vec3<f32>(
+            dot(vec3<f32>(1.157516, -0.154962, -0.002554), rgb),
+            dot(vec3<f32>(-0.041500, 1.045568, -0.004068), rgb),
+            dot(vec3<f32>(-0.018050, -0.078578, 1.096629), rgb),
+        );
+    }
+    return rgb;
+}
+
+fn normalize_sdr_rgb(rgb: vec3<u32>, transfer: u32, primaries: u32) -> vec3<u32> {
+    let encoded = vec3<f32>(rgb) / vec3<f32>(255.0);
+    let linear = vec3<f32>(
+        decode_sdr_transfer(encoded.x, transfer),
+        decode_sdr_transfer(encoded.y, transfer),
+        decode_sdr_transfer(encoded.z, transfer),
+    );
+    let bt709 = convert_to_bt709_primaries(linear, primaries);
+    let normalized = vec3<f32>(encode_srgb_transfer(bt709.x), encode_srgb_transfer(bt709.y), encode_srgb_transfer(bt709.z));
+    return vec3<u32>(round(clamp(normalized, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(255.0)));
 }
 
 fn yuv_to_rgb(y_sample: u32, u_sample: u32, v_sample: u32, tile: Tile) -> vec3<u32> {
@@ -196,13 +336,14 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let y_index = tile.y_offset + selected_y * tile.y_stride + selected_x;
         let uv_index = tile.uv_offset + (selected_y / 2u) * tile.uv_stride + (selected_x / 2u) * 2u;
         let rgb = yuv_to_rgb(load_byte(y_index), load_byte(uv_index), load_byte(uv_index + 1u), tile);
-        pixel = 0xff000000u | (rgb.x << 16u) | (rgb.y << 8u) | rgb.z;
+        let srgb = normalize_sdr_rgb(rgb, tile.transfer, tile.primaries);
+        pixel = 0xff000000u | (srgb.x << 16u) | (srgb.y << 8u) | srgb.z;
     }
     output_pixels[output_y * parameters.output_width + output_x] = pixel;
 }
 "#;
 
-const MAX_COMPOSITION_TILES: usize = 9;
+pub(super) const MAX_COMPOSITION_TILES: usize = 9;
 const DEFAULT_MAX_COMPOSITION_SKEW_NS: u64 = 50_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,9 +366,17 @@ pub struct LinuxVulkanCompositionMetrics {
     pub tiles_composed: usize,
     pub timestamp_skew_ns: u64,
     pub source_bytes_read: u64,
+    /// Logical NV12 payload sampled directly from imported GPU DMA-BUFs.
+    pub native_source_bytes_read: u64,
+    /// Number of source DMA-BUFs imported into the compositor's Vulkan device.
+    pub native_source_imports: usize,
     pub row_pack_bytes_copied: u64,
     pub upload_bytes: u64,
     pub readback_bytes: u64,
+    /// True when the composed frame remains in an exported GPU DMA-BUF.
+    pub native_output: bool,
+    /// Why composition fell back to the CPU-backed WGPU output path.
+    pub native_composition_fallback_reason: Option<String>,
     pub compute_dispatches: u64,
     /// Source frames stay owned by the submission until the readback fence completes.
     pub source_tiles_retained_through_completion: usize,
@@ -240,7 +389,7 @@ pub struct LinuxVulkanCompositionSubmission {
 
 struct PackedNv12CompositionSources {
     bytes: Vec<u8>,
-    tiles: Vec<[u32; 12]>,
+    tiles: Vec<[u32; 16]>,
     source_bytes_read: usize,
     colorimetry: Colorimetry,
 }
@@ -260,9 +409,25 @@ pub struct LinuxVulkanVideoProcessorMetrics {
     /// Logical input payload read by a shader from an imported DMA-BUF.
     /// This is distinct from CPU read/pack and transfer counts.
     pub dma_buf_source_bytes_read: u64,
+    /// Logical input payload read by a shader from an imported Portal host allocation.
+    pub host_pointer_source_bytes_read: u64,
     pub row_pack_bytes_copied: u64,
     pub upload_bytes: u64,
+    /// Why a reusable Portal host allocation could not be imported and the
+    /// frame therefore used the measured host-upload path.
+    pub host_pointer_import_fallback_reason: Option<String>,
+    /// True when this Portal slot reused the Vulkan import created by an
+    /// earlier frame from the same PipeWire buffer allocation.
+    pub host_pointer_import_cache_hit: bool,
     pub readback_bytes: u64,
+    /// True when the processed output remains in an exported Vulkan DMA-BUF.
+    pub native_output: bool,
+    /// Why output export was unavailable when the processor used an explicit
+    /// staging readback fallback.
+    pub output_export_fallback_reason: Option<String>,
+    /// Why packed CPU/mapped input could not use the Ash host-upload path and
+    /// the processor used the WGPU upload/readback implementation instead.
+    pub input_processing_fallback_reason: Option<String>,
     pub compute_dispatches: u64,
 }
 
@@ -277,7 +442,9 @@ pub struct LinuxVulkanVideoProcessor {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    bgra_pipeline: wgpu::ComputePipeline,
     composition_pipeline: wgpu::ComputePipeline,
+    dma_buf_processor: LinuxVulkanDmaBufImporter,
     adapter_name: String,
     adapter_driver: String,
     adapter_backend: String,
@@ -329,6 +496,18 @@ impl LinuxVulkanVideoProcessor {
             compilation_options: Default::default(),
             cache: None,
         });
+        let bgra_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("BGRA to BT.709 limited NV12 compute shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BGRA_TO_NV12_SHADER)),
+        });
+        let bgra_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("BGRA to BT.709 limited NV12 conversion pipeline"),
+            layout: None,
+            module: &bgra_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let composition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("NV12 Vulkan composition shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NV12_COMPOSITION_SHADER)),
@@ -354,7 +533,9 @@ impl LinuxVulkanVideoProcessor {
             device,
             queue,
             pipeline,
+            bgra_pipeline,
             composition_pipeline,
+            dma_buf_processor: LinuxVulkanDmaBufImporter::default(),
             adapter_name: info.name,
             adapter_driver: info.driver_info,
             adapter_backend: format!("{:?}", info.backend),
@@ -533,9 +714,262 @@ impl LinuxVulkanVideoProcessor {
                 frames_processed: 1,
                 source_bytes_read: source_bytes_read as u64,
                 dma_buf_source_bytes_read: 0,
+                host_pointer_source_bytes_read: 0,
                 row_pack_bytes_copied: packed_source.len() as u64,
                 upload_bytes: packed_source.len() as u64,
+                host_pointer_import_fallback_reason: None,
+                host_pointer_import_cache_hit: false,
                 readback_bytes: output_bytes as u64,
+                native_output: false,
+                output_export_fallback_reason: None,
+                input_processing_fallback_reason: None,
+                compute_dispatches: 1,
+            },
+        })
+    }
+
+    fn process_bgra_to_nv12(
+        &self,
+        frame: &VideoFrame,
+    ) -> Result<LinuxVulkanVideoProcessSubmission, String> {
+        let metadata = frame.metadata();
+        let source_format = &metadata.format;
+        if source_format.pixel_format != PixelFormat::Bgra8 {
+            return Err(format!(
+                "Vulkan BGRA-to-NV12 processor received {:?}",
+                source_format.pixel_format
+            ));
+        }
+        let width = source_format.width;
+        let height = source_format.height;
+        if width == 0 || height == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
+            return Err(format!(
+                "Vulkan BGRA-to-NV12 requires width divisible by 4 and even height, got {width}x{height}"
+            ));
+        }
+
+        let visible_row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "BGRA row size overflow".to_owned())?;
+        let layout = source_format
+            .planes
+            .first()
+            .ok_or_else(|| "BGRA frame has no plane layout".to_owned())?;
+        let row_stride = layout.row_stride;
+        if row_stride < visible_row_bytes || !row_stride.is_multiple_of(4) {
+            return Err(format!(
+                "BGRA stride {row_stride} must be four-byte aligned and at least {visible_row_bytes}"
+            ));
+        }
+        let (plane, plane_offset) = source_plane(frame, 0, layout.offset.unwrap_or(0))?;
+        let visible_source_len = row_stride
+            .checked_mul(height as usize - 1)
+            .and_then(|prefix| prefix.checked_add(visible_row_bytes))
+            .ok_or_else(|| "BGRA plane range overflow".to_owned())?;
+        let source_end = plane_offset
+            .checked_add(visible_source_len)
+            .ok_or_else(|| "BGRA plane range overflow".to_owned())?;
+        let visible_source = plane
+            .get(plane_offset..source_end)
+            .ok_or_else(|| "BGRA plane does not contain all visible rows".to_owned())?;
+        let upload_len = row_stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| "BGRA upload size overflow".to_owned())?;
+        let upload_end = plane_offset
+            .checked_add(upload_len)
+            .ok_or_else(|| "BGRA upload range overflow".to_owned())?;
+        let (upload_source, row_pack_bytes_copied) = if let Some(source) =
+            plane.get(plane_offset..upload_end)
+        {
+            (Cow::Borrowed(source), 0_usize)
+        } else {
+            let mut packed = vec![0_u8; upload_len];
+            for row in 0..height as usize {
+                let source_start = row * row_stride;
+                let destination_start = source_start;
+                packed[destination_start..destination_start + visible_row_bytes].copy_from_slice(
+                    &visible_source[source_start..source_start + visible_row_bytes],
+                );
+            }
+            let copied = visible_row_bytes
+                .checked_mul(height as usize)
+                .ok_or_else(|| "BGRA row-pack byte count overflow".to_owned())?;
+            (Cow::Owned(packed), copied)
+        };
+
+        self.process_bgra_upload(
+            frame,
+            upload_source.as_ref(),
+            visible_row_bytes * height as usize,
+            row_pack_bytes_copied,
+            row_stride,
+        )
+    }
+
+    fn process_bgra_upload(
+        &self,
+        frame: &VideoFrame,
+        upload_source: &[u8],
+        source_bytes_read: usize,
+        row_pack_bytes_copied: usize,
+        row_stride: usize,
+    ) -> Result<LinuxVulkanVideoProcessSubmission, String> {
+        let metadata = frame.metadata();
+        let source_format = &metadata.format;
+        let width = source_format.width;
+        let height = source_format.height;
+        let luma_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "NV12 dimensions overflow addressable storage".to_owned())?;
+        let output_bytes = luma_bytes
+            .checked_add(luma_bytes / 2)
+            .ok_or_else(|| "NV12 output size overflow".to_owned())?;
+        if !output_bytes.is_multiple_of(4) {
+            return Err("NV12 output size is not aligned to a 32-bit storage word".into());
+        }
+
+        let input_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("BGRA Vulkan upload buffer"),
+            size: upload_source.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&input_buffer, 0, upload_source);
+        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("NV12 Vulkan compute output"),
+            size: output_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let parameters = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("BGRA Vulkan conversion parameters"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut parameter_bytes = [0_u8; 16];
+        parameter_bytes[0..4].copy_from_slice(&width.to_ne_bytes());
+        parameter_bytes[4..8].copy_from_slice(&height.to_ne_bytes());
+        parameter_bytes[8..12].copy_from_slice(
+            &u32::try_from(row_stride / 4)
+                .map_err(|_| "BGRA row stride exceeds Vulkan shader limits".to_owned())?
+                .to_ne_bytes(),
+        );
+        self.queue.write_buffer(&parameters, 0, &parameter_bytes);
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("BGRA to NV12 bind group"),
+            layout: &self.bgra_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("NV12 Vulkan readback buffer"),
+            size: output_bytes as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("BGRA to NV12 Vulkan command encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("BGRA to NV12 compute pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bgra_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((width / 4).div_ceil(16), height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&output_buffer, 0, &readback, 0, output_bytes as u64);
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("Vulkan readback wait failed: {error}"))?;
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("Vulkan readback callback timed out: {error}"))?
+            .map_err(|error| format!("Vulkan readback mapping failed: {error}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| format!("Vulkan readback buffer could not be mapped: {error}"))?;
+        let output = Arc::<[u8]>::from(mapped.to_vec());
+        drop(mapped);
+        readback.unmap();
+
+        let output_format = VideoFormat {
+            pixel_format: PixelFormat::Nv12,
+            width,
+            height,
+            planes: vec![
+                VideoPlaneLayout {
+                    offset: Some(0),
+                    row_stride: width as usize,
+                    rows: height as usize,
+                },
+                VideoPlaneLayout {
+                    offset: Some(luma_bytes),
+                    row_stride: width as usize,
+                    rows: (height / 2) as usize,
+                },
+            ],
+            colorimetry: Colorimetry {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Srgb,
+                matrix: MatrixCoefficients::Bt709,
+                range: ColorRange::Limited,
+            },
+            bit_depth: 8,
+        };
+        let output_frame = VideoFrame::from_cpu(
+            VideoFrameMetadata {
+                sequence: metadata.sequence,
+                timestamp_ns: metadata.timestamp_ns,
+                clock_domain: metadata.clock_domain,
+                format: output_format,
+            },
+            output,
+        )
+        .map_err(|error| format!("Vulkan produced an invalid NV12 frame: {error}"))?;
+
+        Ok(LinuxVulkanVideoProcessSubmission {
+            frame: output_frame,
+            metrics: LinuxVulkanVideoProcessorMetrics {
+                adapter_name: self.adapter_name.clone(),
+                adapter_driver: self.adapter_driver.clone(),
+                adapter_backend: self.adapter_backend.clone(),
+                frames_processed: 1,
+                source_bytes_read: source_bytes_read as u64,
+                dma_buf_source_bytes_read: 0,
+                host_pointer_source_bytes_read: 0,
+                row_pack_bytes_copied: row_pack_bytes_copied as u64,
+                upload_bytes: upload_source.len() as u64,
+                host_pointer_import_fallback_reason: None,
+                host_pointer_import_cache_hit: false,
+                readback_bytes: output_bytes as u64,
+                native_output: false,
+                output_export_fallback_reason: None,
+                input_processing_fallback_reason: None,
                 compute_dispatches: 1,
             },
         })
@@ -568,6 +1002,25 @@ impl LinuxVulkanVideoProcessor {
                 "video source timestamps differ by {timestamp_skew_ns} ns, above the {max_timestamp_skew_ns} ns composition limit"
             ));
         }
+
+        let all_native_nv12 = tiles.iter().all(|tile| {
+            tile.frame
+                .native_resource()
+                .is_some_and(|resource| resource.as_any().is::<LinuxVulkanDmaBufVideoFrame>())
+        });
+        let native_composition_fallback_reason = if all_native_nv12 {
+            match self.dma_buf_processor.compose_native_nv12(
+                width,
+                height,
+                &tiles,
+                timestamp_skew_ns,
+            ) {
+                Ok(submission) => return Ok(submission),
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
 
         let PackedNv12CompositionSources {
             bytes: mut packed_source,
@@ -604,7 +1057,7 @@ impl LinuxVulkanVideoProcessor {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let mut parameters = Vec::with_capacity(16 + MAX_COMPOSITION_TILES * 48);
+        let mut parameters = Vec::with_capacity(16 + MAX_COMPOSITION_TILES * 64);
         for value in [width, height, tiles.len() as u32, 0] {
             parameters.extend_from_slice(&value.to_le_bytes());
         }
@@ -614,7 +1067,7 @@ impl LinuxVulkanVideoProcessor {
                     parameters.extend_from_slice(&value.to_le_bytes());
                 }
             } else {
-                parameters.extend_from_slice(&[0; 48]);
+                parameters.extend_from_slice(&[0; 64]);
             }
         }
         let parameters_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -720,9 +1173,13 @@ impl LinuxVulkanVideoProcessor {
                 tiles_composed: tiles.len(),
                 timestamp_skew_ns,
                 source_bytes_read: source_bytes_read as u64,
+                native_source_bytes_read: 0,
+                native_source_imports: 0,
                 row_pack_bytes_copied: source_bytes_read as u64,
                 upload_bytes: packed_source.len() as u64,
                 readback_bytes: output_bytes as u64,
+                native_output: false,
+                native_composition_fallback_reason,
                 compute_dispatches: 1,
                 source_tiles_retained_through_completion: tiles.len(),
             },
@@ -824,20 +1281,12 @@ fn pack_nv12_composition_sources(
     let mut output = Vec::new();
     let mut parameters = Vec::with_capacity(tiles.len());
     let mut source_bytes_read = 0_usize;
-    let mut common_colorimetry = None;
-
     for (index, tile) in tiles.iter().enumerate() {
         let format = &tile.frame.metadata().format;
         let (matrix, primaries, transfer) = effective_nv12_colorimetry(format.colorimetry)?;
-        if let Some((expected_primaries, expected_transfer)) = common_colorimetry {
-            if primaries != expected_primaries || transfer != expected_transfer {
-                return Err(format!(
-                    "composition tile {index} has color primaries/transfer that differ from other tiles"
-                ));
-            }
-        } else {
-            common_colorimetry = Some((primaries, transfer));
-        }
+        let primaries = composition_primaries_code(primaries).map_err(|error| {
+            format!("composition tile {index} color primaries are unsupported: {error}")
+        })?;
 
         let width = usize::try_from(format.width)
             .map_err(|_| format!("composition tile {index} width is not addressable"))?;
@@ -888,18 +1337,23 @@ fn pack_nv12_composition_sources(
             format.width,
             matrix,
             u32::from(format.colorimetry.range == ColorRange::Full),
+            transfer,
+            primaries,
+            0,
+            0,
         ]);
     }
     align_bytes_to_word(&mut output);
-    let (primaries, transfer) = common_colorimetry
-        .ok_or_else(|| "video composition requires at least one source tile".to_owned())?;
+    if tiles.is_empty() {
+        return Err("video composition requires at least one source tile".into());
+    }
     Ok(PackedNv12CompositionSources {
         bytes: output,
         tiles: parameters,
         source_bytes_read,
         colorimetry: Colorimetry {
-            primaries,
-            transfer,
+            primaries: ColorPrimaries::Bt709,
+            transfer: TransferFunction::Srgb,
             matrix: MatrixCoefficients::Identity,
             range: ColorRange::Full,
         },
@@ -951,9 +1405,9 @@ fn align_bytes_to_word(bytes: &mut Vec<u8>) {
     }
 }
 
-fn effective_nv12_colorimetry(
+pub(super) fn effective_nv12_colorimetry(
     colorimetry: Colorimetry,
-) -> Result<(u32, ColorPrimaries, TransferFunction), String> {
+) -> Result<(u32, ColorPrimaries, u32), String> {
     let matrix = match colorimetry.matrix {
         MatrixCoefficients::Bt601 => 0,
         MatrixCoefficients::Bt709 => 1,
@@ -972,15 +1426,32 @@ fn effective_nv12_colorimetry(
         value => value,
     };
     let transfer = match colorimetry.transfer {
-        TransferFunction::Unknown => TransferFunction::Bt709,
+        TransferFunction::Srgb => 0,
+        TransferFunction::Bt709 | TransferFunction::Unknown => 1,
         TransferFunction::Pq | TransferFunction::Hlg => {
             return Err(
                 "HDR PQ/HLG NV12 composition requires tone mapping and is not supported yet".into(),
             );
         }
-        value => value,
+        transfer => {
+            return Err(format!(
+                "NV12 composition does not yet support the {transfer:?} SDR transfer function"
+            ));
+        }
     };
     Ok((matrix, primaries, transfer))
+}
+
+pub(super) fn composition_primaries_code(primaries: ColorPrimaries) -> Result<u32, String> {
+    match primaries {
+        ColorPrimaries::Bt709 => Ok(0),
+        ColorPrimaries::Bt601 | ColorPrimaries::SmpteC => Ok(1),
+        ColorPrimaries::Ebu3213 => Ok(2),
+        ColorPrimaries::Bt2020 => Ok(3),
+        ColorPrimaries::DisplayP3 => Ok(4),
+        ColorPrimaries::DciP3 => Ok(5),
+        ColorPrimaries::Unknown => Err("source primaries are unknown".into()),
+    }
 }
 
 impl GpuVideoPort for super::super::NativePlatformAdapters {
@@ -1006,7 +1477,38 @@ impl VideoProcessingPort<LinuxVulkanVideoProcessRequest> for LinuxVulkanVideoPro
         &self,
         request: LinuxVulkanVideoProcessRequest,
     ) -> Result<Self::Submission, Self::Error> {
-        self.process_yuyv_to_nv12(&request.frame)
+        let frame = &request.frame;
+        match frame.metadata().format.pixel_format {
+            PixelFormat::Yuyv | PixelFormat::Bgra8 => {
+                match self
+                    .dma_buf_processor
+                    .submit_cpu_packed_frame_processing(frame)
+                {
+                    Ok(submission) => Ok(submission),
+                    Err(upload_error) => {
+                        let fallback = match frame.metadata().format.pixel_format {
+                            PixelFormat::Yuyv => self.process_yuyv_to_nv12(frame),
+                            PixelFormat::Bgra8 => self.process_bgra_to_nv12(frame),
+                            _ => unreachable!("packed source was checked above"),
+                        };
+                        fallback
+                            .map(|mut submission| {
+                                submission.metrics.input_processing_fallback_reason =
+                                    Some(upload_error.clone());
+                                submission
+                            })
+                            .map_err(|fallback_error| {
+                                format!(
+                                    "Vulkan Ash host-upload path failed ({upload_error}); WGPU fallback failed ({fallback_error})"
+                                )
+                            })
+                    }
+                }
+            }
+            pixel_format => Err(format!(
+                "Vulkan video processor does not support {pixel_format:?} input"
+            )),
+        }
     }
 }
 

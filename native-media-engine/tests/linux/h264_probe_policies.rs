@@ -1,14 +1,57 @@
 #![cfg(target_os = "linux")]
 
+use superiorteams_media_core::codec::HardwareAccelerationPolicy;
 use superiorteams_media_platform::ffmpeg_h264_test_support as h264_test;
+use superiorteams_media_platform::linux_model::should_fallback_h264_before_output;
+
+#[test]
+fn prefer_hardware_falls_back_only_before_h264_output_is_visible() {
+    assert!(should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::PreferHardware,
+        0,
+        0,
+        false,
+    ));
+
+    assert!(!should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::RequireHardware,
+        0,
+        0,
+        false,
+    ));
+    assert!(!should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::SoftwareOnly,
+        0,
+        0,
+        false,
+    ));
+    assert!(!should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::PreferHardware,
+        1,
+        0,
+        false,
+    ));
+    assert!(!should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::PreferHardware,
+        0,
+        1,
+        false,
+    ));
+    assert!(!should_fallback_h264_before_output(
+        HardwareAccelerationPolicy::PreferHardware,
+        0,
+        0,
+        true,
+    ));
+}
 
 #[test]
 fn detects_ffmpeg_vulkan_h264_encoder_and_decoder_acceleration() {
     assert_eq!(
         h264_test::h264_hardware_names_from_listing(
-            " V....D h264_vulkan H.264/AVC (Vulkan) encoder\n V..... h264 H.264 decoder"
+            " V....D h264_vulkan H.264/AVC (Vulkan) encoder\n V..... h264_qsv H.264 (Intel Quick Sync) encoder\n V..... h264 H.264 decoder"
         ),
-        ["h264_vulkan", "h264"]
+        ["h264_vulkan", "h264_qsv", "h264"]
     );
     assert_eq!(
         h264_test::hardware_acceleration_names_from_listing(
@@ -29,6 +72,12 @@ fn keeps_hardware_fallback_diagnostics_short_and_actionable() {
     assert_eq!(
         h264_test::short_hardware_diagnostic("\n"),
         "FFmpeg did not open a hardware H.264 decode session"
+    );
+    assert_eq!(
+        h264_test::short_hardware_diagnostic(
+            "libva info: VA-API version 1.24.0\n[AVHWFramesContext] Error opening the internal VPP session"
+        ),
+        "[AVHWFramesContext] Error opening the internal VPP session"
     );
 }
 
@@ -57,6 +106,41 @@ fn vulkan_video_hardware_arguments_keep_the_upload_and_readback_explicit() {
         decoder
             .windows(2)
             .any(|pair| pair[0] == "-vf" && pair[1] == "hwdownload,format=nv12")
+    );
+}
+
+#[test]
+fn qsv_encoder_and_decoder_bind_to_the_selected_render_node() {
+    let (encoder, decoder) = h264_test::qsv_arguments();
+    assert!(
+        encoder.iter().any(|argument| {
+            argument == "qsv=superiorteams_qsv,child_device=/dev/dri/renderD128"
+        })
+    );
+    assert!(
+        encoder
+            .windows(2)
+            .any(|pair| { pair[0] == "-c:v" && pair[1] == "h264_qsv" })
+    );
+    assert!(
+        encoder
+            .windows(2)
+            .any(|pair| { pair[0] == "-vf" && pair[1] == "hwupload=extra_hw_frames=64" })
+    );
+    assert!(
+        decoder.iter().any(|argument| {
+            argument == "qsv=superiorteams_qsv,child_device=/dev/dri/renderD128"
+        })
+    );
+    assert!(
+        decoder
+            .windows(2)
+            .any(|pair| { pair[0] == "-hwaccel_output_format" && pair[1] == "qsv" })
+    );
+    assert!(
+        decoder
+            .windows(2)
+            .any(|pair| { pair[0] == "-vf" && pair[1] == "hwdownload,format=nv12" })
     );
 }
 

@@ -55,10 +55,7 @@ fn native_processing_rejects_cpu_frames_before_opening_vulkan() {
         .err()
         .expect("CPU-backed frames must take the measured upload path");
 
-    assert_eq!(
-        error,
-        "Vulkan DMA-BUF compute currently requires YUYV, got Bgra8"
-    );
+    assert_eq!(error, "CPU-backed VideoFrame has no DMA-BUF to import");
 }
 
 #[test]

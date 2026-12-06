@@ -32,12 +32,15 @@ use super::ffmpeg_h264::{
 };
 use super::{
     LinuxPipeWireNativeVideoFrame, LinuxPortalNativeVideoFrame, LinuxV4l2NativeVideoFrame,
+    LinuxVulkanDmaBufVideoFrame,
 };
+use crate::linux_model::should_fallback_h264_before_output;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinuxVideoCodecBackend {
     OpenH264Software,
     FfmpegNvenc,
+    FfmpegQsv,
     FfmpegVaapi,
     FfmpegVulkanVideo,
     FfmpegNvdec,
@@ -52,8 +55,13 @@ pub struct LinuxVideoCodecMetrics {
     pub frames_submitted: u64,
     pub frames_output: u64,
     pub frames_dropped: u64,
+    /// Software frames accepted by OpenH264 but skipped by its rate controller.
+    pub frames_skipped: u64,
     /// Bytes read from CPU storage or a retained native mapped capture buffer.
     pub source_bytes_read: u64,
+    /// GPU-to-CPU bytes materialized only when the selected encoder cannot
+    /// consume the Vulkan DMA-BUF surface directly.
+    pub gpu_readback_bytes: u64,
     /// I420 bytes written during software pixel conversion.
     pub conversion_bytes_written: u64,
     /// Annex-B bytes copied into the engine's length-prefixed packet storage.
@@ -101,7 +109,9 @@ pub struct LinuxVideoEncoder {
     frames_submitted: u64,
     frames_output: u64,
     frames_dropped: u64,
+    frames_skipped: u64,
     source_bytes_read: u64,
+    gpu_readback_bytes: u64,
     conversion_bytes_written: u64,
     encoded_packet_bytes_copied: u64,
     finished: bool,
@@ -188,18 +198,7 @@ impl VideoEncoderPort for super::super::NativePlatformAdapters {
                 "packet queue capacity and maximum packet size must be non-zero",
             ));
         }
-        let fps = config.frame_rate_numerator as f32 / config.frame_rate_denominator as f32;
-        let profile = match config.profile {
-            VideoCodecProfile::H264Baseline => Profile::Baseline,
-            VideoCodecProfile::H264Main => Profile::Main,
-            VideoCodecProfile::H264High => Profile::High,
-            _ => return Err(LinuxVideoEncoderError::UnsupportedCodec(config.codec)),
-        };
-        let encoder_config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(config.target_bitrate_bps))
-            .max_frame_rate(FrameRate::from_hz(fps))
-            .profile(profile)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(config.keyframe_interval));
+        let encoder_config = openh264_encoder_config(config)?;
         let queue = Arc::new(
             EncodedVideoPacketQueue::new(request.packet_queue_capacity, request.max_packet_bytes)
                 .map_err(|error| LinuxVideoEncoderError::PacketQueue(error.to_string()))?,
@@ -223,6 +222,9 @@ impl VideoEncoderPort for super::super::NativePlatformAdapters {
                                 H264HardwareEncoderDevice::Nvenc { .. } => {
                                     LinuxVideoCodecBackend::FfmpegNvenc
                                 }
+                                H264HardwareEncoderDevice::Qsv { .. } => {
+                                    LinuxVideoCodecBackend::FfmpegQsv
+                                }
                                 H264HardwareEncoderDevice::Vaapi { .. } => {
                                     LinuxVideoCodecBackend::FfmpegVaapi
                                 }
@@ -242,7 +244,9 @@ impl VideoEncoderPort for super::super::NativePlatformAdapters {
                                 frames_submitted: 0,
                                 frames_output: 0,
                                 frames_dropped: 0,
+                                frames_skipped: 0,
                                 source_bytes_read: 0,
+                                gpu_readback_bytes: 0,
                                 conversion_bytes_written: 0,
                                 encoded_packet_bytes_copied: 0,
                                 finished: false,
@@ -280,7 +284,9 @@ impl VideoEncoderPort for super::super::NativePlatformAdapters {
             frames_submitted: 0,
             frames_output: 0,
             frames_dropped: 0,
+            frames_skipped: 0,
             source_bytes_read: 0,
+            gpu_readback_bytes: 0,
             conversion_bytes_written: 0,
             encoded_packet_bytes_copied: 0,
             finished: false,
@@ -312,7 +318,9 @@ impl LinuxVideoEncoder {
             frames_dropped: self
                 .frames_dropped
                 .saturating_add(self.hardware_metrics.frames_dropped.load(Ordering::Relaxed)),
+            frames_skipped: self.frames_skipped,
             source_bytes_read: self.source_bytes_read,
+            gpu_readback_bytes: self.gpu_readback_bytes,
             conversion_bytes_written: self.conversion_bytes_written,
             encoded_packet_bytes_copied: self.encoded_packet_bytes_copied.saturating_add(
                 self.hardware_metrics
@@ -332,6 +340,44 @@ impl LinuxVideoEncoder {
         if self.finished {
             return Err(LinuxVideoEncoderError::EncoderFinished);
         }
+        let readback_frame = if let Some(resource) = frame.native_resource() {
+            resource
+                .as_any()
+                .downcast_ref::<LinuxVulkanDmaBufVideoFrame>()
+                .map(|native| {
+                    if native.dma_buf_fd().is_none()
+                        || frame.metadata().format.pixel_format != PixelFormat::Nv12
+                    {
+                        return Err(LinuxVideoEncoderError::InvalidFrame(
+                            "Vulkan native frame has no NV12 DMA-BUF output".into(),
+                        ));
+                    }
+                    let (native_width, native_height) = native.dimensions();
+                    if native_width != frame.metadata().format.width
+                        || native_height != frame.metadata().format.height
+                    {
+                        return Err(LinuxVideoEncoderError::InvalidFrame(
+                            "Vulkan NV12 surface dimensions do not match frame metadata".into(),
+                        ));
+                    }
+                    let bytes = native
+                        .readback_nv12()
+                        .map_err(LinuxVideoEncoderError::HardwareBackend)?;
+                    self.gpu_readback_bytes =
+                        self.gpu_readback_bytes.saturating_add(bytes.len() as u64);
+                    VideoFrame::from_cpu(frame.metadata().clone(), Arc::from(bytes)).map_err(
+                        |error| {
+                            LinuxVideoEncoderError::InvalidFrame(format!(
+                                "Vulkan NV12 readback produced invalid frame: {error}"
+                            ))
+                        },
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let frame = readback_frame.as_ref().unwrap_or(frame);
         let metadata = frame.metadata();
         let format = &metadata.format;
         if format.width != self.config.width || format.height != self.config.height {
@@ -343,19 +389,18 @@ impl LinuxVideoEncoder {
         let view = frame_view(frame)?;
         let width = format.width as usize;
         let height = format.height as usize;
-        if let Some(hardware_encoder) = self.hardware_encoder.as_mut() {
+        if self.hardware_encoder.is_some() {
             let (nv12, bytes_read) = if format.pixel_format == PixelFormat::Nv12 {
                 copy_to_tightly_packed_nv12(&view, width, height)?
             } else {
                 let (i420, bytes_read) = convert_to_i420(format, &view)?;
                 (i420_to_nv12(&i420, width, height)?, bytes_read)
             };
-            self.source_bytes_read = self.source_bytes_read.saturating_add(bytes_read as u64);
-            self.conversion_bytes_written = self
-                .conversion_bytes_written
-                .saturating_add(nv12.len() as u64);
             let duration_ns = frame_duration_ns(self.config);
-            hardware_encoder
+            let submit_result = self
+                .hardware_encoder
+                .as_mut()
+                .expect("hardware encoder is present while its submission branch is active")
                 .submit(
                     &nv12,
                     EncodedVideoPacketMetadata {
@@ -364,8 +409,49 @@ impl LinuxVideoEncoder {
                         duration_ns,
                         keyframe: None,
                     },
-                )
-                .map_err(LinuxVideoEncoderError::HardwareBackend)?;
+                );
+            if let Err(error) = submit_result {
+                // Stop and join the FFmpeg output reader before inspecting the
+                // queue/configuration. It may have been publishing a packet
+                // concurrently with the failed input write.
+                drop(self.hardware_encoder.take());
+                let stream_config_is_unset = self
+                    .stream_config
+                    .lock()
+                    .is_ok_and(|stream| stream.is_none());
+                let can_fall_back_before_output = should_fallback_h264_before_output(
+                    self.config.acceleration,
+                    self.hardware_metrics.frames_output.load(Ordering::Relaxed),
+                    self.queue.metrics().queued,
+                    !stream_config_is_unset,
+                );
+                if !can_fall_back_before_output {
+                    self.finished = true;
+                    return Err(LinuxVideoEncoderError::HardwareBackend(error));
+                }
+
+                // A failed first hardware submission is recoverable only
+                // before packets or codec configuration have escaped. Once a
+                // stream is visible to the consumer, switching encoders could
+                // silently mix incompatible H.264 parameter sets.
+                self.hardware_fallback_reason = Some(format!(
+                    "hardware encoder failed before producing output; switched to OpenH264: {error}"
+                ));
+                self.backend = LinuxVideoCodecBackend::OpenH264Software;
+                self.frames_dropped = self.frames_dropped.saturating_add(self.frames_submitted);
+                self.encoder = Some(
+                    Encoder::with_api_config(
+                        OpenH264API::from_source(),
+                        openh264_encoder_config(self.config)?,
+                    )
+                    .map_err(|error| LinuxVideoEncoderError::OpenH264(error.to_string()))?,
+                );
+                return self.encode(frame);
+            }
+            self.source_bytes_read = self.source_bytes_read.saturating_add(bytes_read as u64);
+            self.conversion_bytes_written = self
+                .conversion_bytes_written
+                .saturating_add(nv12.len() as u64);
             self.frames_submitted = self.frames_submitted.saturating_add(1);
             return Ok(());
         }
@@ -392,6 +478,7 @@ impl LinuxVideoEncoder {
         bitstream.write_vec(&mut annex_b);
         if annex_b.is_empty() {
             self.frames_submitted = self.frames_submitted.saturating_add(1);
+            self.frames_skipped = self.frames_skipped.saturating_add(1);
             return Ok(());
         }
         let nals = split_annex_b(&annex_b)?;
@@ -529,6 +616,9 @@ impl VideoDecoderPort for super::super::NativePlatformAdapters {
                             let backend = match device {
                                 H264HardwareDecoderDevice::Nvdec { .. } => {
                                     LinuxVideoCodecBackend::FfmpegNvdec
+                                }
+                                H264HardwareDecoderDevice::Qsv { .. } => {
+                                    LinuxVideoCodecBackend::FfmpegQsv
                                 }
                                 H264HardwareDecoderDevice::Vaapi { .. } => {
                                     LinuxVideoCodecBackend::FfmpegVaapi
@@ -974,6 +1064,35 @@ fn frame_duration_ns(config: VideoEncoderConfig) -> u64 {
     (1_000_000_000_u128.saturating_mul(config.frame_rate_denominator as u128)
         / config.frame_rate_numerator as u128)
         .min(u64::MAX as u128) as u64
+}
+
+fn openh264_encoder_config(
+    config: VideoEncoderConfig,
+) -> Result<EncoderConfig, LinuxVideoEncoderError> {
+    if config.frame_rate_numerator == 0
+        || config.frame_rate_denominator == 0
+        || config.target_bitrate_bps == 0
+        || config.keyframe_interval == 0
+    {
+        return Err(LinuxVideoEncoderError::InvalidConfiguration(
+            "frame rate, bitrate, and keyframe interval must be non-zero",
+        ));
+    }
+    let profile = match config.profile {
+        VideoCodecProfile::H264Baseline => Profile::Baseline,
+        VideoCodecProfile::H264Main => Profile::Main,
+        VideoCodecProfile::H264High => Profile::High,
+        _ => return Err(LinuxVideoEncoderError::UnsupportedCodec(config.codec)),
+    };
+    let fps = config.frame_rate_numerator as f32 / config.frame_rate_denominator as f32;
+    Ok(EncoderConfig::new()
+        .bitrate(BitRate::from_bps(config.target_bitrate_bps))
+        .max_frame_rate(FrameRate::from_hz(fps))
+        // Preserve bitrate control; rate-control skips are tracked separately
+        // from frames dropped by the engine's bounded packet queue.
+        .skip_frames(true)
+        .profile(profile)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(config.keyframe_interval)))
 }
 
 fn split_annex_b(data: &[u8]) -> Result<Vec<&[u8]>, LinuxVideoEncoderError> {

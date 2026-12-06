@@ -157,6 +157,7 @@ fn public_video_service_encodes_and_decodes_h264_with_hardware_or_explicit_fallb
         encoder_backend,
         LinuxVideoCodecBackend::OpenH264Software
             | LinuxVideoCodecBackend::FfmpegNvenc
+            | LinuxVideoCodecBackend::FfmpegQsv
             | LinuxVideoCodecBackend::FfmpegVulkanVideo
             | LinuxVideoCodecBackend::FfmpegVaapi
     ));
@@ -177,7 +178,17 @@ fn public_video_service_encodes_and_decodes_h264_with_hardware_or_explicit_fallb
     engine.video().finish_encoder(&mut encoder).unwrap();
     let packets: Vec<_> =
         std::iter::from_fn(|| engine.video().try_next_encoded_packet(&encoder)).collect();
+    let encoder_metrics = encoder.metrics();
     assert_eq!(packets.len(), 3);
+    assert_eq!(encoder_metrics.frames_submitted, 3);
+    assert_eq!(encoder_metrics.frames_output, packets.len() as u64);
+    assert_eq!(
+        encoder_metrics.frames_submitted,
+        encoder_metrics.frames_output
+            + encoder_metrics.frames_skipped
+            + encoder_metrics.frames_dropped,
+        "each source frame must be emitted, skipped by rate control, or dropped by the bounded queue"
+    );
     let stream_config = encoder
         .stream_config()
         .expect("SPS/PPS should be published");
@@ -204,6 +215,7 @@ fn public_video_service_encodes_and_decodes_h264_with_hardware_or_explicit_fallb
             assert!(matches!(
                 decoder.backend(),
                 LinuxVideoCodecBackend::FfmpegNvdec
+                    | LinuxVideoCodecBackend::FfmpegQsv
                     | LinuxVideoCodecBackend::FfmpegVulkanVideo
                     | LinuxVideoCodecBackend::FfmpegVaapi
             ));
@@ -237,6 +249,7 @@ fn public_video_service_encodes_and_decodes_h264_with_hardware_or_explicit_fallb
                 .is_some_and(|reason| reason.contains("hardware decoder"))
         ),
         LinuxVideoCodecBackend::FfmpegNvdec
+        | LinuxVideoCodecBackend::FfmpegQsv
         | LinuxVideoCodecBackend::FfmpegVulkanVideo
         | LinuxVideoCodecBackend::FfmpegVaapi => {
             assert!(decoder.hardware_fallback_reason().is_none());
@@ -265,6 +278,7 @@ fn public_video_service_encodes_and_decodes_h264_with_hardware_or_explicit_fallb
                 .is_some_and(|reason| reason.contains("hardware encoder"))
         ),
         LinuxVideoCodecBackend::FfmpegNvenc
+        | LinuxVideoCodecBackend::FfmpegQsv
         | LinuxVideoCodecBackend::FfmpegVulkanVideo
         | LinuxVideoCodecBackend::FfmpegVaapi => {
             assert!(metrics.hardware_fallback_reason.is_none());
@@ -299,6 +313,7 @@ fn linux_h264_encoder_fails_closed_when_hardware_is_required() {
             assert!(matches!(
                 encoder.backend(),
                 LinuxVideoCodecBackend::FfmpegNvenc
+                    | LinuxVideoCodecBackend::FfmpegQsv
                     | LinuxVideoCodecBackend::FfmpegVulkanVideo
                     | LinuxVideoCodecBackend::FfmpegVaapi
             ));

@@ -221,22 +221,8 @@ pub enum LinuxCameraDeviceAccess {
 /// Enumerates V4L2 capture nodes without starting streams or changing device
 /// state. Inaccessible nodes remain in the result with their failure category.
 pub fn discover_v4l2_cameras() -> io::Result<Vec<LinuxCameraDeviceInfo>> {
-    let mut paths = fs::read_dir("/dev")?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix("video"))
-                .is_some_and(|index| {
-                    !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
-                })
-        })
-        .collect::<Vec<_>>();
-    paths.sort();
-
     let mut devices = Vec::new();
-    for path in paths {
+    for path in v4l2_video_paths()? {
         let stable_id = stable_v4l2_id(&path);
         let fallback_label = path
             .file_name()
@@ -441,6 +427,62 @@ fn stable_v4l2_id(path: &Path) -> Option<String> {
     let device = fs::canonicalize(sysfs_node.join("device")).ok()?;
     let index = fs::read_to_string(sysfs_node.join("index")).ok()?;
     Some(format!("v4l2:{}:{}", device.display(), index.trim()))
+}
+
+fn v4l2_video_paths() -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir("/dev")?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("video"))
+                .is_some_and(|index| {
+                    !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    Ok(paths)
+}
+
+fn select_v4l2_recovery_path(
+    requested_path: &Path,
+    expected_stable_id: Option<&str>,
+    candidates: &[(PathBuf, Option<String>)],
+) -> Option<PathBuf> {
+    let Some(expected_stable_id) = expected_stable_id.filter(|id| !id.is_empty()) else {
+        return Some(requested_path.to_path_buf());
+    };
+    candidates
+        .iter()
+        .find(|(_, candidate_id)| candidate_id.as_deref() == Some(expected_stable_id))
+        .map(|(path, _)| path.clone())
+}
+
+fn resolve_v4l2_recovery_path(
+    requested_path: &Path,
+    expected_stable_id: Option<&str>,
+) -> Result<PathBuf, LinuxV4l2CaptureError> {
+    let Some(expected_stable_id) = expected_stable_id else {
+        return Ok(requested_path.to_path_buf());
+    };
+    let paths = v4l2_video_paths()
+        .map_err(|error| map_io_error("enumerate V4L2 devices during recovery", error))?;
+    let candidates = paths
+        .into_iter()
+        .map(|path| {
+            let stable_id = stable_v4l2_id(&path);
+            (path, stable_id)
+        })
+        .collect::<Vec<_>>();
+    select_v4l2_recovery_path(requested_path, Some(expected_stable_id), &candidates).ok_or_else(
+        || LinuxV4l2CaptureError::DeviceOpen {
+            path: requested_path.display().to_string(),
+            class: LinuxV4l2FailureClass::Disconnected,
+            reason: format!("device with stable identity {expected_stable_id} has not reappeared"),
+        },
+    )
 }
 
 fn classify_inventory_io_error(error: io::Error) -> LinuxCameraDeviceAccess {
@@ -983,6 +1025,7 @@ impl LinuxV4l2Capture {
         mode_restore.complete(Ok(()));
         let worker_mode_restore = Arc::clone(&mode_restore);
         let worker_path = path.clone();
+        let worker_stable_id = stable_v4l2_id(&path);
         let worker = thread::Builder::new()
             .name("superiorteams-v4l2-camera".to_owned())
             .spawn(move || {
@@ -992,6 +1035,7 @@ impl LinuxV4l2Capture {
                     requested_mode,
                     mode_restore: worker_mode_restore,
                     stored_identity: Mutex::new(None),
+                    stable_id: worker_stable_id,
                     started_once: std::sync::atomic::AtomicBool::new(false),
                     fault_injection: V4l2TestFaultInjection::from_environment(),
                 };
@@ -999,13 +1043,31 @@ impl LinuxV4l2Capture {
                 loop {
                     let successful_recoveries_before =
                         worker_metrics.successful_recoveries.load(Ordering::Relaxed);
-                    let result = capture_worker(
-                        worker_path.clone(),
-                        Arc::clone(&worker_frames),
-                        Arc::clone(&worker_metrics),
-                        control.requested_mode,
-                        &control,
-                    );
+                    let result = if control.started_once.load(Ordering::Acquire) {
+                        resolve_v4l2_recovery_path(&worker_path, control.stable_id.as_deref())
+                            .and_then(|attempt_path| {
+                                if attempt_path != worker_path {
+                                    worker_metrics
+                                        .recovery_path_redirects
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                capture_worker(
+                                    attempt_path,
+                                    Arc::clone(&worker_frames),
+                                    Arc::clone(&worker_metrics),
+                                    control.requested_mode,
+                                    &control,
+                                )
+                            })
+                    } else {
+                        capture_worker(
+                            worker_path.clone(),
+                            Arc::clone(&worker_frames),
+                            Arc::clone(&worker_metrics),
+                            control.requested_mode,
+                            &control,
+                        )
+                    };
                     let successful_recoveries_after =
                         worker_metrics.successful_recoveries.load(Ordering::Relaxed);
                     if successful_recoveries_after > successful_recoveries_before {
@@ -1118,6 +1180,7 @@ impl LinuxV4l2Capture {
             recovery_attempts: self.metrics.recovery_attempts.load(Ordering::Relaxed),
             successful_recoveries: self.metrics.successful_recoveries.load(Ordering::Relaxed),
             recovery_failures: self.metrics.recovery_failures.load(Ordering::Relaxed),
+            recovery_path_redirects: self.metrics.recovery_path_redirects.load(Ordering::Relaxed),
             recovery_stale_frames_flushed: self
                 .metrics
                 .recovery_stale_frames_flushed
@@ -1179,6 +1242,9 @@ pub struct LinuxV4l2CaptureMetrics {
     pub successful_recoveries: u64,
     /// Reopen attempts that failed before the bounded retry budget ended.
     pub recovery_failures: u64,
+    /// Reopen attempts redirected to a new `/dev/videoN` node matching the
+    /// original stable V4L2 identity.
+    pub recovery_path_redirects: u64,
     /// Queued frames discarded after disconnect so stale frames do not cross recovery.
     pub recovery_stale_frames_flushed: u64,
     pub queue: VideoFrameQueueMetrics,
@@ -1201,6 +1267,7 @@ struct CaptureStats {
     recovery_attempts: AtomicU64,
     successful_recoveries: AtomicU64,
     recovery_failures: AtomicU64,
+    recovery_path_redirects: AtomicU64,
     recovery_stale_frames_flushed: AtomicU64,
 }
 
@@ -1973,6 +2040,7 @@ struct V4l2CaptureWorkerControl {
     requested_mode: Option<LinuxV4l2CaptureModeRequest>,
     mode_restore: Arc<ModeRestoreTracker>,
     stored_identity: Mutex<Option<V4l2DeviceIdentity>>,
+    stable_id: Option<String>,
     started_once: std::sync::atomic::AtomicBool,
     fault_injection: V4l2TestFaultInjection,
 }
@@ -3256,6 +3324,19 @@ pub mod test_support {
             validate_or_store_device_identity(&stored, &capabilities(bus))?;
         }
         validate_or_store_device_identity(&stored, &capabilities(candidate_bus))
+    }
+
+    pub fn select_recovery_path(
+        requested_path: &str,
+        expected_stable_id: Option<&str>,
+        candidates: &[(&str, Option<&str>)],
+    ) -> Option<String> {
+        let candidates = candidates
+            .iter()
+            .map(|(path, stable_id)| (PathBuf::from(path), stable_id.map(str::to_owned)))
+            .collect::<Vec<_>>();
+        select_v4l2_recovery_path(Path::new(requested_path), expected_stable_id, &candidates)
+            .map(|path| path.display().to_string())
     }
 
     pub fn is_recoverable_disconnect(case: RecoveryErrorCase) -> bool {

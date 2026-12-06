@@ -7,6 +7,7 @@ use std::{
 
 use superiorteams_media_core::{
     clock::TimestampClockDomain,
+    codec::{HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig},
     frame::{
         ColorPrimaries, ColorRange, FrameRotation, FrameTransform, MatrixCoefficients,
         NativeResourceKind, PixelFormat, TransferFunction, VideoFrameError,
@@ -14,7 +15,8 @@ use superiorteams_media_core::{
     video_queue::VideoFrameQueueError,
 };
 use superiorteams_media_engine::{
-    CameraAccess, LinuxCameraCaptureRequest, LinuxVulkanVideoProcessRequest, MediaEngine,
+    CameraAccess, LinuxCameraCaptureRequest, LinuxVideoDecoderRequest, LinuxVideoEncoderRequest,
+    LinuxVulkanVideoProcessRequest, MediaEngine,
 };
 use superiorteams_media_platform::{
     LinuxCameraDeviceAccess, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureModeRequest,
@@ -231,6 +233,42 @@ fn disconnect_recovery_is_limited_to_disconnected_errors() {
     assert!(!v4l2_test_support::is_recoverable_disconnect(
         RecoveryErrorCase::DeviceBusy
     ));
+}
+
+#[test]
+fn reconnect_selects_the_same_camera_when_kernel_video_node_changes() {
+    let selected = v4l2_test_support::select_recovery_path(
+        "/dev/video0",
+        Some("v4l2:by-id:integrated-camera"),
+        &[
+            ("/dev/video0", Some("v4l2:by-id:another-camera")),
+            ("/dev/video4", Some("v4l2:by-id:integrated-camera")),
+        ],
+    );
+
+    assert_eq!(selected.as_deref(), Some("/dev/video4"));
+}
+
+#[test]
+fn reconnect_does_not_redirect_to_a_different_camera_or_guess_without_identity() {
+    let requested = "/dev/video0";
+    let candidates = &[
+        ("/dev/video0", Some("v4l2:by-id:another-camera")),
+        ("/dev/video4", Some("v4l2:by-id:third-camera")),
+    ];
+
+    assert_eq!(
+        v4l2_test_support::select_recovery_path(
+            requested,
+            Some("v4l2:by-id:integrated-camera"),
+            candidates,
+        ),
+        None
+    );
+    assert_eq!(
+        v4l2_test_support::select_recovery_path(requested, None, candidates).as_deref(),
+        Some(requested)
+    );
 }
 
 #[test]
@@ -544,10 +582,12 @@ fn v4l2_camera_stream_delivers_retained_mmap_frames_and_stops() {
                 assert!(native.metrics.dma_buf_source_bytes_read > 0);
                 assert_eq!(native.metrics.row_pack_bytes_copied, 0);
                 assert_eq!(native.metrics.upload_bytes, 0);
-                assert_eq!(
-                    native.metrics.readback_bytes,
-                    u64::from(format.width * format.height) * 3 / 2
+                assert!(
+                    native.metrics.native_output,
+                    "Vulkan output should remain a DMA-BUF surface: {:?}",
+                    native.metrics.output_export_fallback_reason
                 );
+                assert_eq!(native.metrics.readback_bytes, 0);
 
                 let processor = engine
                     .video()
@@ -562,17 +602,95 @@ fn v4l2_camera_stream_delivers_retained_mmap_frames_and_stops() {
                         },
                     )
                     .expect("the measured upload path should process the same source frame");
+                let native_readback = importer
+                    .readback_nv12_frame(&native.frame)
+                    .expect("explicit parity check should read back the native NV12 surface");
+                let uploaded_readback = if uploaded.metrics.native_output {
+                    importer
+                        .readback_nv12_frame(&uploaded.frame)
+                        .expect("host-upload parity check should read back its native NV12 surface")
+                } else {
+                    uploaded.frame.clone()
+                };
+                assert!(
+                    native_readback.cpu_bytes() == uploaded_readback.cpu_bytes(),
+                    "direct DMA-BUF conversion must match the explicit host-upload conversion"
+                );
+
+                let output_format = &native.frame.metadata().format;
+                let config = VideoEncoderConfig::new(
+                    VideoCodec::H264,
+                    VideoCodecProfile::H264Baseline,
+                    output_format.width,
+                    output_format.height,
+                    10,
+                    1,
+                    2_000_000,
+                    10,
+                    HardwareAccelerationPolicy::PreferHardware,
+                )
+                .expect("captured NV12 dimensions should form an H.264 configuration");
+                let mut encoder = engine
+                    .video()
+                    .open_encoder(LinuxVideoEncoderRequest {
+                        config,
+                        packet_queue_capacity: 4,
+                        max_packet_bytes: 4 * 1024 * 1024,
+                    })
+                    .expect("hardware H.264 or its explicit software fallback should open");
+                engine
+                    .video()
+                    .submit_encoder_frame(&mut encoder, &native.frame)
+                    .expect("encoder should consume the GPU-resident Vulkan NV12 frame");
+                engine.video().finish_encoder(&mut encoder).unwrap();
+                let packets: Vec<_> =
+                    std::iter::from_fn(|| engine.video().try_next_encoded_packet(&encoder))
+                        .collect();
                 assert_eq!(
-                    native.frame.cpu_bytes(),
-                    uploaded.frame.cpu_bytes(),
-                    "direct DMA-BUF conversion must match the explicit upload conversion"
+                    packets.len(),
+                    1,
+                    "the native output frame should encode once"
+                );
+                assert_eq!(
+                    encoder.metrics().gpu_readback_bytes,
+                    u64::from(output_format.width * output_format.height) * 3 / 2,
+                    "the software-compatible codec boundary should count one explicit GPU readback"
+                );
+                let stream_config = encoder
+                    .stream_config()
+                    .expect("the encoded native frame should publish H.264 parameters");
+                let mut decoder = engine
+                    .video()
+                    .open_decoder(LinuxVideoDecoderRequest {
+                        stream_config,
+                        acceleration: HardwareAccelerationPolicy::PreferHardware,
+                        frame_queue_capacity: 4,
+                    })
+                    .expect("hardware H.264 or its explicit software fallback should decode");
+                for packet in &packets {
+                    engine
+                        .video()
+                        .submit_decoder_packet(&mut decoder, packet)
+                        .unwrap();
+                }
+                engine.video().finish_decoder(&mut decoder).unwrap();
+                let decoded: Vec<_> =
+                    std::iter::from_fn(|| engine.video().try_next_decoded_frame(&decoder))
+                        .collect();
+                assert_eq!(decoded.len(), 1);
+                assert_eq!(
+                    decoded[0].metadata().format.pixel_format,
+                    PixelFormat::Nv12,
+                    "the encoded GPU output should complete a local H.264 roundtrip"
                 );
                 println!(
-                    "Direct DMA-BUF Vulkan compute parity passed: device={} source_bytes={} upload_bytes={} readback_bytes={}",
+                    "Direct DMA-BUF Vulkan→native NV12→H.264→decode passed: device={} shader_source_bytes={} processing_upload_bytes={} processing_readback_bytes={} encoder_gpu_readback_bytes={} backend={:?}",
                     native.metrics.adapter_name,
                     native.metrics.dma_buf_source_bytes_read,
                     native.metrics.upload_bytes,
                     native.metrics.readback_bytes,
+                    encoder.metrics().gpu_readback_bytes,
+                    encoder.backend(),
                 );
             }
             Err(reason) => {

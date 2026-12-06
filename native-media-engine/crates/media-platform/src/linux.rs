@@ -94,6 +94,7 @@ pub use video_codec::{
 };
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImage;
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImporter;
+pub(super) use vulkan_dmabuf::LinuxVulkanDmaBufVideoFrame;
 #[cfg(feature = "test-fault-injection")]
 pub use vulkan_dmabuf::test_support as vulkan_dmabuf_test_support;
 #[cfg(feature = "test-fault-injection")]
@@ -1270,6 +1271,7 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
         Ok(device) => {
             let backend = match device {
                 ffmpeg_h264::H264HardwareDecoderDevice::Nvdec { .. } => "nvdec:h264",
+                ffmpeg_h264::H264HardwareDecoderDevice::Qsv { .. } => "qsv:h264",
                 ffmpeg_h264::H264HardwareDecoderDevice::VulkanVideo { .. } => "vulkan-video:h264",
                 ffmpeg_h264::H264HardwareDecoderDevice::Vaapi { .. } => "vaapi:h264",
             };
@@ -1303,8 +1305,8 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
     let encoder_probe = superiorteams_media_core::codec::VideoEncoderConfig::new(
         superiorteams_media_core::codec::VideoCodec::H264,
         superiorteams_media_core::codec::VideoCodecProfile::H264Baseline,
-        64,
-        48,
+        640,
+        480,
         30,
         1,
         250_000,
@@ -1318,6 +1320,9 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
             let backend = match device {
                 ffmpeg_h264::H264HardwareEncoderDevice::Nvenc { cuda_ordinal } => {
                     format!("nvenc:cuda:{cuda_ordinal}")
+                }
+                ffmpeg_h264::H264HardwareEncoderDevice::Qsv { render_node } => {
+                    format!("qsv:{}", render_node.display())
                 }
                 ffmpeg_h264::H264HardwareEncoderDevice::VulkanVideo {
                     physical_device_index,
@@ -1508,6 +1513,9 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
         let nvdec_reason = match &decoder_probe {
             Ok(ffmpeg_h264::H264HardwareDecoderDevice::Nvdec { .. }) => {
                 "FFmpeg decoded one synthetic H.264 frame with NVDEC".to_owned()
+            }
+            Ok(ffmpeg_h264::H264HardwareDecoderDevice::Qsv { .. }) => {
+                "FFmpeg selected Intel Quick Sync; NVDEC was not selected".to_owned()
             }
             Ok(ffmpeg_h264::H264HardwareDecoderDevice::Vaapi { .. }) => {
                 "FFmpeg selected VA-API; NVDEC was not selected".to_owned()
