@@ -8,6 +8,7 @@ use superiorteams_media_platform::linux_model::{
 };
 
 #[test]
+#[ignore = "requires a live PipeWire registry; this is a desktop integration check, not a headless CI test"]
 fn microphone_inventory_reads_pipewire_registry_without_starting_a_stream() {
     let devices = MediaEngine::for_host()
         .devices()

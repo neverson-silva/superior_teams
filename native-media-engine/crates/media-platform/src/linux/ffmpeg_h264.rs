@@ -166,7 +166,11 @@ pub(super) fn probe_h264_hardware_decoder(
     width: u32,
     height: u32,
 ) -> Result<H264HardwareDecoderDevice, String> {
-    let decoder_names = ffmpeg_h264_decoder_names()?;
+    let decoder_names = ffmpeg_h264_decoder_names().map_err(|reason| {
+        format!(
+            "no usable Linux H.264 hardware decoder was found: FFmpeg decoder enumeration failed: {reason}"
+        )
+    })?;
     let has_native_h264 = decoder_names.iter().any(|name| name == "h264");
     let has_cuvid = decoder_names.iter().any(|name| name == "h264_cuvid");
     let has_vulkan_hwaccel = has_native_h264
@@ -1677,8 +1681,8 @@ fn rbsp_bit(bytes: &[u8], index: usize) -> Option<u8> {
         .map(|byte| (byte >> (7 - index % 8)) & 1)
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(feature = "test-fault-injection")]
+pub mod test_support {
     use super::{
         AnnexBAccessUnitParser, EncoderInput, H264HardwareDecoderDevice, H264HardwareEncoderDevice,
         ffmpeg_decoder_arguments, ffmpeg_encoder_arguments, h264_first_mb_in_slice,
@@ -1689,34 +1693,27 @@ mod tests {
         HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
     };
 
-    #[test]
-    fn detects_ffmpeg_vulkan_h264_encoder_and_decoder_acceleration() {
-        assert_eq!(
-            parse_ffmpeg_h264_codec_names(
-                " V....D h264_vulkan H.264/AVC (Vulkan) encoder\n V..... h264 H.264 decoder"
-            ),
-            ["h264_vulkan", "h264"]
-        );
-        assert_eq!(
-            parse_ffmpeg_hwaccel_names("Hardware acceleration methods:\nvaapi\nvulkan\ncuda\n"),
-            ["vaapi", "vulkan", "cuda"]
-        );
+    pub fn h264_hardware_names_from_listing(listing: &str) -> Vec<String> {
+        parse_ffmpeg_h264_codec_names(listing)
     }
 
-    #[test]
-    fn keeps_hardware_fallback_diagnostics_short_and_actionable() {
-        assert_eq!(
-            short_diagnostic("\n[h264_vulkan] Device lacks VK_KHR_video_encode_queue\nsecond line"),
-            "[h264_vulkan] Device lacks VK_KHR_video_encode_queue"
-        );
-        assert_eq!(
-            short_diagnostic("\n"),
-            "FFmpeg did not open a hardware H.264 decode session"
-        );
+    pub fn hardware_acceleration_names_from_listing(listing: &str) -> Vec<String> {
+        parse_ffmpeg_hwaccel_names(listing)
     }
 
-    #[test]
-    fn vulkan_video_hardware_arguments_keep_the_upload_and_readback_explicit() {
+    pub fn h264_decoder_names_from_listing(listing: &str) -> Vec<String> {
+        parse_ffmpeg_decoder_names(listing)
+    }
+
+    pub fn short_hardware_diagnostic(output: &str) -> String {
+        short_diagnostic(output)
+    }
+
+    pub fn first_macroblock_in_slice(data: &[u8]) -> Option<u32> {
+        h264_first_mb_in_slice(data)
+    }
+
+    pub fn vulkan_video_arguments() -> (Vec<String>, Vec<String>) {
         let config = VideoEncoderConfig::new(
             VideoCodec::H264,
             VideoCodecProfile::H264Baseline,
@@ -1728,8 +1725,8 @@ mod tests {
             10,
             HardwareAccelerationPolicy::PreferHardware,
         )
-        .unwrap();
-        let encoder_args = ffmpeg_encoder_arguments(
+        .expect("test encoder configuration should be valid");
+        let encoder = ffmpeg_encoder_arguments(
             &H264HardwareEncoderDevice::VulkanVideo {
                 physical_device_index: 2,
             },
@@ -1737,21 +1734,7 @@ mod tests {
             EncoderInput::RawPipe,
             false,
         );
-        assert!(encoder_args.windows(2).any(|pair| {
-            pair[0] == "-init_hw_device" && pair[1] == "vulkan=superiorteams_vulkan:2"
-        }));
-        assert!(
-            encoder_args
-                .windows(2)
-                .any(|pair| { pair[0] == "-c:v" && pair[1] == "h264_vulkan" })
-        );
-        assert!(
-            encoder_args
-                .windows(2)
-                .any(|pair| { pair[0] == "-vf" && pair[1] == "hwupload" })
-        );
-
-        let decoder_args = ffmpeg_decoder_arguments(
+        let decoder = ffmpeg_decoder_arguments(
             &H264HardwareDecoderDevice::VulkanVideo {
                 physical_device_index: 2,
             },
@@ -1759,76 +1742,26 @@ mod tests {
             48,
             false,
         );
-        assert!(
-            decoder_args
-                .windows(2)
-                .any(|pair| { pair[0] == "-hwaccel_output_format" && pair[1] == "vulkan" })
-        );
-        assert!(
-            decoder_args
-                .windows(2)
-                .any(|pair| { pair[0] == "-vf" && pair[1] == "hwdownload,format=nv12" })
-        );
+        (encoder, decoder)
     }
 
-    #[test]
-    fn parses_first_macroblock_exp_golomb_values() {
-        assert_eq!(h264_first_mb_in_slice(&[0x65, 0x80]), Some(0));
-        assert_eq!(h264_first_mb_in_slice(&[0x41, 0x40]), Some(1));
-        assert_eq!(h264_first_mb_in_slice(&[0x41, 0x60]), Some(2));
-    }
-
-    #[test]
-    fn distinguishes_native_and_external_h264_decoders_in_ffmpeg_listing() {
-        let names = parse_ffmpeg_decoder_names(
-            " V..... h264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n\
-              V..... h264_cuvid Nvidia CUVID H.264 decoder\n\
-              V....D libopenh264 OpenH264 H.264 decoder\n\
-              A..... aac AAC audio decoder\n",
-        );
-        assert_eq!(names, ["h264", "h264_cuvid", "libopenh264"]);
-    }
-
-    #[test]
-    fn groups_annex_b_units_across_split_start_codes() {
-        let chunks: [&[u8]; 5] = [
-            &[0x00, 0x00],
-            &[0x01, 0x09, 0xf0, 0x00, 0x00],
-            &[0x01, 0x67, 0x42, 0x00, 0x1e, 0x00, 0x00, 0x01],
-            &[0x68, 0xce, 0x06, 0xe2, 0x00, 0x00, 0x00, 0x01, 0x65, 0x80],
-            &[0x00, 0x00, 0x01, 0x09, 0xf0, 0x00, 0x00, 0x01, 0x41, 0x80],
-        ];
+    pub fn annex_b_access_unit_nals(chunks: &[&[u8]]) -> Result<Vec<Vec<Vec<u8>>>, String> {
         let mut parser = AnnexBAccessUnitParser::default();
         let mut access_units = Vec::new();
         for chunk in chunks {
             parser
                 .push(chunk, |nals| {
-                    access_units.push(nals);
+                    access_units.push(nals.iter().map(|nal| nal.to_vec()).collect());
                     Ok(())
                 })
-                .unwrap();
+                .map_err(|error| error.to_string())?;
         }
         parser
             .finish(|nals| {
-                access_units.push(nals);
+                access_units.push(nals.iter().map(|nal| nal.to_vec()).collect());
                 Ok(())
             })
-            .unwrap();
-
-        assert_eq!(access_units.len(), 2);
-        assert_eq!(
-            access_units[0]
-                .iter()
-                .map(|nal| nal[0] & 0x1f)
-                .collect::<Vec<_>>(),
-            [9, 7, 8, 5]
-        );
-        assert_eq!(
-            access_units[1]
-                .iter()
-                .map(|nal| nal[0] & 0x1f)
-                .collect::<Vec<_>>(),
-            [9, 1]
-        );
+            .map_err(|error| error.to_string())?;
+        Ok(access_units)
     }
 }

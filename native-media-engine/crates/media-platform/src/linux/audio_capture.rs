@@ -497,9 +497,9 @@ impl LinuxPipeWireAudioCapture {
             let target_object = target_object.to_owned();
             thread::Builder::new()
                 .name(if captures_sink_monitor {
-                    "superiorteams-pipewire-monitor".into()
+                    "st-pw-monitor".into()
                 } else {
-                    "superiorteams-pipewire-audio".into()
+                    "st-pw-capture".into()
                 })
                 .spawn(move || {
                     run_pipewire_audio_worker(
@@ -1162,7 +1162,9 @@ fn run_pipewire_audio_worker_once(
                 spa::pod::Value::Int(AUDIO_QUEUE_CAPACITY as i32),
             ),
             spa::pod::Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_metaType,
+                // Older libspa bindings omit this generated enum symbol even
+                // though the C SPA enum includes it immediately after dataType.
+                spa::sys::SPA_PARAM_BUFFERS_dataType + 1,
                 spa::pod::Value::Int(1_i32 << spa::sys::SPA_META_Header),
             ),
         ],

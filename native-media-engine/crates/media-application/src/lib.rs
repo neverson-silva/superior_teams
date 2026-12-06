@@ -16,8 +16,8 @@ pub use ports::camera_video::{
 };
 pub use ports::foundation::{CapabilityDiscoveryPort, DeviceInventoryPort, PermissionPort};
 pub use ports::gpu_video::{
-    GpuVideoPort, NativeFrameImportPort, VideoCompositorPort, VideoPresentationPort,
-    VideoProcessingPort,
+    GpuVideoPort, NativeFrameImportPort, NativeFrameProcessingPort, VideoCompositorPort,
+    VideoPresentationPort, VideoProcessingPort,
 };
 pub use ports::screen_sharing::{
     ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,

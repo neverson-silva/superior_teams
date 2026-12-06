@@ -1,0 +1,23 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:16:42-03:00",
+  "test": "live Vulkan compute on NVIDIA MX450 plus H.264 software fallback roundtrip",
+  "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_vulkan_yuyv_to_nv12 vulkan_processed_frames_complete_h264_encode_decode_with_explicit_fallback -- --ignored --exact --nocapture",
+  "result": "passed",
+  "source_frames": "synthetic YUYV 64x48",
+  "vulkan": {
+    "adapter": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "frames_processed": 3,
+    "upload_bytes": 18432,
+    "readback_bytes": 13824
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_frames": 3,
+    "decoded_frames": 3
+  },
+  "hardware_codec_probe": "run-20.json",
+  "media_saved": false
+}

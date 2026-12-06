@@ -324,6 +324,9 @@ impl<S: ManagedMediaSessionPort, A: ManagedMediaSessionPort> ManagedScreenAudioC
         &self.audio
     }
 
+    /// Provides independent lifecycle control for the system-audio track.
+    /// Stopping it leaves the screen session active; `stop()` still attempts
+    /// to stop both tracks and is safe after one track has already stopped.
     pub fn system_audio_mut(&mut self) -> &mut ManagedMediaSession<A> {
         &mut self.audio
     }

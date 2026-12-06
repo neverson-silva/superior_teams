@@ -1,0 +1,43 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T05:14:39-03:00",
+  "test": "bound Linux camera benchmark telemetry memory and revalidate workspace",
+  "result": "passed",
+  "commands": {
+    "statistics_tests": "cargo test -p superiorteams-media-engine-tests --test linux_benchmark_statistics --offline",
+    "workspace_tests": "cargo test --workspace --offline --quiet",
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --offline",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "test_targets": 109,
+    "passed": 241,
+    "failed": 0,
+    "ignored": 28
+  },
+  "statistics_tests": {
+    "passed": 6,
+    "failed": 0,
+    "coverage": [
+      "exact nearest-rank percentiles below the reservoir capacity",
+      "100000 observations with fixed retained-sample capacity",
+      "exact running minimum, mean, and maximum",
+      "estimated percentiles after capacity is reached",
+      "non-finite input accounting",
+      "bounded native-format inventory and overflow accounting"
+    ]
+  },
+  "bounded_benchmark_state": {
+    "latency_series_per_phase": 4,
+    "retained_samples_per_series_max": 4096,
+    "retained_latency_bytes_per_phase_max": 131072,
+    "native_format_labels_max_per_phase": 16,
+    "percentile_method": "deterministic Algorithm R reservoir; p50/p95 exact through 4096 samples and estimated thereafter",
+    "count_mean_minimum_maximum": "computed over all finite observations",
+    "invalid_sample_count": "reported separately"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

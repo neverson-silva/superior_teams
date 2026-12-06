@@ -8,6 +8,7 @@ use superiorteams_media_core::{
     audio::{AudioBlockMetadata, AudioFormat},
     clock::TimestampClockDomain,
     frame::{PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout},
+    session::SessionState,
 };
 
 #[derive(Default)]
@@ -139,6 +140,31 @@ fn combined_share_keeps_native_formats_and_attempts_both_stops() {
 
     assert!(stopped.audio.is_some());
     assert!(stopped.screen.is_none());
+    assert_eq!(adapter.0.audio_stops.get(), 1);
+    assert_eq!(adapter.0.screen_stops.get(), 1);
+}
+
+#[test]
+fn combined_share_can_stop_system_audio_without_stopping_screen_capture() {
+    let adapter = FixtureAdapter::default();
+    let service = ScreenSharingService::new(adapter.clone(), ());
+    let mut share = service
+        .start_capture_with_system_audio(&adapter, "share", (), ())
+        .unwrap();
+
+    share
+        .system_audio_mut()
+        .stop()
+        .expect("the audio track should stop independently");
+
+    assert_eq!(share.system_audio().state(), SessionState::Stopped);
+    assert_eq!(share.screen().state(), SessionState::Running);
+    assert_eq!(adapter.0.audio_stops.get(), 1);
+    assert_eq!(adapter.0.screen_stops.get(), 0);
+
+    share
+        .stop()
+        .expect("the remaining screen stream should stop");
     assert_eq!(adapter.0.audio_stops.get(), 1);
     assert_eq!(adapter.0.screen_stops.get(), 1);
 }

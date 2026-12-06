@@ -1,6 +1,13 @@
 #![cfg(target_os = "linux")]
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+use superiorteams_media_core::frame::PixelFormat;
+use superiorteams_media_engine::{
+    LinuxVideoCodecBackend, LinuxVideoDecoderRequest, LinuxVideoEncoderRequest,
+    LinuxVulkanDmaBufImporter, LinuxVulkanVideoProcessRequest, MediaEngine,
+    core::codec::{HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig},
+};
 
 use superiorteams_media_platform::{
     LinuxPipeWireNativeVideoFrame, MAX_PIPEWIRE_VIDEO_RECOVERIES, PipeWireGraphTime,
@@ -161,4 +168,158 @@ fn captures_bounded_frames_from_the_selected_pipewire_source() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires a PipeWire Video/Source that negotiates DMA-BUF plus a compatible Vulkan adapter; set SUPERIORTEAMS_PIPEWIRE_VIDEO_TARGET"]
+fn pipewire_dma_buf_camera_frames_round_trip_through_vulkan_and_h264() {
+    let target = std::env::var("SUPERIORTEAMS_PIPEWIRE_VIDEO_TARGET")
+        .expect("set SUPERIORTEAMS_PIPEWIRE_VIDEO_TARGET to a Video/Source target");
+    let capture = capture_pipewire_video(Duration::from_secs(2), &target)
+        .expect("PipeWire camera should deliver retained native DMA-BUF frames");
+    assert!(capture.metrics.frames_received > 0);
+    assert!(capture.metrics.buffer_data.dma_buf > 0);
+    assert_eq!(capture.metrics.cpu_copy_bytes, 0);
+
+    let frames: Vec<_> = capture
+        .frames
+        .iter()
+        .filter(|frame| frame.metadata().format.pixel_format == PixelFormat::Yuyv)
+        .take(3)
+        .collect();
+    assert!(!frames.is_empty(), "PipeWire source did not negotiate YUYV");
+    for frame in &frames {
+        let resource = frame
+            .native_resource()
+            .and_then(|resource| {
+                resource
+                    .as_any()
+                    .downcast_ref::<LinuxPipeWireNativeVideoFrame>()
+            })
+            .expect("PipeWire frame must retain its source buffer");
+        assert!(resource.dma_buf_plane(0).is_some());
+    }
+
+    let engine = MediaEngine::for_host();
+    let importer = LinuxVulkanDmaBufImporter::default();
+    let upload_processor = engine
+        .video()
+        .open_processor()
+        .expect("explicit upload Vulkan processor should initialize for parity");
+    let first_format = &frames[0].metadata().format;
+    let config = VideoEncoderConfig::new(
+        VideoCodec::H264,
+        VideoCodecProfile::H264Baseline,
+        first_format.width,
+        first_format.height,
+        10,
+        1,
+        2_000_000,
+        10,
+        HardwareAccelerationPolicy::PreferHardware,
+    )
+    .expect("PipeWire camera mode should form a valid H.264 configuration");
+    let mut encoder = engine
+        .video()
+        .open_encoder(LinuxVideoEncoderRequest {
+            config,
+            packet_queue_capacity: 8,
+            max_packet_bytes: 4 * 1024 * 1024,
+        })
+        .expect("hardware H.264 or its explicit software fallback should open");
+
+    let mut direct_input_bytes = 0_u64;
+    let mut output_readback_bytes = 0_u64;
+    let mut direct_adapter = None;
+    for (index, frame) in frames.iter().enumerate() {
+        let direct = engine
+            .video()
+            .submit_native_processing(&importer, frame)
+            .expect("PipeWire DMA-BUF frame should process directly through Vulkan");
+        assert_eq!(
+            direct.frame.metadata().format.pixel_format,
+            PixelFormat::Nv12
+        );
+        assert_eq!(direct.metrics.source_bytes_read, 0);
+        assert!(direct.metrics.dma_buf_source_bytes_read > 0);
+        assert_eq!(direct.metrics.row_pack_bytes_copied, 0);
+        assert_eq!(direct.metrics.upload_bytes, 0);
+        assert_eq!(
+            direct.metrics.readback_bytes,
+            u64::from(first_format.width * first_format.height) * 3 / 2
+        );
+        direct_input_bytes =
+            direct_input_bytes.saturating_add(direct.metrics.dma_buf_source_bytes_read);
+        output_readback_bytes = output_readback_bytes.saturating_add(direct.metrics.readback_bytes);
+        direct_adapter.get_or_insert_with(|| direct.metrics.adapter_name.clone());
+
+        if index == 0 {
+            let uploaded = engine
+                .video()
+                .submit_processing(
+                    &upload_processor,
+                    LinuxVulkanVideoProcessRequest {
+                        frame: (**frame).clone(),
+                    },
+                )
+                .expect("upload fallback should process the same PipeWire source frame");
+            assert_eq!(
+                direct.frame.cpu_bytes(),
+                uploaded.frame.cpu_bytes(),
+                "PipeWire DMA-BUF Vulkan output must match the explicit upload path"
+            );
+        }
+        engine
+            .video()
+            .submit_encoder_frame(&mut encoder, &direct.frame)
+            .expect("Vulkan output should be accepted by H.264 encoder");
+    }
+    engine.video().finish_encoder(&mut encoder).unwrap();
+    let packets: Vec<_> =
+        std::iter::from_fn(|| engine.video().try_next_encoded_packet(&encoder)).collect();
+    assert_eq!(packets.len(), frames.len());
+    let stream_config = encoder
+        .stream_config()
+        .expect("H.264 encoder should publish stream parameters");
+    let encoder_backend = encoder.backend();
+    assert!(matches!(
+        encoder_backend,
+        LinuxVideoCodecBackend::OpenH264Software
+            | LinuxVideoCodecBackend::FfmpegNvenc
+            | LinuxVideoCodecBackend::FfmpegVulkanVideo
+            | LinuxVideoCodecBackend::FfmpegVaapi
+    ));
+
+    let mut decoder = engine
+        .video()
+        .open_decoder(LinuxVideoDecoderRequest {
+            stream_config: Arc::clone(&stream_config),
+            acceleration: HardwareAccelerationPolicy::PreferHardware,
+            frame_queue_capacity: 8,
+        })
+        .expect("hardware H.264 or its explicit software fallback should decode");
+    for packet in &packets {
+        engine
+            .video()
+            .submit_decoder_packet(&mut decoder, packet)
+            .unwrap();
+    }
+    engine.video().finish_decoder(&mut decoder).unwrap();
+    let decoded: Vec<_> =
+        std::iter::from_fn(|| engine.video().try_next_decoded_frame(&decoder)).collect();
+    assert_eq!(decoded.len(), frames.len());
+    assert!(decoded.iter().all(|frame| {
+        frame.metadata().format.pixel_format == PixelFormat::Nv12
+            && frame.metadata().format.width == first_format.width
+            && frame.metadata().format.height == first_format.height
+    }));
+    println!(
+        "PipeWire DMA-BUF→Vulkan→H.264 roundtrip: source={} frames={} adapter={} shader_input_bytes={} cpu_source_read=0 row_pack=0 upload=0 output_readback_bytes={} parity_checked_frames=1 encoder={encoder_backend:?} decoder={:?}",
+        capture.metrics.stream_node_id,
+        decoded.len(),
+        direct_adapter.expect("at least one direct Vulkan frame should be processed"),
+        direct_input_bytes,
+        output_readback_bytes,
+        decoder.backend(),
+    );
 }

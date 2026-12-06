@@ -12,9 +12,14 @@ build = "build.rs"
 [dev-dependencies]
 superiorteams-media-core = { path = "../crates/media-core" }
 superiorteams-media-engine = { path = "../crates/media-engine" }
+superiorteams-media-engine-lab = { path = "../crates/media-engine-lab" }
 superiorteams-media-application = { path = "../crates/media-application" }
 superiorteams-media-platform = { path = "../crates/media-platform", features = ["test-fault-injection"] }
 pipewire = "0.10.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+futures-util = "0.3.31"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDictionary", "CFNumber", "CFString", "objc2"] }
@@ -137,6 +142,34 @@ path = "linux/screen_capture_route.rs"
 [[test]]
 name = "linux_portal_screen_capture"
 path = "linux/kde_wayland_pipewire/portal_screen_capture.rs"
+
+[[test]]
+name = "linux_portal_session_lifecycle"
+path = "linux/kde_wayland_pipewire/portal_session_lifecycle.rs"
+
+[[test]]
+name = "linux_permission_classification"
+path = "linux/permission_classification.rs"
+
+[[test]]
+name = "linux_h264_probe_policies"
+path = "linux/h264_probe_policies.rs"
+
+[[test]]
+name = "linux_vaapi_profile_parsing"
+path = "linux/vaapi_profile_parsing.rs"
+
+[[test]]
+name = "linux_vulkan_composition_clock_policy"
+path = "linux/vulkan_composition_clock_policy.rs"
+
+[[test]]
+name = "linux_pipewire_video_recovery_policy"
+path = "linux/pipewire_video_recovery_policy.rs"
+
+[[test]]
+name = "linux_benchmark_statistics"
+path = "linux/benchmark_statistics.rs"
 
 [[test]]
 name = "linux_pipewire_buffer_memory"

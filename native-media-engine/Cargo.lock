@@ -2550,6 +2550,7 @@ dependencies = [
 name = "superiorteams-media-engine-tests"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "libc",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -2558,7 +2559,9 @@ dependencies = [
  "superiorteams-media-application",
  "superiorteams-media-core",
  "superiorteams-media-engine",
+ "superiorteams-media-engine-lab",
  "superiorteams-media-platform",
+ "tokio",
  "windows",
  "winit",
 ]
@@ -2575,10 +2578,13 @@ dependencies = [
  "coreaudio-rs",
  "crossbeam-queue",
  "dispatch2",
+ "futures-util",
+ "getrandom",
  "jack",
  "libc",
  "libpulse-binding",
  "metal",
+ "naga",
  "objc2 0.6.5",
  "objc2-audio-toolbox",
  "objc2-av-foundation",
@@ -2600,6 +2606,7 @@ dependencies = [
  "pollster",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "superiorteams-media-application",
  "superiorteams-media-core",
  "tokio",

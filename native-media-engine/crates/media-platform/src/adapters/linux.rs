@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use superiorteams_media_application::ports::foundation::{
@@ -30,7 +30,7 @@ use superiorteams_media_core::{
 use super::NativePlatformAdapters;
 use crate::linux::LinuxV4l2CaptureModeRequest;
 use crate::{
-    LinuxCameraDeviceInfo, LinuxCameraPermissionOutcome, LinuxMicrophonePermissionDecision,
+    LinuxCameraDeviceInfo, LinuxCameraPermissionRequest, LinuxMicrophonePermissionDecision,
     LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
     LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireVideoCaptureResult,
     LinuxPortalCameraCaptureRequest, LinuxPortalScreenCaptureRequest,
@@ -84,7 +84,7 @@ impl DeviceInventoryPort<MicrophoneAccess> for NativePlatformAdapters {
 }
 
 impl PermissionPort<CameraAccess> for NativePlatformAdapters {
-    type Decision = Receiver<LinuxCameraPermissionOutcome>;
+    type Decision = LinuxCameraPermissionRequest;
     type Error = std::io::Error;
 
     fn request_permission(&self, _: CameraAccess) -> Result<Self::Decision, Self::Error> {

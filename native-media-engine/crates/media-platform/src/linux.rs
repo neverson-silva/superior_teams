@@ -33,6 +33,8 @@ static PIPEWIRE_INIT: Once = Once::new();
 mod audio_capture;
 mod audio_playback;
 mod ffmpeg_h264;
+#[cfg(feature = "test-fault-injection")]
+pub use ffmpeg_h264::test_support as ffmpeg_h264_test_support;
 mod permissions;
 mod screencast;
 mod v4l2_capture;
@@ -52,10 +54,14 @@ pub use audio_playback::{
     LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
     LinuxPipeWireAudioPlaybackMetrics, PipeWireAudioPlaybackSubmitError,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use permissions::test_support as permission_test_support;
 pub use permissions::{
-    LinuxCameraAccessGrant, LinuxCameraPermissionOutcome, LinuxMicrophonePermissionDecision,
-    request_camera_access,
+    LinuxCameraAccessGrant, LinuxCameraPermissionOutcome, LinuxCameraPermissionRequest,
+    LinuxMicrophonePermissionDecision, request_camera_access,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use screencast::test_support as screencast_test_support;
 pub use screencast::{
     LinuxDmaBufPlaneDescriptor, LinuxPortalNativeVideoFrame, LinuxPortalScreenCaptureRequest,
     LinuxPortalScreenCaptureSession, LinuxPortalSourceKind, LinuxPortalSourceSelection,
@@ -65,13 +71,17 @@ pub use screencast::{
     capture_portal_screencast_with_wayland_parent, capture_portal_window_screencast,
     classify_pipewire_memory_type, copy_pipewire_packed_video_frame, start_portal_screen_capture,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use v4l2_capture::test_support as v4l2_test_support;
 pub use v4l2_capture::{
     LinuxCameraDeviceAccess, LinuxCameraDeviceInfo, LinuxV4l2Capture, LinuxV4l2CaptureError,
     LinuxV4l2CaptureMetrics, LinuxV4l2CaptureModeRequest, LinuxV4l2FailureClass,
     LinuxV4l2NativeVideoFrame, LinuxV4l2NegotiatedMode, classify_linux_v4l2_failure,
-    discover_v4l2_cameras, linux_v4l2_colorimetry, linux_v4l2_video_format,
-    preferred_linux_v4l2_fourcc,
+    discover_v4l2_cameras, linux_v4l2_colorimetry, linux_v4l2_multiplanar_video_format,
+    linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use video_capture::test_support as video_capture_test_support;
 pub use video_capture::{
     LinuxPipeWireNativeVideoFrame, LinuxPipeWireVideoCaptureMetrics,
     LinuxPipeWireVideoCaptureResult, LinuxPipeWireVideoFrameFailureStage,
@@ -84,6 +94,10 @@ pub use video_codec::{
 };
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImage;
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImporter;
+#[cfg(feature = "test-fault-injection")]
+pub use vulkan_dmabuf::test_support as vulkan_dmabuf_test_support;
+#[cfg(feature = "test-fault-injection")]
+pub use vulkan_video_processor::test_support as vulkan_video_test_support;
 pub use vulkan_video_processor::{
     LinuxVulkanCompositionMetrics, LinuxVulkanCompositionRect, LinuxVulkanCompositionSubmission,
     LinuxVulkanCompositionTile, LinuxVulkanVideoProcessRequest, LinuxVulkanVideoProcessSubmission,
@@ -1670,35 +1684,11 @@ fn kernel_release() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-#[cfg(test)]
-mod hardware_codec_probe_tests {
+#[cfg(feature = "test-fault-injection")]
+pub mod hardware_codec_test_support {
     use super::parse_vaapi_h264_profiles;
 
-    #[test]
-    fn parses_vaapi_h264_encode_and_decode_entrypoints() {
-        let output = "\
-VAProfileH264ConstrainedBaseline : VAEntrypointVLD
-VAProfileH264ConstrainedBaseline : VAEntrypointEncSlice
-VAProfileH264Main                 : VAEntrypointVLD
-VAProfileJPEGBaseline             : VAEntrypointEncPicture
-";
-
-        let (encode, decode) = parse_vaapi_h264_profiles(output);
-
-        assert_eq!(encode, ["VAProfileH264ConstrainedBaseline"]);
-        assert_eq!(
-            decode,
-            ["VAProfileH264ConstrainedBaseline", "VAProfileH264Main"]
-        );
-    }
-
-    #[test]
-    fn ignores_vaapi_profiles_for_other_codecs() {
-        let (encode, decode) = parse_vaapi_h264_profiles(
-            "VAProfileMPEG2Main : VAEntrypointVLD\nVAProfileJPEGBaseline : VAEntrypointEncPicture\n",
-        );
-
-        assert!(encode.is_empty());
-        assert!(decode.is_empty());
+    pub fn vaapi_h264_profiles(output: &str) -> (Vec<String>, Vec<String>) {
+        parse_vaapi_h264_profiles(output)
     }
 }

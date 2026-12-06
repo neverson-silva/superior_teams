@@ -1,0 +1,40 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:12:30-03:00",
+  "test": "physical 3-frame Vulkan DMA-BUF camera roundtrip and live Linux H.264 encoder probe",
+  "command": "cargo run --release --locked --offline -p superiorteams-media-engine-lab -- camera-roundtrip --frames 3 --seconds 5 --require-vulkan",
+  "result": "passed with explicit software codec fallback",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV",
+    "submitted_frames": 3,
+    "received_frames": 17,
+    "capture_queue_drops": 9
+  },
+  "vulkan": {
+    "nvidia_driver": "620.73.04",
+    "direct_dmabuf_adapter": "Intel Iris Xe",
+    "direct_dmabuf_frames_processed": 3,
+    "direct_dmabuf_frames_refused": 0,
+    "shader_input_bytes": 5529600,
+    "cpu_source_read_bytes": 0,
+    "row_pack_bytes": 0,
+    "upload_bytes": 0,
+    "readback_bytes": 4147200,
+    "vulkan_processor_opened_but_not_used_by_direct_frames": "NVIDIA GeForce MX450 (see run-21 for frames actually processed on this adapter)"
+  },
+  "h264": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_frames": 3,
+    "decoded_frames": 3,
+    "nvenc": "FFmpeg OpenEncodeSessionEx returned unsupported device",
+    "vaapi_intel": "No H.264 encode profile advertised",
+    "vaapi_nvidia": "Driver initialization failed",
+    "vulkan_video": "Neither Vulkan device advertises VK_KHR_video_encode_queue",
+    "ffmpeg_hardware_decoder": "No native H.264/CUVID decoder available; libopenh264 only"
+  },
+  "privacy": "Frames were processed in memory and not saved; no audio was recorded.",
+  "profile_status": "partial",
+  "media_saved": false
+}

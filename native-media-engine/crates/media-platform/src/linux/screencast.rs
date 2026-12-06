@@ -13,6 +13,7 @@ use std::{
 };
 
 use crossbeam_queue::ArrayQueue;
+use futures_util::StreamExt;
 
 use crate::linux_model::{
     PipeWireFailureKind, PipeWireRecoveryAction, PipeWireStreamLifecycle, PipeWireStreamState,
@@ -367,22 +368,25 @@ impl LinuxPortalSourceSelection {
 pub fn start_portal_screen_capture(
     request: LinuxPortalScreenCaptureRequest,
 ) -> Result<LinuxPortalScreenCaptureSession, String> {
+    let shared = Arc::new(PipeWireCaptureShared::new()?);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("could not create Portal runtime: {error}"))?;
-    let (proxy, portal_session, portal_stream, remote_fd) = runtime.block_on(
+    let (proxy, portal_session, portal_stream, remote_fd, close_watch) = runtime.block_on(
         open_portal_session(None, request.selection.portal_source_types()),
     )?;
     let source = capture_source(&portal_stream);
-    let shared = Arc::new(PipeWireCaptureShared::new()?);
     let (control_sender, control_receiver) = mpsc::channel();
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     let startup_sender = ready_sender.clone();
     let worker_shared = Arc::clone(&shared);
     let terminal_shared = Arc::clone(&shared);
+    let portal_session_closed = close_watch.closed_flag();
+    let mut session_cleanup =
+        PortalSessionCleanup::new(portal_session, runtime, Arc::clone(&portal_session_closed));
     let worker = thread::Builder::new()
-        .name("superiorteams-portal-screen-session".to_owned())
+        .name("st-portal-scrn".to_owned())
         .spawn(move || {
             let result = receive_pipewire_stream_session_worker(
                 portal_stream,
@@ -390,14 +394,17 @@ pub fn start_portal_screen_capture(
                 control_receiver,
                 ready_sender,
                 worker_shared,
+                Arc::clone(&portal_session_closed),
+                session_cleanup.runtime(),
             );
+            let result = combine_portal_session_close_result(result, session_cleanup.close());
             if let Err(error) = &result {
                 if let Ok(mut terminal_error) = terminal_shared.terminal_error.lock() {
                     *terminal_error = Some(error.to_string());
                 }
                 let _ = startup_sender.send(Err(error.to_string()));
             }
-            drop((portal_session, proxy));
+            drop((proxy, close_watch, session_cleanup));
             result
         })
         .map_err(|error| format!("could not start Portal capture worker: {error}"))?;
@@ -858,6 +865,7 @@ impl Drop for PortalDequeuedBuffer<'_> {
 
 enum PipeWireReceiveError {
     Interrupted { reason: String, elapsed: Duration },
+    PortalSessionClosed { elapsed: Duration },
     Failed(String),
 }
 
@@ -865,6 +873,215 @@ impl std::fmt::Display for PipeWireReceiveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Interrupted { reason, .. } | Self::Failed(reason) => formatter.write_str(reason),
+            Self::PortalSessionClosed { .. } => {
+                formatter.write_str("XDG ScreenCast session was closed while capture was active")
+            }
+        }
+    }
+}
+
+fn combine_portal_session_close_result<T>(
+    capture_result: Result<T, PipeWireReceiveError>,
+    close_result: Result<(), String>,
+) -> Result<T, PipeWireReceiveError> {
+    match (capture_result, close_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(close_error)) => Err(PipeWireReceiveError::Failed(format!(
+            "capture ended, but the Portal session could not be closed: {close_error}"
+        ))),
+        (Err(capture_error), Err(close_error)) => Err(PipeWireReceiveError::Failed(format!(
+            "{capture_error}; Portal session cleanup also failed: {close_error}"
+        ))),
+    }
+}
+
+struct PortalSessionCloseWatch {
+    closed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PortalSessionCloseWatch {
+    async fn spawn(
+        connection: ashpd::zbus::Connection,
+        session_path: ashpd::zbus::OwnedObjectPath,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|error| format!("Portal session watcher requires a Tokio runtime: {error}"))?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = Arc::clone(&closed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+        let worker = runtime.spawn(async move {
+            let session_proxy = match ashpd::zbus::Proxy::new(
+                &connection,
+                "org.freedesktop.portal.Desktop",
+                session_path,
+                "org.freedesktop.portal.Session",
+            )
+            .await
+            {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    let _ = ready_sender.send(Err(format!(
+                        "could not open Portal session signal proxy: {error}"
+                    )));
+                    return;
+                }
+            };
+            let signals = match session_proxy.receive_signal("Closed").await {
+                Ok(signals) => signals,
+                Err(error) => {
+                    let _ = ready_sender.send(Err(format!(
+                        "could not subscribe to Portal session closure: {error}"
+                    )));
+                    return;
+                }
+            };
+            let _ = ready_sender.send(Ok(()));
+            watch_portal_closed_signal(signals, worker_closed, worker_stop).await;
+        });
+        match tokio::time::timeout(PORTAL_CONTROL_TIMEOUT, ready_receiver).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => {
+                worker.abort();
+                return Err(error);
+            }
+            Ok(Err(error)) => {
+                worker.abort();
+                return Err(format!(
+                    "Portal session watcher exited before subscribing: {error}"
+                ));
+            }
+            Err(_) => {
+                worker.abort();
+                return Err("timed out subscribing to Portal session closure".into());
+            }
+        }
+        Ok(Self {
+            closed,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closed)
+    }
+}
+
+impl Drop for PortalSessionCloseWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+struct PortalSessionCleanup {
+    session: Option<Session<Screencast>>,
+    runtime: tokio::runtime::Runtime,
+    closed: Arc<AtomicBool>,
+}
+
+impl PortalSessionCleanup {
+    fn new(
+        session: Session<Screencast>,
+        runtime: tokio::runtime::Runtime,
+        closed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            runtime,
+            closed,
+        }
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        &self.runtime
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            self.session.take();
+            return Ok(());
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let result = self.runtime.block_on(close_portal_session(session));
+        match result {
+            Ok(()) => {
+                self.session.take();
+                Ok(())
+            }
+            Err(_) if self.closed.load(Ordering::Acquire) => {
+                self.session.take();
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for PortalSessionCleanup {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("failed to close XDG ScreenCast session during cleanup: {error}");
+        }
+    }
+}
+
+async fn close_portal_session(session: &Session<Screencast>) -> Result<(), String> {
+    tokio::time::timeout(PORTAL_CONTROL_TIMEOUT, session.close())
+        .await
+        .map_err(|_| "timed out closing XDG ScreenCast session".to_owned())?
+        .map_err(|error| format!("XDG ScreenCast session close failed: {error}"))
+}
+
+async fn preserve_portal_setup_error_after_close<F, Fut>(setup_error: String, close: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    match close().await {
+        Ok(()) => setup_error,
+        Err(close_error) => format!(
+            "{setup_error}; failed to close Portal session after setup failure: {close_error}"
+        ),
+    }
+}
+
+fn portal_session_object_path(
+    session: &Session<Screencast>,
+) -> Result<ashpd::zbus::OwnedObjectPath, String> {
+    let path = serde_json::to_value(session)
+        .map_err(|error| format!("could not read Portal session object path: {error}"))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "Portal session did not serialize as an object path".to_owned())?;
+    ashpd::zbus::OwnedObjectPath::try_from(path)
+        .map_err(|error| format!("Portal returned an invalid session object path: {error}"))
+}
+
+async fn watch_portal_closed_signal<S>(signals: S, closed: Arc<AtomicBool>, stop: Arc<AtomicBool>)
+where
+    S: futures_util::Stream,
+{
+    let mut signals = Box::pin(signals);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_millis(50), signals.as_mut().next()).await {
+            Ok(Some(_)) | Ok(None) => {
+                closed.store(true, Ordering::Release);
+                return;
+            }
+            Err(_) => continue,
         }
     }
 }
@@ -957,14 +1174,14 @@ fn capture_portal_screencast_inner(
         return Err("screen capture duration must be greater than zero".into());
     }
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("could not create Portal runtime: {error}"))?;
     let mut recovery_attempts = 0;
     let mut capture_time_remaining = duration;
     loop {
-        let (proxy, session, stream, remote_fd) = runtime.block_on(async {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("could not create Portal runtime: {error}"))?;
+        let (proxy, session, stream, remote_fd, close_watch) = runtime.block_on(async {
             let parent = if let Some((window, display)) = parent_handles {
                 let identifier = WindowIdentifier::from_raw_handle(
                     &RawWindowHandle::Wayland(window),
@@ -979,7 +1196,15 @@ fn capture_portal_screencast_inner(
             open_portal_session(parent.as_ref(), source_types).await
         })?;
 
-        match receive_pipewire_stream(stream, remote_fd, capture_time_remaining, proxy, session) {
+        match receive_pipewire_stream(
+            stream,
+            remote_fd,
+            capture_time_remaining,
+            proxy,
+            session,
+            close_watch,
+            runtime,
+        ) {
             Ok(mut result) => {
                 result.metrics.recovery_attempts = recovery_attempts;
                 return Ok(result);
@@ -1006,6 +1231,12 @@ fn capture_portal_screencast_inner(
             Err(PipeWireReceiveError::Failed(reason)) => {
                 return Err(reason);
             }
+            Err(PipeWireReceiveError::PortalSessionClosed { elapsed }) => {
+                return Err(format!(
+                    "Portal session closed after {:.3}s; capture stopped without requesting new consent",
+                    elapsed.as_secs_f64()
+                ));
+            }
         }
     }
 }
@@ -1013,7 +1244,16 @@ fn capture_portal_screencast_inner(
 async fn open_portal_session(
     parent: Option<&WindowIdentifier>,
     source_types: SourceType,
-) -> Result<(Screencast, Session<Screencast>, ScreenCastStream, OwnedFd), String> {
+) -> Result<
+    (
+        Screencast,
+        Session<Screencast>,
+        ScreenCastStream,
+        OwnedFd,
+        PortalSessionCloseWatch,
+    ),
+    String,
+> {
     let proxy = tokio::time::timeout(PORTAL_CONTROL_TIMEOUT, Screencast::new())
         .await
         .map_err(|_| "timed out connecting to the XDG ScreenCast portal".to_owned())?
@@ -1025,53 +1265,69 @@ async fn open_portal_session(
     .await
     .map_err(|_| "timed out creating the Portal session".to_owned())?
     .map_err(|error| format!("could not create Portal session: {error}"))?;
-    tokio::time::timeout(
-        PORTAL_CONTROL_TIMEOUT,
-        proxy.select_sources(
-            &session,
-            SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::EMBEDDED)
-                .set_sources(source_types)
-                .set_multiple(false)
-                .set_restore_token(None)
-                .set_persist_mode(PersistMode::DoNot),
-        ),
-    )
-    .await
-    .map_err(|_| "timed out configuring Portal ScreenCast sources".to_owned())?
-    .map_err(|error| format!("could not configure Portal sources: {error}"))?;
-
-    let response = tokio::time::timeout(
-        PORTAL_PICKER_TIMEOUT,
-        proxy.start(&session, parent, Default::default()),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "Portal {:?} failed: timed out waiting for the system ScreenCast picker",
-            PortalCaptureFailureStage::Timeout
+    let setup_result: Result<_, String> = async {
+        let session_path = portal_session_object_path(&session)?;
+        let close_watch =
+            PortalSessionCloseWatch::spawn(proxy.connection().clone(), session_path).await?;
+        tokio::time::timeout(
+            PORTAL_CONTROL_TIMEOUT,
+            proxy.select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::EMBEDDED)
+                    .set_sources(source_types)
+                    .set_multiple(false)
+                    .set_restore_token(None)
+                    .set_persist_mode(PersistMode::DoNot),
+            ),
         )
-    })?
-    .map_err(|error| format!("ScreenCast picker failed or was cancelled: {error}"))?
-    .response()
-    .map_err(|error| format!("ScreenCast request was not accepted: {error}"))?;
-    let stream = response
-        .streams()
-        .first()
-        .cloned()
-        .ok_or_else(|| "Portal accepted the request but returned no stream".to_owned())?;
-    if stream.pipe_wire_node_id() == 0 {
-        return Err("Portal returned an invalid PipeWire node id (0)".into());
-    }
+        .await
+        .map_err(|_| "timed out configuring Portal ScreenCast sources".to_owned())?
+        .map_err(|error| format!("could not configure Portal sources: {error}"))?;
 
-    let remote_fd = tokio::time::timeout(
-        PORTAL_CONTROL_TIMEOUT,
-        proxy.open_pipe_wire_remote(&session, Default::default()),
-    )
-    .await
-    .map_err(|_| "timed out opening the Portal PipeWire remote".to_owned())?
-    .map_err(|error| format!("Portal did not provide a PipeWire remote FD: {error}"))?;
-    Ok((proxy, session, stream, remote_fd))
+        let response = tokio::time::timeout(
+            PORTAL_PICKER_TIMEOUT,
+            proxy.start(&session, parent, Default::default()),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Portal {:?} failed: timed out waiting for the system ScreenCast picker",
+                PortalCaptureFailureStage::Timeout
+            )
+        })?
+        .map_err(|error| format!("ScreenCast picker failed or was cancelled: {error}"))?
+        .response()
+        .map_err(|error| format!("ScreenCast request was not accepted: {error}"))?;
+        let stream = response
+            .streams()
+            .first()
+            .cloned()
+            .ok_or_else(|| "Portal accepted the request but returned no stream".to_owned())?;
+        if stream.pipe_wire_node_id() == 0 {
+            return Err("Portal returned an invalid PipeWire node id (0)".into());
+        }
+
+        let remote_fd = tokio::time::timeout(
+            PORTAL_CONTROL_TIMEOUT,
+            proxy.open_pipe_wire_remote(&session, Default::default()),
+        )
+        .await
+        .map_err(|_| "timed out opening the Portal PipeWire remote".to_owned())?
+        .map_err(|error| format!("Portal did not provide a PipeWire remote FD: {error}"))?;
+        Ok((stream, remote_fd, close_watch))
+    }
+    .await;
+
+    match setup_result {
+        Ok((stream, remote_fd, close_watch)) => {
+            Ok((proxy, session, stream, remote_fd, close_watch))
+        }
+        Err(setup_error) => Err(preserve_portal_setup_error_after_close(setup_error, || {
+            close_portal_session(&session)
+        })
+        .await),
+    }
 }
 
 fn receive_pipewire_stream(
@@ -1080,12 +1336,17 @@ fn receive_pipewire_stream(
     duration: Duration,
     portal_proxy: Screencast,
     portal_session: Session<Screencast>,
+    close_watch: PortalSessionCloseWatch,
+    runtime: tokio::runtime::Runtime,
 ) -> Result<LinuxScreenCaptureResult, PipeWireReceiveError> {
     let (sender, receiver) = mpsc::sync_channel(1);
+    let portal_session_closed = close_watch.closed_flag();
+    let mut session_cleanup =
+        PortalSessionCleanup::new(portal_session, runtime, Arc::clone(&portal_session_closed));
     let shared = Arc::new(PipeWireCaptureShared::new().map_err(PipeWireReceiveError::Failed)?);
     let worker_shared = Arc::clone(&shared);
     thread::Builder::new()
-        .name("superiorteams-portal-screencast".to_owned())
+        .name("st-portal-shot".to_owned())
         .spawn(move || {
             let result = receive_pipewire_stream_worker(
                 portal_stream,
@@ -1095,13 +1356,18 @@ fn receive_pipewire_stream(
                     result_sender: sender.clone(),
                 },
                 worker_shared,
+                Arc::clone(&portal_session_closed),
+                session_cleanup.runtime(),
             );
             if let Err(error) = result {
                 let _ = sender.send(Err(error));
             }
-            // Keep the Portal proxy and consent session alive while the worker
+            if let Err(error) = session_cleanup.close() {
+                eprintln!("failed to close XDG ScreenCast session after snapshot: {error}");
+            }
+            // Keep the Portal proxy and consent monitor alive while the worker
             // waits for every returned PipeWire frame lease to be released.
-            drop((portal_session, portal_proxy));
+            drop((portal_proxy, close_watch, session_cleanup));
         })
         .map_err(|error| {
             PipeWireReceiveError::Failed(format!("could not start Portal capture worker: {error}"))
@@ -1121,6 +1387,8 @@ fn receive_pipewire_stream_session_worker(
     control_receiver: mpsc::Receiver<PipeWireScreenCaptureControl>,
     ready_sender: mpsc::SyncSender<Result<(), String>>,
     shared: Arc<PipeWireCaptureShared>,
+    portal_session_closed: Arc<AtomicBool>,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<(), PipeWireReceiveError> {
     receive_pipewire_stream_worker(
         portal_stream,
@@ -1131,6 +1399,8 @@ fn receive_pipewire_stream_session_worker(
             ready_notified: false,
         },
         shared,
+        portal_session_closed,
+        runtime,
     )
 }
 
@@ -1139,6 +1409,8 @@ fn receive_pipewire_stream_worker(
     remote_fd: OwnedFd,
     mut mode: PipeWireCaptureMode,
     shared: Arc<PipeWireCaptureShared>,
+    portal_session_closed: Arc<AtomicBool>,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<(), PipeWireReceiveError> {
     let pipewire_node_id = portal_stream.pipe_wire_node_id();
     if pipewire_node_id == 0 {
@@ -1677,6 +1949,12 @@ fn receive_pipewire_stream_worker(
 
     let mut failure = None;
     'capture: loop {
+        if portal_session_closed.load(Ordering::Acquire) {
+            failure = Some(PipeWireReceiveError::PortalSessionClosed {
+                elapsed: capture_started.elapsed(),
+            });
+            break;
+        }
         return_released_pipewire_buffers(&stream, &release_queue, &outstanding_buffers, &stats);
         let timeout = match &mut mode {
             PipeWireCaptureMode::Snapshot { duration, .. } => {
@@ -1727,6 +2005,16 @@ fn receive_pipewire_stream_worker(
                                                 );
                                                 break;
                                             }
+                                            drive_portal_runtime_for(
+                                                runtime,
+                                                Duration::from_millis(1),
+                                            );
+                                            if portal_session_closed.load(Ordering::Acquire) {
+                                                result = Err(
+                                                    "XDG ScreenCast session was closed while capture was active".into(),
+                                                );
+                                                break;
+                                            }
                                         }
                                         result
                                     }
@@ -1760,6 +2048,13 @@ fn receive_pipewire_stream_worker(
             });
             break;
         }
+        drive_portal_runtime_for(runtime, Duration::from_millis(1));
+        if portal_session_closed.load(Ordering::Acquire) {
+            failure = Some(PipeWireReceiveError::PortalSessionClosed {
+                elapsed: capture_started.elapsed(),
+            });
+            break;
+        }
         if stats.stream_interrupted.load(Ordering::Relaxed) {
             failure = Some(PipeWireReceiveError::Interrupted {
                 reason: "PipeWire stream stopped after it had become active".into(),
@@ -1785,7 +2080,11 @@ fn receive_pipewire_stream_worker(
     }
 
     if failure.is_none() {
-        if stats.stream_interrupted.load(Ordering::Relaxed) {
+        if portal_session_closed.load(Ordering::Acquire) {
+            failure = Some(PipeWireReceiveError::PortalSessionClosed {
+                elapsed: capture_started.elapsed(),
+            });
+        } else if stats.stream_interrupted.load(Ordering::Relaxed) {
             failure = Some(PipeWireReceiveError::Interrupted {
                 reason: "PipeWire stream stopped after it had become active".into(),
                 elapsed: capture_started.elapsed(),
@@ -1802,6 +2101,7 @@ fn receive_pipewire_stream_worker(
             let _ = mainloop
                 .loop_()
                 .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+            drive_portal_runtime_for(runtime, Duration::from_millis(1));
         }
         drop(listener);
         drop(stream);
@@ -1840,6 +2140,12 @@ fn receive_pipewire_stream_worker(
     drop(listener);
     drop(stream);
     Ok(())
+}
+
+fn drive_portal_runtime_for(runtime: &tokio::runtime::Runtime, duration: Duration) {
+    runtime.block_on(async move {
+        tokio::time::sleep(duration).await;
+    });
 }
 
 fn return_released_pipewire_buffers(
@@ -1964,36 +2270,82 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod stream_state_tests {
+#[cfg(feature = "test-fault-injection")]
+pub mod test_support {
     use super::*;
 
-    #[test]
-    fn intentional_pause_and_resume_do_not_mark_the_stream_interrupted() {
-        let stats = CaptureStats::default();
-        let mut lifecycle = PipeWireStreamLifecycle::default();
-        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
-        stats.pause_requested.store(true, Ordering::Release);
-
-        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Paused);
-        assert!(stats.stream_paused.load(Ordering::Acquire));
-        assert!(!stats.stream_streaming.load(Ordering::Acquire));
-        assert!(!stats.stream_interrupted.load(Ordering::Acquire));
-
-        stats.pause_requested.store(false, Ordering::Release);
-        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
-        assert!(!stats.stream_paused.load(Ordering::Acquire));
-        assert!(stats.stream_streaming.load(Ordering::Acquire));
-        assert!(!stats.stream_interrupted.load(Ordering::Acquire));
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ScreenStreamStateSnapshot {
+        pub streaming: bool,
+        pub paused: bool,
+        pub interrupted: bool,
     }
 
-    #[test]
-    fn unrequested_pipewire_pause_remains_a_stream_interruption() {
+    pub fn observe_screen_stream_states(
+        events: &[(PipeWireStreamState, bool)],
+    ) -> Vec<ScreenStreamStateSnapshot> {
         let stats = CaptureStats::default();
         let mut lifecycle = PipeWireStreamLifecycle::default();
-        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Streaming);
-        observe_screen_stream_state(&stats, &mut lifecycle, PipeWireStreamState::Paused);
-        assert!(stats.stream_paused.load(Ordering::Acquire));
-        assert!(stats.stream_interrupted.load(Ordering::Acquire));
+        events
+            .iter()
+            .map(|(state, pause_requested)| {
+                stats
+                    .pause_requested
+                    .store(*pause_requested, Ordering::Release);
+                observe_screen_stream_state(&stats, &mut lifecycle, *state);
+                ScreenStreamStateSnapshot {
+                    streaming: stats.stream_streaming.load(Ordering::Acquire),
+                    paused: stats.stream_paused.load(Ordering::Acquire),
+                    interrupted: stats.stream_interrupted.load(Ordering::Acquire),
+                }
+            })
+            .collect()
+    }
+
+    pub async fn watch_closed_signal<S>(signals: S, closed: Arc<AtomicBool>, stop: Arc<AtomicBool>)
+    where
+        S: futures_util::Stream,
+    {
+        watch_portal_closed_signal(signals, closed, stop).await;
+    }
+
+    pub async fn preserve_setup_error_after_close<F, Fut>(setup_error: String, close: F) -> String
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        preserve_portal_setup_error_after_close(setup_error, close).await
+    }
+
+    pub fn live_session_close_subscription_is_installed() -> Result<bool, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("could not create Portal runtime: {error}"))?;
+        let (proxy, session, watch) = runtime.block_on(async {
+            let proxy = tokio::time::timeout(PORTAL_CONTROL_TIMEOUT, Screencast::new())
+                .await
+                .map_err(|_| "timed out connecting to the XDG ScreenCast portal".to_owned())?
+                .map_err(|error| format!("ScreenCast Portal was unavailable: {error}"))?;
+            let session = tokio::time::timeout(
+                PORTAL_CONTROL_TIMEOUT,
+                proxy.create_session(Default::default()),
+            )
+            .await
+            .map_err(|_| "timed out creating the Portal session".to_owned())?
+            .map_err(|error| format!("Portal session creation failed: {error}"))?;
+            let session_path = portal_session_object_path(&session)?;
+            let watch =
+                PortalSessionCloseWatch::spawn(proxy.connection().clone(), session_path).await?;
+            Ok::<_, String>((proxy, session, watch))
+        })?;
+        let was_closed_before_client_close = watch.closed_flag().load(Ordering::Acquire);
+
+        // Session.Close removes the object without emitting Closed; the Portal
+        // signal is reserved for sessions terminated by the service/compositor.
+        let mut cleanup = PortalSessionCleanup::new(session, runtime, watch.closed_flag());
+        cleanup.close()?;
+        drop((proxy, watch, cleanup));
+        Ok(!was_closed_before_client_close)
     }
 }

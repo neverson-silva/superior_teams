@@ -1,8 +1,8 @@
 use crate::ports::{
     camera_video::VideoSourceCapturePort,
     gpu_video::{
-        GpuVideoPort, NativeFrameImportPort, VideoCompositorPort, VideoPresentationPort,
-        VideoProcessingPort,
+        GpuVideoPort, NativeFrameImportPort, NativeFrameProcessingPort, VideoCompositorPort,
+        VideoPresentationPort, VideoProcessingPort,
     },
     video_codec::{
         VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort, VideoEncoderPort,
@@ -61,6 +61,17 @@ impl<S, G, E, D> VideoService<S, G, E, D> {
         I: NativeFrameImportPort,
     {
         importer.import_native_frame(frame)
+    }
+
+    pub fn submit_native_processing<P>(
+        &self,
+        processor: &P,
+        frame: &VideoFrame,
+    ) -> Result<P::Submission, P::Error>
+    where
+        P: NativeFrameProcessingPort,
+    {
+        processor.submit_native_frame_processing(frame)
     }
 
     pub fn submit_processing<P, R>(

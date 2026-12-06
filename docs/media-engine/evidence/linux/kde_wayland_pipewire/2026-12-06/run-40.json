@@ -1,0 +1,24 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T07:13:28-03:00",
+  "test": "Release workspace build after Vulkan DMA-BUF fence-timeout lifetime hardening",
+  "result": "passed",
+  "vulkan_dmabuf_fence_error_path": {
+    "normal_wait": "wait for the compute fence before reading output or releasing the source frame lease",
+    "fence_error_recovery": "wait for the Vulkan queue to become idle before normal resource cleanup",
+    "queue_idle_error": "retain in-flight Vulkan resources and a cloned source frame lease to avoid premature DMA-BUF release",
+    "submission_mode": "synchronous"
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "diff_check": "git diff --check"
+  },
+  "build_passed": true,
+  "full_workspace_tests_rerun_after_change": false,
+  "previous_full_workspace_test_evidence": "run-39.json",
+  "physical_vulkan_timeout_injection_available": false,
+  "profile_status": "partial",
+  "media_saved": false
+}

@@ -1,0 +1,46 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T01:17:49-03:00",
+  "test": "real V4L2 camera -> Vulkan compute -> H.264 encode -> H.264 decode",
+  "command": "target/release/media-engine-lab camera-roundtrip --frames 30 --seconds 8 --require-vulkan",
+  "result": "passed with explicit software codec fallback",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV 8-bit",
+    "source_frames_submitted": 30,
+    "v4l2_frames_received": 40,
+    "capture_queue_drops": 9,
+    "camera_content_saved": false
+  },
+  "gpu": {
+    "adapter": "NVIDIA GeForce MX450",
+    "driver": "NVIDIA 620.73.04",
+    "backend": "Vulkan",
+    "compute_processed_frames": 30,
+    "compute_fallbacks": 0,
+    "vulkan_video_encode_queue": false,
+    "vulkan_video_decode_queue": false
+  },
+  "dmabuf_import": {
+    "attempts": 30,
+    "accepted": 0,
+    "refused": 30,
+    "reason": "Both Intel Iris Xe and NVIDIA GeForce MX450 rejected DRM format G8B8G8R8_422_UNORM with linear modifier 0x0 as ERROR_FORMAT_NOT_SUPPORTED"
+  },
+  "compute_transfers": {
+    "source_bytes_read": 55296000,
+    "row_pack_bytes_copied": 55296000,
+    "upload_bytes": 55296000,
+    "readback_bytes": 41472000
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_packets": 30,
+    "decoded_frames": 30,
+    "hardware_encoder_fallback": "NVENC rejected the MX450 as unsupported; Intel VA-API advertised no H.264 encode profile; neither Vulkan device supported VK_KHR_video_encode_queue",
+    "hardware_decoder_fallback": "FFmpeg exposed only libopenh264 for H.264 decode"
+  },
+  "interpretation": "This confirms the complete physical camera-to-Vulkan-compute-to-H.264-to-decode route on the newly installed NVIDIA driver. Vulkan compute is active, but DMA-BUF import and hardware H.264 codecs are unsupported on these devices, so measured transfers and OpenH264 fallback remain necessary. This is not end-to-end zero-copy.",
+  "profile_status": "partial"
+}

@@ -4,9 +4,9 @@ use superiorteams_media_engine::core::capability::CapabilityReport;
 #[cfg(target_os = "linux")]
 use superiorteams_media_engine::core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_engine::host::linux_model::{LinuxRuntimeSnapshot, build_report};
-
 #[cfg(target_os = "linux")]
-mod linux_benchmark;
+use superiorteams_media_engine_lab::linux_benchmark;
+
 #[cfg(target_os = "linux")]
 mod linux_preview;
 #[cfg(target_os = "linux")]
@@ -184,6 +184,7 @@ fn main() {
         #[cfg(target_os = "linux")]
         {
             let require_vulkan = args.iter().any(|arg| arg == "--require-vulkan");
+            let prefer_dma_buf = args.iter().any(|arg| arg == "--prefer-dma-buf");
             if let Err(error) = linux_benchmark::run_camera_benchmark(
                 device_index,
                 device_id.as_deref(),
@@ -191,6 +192,7 @@ fn main() {
                 seconds,
                 output_path.as_deref(),
                 require_vulkan,
+                prefer_dma_buf,
             ) {
                 eprintln!("camera benchmark failed: {error}");
                 std::process::exit(1);
@@ -685,6 +687,9 @@ fn print_help() {
     println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
     println!(
         "    Linux camera-benchmark accepts --require-vulkan and measures camera→Vulkan→H.264 roundtrip"
+    );
+    println!(
+        "    Linux camera-benchmark accepts --prefer-dma-buf to process native camera buffers directly when supported, with a measured fallback"
     );
     println!(
         "    macOS camera-benchmark accepts --pixel-format FOURCC --width N --height N [--fps N] to request an exact camera mode and optional fixed rate"
@@ -1962,6 +1967,8 @@ fn run_linux_camera_roundtrip(
     let mut gpu_processed_frames = 0_u64;
     let mut gpu_process_failures = 0_u64;
     let mut gpu_source_bytes_read = 0_u64;
+    let mut gpu_dmabuf_source_bytes_read = 0_u64;
+    let mut gpu_dmabuf_adapter: Option<(String, String)> = None;
     let mut gpu_row_pack_bytes_copied = 0_u64;
     let mut gpu_upload_bytes = 0_u64;
     let mut gpu_readback_bytes = 0_u64;
@@ -1974,19 +1981,34 @@ fn run_linux_camera_roundtrip(
                 break;
             };
             saw_frame = true;
-            if let Some(importer) = importer.as_ref() {
-                match engine.video().import_native_frame(importer, &frame) {
-                    Ok(image) => {
+            let native_submission = importer.as_ref().and_then(|importer| {
+                match engine.video().submit_native_processing(importer, &frame) {
+                    Ok(submission) => {
                         import_succeeded += 1;
-                        drop(image);
+                        Some(submission)
                     }
                     Err(error) => {
                         import_failed += 1;
                         last_import_error = Some(error);
+                        None
                     }
                 }
-            }
-            let encode_frame = if let Some(processor) = processor.as_ref() {
+            });
+            let encode_frame = if let Some(submission) = native_submission {
+                gpu_dmabuf_adapter.get_or_insert_with(|| {
+                    (
+                        submission.metrics.adapter_name.clone(),
+                        submission.metrics.adapter_driver.clone(),
+                    )
+                });
+                gpu_processed_frames += submission.metrics.frames_processed;
+                gpu_source_bytes_read += submission.metrics.source_bytes_read;
+                gpu_dmabuf_source_bytes_read += submission.metrics.dma_buf_source_bytes_read;
+                gpu_row_pack_bytes_copied += submission.metrics.row_pack_bytes_copied;
+                gpu_upload_bytes += submission.metrics.upload_bytes;
+                gpu_readback_bytes += submission.metrics.readback_bytes;
+                submission.frame
+            } else if let Some(processor) = processor.as_ref() {
                 match engine.video().submit_processing(
                     processor,
                     LinuxVulkanVideoProcessRequest {
@@ -1996,6 +2018,8 @@ fn run_linux_camera_roundtrip(
                     Ok(submission) => {
                         gpu_processed_frames += submission.metrics.frames_processed;
                         gpu_source_bytes_read += submission.metrics.source_bytes_read;
+                        gpu_dmabuf_source_bytes_read +=
+                            submission.metrics.dma_buf_source_bytes_read;
                         gpu_row_pack_bytes_copied += submission.metrics.row_pack_bytes_copied;
                         gpu_upload_bytes += submission.metrics.upload_bytes;
                         gpu_readback_bytes += submission.metrics.readback_bytes;
@@ -2111,10 +2135,10 @@ fn run_linux_camera_roundtrip(
         camera_metrics.frames_received, camera_metrics.queue.dropped_oldest
     );
     if cpu_only {
-        println!("DMA-BUF import probe: skipped (--cpu-only)");
+        println!("Native DMA-BUF processing: skipped (--cpu-only)");
     } else {
         println!(
-            "DMA-BUF import attempt: {import_succeeded} accepted, {import_failed} refused (import probe; Vulkan compute is reported separately)"
+            "Native DMA-BUF compute: {import_succeeded} frames processed directly, {import_failed} refused and sent through the measured upload fallback"
         );
     }
     if cpu_only {
@@ -2135,8 +2159,11 @@ fn run_linux_camera_roundtrip(
         );
     }
     println!(
-        "Vulkan YUYV→NV12: {gpu_processed_frames} frames processed, {gpu_process_failures} fallback(s); source read={gpu_source_bytes_read}, row-pack copies={gpu_row_pack_bytes_copied}, upload={gpu_upload_bytes}, readback={gpu_readback_bytes} bytes"
+        "Vulkan YUYV→NV12: {gpu_processed_frames} frames processed, {gpu_process_failures} processor fallback(s); CPU source read={gpu_source_bytes_read}, DMA-BUF shader input={gpu_dmabuf_source_bytes_read}, row-pack copies={gpu_row_pack_bytes_copied}, upload={gpu_upload_bytes}, readback={gpu_readback_bytes} bytes"
     );
+    if let Some((adapter, driver)) = gpu_dmabuf_adapter {
+        println!("Direct DMA-BUF Vulkan adapter: {adapter} ({driver})");
+    }
     if let Some(error) = gpu_last_error {
         println!("Last Vulkan processing refusal: {error}");
     }

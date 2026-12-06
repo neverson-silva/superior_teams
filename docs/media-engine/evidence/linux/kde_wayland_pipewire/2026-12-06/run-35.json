@@ -1,0 +1,25 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T05:29:51-03:00",
+  "test": "run the Linux CI workflow commands locally against the current locked workspace",
+  "result": "passed",
+  "environment": "Fedora 45 x86_64, KDE/KWin Wayland, PipeWire 1.6.12",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "workspace_tests": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "test_targets_with_result_summaries": 107,
+    "passed": 242,
+    "failed": 0,
+    "ignored": 28
+  },
+  "clippy_warnings": 0,
+  "release_build": "passed",
+  "hosted_github_actions_run": "not_started",
+  "profile_status": "partial",
+  "media_saved": false
+}

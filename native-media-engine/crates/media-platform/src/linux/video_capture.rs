@@ -1753,81 +1753,30 @@ fn serialize_video_param(param: spa::pod::Object) -> Result<Vec<u8>, String> {
     .map_err(|error| format!("could not serialize PipeWire video parameters: {error}"))
 }
 
-#[cfg(test)]
-mod recovery_tests {
+#[cfg(feature = "test-fault-injection")]
+pub mod test_support {
     use super::*;
 
-    #[test]
-    fn recovery_requires_a_stable_named_target_and_unrestricted_connection() {
-        assert!(pipewire_video_recovery_permitted(
-            "v4l2_input.pci-0000_00_14.0-usb-0_6_1.0",
-            false
-        ));
-        assert!(!pipewire_video_recovery_permitted("84", false));
-        assert!(!pipewire_video_recovery_permitted(
-            "v4l2_input.pci-0000_00_14.0-usb-0_6_1.0",
-            true
-        ));
+    pub fn recovery_permitted(target_object: &str, camera_portal_remote: bool) -> bool {
+        pipewire_video_recovery_permitted(target_object, camera_portal_remote)
     }
 
-    #[test]
-    fn interrupted_explicit_video_source_is_recreated_once() {
-        let mut attempts = Vec::new();
-        let (session_result, recoveries) =
-            run_pipewire_video_session_with_recovery(true, |attempt| {
-                attempts.push(attempt);
-                if attempt == 0 {
-                    Err(PipeWireVideoSessionFailure::StreamInterrupted(
-                        "simulated source disconnect".into(),
-                    ))
-                } else {
-                    Ok("frames resumed")
+    pub fn run_session_with_recovery<T>(
+        recovery_permitted: bool,
+        mut capture: impl FnMut(u8) -> Result<T, (PipeWireFailureKind, String)>,
+    ) -> Result<(T, u8), (PipeWireFailureKind, String)> {
+        run_pipewire_video_session_with_recovery(recovery_permitted, |attempt| {
+            capture(attempt).map_err(|(kind, reason)| match kind {
+                PipeWireFailureKind::FailedBeforeFirstFrame => {
+                    PipeWireVideoSessionFailure::FailedBeforeFirstFrame(reason)
                 }
+                PipeWireFailureKind::NoFrames => PipeWireVideoSessionFailure::NoFrames(reason),
+                PipeWireFailureKind::StreamInterrupted => {
+                    PipeWireVideoSessionFailure::StreamInterrupted(reason)
+                }
+                _ => PipeWireVideoSessionFailure::Setup(reason),
             })
-            .expect("the second stream attempt should recover");
-
-        assert_eq!(session_result, "frames resumed");
-        assert_eq!(recoveries, 1);
-        assert_eq!(attempts, [0, 1]);
-    }
-
-    #[test]
-    fn retry_is_disabled_when_permission_or_source_identity_cannot_be_reused() {
-        let mut attempts = 0;
-        let result = run_pipewire_video_session_with_recovery(false, |_| {
-            attempts += 1;
-            Err::<(), _>(PipeWireVideoSessionFailure::StreamInterrupted(
-                "remote or source identity cannot be reused".into(),
-            ))
-        });
-
-        assert!(matches!(
-            result,
-            Err(PipeWireVideoSessionFailure::StreamInterrupted(_))
-        ));
-        assert_eq!(attempts, 1);
-    }
-
-    #[test]
-    fn startup_failure_and_second_interruption_stop_without_unbounded_retry() {
-        let mut startup_attempts = 0;
-        let startup = run_pipewire_video_session_with_recovery(false, |_| {
-            startup_attempts += 1;
-            Err::<(), _>(PipeWireVideoSessionFailure::FailedBeforeFirstFrame(
-                "source did not start".into(),
-            ))
-        });
-        assert!(startup.is_err());
-        assert_eq!(startup_attempts, 1);
-
-        let mut interruption_attempts = 0;
-        let interrupted = run_pipewire_video_session_with_recovery(true, |_| {
-            interruption_attempts += 1;
-            Err::<(), _>(PipeWireVideoSessionFailure::StreamInterrupted(
-                "source still unavailable".into(),
-            ))
-        });
-        assert!(interrupted.is_err());
-        assert_eq!(interruption_attempts, 2);
+        })
+        .map_err(|failure| (failure.kind(), failure.to_string()))
     }
 }

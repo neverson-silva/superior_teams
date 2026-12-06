@@ -46,8 +46,14 @@ fn camera_portal_permission_captures_through_its_scoped_pipewire_remote() {
         .expect("Camera portal should return a decision within its timeout");
     let grant = match outcome {
         LinuxCameraPermissionOutcome::Granted(grant) => grant,
-        LinuxCameraPermissionOutcome::DeniedOrCancelled(reason) => {
-            panic!("camera portal denied/cancelled permission: {reason}");
+        LinuxCameraPermissionOutcome::Denied(reason) => {
+            panic!("camera portal denied permission: {reason}");
+        }
+        LinuxCameraPermissionOutcome::Cancelled(reason) => {
+            panic!("camera portal permission was cancelled: {reason}");
+        }
+        LinuxCameraPermissionOutcome::Restricted(reason) => {
+            panic!("camera portal access is restricted: {reason}");
         }
         LinuxCameraPermissionOutcome::Failed(reason) => {
             panic!("camera portal request failed: {reason}");
@@ -460,10 +466,13 @@ fn portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sy
         .expect("select a window in the KDE picker to start the synchronized soak");
 
     let deadline = Instant::now() + Duration::from_secs(soak_seconds);
+    let audio_signal_deadline = Instant::now() + Duration::from_secs(15);
     let mut next_report = Instant::now() + Duration::from_secs(soak_seconds.min(300));
     let mut audio_timestamps = VecDeque::with_capacity(64);
     let mut frames_consumed = 0_u64;
     let mut blocks_consumed = 0_u64;
+    let mut peak_absolute_sample_f32 = 0.0_f32;
+    let mut non_silent_audio_observed = false;
     let mut sync_pairs_observed = 0_u64;
     let mut first_audio_timestamp_ns = None;
     let mut latest_audio_timestamp_ns = None;
@@ -478,6 +487,14 @@ fn portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sy
         let mut consumed_media = false;
         while let Some(block) = capture.try_next_system_audio_block() {
             let metadata = block.metadata();
+            peak_absolute_sample_f32 = block
+                .samples()
+                .iter()
+                .copied()
+                .fold(peak_absolute_sample_f32, |peak, sample| {
+                    peak.max(sample.abs())
+                });
+            non_silent_audio_observed |= peak_absolute_sample_f32 > 0.0001;
             first_audio_timestamp_ns.get_or_insert(metadata.timestamp_ns);
             latest_audio_timestamp_ns = Some(metadata.timestamp_ns);
             audio_timestamps.push_back(metadata);
@@ -511,11 +528,19 @@ fn portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sy
         if !consumed_media {
             thread::sleep(Duration::from_millis(2));
         }
+        if !non_silent_audio_observed && Instant::now() >= audio_signal_deadline {
+            capture
+                .stop()
+                .expect("silent screen/audio preflight should still stop both streams cleanly");
+            panic!(
+                "system-audio sink monitor stayed silent for the first 15 seconds: peak_absolute_sample_f32={peak_absolute_sample_f32}"
+            );
+        }
         if Instant::now() >= next_report {
             let footprint = portal_audio_soak_footprint();
             footprint_samples.push(footprint.clone());
             eprintln!(
-                "PORTAL_AUDIO_SOAK_SAMPLE elapsed_seconds={} frames={frames_consumed} audio_blocks={blocks_consumed} sync_pairs={sync_pairs_observed} audio_timestamps_ns={first_audio_timestamp_ns:?}..{latest_audio_timestamp_ns:?} video_timestamps_ns={first_video_timestamp_ns:?}..{latest_video_timestamp_ns:?} screen={:?} audio={:?} sync={:?} footprint={footprint:?}",
+                "PORTAL_AUDIO_SOAK_SAMPLE elapsed_seconds={} frames={frames_consumed} audio_blocks={blocks_consumed} peak_absolute_sample_f32={peak_absolute_sample_f32} sync_pairs={sync_pairs_observed} audio_timestamps_ns={first_audio_timestamp_ns:?}..{latest_audio_timestamp_ns:?} video_timestamps_ns={first_video_timestamp_ns:?}..{latest_video_timestamp_ns:?} screen={:?} audio={:?} sync={:?} footprint={footprint:?}",
                 soak_seconds - deadline.saturating_duration_since(Instant::now()).as_secs(),
                 capture.screen().metrics(),
                 capture.system_audio().metrics(),
@@ -546,11 +571,15 @@ fn portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sy
     footprint_samples.push(after.clone());
     let rss_delta_kib = i128::from(after.resident_kib) - i128::from(before.resident_kib);
     eprintln!(
-        "PORTAL_AUDIO_SOAK_FINISHED frames={frames_consumed} audio_blocks={blocks_consumed} sync_pairs={sync_pairs_observed} rss_delta_kib={rss_delta_kib} screen={screen_metrics:?} audio={audio_metrics:?} sync={sync_metrics:?} footprint_samples={footprint_samples:?}"
+        "PORTAL_AUDIO_SOAK_FINISHED frames={frames_consumed} audio_blocks={blocks_consumed} peak_absolute_sample_f32={peak_absolute_sample_f32} sync_pairs={sync_pairs_observed} rss_delta_kib={rss_delta_kib} screen={screen_metrics:?} audio={audio_metrics:?} sync={sync_metrics:?} footprint_samples={footprint_samples:?}"
     );
 
     assert!(frames_consumed > 0, "screen={screen_metrics:?}");
     assert!(blocks_consumed > 0, "audio={audio_metrics:?}");
+    assert!(
+        peak_absolute_sample_f32 > 0.0001,
+        "system-audio sink monitor stayed silent during the soak: peak_absolute_sample_f32={peak_absolute_sample_f32}"
+    );
     assert!(sync_pairs_observed > 0, "sync={sync_metrics:?}");
     assert_eq!(screen_metrics.queue_dropped_oldest, 0, "{screen_metrics:?}");
     assert_eq!(

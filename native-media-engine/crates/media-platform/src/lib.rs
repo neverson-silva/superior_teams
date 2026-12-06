@@ -23,12 +23,28 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::ffmpeg_h264_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::hardware_codec_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::permission_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::screencast_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::v4l2_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::video_capture_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::vulkan_dmabuf_test_support;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux::vulkan_video_test_support;
 #[cfg(target_os = "linux")]
 pub use linux::{
     LinuxCameraAccessGrant, LinuxCameraDeviceAccess, LinuxCameraDeviceInfo,
-    LinuxCameraPermissionOutcome, LinuxDmaBufPlaneDescriptor, LinuxMicrophonePermissionDecision,
-    LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
-    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
+    LinuxCameraPermissionOutcome, LinuxCameraPermissionRequest, LinuxDmaBufPlaneDescriptor,
+    LinuxMicrophonePermissionDecision, LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture,
+    LinuxPipeWireAudioMetrics, LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
     LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireNativeVideoFrame,
     LinuxPipeWireVideoCaptureMetrics, LinuxPipeWireVideoCaptureResult,
     LinuxPipeWireVideoFrameFailureStage, LinuxPortalCameraCaptureRequest,
@@ -49,9 +65,10 @@ pub use linux::{
     capture_portal_screencast_with_wayland_parent, capture_portal_window_screencast,
     classify_linux_v4l2_failure, classify_pipewire_memory_type, copy_pipewire_packed_video_frame,
     copy_pipewire_video_frame, discover_linux_pipewire_audio_sources, discover_v4l2_cameras,
-    linux_v4l2_colorimetry, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
-    request_camera_access, resolve_pipewire_audio_timestamp, resolve_pipewire_capture_timestamp,
-    resolve_pipewire_timestamp, resolve_pipewire_timestamp_with_clock, start_portal_screen_capture,
+    linux_v4l2_colorimetry, linux_v4l2_multiplanar_video_format, linux_v4l2_video_format,
+    preferred_linux_v4l2_fourcc, request_camera_access, resolve_pipewire_audio_timestamp,
+    resolve_pipewire_capture_timestamp, resolve_pipewire_timestamp,
+    resolve_pipewire_timestamp_with_clock, start_portal_screen_capture,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{

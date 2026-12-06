@@ -7,14 +7,21 @@ use std::{
 
 use superiorteams_media_core::{
     clock::TimestampClockDomain,
-    frame::{NativeResourceKind, PixelFormat, VideoFrameError},
+    frame::{
+        ColorPrimaries, ColorRange, FrameRotation, FrameTransform, MatrixCoefficients,
+        NativeResourceKind, PixelFormat, TransferFunction, VideoFrameError,
+    },
     video_queue::VideoFrameQueueError,
 };
-use superiorteams_media_engine::{CameraAccess, LinuxCameraCaptureRequest, MediaEngine};
+use superiorteams_media_engine::{
+    CameraAccess, LinuxCameraCaptureRequest, LinuxVulkanVideoProcessRequest, MediaEngine,
+};
 use superiorteams_media_platform::{
     LinuxCameraDeviceAccess, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureModeRequest,
     LinuxV4l2FailureClass, LinuxV4l2NativeVideoFrame, LinuxVulkanDmaBufImporter,
-    classify_linux_v4l2_failure, linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+    classify_linux_v4l2_failure, linux_v4l2_colorimetry, linux_v4l2_multiplanar_video_format,
+    linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
+    v4l2_test_support::{self, RecoveryErrorCase},
 };
 
 #[path = "../common/support/managed_session.rs"]
@@ -85,6 +92,73 @@ fn maps_yuyv_p010_and_greyscale_single_planar_layouts() {
 }
 
 #[test]
+fn maps_nv12m_to_two_distinct_dma_buf_plane_layouts() {
+    let format = linux_v4l2_multiplanar_video_format(*b"NM12", 640, 480, &[672, 672], 2)
+        .expect("NV12M should map to two logical planes");
+
+    assert_eq!(format.pixel_format, PixelFormat::Nv12);
+    assert_eq!(format.planes.len(), 2);
+    assert_eq!(format.planes[0].offset, None);
+    assert_eq!(format.planes[0].row_stride, 672);
+    assert_eq!(format.planes[0].rows, 480);
+    assert_eq!(format.planes[1].offset, None);
+    assert_eq!(format.planes[1].row_stride, 672);
+    assert_eq!(format.planes[1].rows, 240);
+}
+
+#[test]
+fn maps_contiguous_and_separate_nv12_memory_planes() {
+    let contiguous = linux_v4l2_multiplanar_video_format(*b"NV12", 640, 480, &[672], 1)
+        .expect("contiguous NV12 should keep offsets in one memory plane");
+    assert_eq!(contiguous.planes[1].offset, Some(322_560));
+
+    let separate = linux_v4l2_multiplanar_video_format(*b"NV12", 640, 480, &[672, 704], 2)
+        .expect("separate NV12 planes should keep independent strides");
+    assert_eq!(separate.planes[0].offset, None);
+    assert_eq!(separate.planes[1].offset, None);
+    assert_eq!(separate.planes[0].row_stride, 672);
+    assert_eq!(separate.planes[1].row_stride, 704);
+}
+
+#[test]
+fn rejects_multiplanar_layouts_that_cannot_map_to_logical_video_planes() {
+    assert!(linux_v4l2_multiplanar_video_format(*b"NM12", 640, 480, &[672], 1).is_err());
+    assert!(linux_v4l2_multiplanar_video_format(*b"NV12", 640, 480, &[672, 672, 672], 3).is_err());
+}
+
+#[test]
+fn validates_multiplanar_data_offsets_and_plane_payload_bounds() {
+    assert_eq!(
+        v4l2_test_support::multiplanar_payload_range(150, 10, 160, Some(40), 10, 5)
+            .expect("contiguous logical plane should fit after data offset"),
+        (50, 50)
+    );
+    assert_eq!(
+        v4l2_test_support::multiplanar_payload_range(80, 4, 100, None, 8, 8)
+            .expect("separate memory plane should use its own payload range"),
+        (4, 64)
+    );
+    assert!(matches!(
+        v4l2_test_support::multiplanar_payload_range(100, 10, 128, Some(40), 8, 8),
+        Err(LinuxV4l2CaptureError::FrameBufferTruncated {
+            required: 114,
+            actual: 100
+        })
+    ));
+    assert!(matches!(
+        v4l2_test_support::multiplanar_payload_range(8, 9, 16, None, 1, 1),
+        Err(LinuxV4l2CaptureError::CorruptDriverFrame)
+    ));
+    assert!(matches!(
+        v4l2_test_support::multiplanar_payload_range(17, 0, 16, None, 1, 1),
+        Err(LinuxV4l2CaptureError::FrameBufferTruncated {
+            required: 17,
+            actual: 16
+        })
+    ));
+}
+
+#[test]
 fn rejects_unsupported_or_malformed_v4l2_formats() {
     assert!(matches!(
         linux_v4l2_video_format(*b"MJPG", 640, 480, 0),
@@ -130,6 +204,91 @@ fn picks_current_raw_format_then_falls_back_in_fixed_order() {
         Some(*b"P010")
     );
     assert_eq!(preferred_linux_v4l2_fourcc(*b"MJPG", &[*b"MJPG"]), None);
+}
+
+#[test]
+fn reconnect_requires_the_same_stable_v4l2_bus_identity() {
+    assert!(!v4l2_test_support::validate_bus_identity(None, "usb-1-2").unwrap());
+    assert!(v4l2_test_support::validate_bus_identity(Some("usb-1-2"), "usb-1-2").unwrap());
+    assert!(matches!(
+        v4l2_test_support::validate_bus_identity(Some("usb-1-2"), "usb-1-3"),
+        Err(LinuxV4l2CaptureError::DeviceIdentityChanged { .. })
+    ));
+    assert!(matches!(
+        v4l2_test_support::validate_bus_identity(Some("usb-1-2"), ""),
+        Err(LinuxV4l2CaptureError::DeviceIdentityUnavailable)
+    ));
+}
+
+#[test]
+fn disconnect_recovery_is_limited_to_disconnected_errors() {
+    assert!(v4l2_test_support::is_recoverable_disconnect(
+        RecoveryErrorCase::DeviceDisconnected
+    ));
+    assert!(v4l2_test_support::is_recoverable_disconnect(
+        RecoveryErrorCase::DeviceOpenDisconnected
+    ));
+    assert!(!v4l2_test_support::is_recoverable_disconnect(
+        RecoveryErrorCase::DeviceBusy
+    ));
+}
+
+#[test]
+fn disconnect_retry_backoff_is_bounded() {
+    assert_eq!(v4l2_test_support::recovery_delay_millis(0), 250);
+    assert_eq!(v4l2_test_support::recovery_delay_millis(1), 500);
+    assert_eq!(v4l2_test_support::recovery_delay_millis(2), 1_000);
+    assert_eq!(v4l2_test_support::recovery_delay_millis(3), 2_000);
+    assert_eq!(v4l2_test_support::recovery_delay_millis(4), 2_000);
+    assert_eq!(v4l2_test_support::recovery_attempt_limit(), 15);
+    assert_eq!(v4l2_test_support::recovery_window_millis(), 25_750);
+}
+
+#[test]
+fn v4l2_colorimetry_resolves_standard_yuv_and_hdr_metadata() {
+    let rec709 = linux_v4l2_colorimetry(3, 0, 0, 0);
+    assert_eq!(rec709.primaries, ColorPrimaries::Bt709);
+    assert_eq!(rec709.transfer, TransferFunction::Bt709);
+    assert_eq!(rec709.matrix, MatrixCoefficients::Bt709);
+    assert_eq!(rec709.range, ColorRange::Limited);
+
+    let jpeg = linux_v4l2_colorimetry(7, 1, 0, 0);
+    assert_eq!(jpeg.primaries, ColorPrimaries::Bt709);
+    assert_eq!(jpeg.transfer, TransferFunction::Srgb);
+    assert_eq!(jpeg.matrix, MatrixCoefficients::Bt601);
+    assert_eq!(jpeg.range, ColorRange::Full);
+
+    let hdr = linux_v4l2_colorimetry(10, 6, 2, 7);
+    assert_eq!(hdr.primaries, ColorPrimaries::Bt2020);
+    assert_eq!(hdr.transfer, TransferFunction::Pq);
+    assert_eq!(hdr.matrix, MatrixCoefficients::Bt2020);
+    assert_eq!(hdr.range, ColorRange::Limited);
+
+    let unknown = linux_v4l2_colorimetry(99, 99, 99, 99);
+    assert_eq!(unknown, Default::default());
+}
+
+#[test]
+fn v4l2_orientation_is_reported_only_for_resolved_rotation_and_flip_controls() {
+    assert_eq!(
+        v4l2_test_support::frame_transform(Some(90), Some(true)),
+        Some(FrameTransform {
+            rotation: FrameRotation::Degrees90,
+            mirrored: true,
+        })
+    );
+    assert_eq!(
+        v4l2_test_support::frame_transform(Some(180), Some(false)),
+        Some(FrameTransform {
+            rotation: FrameRotation::Degrees180,
+            mirrored: false,
+        })
+    );
+    assert_eq!(
+        v4l2_test_support::frame_transform(Some(45), Some(false)),
+        None
+    );
+    assert_eq!(v4l2_test_support::frame_transform(Some(0), None), None);
 }
 
 #[test]
@@ -360,6 +519,7 @@ fn v4l2_camera_stream_delivers_retained_mmap_frames_and_stops() {
                         || failure.contains(
                             "Vulkan device does not expose the source DRM format modifier",
                         )
+                        || failure.contains("rejected DMA-BUF format")
                         || failure.starts_with("DMA-BUF exposes ")
                 })
             });
@@ -370,6 +530,73 @@ fn v4l2_camera_stream_delivers_retained_mmap_frames_and_stops() {
         println!("Vulkan DMA-BUF import refused: {reason}");
         assert!(metrics.cpu_mapped_frames > 0);
         assert!(metrics.cpu_mapped_bytes > 0);
+    }
+
+    if let Some(frame) = frames
+        .iter()
+        .find(|frame| frame.metadata().format.pixel_format == PixelFormat::Yuyv)
+    {
+        match engine.video().submit_native_processing(&importer, frame) {
+            Ok(native) => {
+                let format = &native.frame.metadata().format;
+                assert_eq!(format.pixel_format, PixelFormat::Nv12);
+                assert_eq!(native.metrics.source_bytes_read, 0);
+                assert!(native.metrics.dma_buf_source_bytes_read > 0);
+                assert_eq!(native.metrics.row_pack_bytes_copied, 0);
+                assert_eq!(native.metrics.upload_bytes, 0);
+                assert_eq!(
+                    native.metrics.readback_bytes,
+                    u64::from(format.width * format.height) * 3 / 2
+                );
+
+                let processor = engine
+                    .video()
+                    .open_processor()
+                    .expect("Vulkan upload fallback should initialize for comparison");
+                let uploaded = engine
+                    .video()
+                    .submit_processing(
+                        &processor,
+                        LinuxVulkanVideoProcessRequest {
+                            frame: frame.clone(),
+                        },
+                    )
+                    .expect("the measured upload path should process the same source frame");
+                assert_eq!(
+                    native.frame.cpu_bytes(),
+                    uploaded.frame.cpu_bytes(),
+                    "direct DMA-BUF conversion must match the explicit upload conversion"
+                );
+                println!(
+                    "Direct DMA-BUF Vulkan compute parity passed: device={} source_bytes={} upload_bytes={} readback_bytes={}",
+                    native.metrics.adapter_name,
+                    native.metrics.dma_buf_source_bytes_read,
+                    native.metrics.upload_bytes,
+                    native.metrics.readback_bytes,
+                );
+            }
+            Err(reason) => {
+                println!("Direct DMA-BUF Vulkan compute unavailable: {reason}");
+                assert!(
+                    [
+                        "does not support DMA-BUF storage-buffer import",
+                        "does not advertise VK_KHR_external_semaphore_fd",
+                        "cannot import sync-file semaphores",
+                        "could not export DMA-BUF acquire sync-file",
+                        "VK_EXT_queue_family_foreign",
+                        "no Vulkan hardware device",
+                        "no Vulkan device advertises DMA-BUF import extensions",
+                        "rejected DMA-BUF format",
+                        "external DMA-BUF buffer creation failed",
+                        "no Vulkan memory type can bind the imported DMA-BUF buffer",
+                        "Vulkan DMA-BUF buffer import failed",
+                        "Vulkan DMA-BUF buffer bind failed",
+                    ]
+                    .iter()
+                    .any(|known_capability_refusal| reason.contains(known_capability_refusal))
+                );
+            }
+        }
     }
 }
 
@@ -439,6 +666,71 @@ fn v4l2_camera_reopens_after_repeated_clean_stops() {
         drop(capture);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+#[ignore = "requires a real V4L2 camera; opens two local capture sessions briefly"]
+fn v4l2_concurrent_capture_reports_the_device_policy() {
+    let device = std::env::var("SUPERIORTEAMS_V4L2_TEST_DEVICE")
+        .unwrap_or_else(|_| "/dev/video0".to_owned());
+    let engine = MediaEngine::for_host();
+    let request = || LinuxCameraCaptureRequest {
+        device_path: device.clone().into(),
+        queue_capacity: 4,
+        mode: None,
+    };
+    let mut first = engine
+        .camera()
+        .start_capture("v4l2-concurrent-first", request())
+        .expect("first V4L2 session should start");
+
+    let first_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < first_deadline && first.try_next_frame().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        first.metrics().frames_received > 0,
+        "first V4L2 session did not become active"
+    );
+
+    match engine
+        .camera()
+        .start_capture("v4l2-concurrent-second", request())
+    {
+        Ok(mut second) => {
+            let second_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < second_deadline && second.try_next_frame().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                second.metrics().frames_received > 0,
+                "second V4L2 session opened but delivered no frames"
+            );
+            second
+                .stop()
+                .expect("second V4L2 session should stop cleanly");
+            println!("V4L2 concurrent capture policy: allowed two active sessions");
+        }
+        Err(error) => {
+            assert!(
+                error.to_string().to_ascii_lowercase().contains("busy"),
+                "second V4L2 session failed for a reason other than busy: {error}"
+            );
+            println!("V4L2 concurrent capture policy: second session refused as busy: {error}");
+        }
+    }
+
+    first
+        .stop()
+        .expect("first V4L2 session should stop cleanly");
+    let reopened = engine
+        .camera()
+        .start_capture("v4l2-concurrent-after-stop", request())
+        .expect("V4L2 device should open after concurrent sessions stop");
+    let mut reopened = reopened;
+    reopened
+        .stop()
+        .expect("reopened V4L2 session should stop cleanly");
 }
 
 #[test]

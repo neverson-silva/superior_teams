@@ -257,6 +257,9 @@ pub struct LinuxVulkanVideoProcessorMetrics {
     pub adapter_backend: String,
     pub frames_processed: u64,
     pub source_bytes_read: u64,
+    /// Logical input payload read by a shader from an imported DMA-BUF.
+    /// This is distinct from CPU read/pack and transfer counts.
+    pub dma_buf_source_bytes_read: u64,
     pub row_pack_bytes_copied: u64,
     pub upload_bytes: u64,
     pub readback_bytes: u64,
@@ -529,6 +532,7 @@ impl LinuxVulkanVideoProcessor {
                 adapter_backend: self.adapter_backend.clone(),
                 frames_processed: 1,
                 source_bytes_read: source_bytes_read as u64,
+                dma_buf_source_bytes_read: 0,
                 row_pack_bytes_copied: packed_source.len() as u64,
                 upload_bytes: packed_source.len() as u64,
                 readback_bytes: output_bytes as u64,
@@ -1072,12 +1076,25 @@ pub(super) fn source_plane(
         .ok_or_else(|| "Vulkan YUYV processing requires a CPU-mapped source plane".into())
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(feature = "test-fault-injection")]
+pub mod test_support {
     use super::*;
     use superiorteams_media_core::clock::TimestampClockDomain;
 
-    fn tile(clock_domain: TimestampClockDomain) -> LinuxVulkanCompositionTile {
+    pub fn validate_composition_clock_domains(
+        clock_domains: &[TimestampClockDomain],
+    ) -> Result<TimestampClockDomain, String> {
+        let tiles = clock_domains
+            .iter()
+            .copied()
+            .map(tile_with_clock_domain)
+            .collect::<Result<Vec<_>, _>>()?;
+        super::validate_composition_clock_domains(&tiles)
+    }
+
+    fn tile_with_clock_domain(
+        clock_domain: TimestampClockDomain,
+    ) -> Result<LinuxVulkanCompositionTile, String> {
         let frame = VideoFrame::from_cpu(
             VideoFrameMetadata {
                 sequence: 1,
@@ -1105,8 +1122,8 @@ mod tests {
             },
             Arc::<[u8]>::from([16, 16, 16, 16, 128, 128]),
         )
-        .unwrap();
-        LinuxVulkanCompositionTile {
+        .map_err(|error| error.to_string())?;
+        Ok(LinuxVulkanCompositionTile {
             frame,
             destination: LinuxVulkanCompositionRect {
                 x: 0,
@@ -1114,28 +1131,6 @@ mod tests {
                 width: 2,
                 height: 2,
             },
-        }
-    }
-
-    #[test]
-    fn timestamp_aligned_composition_requires_known_matching_domains() {
-        assert!(
-            validate_composition_clock_domains(&[
-                tile(TimestampClockDomain::SystemMonotonic),
-                tile(TimestampClockDomain::SystemMonotonic),
-            ])
-            .is_ok()
-        );
-
-        let unknown =
-            validate_composition_clock_domains(&[tile(TimestampClockDomain::Unknown)]).unwrap_err();
-        assert!(unknown.contains("known common clock domain"));
-
-        let mismatch = validate_composition_clock_domains(&[
-            tile(TimestampClockDomain::SystemMonotonic),
-            tile(TimestampClockDomain::StreamPresentation(57)),
-        ])
-        .unwrap_err();
-        assert!(mismatch.contains("incompatible clock domains"));
+        })
     }
 }

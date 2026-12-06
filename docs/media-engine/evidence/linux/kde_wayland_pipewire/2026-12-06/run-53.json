@@ -1,0 +1,33 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T09:10:00-03:00",
+  "test": "harden the XDG Camera Portal handle token and revalidate the workspace",
+  "result": "passed_local_validation",
+  "camera_permission_token": {
+    "entropy_source": "getrandom 0.4.3 operating-system randomness",
+    "entropy_bits": 128,
+    "portal_path_safe_encoding": "lowercase hexadecimal with a library prefix",
+    "random_generation_failure": "request fails closed before AccessCamera is called"
+  },
+  "permission_contract_tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_permission_classification",
+    "passed": 11,
+    "failed": 0
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline",
+    "targets": 107,
+    "passed": 258,
+    "failed": 0,
+    "ignored": 28
+  },
+  "checks": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check",
+    "all_passed": true
+  },
+  "live_camera_permission_portal_request_exercised": false,
+  "profile_status": "partial"
+}

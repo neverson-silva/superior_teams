@@ -1,0 +1,38 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T02:27:29-03:00",
+  "validation": "final workspace validation after direct V4L2 DMA-BUF storage-buffer Vulkan compute integration",
+  "commands": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked --offline -- --quiet",
+      "result": "passed",
+      "tests_passed": 233,
+      "tests_failed": 0,
+      "tests_ignored": 25
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked --offline",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    },
+    {
+      "command": "python3 JSON parse over docs/media-engine/evidence/linux/kde_wayland_pipewire/**/*.json",
+      "result": "passed",
+      "evidence_files_validated": 74
+    }
+  ],
+  "hosted_ci": "workflow exists but has not run on GitHub Actions",
+  "profile_status": "partial",
+  "media_saved": false
+}
