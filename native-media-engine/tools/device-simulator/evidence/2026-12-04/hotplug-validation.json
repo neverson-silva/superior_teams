@@ -1,0 +1,113 @@
+{
+  "dateLocal": "2026-12-04",
+  "host": {
+    "os": "macOS 27.2.1 (26B131)",
+    "architecture": "arm64",
+    "model": "Mac16,1 / Apple M4",
+    "internalMonitor": {
+      "name": "Color LCD",
+      "uuid": "37D8832A-2D66-02CA-B9F7-8F30A301B230",
+      "resolution": "3024x1964",
+      "remainedOnline": true
+    },
+    "externalMonitor": {
+      "name": "S22A33x",
+      "uuid": "FF990A3E-F5ED-4A27-9D87-F2F6C6EB8B5A",
+      "resolution": "1920x1080",
+      "refreshRateHz": 60
+    },
+    "camerasEnumerated": [
+      "HD Pro Webcam C920",
+      "Câmera do MacBook Pro",
+      "Iriun Camera"
+    ]
+  },
+  "dependencies": {
+    "BetterDisplay": "5.3.3",
+    "uhubctl": "2.6.0",
+    "uhubctlResult": "No compatible devices detected"
+  },
+  "validation": {
+    "cliInstalledAt": "/opt/homebrew/bin/device-simulator",
+    "smokeTests": "passed: doctor JSON, monitor/camera inventory, internal-display guard, camera dry-run, JSON watcher stream",
+    "logicalMonitorDisconnectReconnect": [
+      {
+        "disconnectMilliseconds": 942,
+        "reconnectMilliseconds": 979,
+        "confirmation": "CoreGraphics stopped enumerating and re-enumerated the same external UUID"
+      },
+      {
+        "disconnectMilliseconds": 826,
+        "reconnectMilliseconds": 995,
+        "confirmation": "watch monitors --json observed 1 monitor, then 2 monitors"
+      }
+    ],
+    "restoreCommand": "passed; persisted restore-state.json was cleared",
+    "sigintRecovery": {
+      "result": "passed",
+      "exitCode": 130,
+      "sequence": "SIGINT received while external monitor was offline; CLI reconnected it before exiting",
+      "restoreStateAfterExit": null
+    },
+    "finalState": "internal and external monitors online; no pending restore state",
+    "cameraDisconnect": {
+      "attempted": true,
+      "exitCode": 3,
+      "result": "no action; no individually switchable compatible USB hub detected",
+      "physicalHotplugValidated": false
+    },
+    "audioEndpointDisconnect": "not implemented; inventory only"
+  },
+  "repeatValidation": {
+    "timestampUtc": "2026-12-05T02:31:22Z",
+    "localDate": "2026-12-04",
+    "commands": [
+      "device-simulator doctor --json",
+      "device-simulator list monitors --json",
+      "device-simulator list cameras --json",
+      "device-simulator list usb",
+      "device-simulator status --json",
+      "native-media-engine/tests/device-simulator-smoke.sh",
+      "device-simulator cycle monitor FF990A3E-F5ED-4A27-9D87-F2F6C6EB8B5A --count 1 --offline 2 --online 2 --json"
+    ],
+    "smokeTests": "passed",
+    "logicalMonitorCycle": {
+      "name": "S22A33x",
+      "uuid": "FF990A3E-F5ED-4A27-9D87-F2F6C6EB8B5A",
+      "resolution": "1920x1080",
+      "disconnect": {
+        "result": "passed",
+        "observedBy": "CoreGraphics",
+        "durationMilliseconds": 908
+      },
+      "reconnect": {
+        "result": "passed",
+        "observedBy": "CoreGraphics",
+        "durationMilliseconds": 1007
+      },
+      "internalDisplayStayedOnline": true,
+      "finalExternalDisplayOnline": true,
+      "pendingRestoreState": null,
+      "physicalCableRemoved": false
+    },
+    "cameraPowerSwitching": "unsupported; uhubctl found no compatible individually switchable USB hub; no camera operation attempted",
+    "usbTopology": {
+      "source": "ioreg -p IOUSB -l -w0",
+      "camera": "HD Pro Webcam C920, vendor 1133/product 2093, locationID 1122304 (0x112000)",
+      "observedPath": [
+        "GenesysLogic USB2.1 Hub@00100000",
+        "GenesysLogic USB2.1 Hub@00110000",
+        "HD Pro Webcam C920@00112000"
+      ],
+      "systemProfilerSPUSBDataType": "empty in this run; IORegistry supplied the observed USB tree",
+      "individuallySwitchablePortConfirmed": false
+    },
+    "finalInventory": "two monitors online, three cameras enumerated"
+  },
+  "limitations": [
+    "BetterDisplay removes the display from the logical macOS topology; it does not unplug the cable or test physical signal loss.",
+    "The Dell U3425WE was not in the observed display topology; the external display was S22A33x.",
+    "No unsupported USB hub was forced and no camera capture was mislabeled as device removal.",
+    "Camera and audio hotplug cycles, simultaneous/random/stress scenarios remain unimplemented."
+  ]
+}

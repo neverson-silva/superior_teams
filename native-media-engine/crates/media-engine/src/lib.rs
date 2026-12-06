@@ -54,7 +54,7 @@ pub use superiorteams_media_platform::{
 pub use superiorteams_media_platform::{
     MacAudioCaptureConfig, MacAudioPlaybackConfig, MacCameraCaptureRequest, MacScreenCaptureConfig,
     MacScreenCaptureDynamicRange, MacScreenCaptureRequest, MacVideoDecoderRequest,
-    MacVideoEncoderRequest,
+    MacVideoEncoderInputRoute, MacVideoEncoderRequest,
 };
 
 /// Public engine handle. A caller may independently assemble each application

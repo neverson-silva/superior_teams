@@ -4,7 +4,7 @@ use std::{
     ffi::c_void,
     ptr::{self, NonNull},
     sync::{
-        Arc, Mutex,
+        Arc, OnceLock,
         atomic::{AtomicI32, AtomicU64, Ordering},
     },
 };
@@ -64,7 +64,7 @@ pub struct MacVideoEncoder {
     queue: Arc<EncodedVideoPacketQueue>,
     frames_submitted: AtomicU64,
     config: VideoEncoderConfig,
-    duration_ns: u64,
+    duration: CMTime,
     hardware_accelerated: Option<bool>,
     last_timestamp_ns: Option<u64>,
     finished: bool,
@@ -90,7 +90,8 @@ struct EncoderCallbacks {
     codec: VideoCodec,
     width: u32,
     height: u32,
-    stream_config: Mutex<Option<Arc<EncodedVideoStreamConfig>>>,
+    stream_config: OnceLock<Arc<EncodedVideoStreamConfig>>,
+    max_packet_bytes: usize,
     duration_ns: u64,
     frames_encoded: AtomicU64,
     frames_dropped: AtomicU64,
@@ -111,6 +112,10 @@ impl MacVideoEncoder {
         let height =
             i32::try_from(config.height).map_err(|_| MacVideoEncoderError::DimensionOutOfRange)?;
         let duration_ns = frame_duration_ns(config)?;
+        let duration_value =
+            i64::try_from(duration_ns).map_err(|_| MacVideoEncoderError::DurationOutOfRange)?;
+        // SAFETY: Timescale is positive and duration was validated above.
+        let duration = unsafe { CMTime::new(duration_value, NANOSECONDS_TIMESCALE) };
         let source_image_buffer_attributes =
             source_image_buffer_attributes(config.width, config.height, config.input_pixel_format)?;
         let queue = Arc::new(
@@ -122,7 +127,8 @@ impl MacVideoEncoder {
             codec: config.codec,
             width: config.width,
             height: config.height,
-            stream_config: Mutex::new(None),
+            stream_config: OnceLock::new(),
+            max_packet_bytes,
             duration_ns,
             frames_encoded: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
@@ -168,7 +174,7 @@ impl MacVideoEncoder {
             queue,
             frames_submitted: AtomicU64::new(0),
             config,
-            duration_ns,
+            duration,
             hardware_accelerated: None,
             last_timestamp_ns: None,
             finished: false,
@@ -223,28 +229,13 @@ impl MacVideoEncoder {
         }
         let sequence = usize::try_from(metadata.sequence)
             .map_err(|_| MacVideoEncoderError::SequenceOutOfRange)?;
-        let Some(resource) = frame
-            .native_resource()
-            .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
-        else {
-            return Err(MacVideoEncoderError::UnsupportedFrameStorage);
-        };
-        if !resource.is_iosurface_backed() {
-            return Err(MacVideoEncoderError::InputPixelBufferNotIOSurfaceBacked);
-        }
+        let resource = Self::native_input(frame)?;
         let timestamp = i64::try_from(metadata.timestamp_ns)
             .map_err(|_| MacVideoEncoderError::TimestampOutOfRange)?;
         // Strict provenance is preserved: VideoToolbox treats this as an
         // opaque token and returns it unchanged; no code dereferences it.
         let source_frame_refcon = ptr::without_provenance_mut(sequence);
         let presentation_time = unsafe { CMTime::new(timestamp, NANOSECONDS_TIMESCALE) };
-        let duration = unsafe {
-            CMTime::new(
-                i64::try_from(self.duration_ns)
-                    .map_err(|_| MacVideoEncoderError::DurationOutOfRange)?,
-                NANOSECONDS_TIMESCALE,
-            )
-        };
         let mut flags = VTEncodeInfoFlags::empty();
         let status = resource.with_pixel_buffer(|pixel_buffer: &CVPixelBuffer| {
             // SAFETY: The pixel buffer is retained by the frame, matches the
@@ -253,7 +244,7 @@ impl MacVideoEncoder {
                 self.session.encode_frame(
                     pixel_buffer,
                     presentation_time,
-                    duration,
+                    self.duration,
                     None,
                     source_frame_refcon,
                     &mut flags,
@@ -271,6 +262,19 @@ impl MacVideoEncoder {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    pub(crate) fn native_input(
+        frame: &VideoFrame,
+    ) -> Result<&MacCoreVideoPixelBuffer, MacVideoEncoderError> {
+        let resource = frame
+            .native_resource()
+            .and_then(|resource| resource.as_any().downcast_ref::<MacCoreVideoPixelBuffer>())
+            .ok_or(MacVideoEncoderError::UnsupportedFrameStorage)?;
+        if !resource.is_iosurface_backed() {
+            return Err(MacVideoEncoderError::InputPixelBufferNotIOSurfaceBacked);
+        }
+        Ok(resource)
     }
 
     pub fn try_next_packet(&self) -> Option<EncodedVideoPacket> {
@@ -308,11 +312,7 @@ impl MacVideoEncoder {
     /// first sample. Consumers can pass this to a platform decoder alongside
     /// packets from this encoder.
     pub fn stream_config(&self) -> Option<Arc<EncodedVideoStreamConfig>> {
-        self.callbacks
-            .stream_config
-            .lock()
-            .ok()
-            .and_then(|config| config.clone())
+        self.callbacks.stream_config.get().cloned()
     }
 
     pub fn hardware_accelerated(&self) -> Option<bool> {
@@ -449,13 +449,15 @@ unsafe extern "C-unwind" fn compression_output_callback(
 
     // SAFETY: A non-null CMSampleBuffer is borrowed for the callback duration.
     let sample_buffer = unsafe { &*sample_buffer };
-    let Some(format_description) = (unsafe { sample_buffer.format_description() }) else {
-        callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    if cache_stream_config(callbacks, &format_description).is_err() {
-        callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
-        return;
+    if callbacks.stream_config.get().is_none() {
+        let Some(format_description) = (unsafe { sample_buffer.format_description() }) else {
+            callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if cache_stream_config(callbacks, &format_description).is_err() {
+            callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     // SAFETY: These CoreMedia getters are read-only and the sample remains live.
     let Some(data_buffer) = (unsafe { sample_buffer.data_buffer() }) else {
@@ -465,12 +467,11 @@ unsafe extern "C-unwind" fn compression_output_callback(
     // SAFETY: The CoreMedia block buffer is valid for the callback duration,
     // and its reported length is checked against the configured cap.
     let byte_count = unsafe { data_buffer.data_length() };
-    let max_bytes = callbacks.queue.metrics().max_packet_bytes;
     if byte_count == 0 {
         callbacks.callback_errors.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if byte_count > max_bytes {
+    if byte_count > callbacks.max_packet_bytes {
         callbacks
             .outputs_rejected_oversized
             .fetch_add(1, Ordering::Relaxed);
@@ -699,14 +700,6 @@ fn cache_stream_config(
     callbacks: &EncoderCallbacks,
     format_description: &CMFormatDescription,
 ) -> Result<(), EncodedVideoStreamConfigError> {
-    let mut slot = callbacks
-        .stream_config
-        .lock()
-        .map_err(|_| EncodedVideoStreamConfigError::MissingParameterSets)?;
-    if slot.is_some() {
-        return Ok(());
-    }
-
     let (parameter_sets, nal_length_bytes) =
         retain_parameter_sets(format_description, callbacks.codec)?;
     let nal_length_bytes = u8::try_from(nal_length_bytes)
@@ -718,7 +711,8 @@ fn cache_stream_config(
         nal_length_bytes,
         parameter_sets,
     )?;
-    *slot = Some(Arc::new(stream_config));
+    // A concurrent first callback may already have published the config.
+    let _ = callbacks.stream_config.set(Arc::new(stream_config));
     Ok(())
 }
 

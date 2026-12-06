@@ -56,7 +56,7 @@ use superiorteams_media_application::ports::video_codec::{
 use superiorteams_media_core::codec::{
     EncodedVideoPacket, EncodedVideoStreamConfig, HardwareAccelerationPolicy, VideoEncoderConfig,
 };
-use superiorteams_media_core::frame::VideoFrame;
+use superiorteams_media_core::frame::{PixelFormat, VideoFrame};
 
 #[derive(Clone, Debug)]
 pub struct MacCameraCaptureRequest {
@@ -316,6 +316,82 @@ pub struct MacVideoEncoderRequest {
     pub config: VideoEncoderConfig,
     pub packet_queue_capacity: usize,
     pub max_packet_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacVideoEncoderInputRoute {
+    Direct,
+    MetalBgraRequested,
+}
+
+impl MacVideoEncoderRequest {
+    /// Select the explicit encoder path from a representative frame of the
+    /// just-opened capture session. Re-run this after reopening capture with
+    /// different geometry, format or FPS. The host opens the result through
+    /// VideoService and creates the bounded source pool for a Metal route.
+    pub fn negotiate_native_input(
+        mut self,
+        frame: &VideoFrame,
+    ) -> Result<(Self, MacVideoEncoderInputRoute), MacVideoEncoderError> {
+        use superiorteams_media_core::codec::VideoCodecProfile;
+
+        let format = &frame.metadata().format;
+        let expected = (self.config.width, self.config.height);
+        let actual = (format.width, format.height);
+        if actual != expected {
+            return Err(MacVideoEncoderError::FrameDimensionsMismatch { expected, actual });
+        }
+        let storage = MacVideoEncoder::native_input(frame)?;
+        let source = format.pixel_format;
+        let requested = self.config.input_pixel_format;
+        let main10 = self.config.profile == VideoCodecProfile::HevcMain10;
+        let route = match (source, requested) {
+            (PixelFormat::P010, None | Some(PixelFormat::P010)) if main10 => {
+                MacVideoEncoderInputRoute::Direct
+            }
+            (PixelFormat::P010, _) => {
+                return Err(MacVideoEncoderError::InputPixelFormatUnsupported(source));
+            }
+            (PixelFormat::Nv12 | PixelFormat::Yuyv, Some(PixelFormat::Bgra8)) if !main10 => {
+                MacVideoEncoderInputRoute::MetalBgraRequested
+            }
+            (PixelFormat::Nv12 | PixelFormat::Bgra8 | PixelFormat::Yuyv, None) if !main10 => {
+                MacVideoEncoderInputRoute::Direct
+            }
+            (PixelFormat::Nv12 | PixelFormat::Bgra8 | PixelFormat::Yuyv, Some(expected))
+                if !main10 && expected == source =>
+            {
+                MacVideoEncoderInputRoute::Direct
+            }
+            (_, Some(expected)) if expected != source => {
+                return Err(MacVideoEncoderError::InputPixelFormatMismatch {
+                    expected,
+                    actual: source,
+                });
+            }
+            _ => return Err(MacVideoEncoderError::InputPixelFormatUnsupported(source)),
+        };
+        self.config.input_pixel_format = match route {
+            MacVideoEncoderInputRoute::Direct => {
+                // The legacy NV12/P010 source attributes declare video range.
+                // Leave them unset for a full-range source so VT negotiates
+                // the original native buffer without a conflicting fourcc hint.
+                use objc2_core_video::{
+                    CVPixelBufferGetPixelFormatType,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                };
+                let full_range = storage.with_pixel_buffer(|buffer| {
+                    let fourcc = CVPixelBufferGetPixelFormatType(buffer);
+                    fourcc == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                        || fourcc == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                });
+                (!full_range).then_some(source)
+            }
+            MacVideoEncoderInputRoute::MetalBgraRequested => Some(PixelFormat::Bgra8),
+        };
+        Ok((self, route))
+    }
 }
 
 #[derive(Clone, Debug)]

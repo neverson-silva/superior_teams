@@ -92,6 +92,7 @@ pub(super) fn collect_host_report() -> CapabilityReport {
 }
 
 mod audio;
+mod callback_timing;
 mod camera;
 mod clock;
 mod core_video;

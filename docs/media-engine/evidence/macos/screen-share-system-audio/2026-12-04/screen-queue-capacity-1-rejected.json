@@ -1,0 +1,21 @@
+{
+  "schema": "superiorteams.native-media-engine.screen-queue-capacity-experiment.v1",
+  "date": "2026-12-04",
+  "platform": "macOS",
+  "host": "MacBook Pro Mac16,1 / Apple M4 / macOS 27.2.1",
+  "experiment": {
+    "surface": "ScreenCaptureKit screen frame delivery queue",
+    "default_capacity": 3,
+    "experimental_capacity": 1,
+    "scenario": "concurrent camera, microphone, display capture, CoreAudio process tap, and AudioQueue playback",
+    "build_profile": "release"
+  },
+  "result": "rejected",
+  "criterion": "zero screen queue drops during stable measurement",
+  "observed": {
+    "screen_dropped_oldest": 3,
+    "criterion_passed": false
+  },
+  "decision": "restore and retain the adapter default capacity of 3",
+  "limitations": "The experiment was stopped at the failed assertion and did not produce a complete performance report; do not infer other stream metrics from this result."
+}

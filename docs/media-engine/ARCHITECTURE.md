@@ -75,6 +75,8 @@ A ligação `compute → encode` agora tem uma rota explícita no adapter macOS:
 
 ### Ownership e exceções de fronteira
 
+Na abertura do caminho câmera → encoder, o Lab entrega o primeiro frame nativo a `MacVideoEncoderRequest::negotiate_native_input`. O adapter decide a rota usando geometria, formato, profile e backing IOSurface. O Lab usa a taxa da captura quando solicitada explicitamente, abre o encoder via `VideoService` e, para saída BGRA, verifica a importação da origem e de uma lease do pool VideoToolbox antes do loop. Variações válidas de stride seguem com cada superfície. Mudança do modo exige stop e reabertura com nova negociação. Duração por frame, limite de pacote e atributos de alocação do pool são preparados uma vez por sessão. [Protocolo e medições](PERFORMANCE_BASELINE.md)
+
 A aplicação coordena o lifecycle de captura e reprodução com `ManagedMediaSession` e o estado de domínio `MediaSession`. Os adapters continuam responsáveis pelos workers, callbacks, buffers, timeouts do SDK e cleanup. Os ports de abertura de codec devolvem sessões tipadas porque envio, drenagem, bitstream e afinidade COM diferem entre VideoToolbox e Media Foundation. Os frames continuam retendo `NativeFrameResource` através da fronteira. Nenhuma conversão de frame é necessária para atravessar as camadas.
 
 O Lab possui a janela AppKit ou Wayland, apresenta o seletor do sistema e conduz o event loop de permissões. O adapter inicia o capturador quando o sistema concede acesso. No preview, o host anexa a `CAMetalLayer` na thread principal. A submissão conserva a drawable e a textura nativas até o término do trabalho GPU.

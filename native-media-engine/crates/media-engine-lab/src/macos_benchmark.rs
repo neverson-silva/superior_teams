@@ -47,10 +47,10 @@ struct PipelineSamples {
     gpu_execution_seconds: Vec<f64>,
 }
 
-struct ProcessUsage {
-    user_seconds: f64,
-    system_seconds: f64,
-    max_rss_bytes: u64,
+pub(super) struct ProcessUsage {
+    pub(super) user_seconds: f64,
+    pub(super) system_seconds: f64,
+    pub(super) max_rss_bytes: u64,
 }
 
 pub fn run_camera_benchmark(
@@ -670,7 +670,7 @@ fn estimated_fps(intervals_seconds: &[f64]) -> Option<f64> {
     (mean_interval.is_finite() && mean_interval > 0.0).then_some(1.0 / mean_interval)
 }
 
-fn read_process_usage() -> Result<ProcessUsage, String> {
+pub(super) fn read_process_usage() -> Result<ProcessUsage, String> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage writes one initialized `rusage` structure when called
     // with RUSAGE_SELF and a valid writable pointer.
@@ -692,7 +692,7 @@ fn read_process_usage() -> Result<ProcessUsage, String> {
     })
 }
 
-fn host_metadata(metal_device: &str, recommended_working_set_bytes: u64) -> Value {
+pub(super) fn host_metadata(metal_device: &str, recommended_working_set_bytes: u64) -> Value {
     let physical_memory_bytes = sysctl("hw.memsize").and_then(|value| value.parse::<u64>().ok());
     let cpu = sysctl("machdep.cpu.brand_string").or_else(|| sysctl("hw.perflevel0.name"));
     json!({
@@ -707,7 +707,7 @@ fn host_metadata(metal_device: &str, recommended_working_set_bytes: u64) -> Valu
     })
 }
 
-fn git_metadata() -> Value {
+pub(super) fn git_metadata() -> Value {
     let commit = command_output("git", &["rev-parse", "--short", "HEAD"]);
     let dirty = command_output("git", &["status", "--porcelain"]).map(|status| !status.is_empty());
     json!({ "commit": commit, "dirty": dirty })

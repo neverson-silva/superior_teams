@@ -47,6 +47,7 @@ use superiorteams_media_core::{
     video_queue::{VideoFrameQueue, VideoFrameQueueError, VideoFrameQueueMetrics},
 };
 
+use super::callback_timing::CallbackDurationHistogram;
 use super::clock::MacTimestampClockDomain;
 use super::clock::{host_clock_now_ns, to_host_clock_time};
 use super::core_video::frame_from_pixel_buffer;
@@ -255,6 +256,11 @@ impl std::error::Error for MacScreenCaptureConfigError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MacScreenCaptureMetrics {
+    pub callback_duration_samples: u64,
+    pub callback_duration_p50_ns: u64,
+    pub callback_duration_p95_ns: u64,
+    pub callback_duration_p99_ns: u64,
+    pub callback_duration_max_ns: u64,
     pub is_capturing: bool,
     /// Cursor visibility value read back from the SCStreamConfiguration.
     pub shows_cursor: bool,
@@ -282,6 +288,7 @@ pub struct MacScreenCaptureMetrics {
 
 #[derive(Default)]
 struct CaptureStats {
+    callback_duration: CallbackDurationHistogram,
     received: AtomicU64,
     complete: AtomicU64,
     non_complete: AtomicU64,
@@ -1301,7 +1308,13 @@ impl MacScreenCapture {
     }
 
     pub fn metrics(&self) -> MacScreenCaptureMetrics {
+        let callback_duration = self.stats.callback_duration.snapshot();
         MacScreenCaptureMetrics {
+            callback_duration_samples: callback_duration.samples,
+            callback_duration_p50_ns: callback_duration.p50_ns,
+            callback_duration_p95_ns: callback_duration.p95_ns,
+            callback_duration_p99_ns: callback_duration.p99_ns,
+            callback_duration_max_ns: callback_duration.maximum_ns,
             is_capturing: self.is_capturing
                 && self.stats.stream_failures.load(Ordering::Relaxed) == 0,
             shows_cursor: self.shows_cursor,
@@ -1595,6 +1608,7 @@ define_class!(
             if output_type != SCStreamOutputType::Screen {
                 return;
             }
+            let _callback_duration = self.ivars().stats.callback_duration.measure();
             self.ivars().stats.received.fetch_add(1, Ordering::Relaxed);
             match screen_sample_status(sample_buffer) {
                 Some(SCFrameStatus::Complete) => {

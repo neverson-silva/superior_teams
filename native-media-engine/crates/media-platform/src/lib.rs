@@ -13,7 +13,7 @@ pub use adapters::{LinuxCameraCaptureRequest, LinuxPipeWireAudioCaptureRequest};
 #[cfg(target_os = "macos")]
 pub use adapters::{
     MacCameraCaptureRequest, MacMetalCoreVideoOutputRequest, MacScreenCaptureRequest,
-    MacVideoDecoderRequest, MacVideoEncoderRequest,
+    MacVideoDecoderRequest, MacVideoEncoderInputRoute, MacVideoEncoderRequest,
 };
 
 #[cfg(target_os = "linux")]
@@ -48,24 +48,24 @@ pub use macos::{
     MacAudioPlaybackConfigError, MacAudioPlaybackError, MacAudioPlaybackMetrics,
     MacAudioPlaybackSubmitError, MacCameraCapture, MacCameraCaptureError, MacCameraCaptureMetrics,
     MacCameraDeviceInfo, MacCameraFormatInfo, MacCameraFormatRequest, MacCameraFrameRateRange,
-    MacCoreVideoFrameError, MacCoreVideoPixelBuffer, MacMetalCompositionDiagnosticReport,
-    MacMetalCompositionMetrics, MacMetalCompositionRect, MacMetalCompositionSubmission,
-    MacMetalCompositionTile, MacMetalDiagnosticReport, MacMetalDrawable, MacMetalFrameImportError,
-    MacMetalFrameImporter, MacMetalGpuTiming, MacMetalLayerPresenter, MacMetalOutputStorage,
-    MacMetalOutputTexture, MacMetalPresentationSubmission, MacMetalRenderError,
-    MacMetalResizeDiagnosticReport, MacMetalVideoMetrics, MacMetalVideoProcessError,
-    MacMetalVideoProcessor, MacMetalVideoSubmission, MacMetalYuvConversion,
-    MacMetalYuvConversionResolution, MacMetalYuvMatrix, MacMetalYuvRange, MacScreenApplication,
-    MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureConfigError,
-    MacScreenCaptureDynamicRange, MacScreenCaptureError, MacScreenCaptureMetrics,
-    MacScreenCapturePicker, MacScreenCaptureTarget, MacScreenDisplay, MacScreenWindow,
-    MacSystemAudioCapture, MacSystemAudioCaptureError, MacTimestampClockDomain, MacVideoDecoder,
-    MacVideoDecoderError, MacVideoDecoderMetrics, MacVideoDecoderOutputPixelFormat,
-    MacVideoEncoder, MacVideoEncoderError, MacVideoEncoderMetrics, discover_audio_devices,
-    discover_cameras, discover_screen_displays, discover_screen_windows, request_camera_access,
-    request_microphone_access, request_screen_capture_access, screen_capture_access_granted,
-    screen_capture_hdr_is_supported, screen_content_picker_is_supported,
-    wrap_core_video_pixel_buffer,
+    MacCoreVideoFrameError, MacCoreVideoOutputPoolError, MacCoreVideoPixelBuffer,
+    MacMetalCompositionDiagnosticReport, MacMetalCompositionMetrics, MacMetalCompositionRect,
+    MacMetalCompositionSubmission, MacMetalCompositionTile, MacMetalDiagnosticReport,
+    MacMetalDrawable, MacMetalFrameImportError, MacMetalFrameImporter, MacMetalGpuTiming,
+    MacMetalLayerPresenter, MacMetalOutputStorage, MacMetalOutputTexture,
+    MacMetalPresentationSubmission, MacMetalRenderError, MacMetalResizeDiagnosticReport,
+    MacMetalVideoMetrics, MacMetalVideoProcessError, MacMetalVideoProcessor,
+    MacMetalVideoSubmission, MacMetalYuvConversion, MacMetalYuvConversionResolution,
+    MacMetalYuvMatrix, MacMetalYuvRange, MacScreenApplication, MacScreenCapture,
+    MacScreenCaptureConfig, MacScreenCaptureConfigError, MacScreenCaptureDynamicRange,
+    MacScreenCaptureError, MacScreenCaptureMetrics, MacScreenCapturePicker, MacScreenCaptureTarget,
+    MacScreenDisplay, MacScreenWindow, MacSystemAudioCapture, MacSystemAudioCaptureError,
+    MacTimestampClockDomain, MacVideoDecoder, MacVideoDecoderError, MacVideoDecoderMetrics,
+    MacVideoDecoderOutputPixelFormat, MacVideoEncoder, MacVideoEncoderError,
+    MacVideoEncoderMetrics, discover_audio_devices, discover_cameras, discover_screen_displays,
+    discover_screen_windows, request_camera_access, request_microphone_access,
+    request_screen_capture_access, screen_capture_access_granted, screen_capture_hdr_is_supported,
+    screen_content_picker_is_supported, wrap_core_video_pixel_buffer,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{

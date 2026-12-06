@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use super::super::callback_timing::CallbackDurationHistogram;
 use coreaudio::audio_unit::{
     AudioUnit, Element, Scope, StreamFormat,
     audio_format::LinearPcmFlags,
@@ -195,6 +196,7 @@ impl AudioBufferPool {
 
 #[derive(Default)]
 struct CaptureCounters {
+    callback_duration: CallbackDurationHistogram,
     callbacks: AtomicU64,
     frames_rendered: AtomicU64,
     blocks_queued: AtomicU64,
@@ -211,6 +213,11 @@ struct CaptureCounters {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacAudioCaptureMetrics {
+    pub callback_duration_samples: u64,
+    pub callback_duration_p50_ns: u64,
+    pub callback_duration_p95_ns: u64,
+    pub callback_duration_p99_ns: u64,
+    pub callback_duration_max_ns: u64,
     pub callbacks: u64,
     pub frames_rendered: u64,
     pub blocks_queued: u64,
@@ -592,7 +599,13 @@ impl MacAudioCapture {
     }
 
     pub fn metrics(&self) -> MacAudioCaptureMetrics {
+        let callback_duration = self.counters.callback_duration.snapshot();
         MacAudioCaptureMetrics {
+            callback_duration_samples: callback_duration.samples,
+            callback_duration_p50_ns: callback_duration.p50_ns,
+            callback_duration_p95_ns: callback_duration.p95_ns,
+            callback_duration_p99_ns: callback_duration.p99_ns,
+            callback_duration_max_ns: callback_duration.maximum_ns,
             callbacks: self.counters.callbacks.load(Ordering::Relaxed),
             frames_rendered: self.counters.frames_rendered.load(Ordering::Relaxed),
             blocks_queued: self.counters.blocks_queued.load(Ordering::Relaxed),
@@ -757,6 +770,7 @@ unsafe extern "C-unwind" fn audio_input_callback(
     // registration through Audio Unit disposal, and CoreAudio passes back the
     // same refcon for this callback.
     let context = unsafe { &*(refcon.as_ptr().cast::<CallbackContext>()) };
+    let _callback_duration = context.counters.callback_duration.measure();
     context.counters.callbacks.fetch_add(1, Ordering::Relaxed);
     context
         .counters

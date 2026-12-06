@@ -88,6 +88,7 @@ fn screen_capture_configuration_bounds_queue_memory_and_frame_rate() {
         Err(MacScreenCaptureConfigError::FrameRateTooHigh { .. })
     ));
     let default = MacScreenCaptureConfig::default();
+    assert_eq!(default.queue_capacity(), 3);
     assert_eq!(default.dynamic_range(), MacScreenCaptureDynamicRange::Sdr);
     assert!(default.cursor_visible());
     assert!(!default.with_cursor_visible(false).cursor_visible());

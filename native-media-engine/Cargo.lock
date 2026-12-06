@@ -2177,6 +2177,7 @@ name = "superiorteams-media-engine-tests"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "objc2-core-audio",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-video",
