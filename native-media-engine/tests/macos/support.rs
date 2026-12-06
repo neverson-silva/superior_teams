@@ -110,7 +110,9 @@ pub fn run_interactive_hardware_test_with_timeout(
             }
             Ok(None) => {
                 let _ = child.kill();
-                let status = child.wait().expect("timed-out child status should be available");
+                let status = child
+                    .wait()
+                    .expect("timed-out child status should be available");
                 panic!(
                     "interactive physical-device test {test_name} exceeded {child_timeout:?}; subprocess terminated with {status}"
                 );
