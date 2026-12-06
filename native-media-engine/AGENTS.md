@@ -1,292 +1,166 @@
-# Instruções do workspace — SuperiorTeams Native Media Engine
+# Native Media Engine — AGENTS.md
 
-Estas regras se aplicam a tudo dentro de `native-media-engine/`. Elas complementam as instruções do `AGENTS.md` da raiz do repositório. Em caso de conflito, prevalecem as instruções de maior nível e os pedidos explícitos mais recentes do usuário.
+## 1. Missão
 
-Este arquivo define as fronteiras que toda implementação deve preservar. A arquitetura alvo está sendo construída por fatias; confirme o estado atual no código e em `docs/media-engine/` antes de afirmar que um backend, recurso ou plataforma está pronto.
+Construir uma biblioteca multimídia standalone, multiplataforma, Rust-first e native-first para Linux, macOS e Windows.
 
-## 1. Missão e fronteira do produto
+A engine oferece captura, reprodução, processamento, codecs e renderização de mídia por meio de uma API Rust pública, simples e independente de qualquer aplicação consumidora.
 
-Construir primeiro uma engine de mídia independente, Rust-first e nativa por sistema operacional, dentro deste workspace Cargo. O `media-engine-lab` é o harness para descobrir capacidades e exercitar streams locais sem abrir o SuperiorTeams.
+Prioridade: funcionalidade, integração simples, estabilidade e, posteriormente, otimização. Não construir um framework multimídia genérico.
 
-A engine pretende resolver, em camadas independentes:
+## 2. Princípios obrigatórios
 
-1. descobrir recursos reais da sessão, dispositivos, drivers e APIs disponíveis;
-2. iniciar, monitorar, parar e recuperar captura de câmera, tela, janela, microfone e áudio de sistema;
-3. preservar ownership, timestamps, formatos e sincronização A/V entre callbacks, filas e workers;
-4. importar e processar vídeo em recursos GPU nativos quando isso for suportado e vantajoso, com fallback CPU explícito;
-5. selecionar encoder, decoder, compositor e rota de áudio por formato, device e resultado de inicialização;
-6. expor métricas e evidências que digam o que foi anunciado, sondado, iniciado e realmente usado;
-7. permitir testes comuns e testes específicos de cada SO sem precisar integrar ao app ou a uma reunião Teams.
+- Functional-first: entregar funcionalidades completas em pequenas fatias utilizáveis.
+- Native-first: utilizar APIs nativas do sistema operacional por meio de bindings Rust ou FFI encapsulada.
+- Standalone: nenhuma dependência de aplicação, framework de UI, WebView, autenticação, signaling ou RTC.
+- Simplicidade: preferir código direto, composição explícita e abstrações pequenas. Não criar camadas, traits, crates ou factories sem necessidade concreta.
+- Performance incremental: cópias CPU e conversões são aceitáveis inicialmente; preservar caminhos nativos existentes e otimizar com evidência.
+- Capability-driven: selecionar backends conforme disponibilidade e negociação reais, sem implementar todas as alternativas antecipadamente.
+- Não remover funcionalidades existentes, adapters ou testes para simplificar o desenvolvimento de uma plataforma.
 
-O core da engine, as filas, a sessão, o ownership e a telemetria são responsabilidade de Rust. “Rust-first” **não** significa reimplementar APIs dos sistemas operacionais em Rust: adapters podem usar bindings nativos ou FFI encapsulada.
+## 3. Escopo
 
-### Fora do escopo standalone inicial
+A engine é responsável por:
 
-- Login, autenticação, Microsoft Graph, mensagens, calendário, webhooks, notificações e estado geral do SuperiorTeams.
-- UI React, WebView, Tauri, `src-tauri`, stores do frontend ou apresentação de frames por canvas/WebGL.
-- Signaling, chamadas Teams ou compatibilidade de protocolo presumida. A fronteira RTC é um contrato futuro e substituível.
-- Declarar a engine pronta para integração porque uma API foi enumerada, um binário compilou ou um mock passou.
+- Dispositivos, permissões e capabilities.
+- Captura e reprodução de áudio; seleção de dispositivos, mute, volume e medição de nível.
+- Captura de câmera, formatos e entrega de frames.
+- Captura de monitor, janela e áudio de sistema quando suportado.
+- Encoding, decoding e conversões necessárias aos formatos efetivamente consumidos.
+- Renderização nativa de frames em superfícies fornecidas pelo host.
+- Lifecycle, timestamps, buffers limitados, erros e eventos.
 
-### Execução headless e provas visuais
+Fora do escopo: RTC, RTP/RTCP, ICE, STUN/TURN, DTLS/SRTP, signaling, transporte de rede, gerenciamento de reuniões, UI de produto e regras de negócio. O consumidor conecta a engine a qualquer biblioteca de transporte externamente. Não criar ports, adapters ou módulos RTC dentro da engine.
 
-- A engine e o `media-engine-lab` devem funcionar por API/CLI sem janela de produto, WebView ou interação manual com o usuário.
-- Não construir interfaces de câmera, reunião, controles ou preview como parte da engine. A integração futura consumirá os contratos e surfaces nativas dentro do SuperiorTeams.
-- Uma ferramenta visual nativa só é permitida como teste/diagnóstico opt-in quando for necessária para provar captura/apresentação; ela não pode ser requisito do caminho headless, do CI ou do uso futuro da engine.
-- Pickers e prompts de privacidade pertencem ao sistema operacional e só podem aparecer quando a API testada exige consentimento/seleção. Se a prova exigir interação, manter o teste isolado/opt-in e automatizá-lo com REA/CUA quando suportado; nunca descrever a janela do sistema como UI da engine.
-- Prefira validar processamento por frames sintéticos e métricas headless; use câmera/áudio/tela reais quando a evidência depender de hardware.
+## 4. Arquitetura
 
-Não adicione dependências da aplicação a este workspace nem mova a engine para dentro de `src-tauri`. A integração futura exige decisão separada e não é pré-requisito para desenvolver a engine.
-
-## 2. Arquitetura obrigatória: Hexagonal-first
-
-Toda implementação deve respeitar Ports and Adapters. As dependências Cargo seguem estas direções:
+Preservar a arquitetura hexagonal existente, sem expandi-la desnecessariamente:
 
 ```text
-media-engine-lab → media-engine
-media-engine → media-application, media-platform, media-core
-media-platform → media-application, media-core
-media-application → media-core
+media-engine-lab -> media-engine
+media-engine -> media-application, media-platform, media-core
+media-platform -> media-application, media-core
+media-application -> media-core
 ```
 
-- **Domínio:** `media-core` possui formatos, estados, lifecycle, limites de filas, classificação de evidência e política neutra de seleção. Mantenha SDKs, handles concretos, Linux/Windows/macOS, UI e I/O fora do domínio.
-- **Application Services:** `media-application/src/services/` agrupa operações existentes por responsabilidade coesa: Foundation (`DeviceService`, `PermissionService`, `DiagnosticsService`), Audio, Camera, Video e Screen Sharing. A aplicação e as portas pertencem ao mesmo crate; `src/ports/` mantém contratos outbound pequenos por capacidade. **Não adote Use Case per Operation:** não crie uma struct/arquivo com `execute()` para cada ação. Métodos de service devem ter nomes semânticos; não crie módulos vazios para Meetings/RTC ou services formais de Hardening enquanto não houver comportamento real.
-- **Entrada e composição:** `media-engine` expõe a API pública organizada por service: `engine.audio()`, `engine.camera()`, `engine.video()`, `engine.screen_sharing()`, `engine.devices()`, `engine.permissions()` e `engine.diagnostics()`. `MediaEngine::for_host` monta o grafo do target; `with_adapters` injeta os adapters no construtor dos services. Mantenha a injeção explícita, sem service locator, dependência oculta ou singleton global. A composição seleciona backend com evidência, respeitando compatibilidade de formato/recurso e fallback; preserve a negociação nativa quando ela for própria da capacidade.
-- **Saída:** `media-platform/src/adapters/` traduz ports para implementações em `macos/`, `linux/` e `windows/`. Gate módulos de I/O nativo e dependências de SDK com `cfg(target_os)`. Políticas Linux puras ficam em `media-platform/src/linux_model.rs` e podem ser testadas com fixtures em outros alvos. Preserve detecção independente da sessão gráfica e do backend de áudio.
-- **Hosts e exceções:** o Lab usa a fachada para fluxos de alto nível. Loops de UI, consentimento do SO, criação de superfícies de janela, inspeção de recursos nativos e benchmarks de adapter podem precisar de tipos concretos na borda. Registre a chamada, a justificativa e o limite no documento de arquitetura. Testes nativos podem exercitar o adapter diretamente quando o comportamento sob teste é específico dele.
-- **Ciclo de vida:** a aplicação coordena estados e propaga erros. O adapter mantém propriedade de handles, recursos de callback e workers e libera operações parciais. Preserve o erro nativo, a fase e detalhes recuperáveis. Limite todas as esperas. Mantenha chamadas que exigem main thread ou apartment no contexto indicado pelo SO. Prefira operações síncronas para comandos imediatos e explicite cancelamento, deadlines e ownership em contratos assíncronos ou quando houver delegação a worker.
-- **Caminho de mídia:** a aplicação controla inicialização, parada e composição. Mantenha filas e callbacks no adapter ou core conforme a propriedade, com dispatch estático quando possível. Um port não deve forçar cópia, readback, serialização, alocação ou travessia de thread. Frames continuam a carregar `NativeFrameResource` quando o caminho existente for nativo.
-- **Testes:** mantenha testes de domínio e contratos em `tests/common/`, testes dos Application Services e da composição em `tests/common/application_services.rs`, testes de adapter sob cada plataforma e testes E2E pela API pública quando aplicável. Use fakes para erros de serviço/lifecycle e mantenha a evidência física nos testes nativos. Registre todos em `tests/Cargo.toml`.
+- `media-core`: tipos neutros, formatos, frames, buffers, timestamps, erros, estados e contratos de ownership. Sem SDKs, I/O ou lógica específica de SO.
+- `media-application`: services coesos e ports mínimos por capacidade. Coordena lifecycle e operações. Não criar um use case por método.
+- `media-platform`: adapters nativos isolados por SO. Possui handles, callbacks, workers e recursos nativos.
+- `media-engine`: fachada pública e composition root. Seleciona e injeta adapters explicitamente.
+- `media-engine-lab`: CLI/harness independente para exercitar a API pública; diagnóstico visual nativo opt-in quando necessário.
 
-As diretrizes de isolamento entre plataformas, evidência de runtime e permissão da execução seguem as seções abaixo.
+Não criar novas crates ou abstrações apenas para seguir um padrão. Preservar a estrutura real do workspace e adaptar contratos somente quando houver necessidade demonstrada.
 
-## 3. Isolamento rígido entre plataformas
+## 5. API pública
 
-### Regra padrão
+Manter serviços coesos, como `engine.devices()`, `engine.audio()`, `engine.camera()`, `engine.video()`, `engine.screen_sharing()`, `engine.permissions()` e `engine.diagnostics()`. A renderização pode integrar o serviço de vídeo; não duplicar responsabilidades.
 
-Uma mudança específica de macOS deve afetar somente o adapter macOS, suas dependências condicionadas ao target, seus testes `tests/macos/` e a documentação diretamente relacionada. Uma mudança específica de Linux ou Windows segue a mesma regra. **Não altere outro adapter para acomodar a implementação de um SO.**
+A API deve permitir enumerar, configurar, iniciar, consumir e interromper streams; fornecer frames/áudio a consumidores externos e aceitar mídia externa para reprodução, decoding ou renderização. Expor eventos e erros acionáveis. Definir formatos, timestamps, ownership, limites e threading de cada contrato.
 
-```text
-macOS-only  → media-platform/src/{macos/**,adapters/macos.rs}     + tests/macos/**
-Linux-only  → media-platform/src/{linux/**,linux_model.rs,adapters/linux.rs} + tests/linux/**
-Windows-only→ media-platform/src/{windows/**,adapters/windows.rs} + tests/windows/**
-Common      → media-core/** ou media-application/**              + tests/common/**
-```
+Não exigir janela, runtime assíncrono específico ou framework de UI para utilizar captura e processamento headless. O host fornece a superfície nativa e coordena sua geometria quando renderização for solicitada. Não transportar frames por JSON ou Base64 como contrato padrão.
 
-A fachada em `media-platform/src/lib.rs` e os manifests podem receber a pequena alteração de ligação necessária para expor um módulo ou dependência condicionada por target. Isso não autoriza espalhar a implementação por outros SOs.
+Manter compatibilidade da API existente quando possível. Exemplos de consumo devem compilar e não depender de um produto específico.
 
-### Quando código comum pode mudar
+## 6. Backends nativos
 
-Só mova ou altere código em `media-core` quando o conceito for realmente compartilhado: contrato de frame/áudio, lifecycle, evidência, telemetria, backpressure, seleção neutra de backend ou ownership independente de API nativa.
+| Capacidade | Linux | macOS | Windows 11 |
+|---|---|---|---|
+| Áudio | PipeWire | CoreAudio / Audio Units | WASAPI |
+| Câmera | V4L2 ou PipeWire conforme acesso | AVFoundation | Media Foundation |
+| Tela/janela | XDG Desktop Portal + PipeWire | ScreenCaptureKit | Windows Graphics Capture |
+| Codecs | VA-API, NVENC/NVDEC ou codec software conforme necessidade e suporte | VideoToolbox | Media Foundation |
+| Renderização | EGL/OpenGL ou Vulkan, escolher um caminho inicial funcional | Metal | Direct3D 11 |
+| Buffers otimizados | DMA-BUF | CVPixelBuffer / IOSurface | D3D11 Texture |
 
-Se uma necessidade específica revelar que falta um contrato comum:
+A tabela define direções, não suporte comprovado nem obrigação de implementar todas as opções. Reutilizar backends existentes funcionais. Não substituir tecnologia já implementada apenas para alinhar a tabela.
 
-1. documente o problema em termos neutros de plataforma;
-2. mude o menor contrato comum possível;
-3. acrescente ou atualize o cenário em `tests/common/`;
-4. adapte cada consumidor sem apagar capacidades ou semânticas próprias do OS;
-5. compile e rode os contratos comuns para todos os alvos autorizados pela fase vigente; durante a reorganização hexagonal definida em `docs/media-engine/PLATFORM_CHECKLIST.md`, compile e execute somente no macOS e limite Linux/Windows a análise estática, sem cross-compilar;
-6. atualize as documentações de arquitetura, matriz e limitações.
+Linux: detectar sessão gráfica e áudio independentemente. Começar pelo perfil prioritário do roadmap; ampliar para KDE/GNOME, Wayland/Xorg e PipeWire/PulseAudio conforme demanda. Não presumir disponibilidade de Portal, GPU, driver ou device. Respeitar consentimento e cancelamento; nunca contornar pickers ou permissões. NVIDIA, AMD e Intel podem utilizar Vulkan conforme suporte; backends de codecs são escolhidos separadamente.
 
-Não faça uma mudança comum para evitar terminar um adapter corretamente. Não faça um adapter retornar dados inventados só para caber em uma API comum estreita.
+## 7. Ordem de implementação
 
-### Proibições de acoplamento
+- P0 — Foundation: API pública, composição, dispositivos, permissões, erros, lifecycle e exemplo de consumo standalone.
+- P1 — Áudio: captura, reprodução, seleção, mute, nível e teste local. AEC, resampling e demais DSP necessários ao uso real, sem reinventar algoritmos.
+- P2 — Câmera e vídeo: captura, entrega de frames, preview e consumo de frames externos. Codecs mínimos necessários ao consumidor, sem implementar codecs próprios.
+- P3 — Screen sharing: monitor/janela, consentimento, início/parada e áudio de sistema quando suportado.
+- P4 — Native rendering: validar uma superfície nativa cedo; completar apresentação de frames externos, resize e lifecycle. O host pode usar outro renderer enquanto este evolui.
+- P5 — Expansão e otimização: hotplug avançado, recuperação, mais perfis, aceleração de codecs, GPU-first, zero-copy e benchmarks conforme necessidade.
 
-- Não coloque `objc2`, AVFoundation, CoreAudio, Metal, Win32, Media Foundation, WASAPI, PipeWire, V4L2, X11, Wayland, Vulkan ou tipos FFI em `media-core`.
-- Não condicione comportamento de core em `cfg!(target_os = ...)`, variáveis de ambiente ou distribuição. `cfg(target_os)` controla compilação/ligação do adapter, não prova capacidade em runtime.
-- Não crie um módulo “universal” cheio de branches `if macOS / Windows / Linux` para acesso a device. Separe adapters e exponha somente contratos que tenham semântica comum real.
-- Não inclua headers, handles, nomes de serviços ou formatos específicos de um OS em tipos neutros, exceto como payload opaco claramente isolado e com lifetime/ownership definido.
-- Não edite código, dependências ou testes de outra plataforma apenas para fazer uma plataforma compilar. Se uma alteração ao contrato exigir trabalho nos três adapters, trate-a como uma mudança multiplataforma explícita e valide cada lado.
-- Não use crates/serviços de mídia externos já usados pela aplicação como motor oculto da engine sem decisão registrada e revisão de arquitetura.
+Segurança de memória, permissões, erros, timestamps e liberação de recursos são obrigatórios desde a primeira fatia. A ordem é orientação padrão; respeitar dependências reais e o PLATFORM_CHECKLIST.md vigente. Não bloquear a entrega de uma capacidade funcional por otimizações ou funcionalidades independentes.
 
-O objetivo é oferecer comportamento comum verificável onde o conceito é comum e liberdade de implementação nativa onde os sistemas diferem. Não force os três SOs a terem o mesmo backend, sequência interna, capacidade ou fallback.
+## 8. Regras de execução e memória
 
-## 4. Responsabilidade nativa por plataforma
+- Cada stream possui owner, estado, início/parada explícitos e política de cancelamento. `stop` deve ser idempotente e liberar recursos mesmo após falha parcial.
+- Respeitar main thread, COM apartment, filas e afinidade exigidas pelas APIs nativas. Encapsular `unsafe` e documentar invariantes; não declarar `Send`/`Sync` sem segurança demonstrada.
+- Filas e pools limitados. Vídeo pode descartar frames antigos para reduzir latência; áudio precisa de política explícita de overflow/underflow.
+- Callbacks realtime de áudio não devem bloquear, alocar/desalocar, fazer I/O ou logging. Usar buffers pré-alocados e trabalho limitado.
+- Preservar timestamps monotônicos, formatos, stride, canais e sample rate. Não forçar sincronização A/V genérica quando não necessária; preservar dados para que o consumidor possa sincronizar.
+- Cópias CPU são aceitáveis no MVP. Preservar recursos nativos quando já disponíveis e seguros. Não afirmar zero-copy sem medir as fronteiras relevantes.
+- Usar bindings mantidos; não implementar codecs, scheduler, runtime, framework de grafos, sistema de plugins ou alocador GPU próprio sem necessidade aprovada.
 
-Os nomes abaixo são direções arquiteturais e não declarações de suporte já concluído. Sempre confirme suporte, formato e comportamento no runtime do host.
+## 9. Isolamento e capabilities
 
-| Plataforma | Caminhos nativos prioritários | Ownership e integração GPU a preservar |
-|---|---|---|
-| macOS | AVFoundation para câmera; CoreAudio/Audio Units para áudio; ScreenCaptureKit e consentimento do sistema para tela/janela; VideoToolbox para encode/decode; Metal para import/processamento/render. | Reter `CVPixelBuffer`/`IOSurface` e seus planos enquanto consumidores os usam; manter callbacks AVFoundation e liberação de recursos em filas/thread apropriadas; registrar import Metal, blit e cópia separadamente. |
-| Windows | Media Foundation para câmera e codecs; WASAPI para captura/reprodução/loopback; Windows Graphics Capture para tela/janela; D3D11 como base inicial de GPU, DXGI para surfaces compartilhadas. D3D12 exige POC/medição que justifique seu custo. | Preservar `IMFSample`, `ID3D11Texture2D`, identidade/LUID do adapter, fences/keyed mutex quando exigidos e lifecycle do device/swap chain. Não converter tudo a buffers CPU por conveniência. |
-| Linux | Detectar V4L2 e PipeWire como fontes de câmera; XDG Desktop Portal + PipeWire para captura consentida de tela em Wayland/XWayland; X11 Portal preferido e fallback XComposite/XDamage/XShm/readback somente quando permitido e comprovado; PipeWire/pipewire-pulse/PulseAudio/ALSA por capacidades reais; JACK opcional; Vulkan como caminho de composição e EGL/OpenGL como fallback avaliado; VA-API/NVENC/NVDEC segundo device/runtime. | Preservar DMA-BUF/DRM PRIME, planos, modifier, device, descritores e fences quando a negociação real permitir. MMAP V4L2 com cópia CPU é fallback medido e deve ser contabilizado, não chamado de GPU/zero-copy. |
+Alterações específicas de SO ficam no adapter, dependências condicionadas por `cfg(target_os)` e testes daquele SO. Mudanças comuns exigem justificativa neutra e atualização dos consumidores afetados. Não alterar outro adapter para fazer o alvo atual funcionar.
 
-### Linux requer detecção por sessão e capability
+Preservar os estados existentes `Unknown`, `Advertised`, `Probed`, `Active` e `Failed`. Enumeração ou compilação não prova execução. Reportar backend efetivo, formato negociado e erro nativo quando disponível. Inventário não deve abrir streams nem solicitar permissões implicitamente.
 
-#### Ferramentas de automação do desktop
+Não exigir sondagem exaustiva, benchmark ou matriz completa de drivers para cada entrega. Validar as capabilities efetivamente utilizadas pela fatia.
 
-- Use o MCP `kde-mcp-wayland` somente quando a sessão ativa for KDE Plasma 6 sobre Wayland: confirme `XDG_SESSION_TYPE=wayland`, `XDG_CURRENT_DESKTOP` contendo `KDE` e disponibilidade de KWin na sessão. Ele é a ferramenta preferida para observar e automatizar KDE nesse perfil; não o use em X11/Xorg ou em outro desktop/compositor.
-- Use o MCP `linux-computer-use-xorg` somente quando a sessão ativa for X11/Xorg: confirme `XDG_SESSION_TYPE=x11` e `DISPLAY` definido. Essa ferramenta é exclusiva de Xorg; nunca a use em Wayland/XWayland e nunca execute `setup-wayland` ou configure input virtual para contornar essa restrição.
-- Escolha pela sessão real do desktop, não apenas por variável herdada por uma shell ou IDE. Se a sessão não puder ser confirmada, limite-se a inspeção sem automação até confirmar o tipo de sessão.
-- REA é destinado à investigação e engenharia reversa; não o trate como ferramenta de controle do desktop.
+## 10. Testes
 
-Linux não é um backend homogêneo. A implementação deve detectar a combinação efetiva de sessão, compositor, serviços, devices, permissões, GPU e drivers. Considere, no mínimo:
-
-- Sessão Wayland nativa, X11/Xorg e XWayland/mista; não deduza o estado só de `$DISPLAY`, `$WAYLAND_DISPLAY` ou `$XDG_SESSION_TYPE`.
-- GNOME/Mutter, KDE/KWin, wlroots e ambientes desconhecidos; combine conexão/protocolo com owners D-Bus e registre a fonte da evidência.
-- XDG Desktop Portal: serviço/interface/versão, seleção/cancelamento, retorno de `Start`, streams e FD. Portal anunciado não significa backend funcional.
-- PipeWire: conexão, registry, node, negociação, type de memória e falhas de stream. Diferencie `MemPtr`, `MemFd`, `DmaBuf`, `MemId` e tipo desconhecido quando observáveis.
-- Áudio: PipeWire nativo, compatibilidade pipewire-pulse, daemon PulseAudio real, ALSA e JACK. Não inicie serviço implicitamente para fazê-lo “passar”.
-- Câmera: permissão de leitura de `/dev`, existência do nó, capability de captura, single/multi-planar, formatos, I/O streaming e MMAP. Diferencie ausência, acesso negado, nó não compatível, device ocupado e device removido.
-- GPU/drivers: vendor, device type, API/driver version, extensions e suporte por formato/device. Uma extensão anunciada não prova importação, modifier, sincronização nem apresentação.
-- Falhas e timeouts: serviço ausente, D-Bus indisponível, sessão sem GUI, device sem acesso, driver/software fallback e hardware parcial.
-
-Wayland/XWayland deve respeitar consentimento via Portal para captura de tela. Cancelamento, negação, revogação, falha de FD ou stream inválido jamais justificam contornar o picker. Para X11, fallback direto só pode ser selecionado depois de verificar a disponibilidade do Portal segundo a política documentada e registrar a razão.
-
-## 5. Capabilities e evidência
-
-Use os estados comuns existentes (`Unknown`, `Advertised`, `Probed`, `Active`, `Failed`) com esta semântica:
-
-- `Unknown`: não foi possível verificar ou a sondagem não foi executada.
-- `Advertised`: API, extensão, formato, dispositivo ou serviço anuncia a possibilidade.
-- `Probed`: a engine tentou a operação delimitada e obteve prova observável de que abriu/negociou.
-- `Active`: o backend participa do pipeline desta sessão, não apenas está instalado.
-- `Failed`: uma tentativa identificável falhou; preservar código, motivo, OS e contexto disponíveis.
-
-Cada report deve separar build, descoberta e execução. Registre, quando aplicável: OS/versão, sessão/compositor, device e identificador estável, API/backend, formato/resolução/FPS/sample rate, permissões, resultado, motivo de falha, timestamp e etapa do pipeline.
-
-Não infira `Active` a partir de `cfg`, enumeração, extensão Vulkan, nome do driver, variável de ambiente, build cross-target, mock ou simples criação de objeto. Não transforme falha em lista vazia ou `Unsupported` genérico quando a causa puder ser reportada. Preservar erro acionável faz parte do contrato.
-
-## 6. GPU, memória, callbacks e tempo real
-
-### Vídeo e GPU
-
-- Prefira manter buffers/surfaces nativos ao longo de captura → processamento → preview/encoder sempre que formato, API, sincronização e device coincidirem.
-- GPU-first é prioridade de investigação, não licença para presumir que GPU é mais rápida. Selecione caminho por capability/negociação e, após existir benchmark comparável, por medida.
-- Use CPU/SIMD como fallback explícito quando import ou processamento GPU não for suportado, mais estável ou vantajoso.
-- Não denomine o pipeline “zero-copy” porque um handle foi compartilhado. Instrumente cada fronteira: referência retida, import/export, CPU copy, CPU readback, GPU blit/conversão e bytes aproximados.
-- Cada handle tem owner e lifetime. Não exponha handle cru sem retenção, sincronização e regra de thread. Se uma API for thread-affine, encaminhe operação/liberação para seu executor/queue proprietário; wrappers `Send + Sync` só podem permitir operações realmente seguras.
-- Limite filas, buffers e retenção de surfaces. Considere `stop`, remoção de device, encerramento de sessão, fence pendente e erro de callback.
-- A fila de vídeo pode descartar frames antigos para priorizar baixa latência, mas deve contar descartes e devolver o recurso substituído ao adapter para liberar/reciclar corretamente.
-
-### Áudio realtime
-
-- Áudio é CPU-first e realtime. Callback de entrada/saída não deve alocar ou desalocar memória, bloquear em mutex, fazer I/O, logging, espera indefinida ou executar trabalho não limitado.
-- Pré-alocar blocos/pools no worker de controle e transferir buffers por filas limitadas. Overflow/underflow deve ter política e contador explícitos; nenhuma fila pode crescer sem limite.
-- Ao rejeitar um bloco, preservar ownership e permitir devolvê-lo/reciclá-lo fora do callback. Não descartar silenciosamente um `Vec`/recurso grande no caminho realtime.
-- O contrato comum atual representa amostras `f32` intercaladas; conversão de formato, sample rate ou canais ocorre no adapter/processador designado e deve ser medida. Preserve sequence, timestamp monotônico, canais e quantidade de frames.
-- Mantenha clock de captura e playout e meça jitter/drift A/V. AEC requer referência de reprodução alinhada. Resampling, VAD, denoise e AGC são etapas separáveis, testáveis e desligáveis por capability.
-- Nunca deixe composição de vídeo, renderer, encoder ou WebView bloquear áudio.
-
-## 7. Lifecycle, falhas e privacidade
-
-- Faça startup e shutdown explícitos, canceláveis e com timeout apropriado. Não bloqueie abertura de janela/harness ou thread de controle em enumeração ou permissão sem limite.
-- `stop` deve ser seguro/idempotente; liberar callback, stream, FD, buffer, texture, fence e worker mesmo após falha parcial.
-- Trate dispositivo ocupado, ausência de formato, permissão negada/revogada, hotplug, sessão suspensa, serviço reiniciado, stream quebrado e perda de GPU como estados recuperáveis quando possível.
-- Uma nova tentativa deve ser limitada, observável e não contornar consentimento. Preserve primeiro erro e erro final para diagnóstico.
-- Inventário de capability não solicita permissão e não abre stream, a menos que a API tenha sido chamada explicitamente como probe/documentado.
-- Testes padrão não devem acionar câmera, microfone, captura de tela, picker, gravação ou reset de TCC. Testes de hardware/permissão são manuais/`#[ignore]` com motivo claro e comando no documento apropriado.
-- Uma permissão já concedida pode fazer o SO não mostrar prompt novamente. Não redefina ou revogue TCC nem altere privacidade do sistema para forçar diálogo sem pedido explícito do usuário.
-
-## 8. Organização obrigatória dos testes
-
-Todos os testes devem estar em arquivos separados sob `native-media-engine/tests/`, organizados por alcance. **Não crie testes em `src/`, `crates/*/tests/`, nem módulos `#[cfg(test)]` ou `mod tests` no código de produção.** Isso inclui testes unitários: a preferência do projeto é mantê-los externos e visíveis na árvore `tests/`.
+Todos os testes ficam exclusivamente em `tests/`, em arquivos separados, registrados no `tests/Cargo.toml` existente:
 
 ```text
 tests/
-  Cargo.toml                       # package agregador/registro dos testes
-  common/                           # contratos neutros obrigatórios em todos os SOs
-  linux/                            # detecção, política e adapters Linux
-  macos/                            # APIs e hardware Apple
-  windows/                          # APIs e hardware Windows
-  fixtures/                         # fixtures compartilhadas, se necessárias
+  Cargo.toml
+  common/
+  linux/
+  macos/
+  windows/
+  fixtures/
 ```
 
-- Um arquivo de teste por tema/contrato; use nomes que descrevam comportamento, por exemplo `audio_contracts.rs`, `runtime_detection.rs`, `camera_capture_lifecycle.rs`.
-- Registre cada arquivo explicitamente em `tests/Cargo.toml`; não esconda testes em glob implícito, `build.rs` ou código de produção.
-- Testes de contrato neutro ficam em `tests/common/` e devem rodar nos três alvos.
-- Testes sem chamadas nativas mas focados em uma política Linux ficam em `tests/linux/` e podem ser executados no Mac contra fixtures/modelos; o resultado prova a política, não o runtime Linux.
-- Testes que chamam APIs nativas ficam na pasta do SO correspondente e usam `cfg(target_os)`/alvos corretos. Nunca rotule teste compilado no Mac como integração Linux/Windows.
-- Prefira providers/adapters fake injetáveis para enumerar combinações e falhas. Não dependa de câmera, microfone, rede, D-Bus, Portal, compositor, GPU ou ordem de execução nos contratos comuns.
-- Teste tanto sucesso quanto indisponibilidade, permissão, timeout, overflow, stop, falha parcial e recuperação. Verifique métricas, causa e backend escolhido, não apenas `is_ok()`.
-- Não aumente a API de produção apenas para facilitar fixture/teste; qualquer API exposta deve ser justificável ao usuário da engine.
-- Se uma falha nativa pós-aquisição de recurso não puder ser reproduzida sem corrida de hardware, pode existir fault injection de integração sob feature Cargo explicitamente test-only. Mantenha a feature desativada por padrão, habilite-a apenas na dependência do package `tests`, use o ponto de falha real do adapter e não exporte setter/API ao Lab ou aos crates de produto. O caminho normal deve compilar sem a feature e nunca consultar os gatilhos de fault injection.
-- Um teste físico pode ser `#[ignore]` com mensagem exata do que exige. Registre separado: compilado, executado com mock, API iniciada, hardware real, manual e não executado.
+Não criar testes em `src/`, `crates/*/tests/` ou módulos `#[cfg(test)]` no código de produção.
 
-### Matriz Linux obrigatória
+Testar contratos comuns com fakes e fixtures; testar adapters nativos no SO correspondente. Cobrir sucesso, erros relevantes, falha parcial, limites e parada. Testes físicos, pickers e prompts de privacidade são opt-in e separados da suíte padrão. Não alterar permissões, instalar serviços globais ou iniciar daemons para fazer testes passarem.
 
-Linux recebe atenção especial por sua diversidade. Para cada detector/adapter novo, modele cenários reproduzíveis (fixtures e providers falsos) para pelo menos:
-
-- Wayland, X11, XWayland/misto, sessão ausente/headless, env var inconsistente e compositor desconhecido;
-- GNOME/Mutter, KDE/KWin, protocolo wlroots, owner D-Bus ausente/recusado/timeout e valores desconhecidos;
-- Portal ausente, presente mas interface/versão insuficiente, sessão criada, picker aceito/cancelado, `Start` negado/falho, FD inválido/fechado e stream ativo/interrompido;
-- PipeWire disponível/indisponível, conexão recusada/timeout, registry vazio, node removido, formatos incompatíveis, tipos de memória `MemPtr`/`MemFd`/`DmaBuf`/`MemId`/desconhecido, restart limitado e preservação de consentimento;
-- áudio PipeWire, pipewire-pulse, PulseAudio real, ALSA, JACK disponível/ausente e misturas; não iniciar servidores como efeito colateral;
-- `/dev` inacessível versus sem câmera; nó não captura, device ocupado/removido, single/multi-planar, MMAP ausente, formato atual preferido, negociação fallback, stride/dimensão inválida, timeout e queue cheia;
-- GPU Intel/AMD/NVIDIA/virtual/software/ausente/desconhecida, versões de API/driver, extensão anunciada mas tentativa/import incompatível, DMA-BUF modifier/fence não suportado e fallback EGL/CPU quando aplicável.
-
-Testes puros devem poder variar esses cenários sem modificar `std::env` global concorrente e sem depender de serviços da máquina do desenvolvedor. Use injeção explícita de ambiente, probe ou capability snapshot. Teste cada distinção de resultado; “Linux disponível” não pode ser um único booleano.
-
-### Cobertura macOS e Windows
-
-- macOS: permission `not determined/authorized/denied/restricted`, inventário sem abrir stream, device ausente/ocupado, formato/pixel buffer, retenção e liberação na queue correta, stop antes/depois do primeiro frame, import Metal e ausência de leak após stop. Casos que mostram prompt ou usam hardware ficam opt-in.
-- Windows: Media Foundation startup/enumeração/permissão/device ocupado/removido; WASAPI endpoint/clock/loopback/underflow; WGC aceito/cancelado/negado; D3D11/DXGI adapter identity, recurso compartilhado/fence/device lost; formatos e fallback de codecs por versão/driver. Testes fake rodam sem device; integração real exige Windows.
-
-## 9. Dependências, bindings e segurança
-
-- Coloque dependências nativas em seções Cargo condicionadas ao target (ex.: `[target.'cfg(target_os = "linux")'.dependencies]`). Dependências realmente neutras ficam no workspace somente quando usadas pelo core comum.
-- Não instale crate, serviço, daemon ou runtime em nível global para completar o build do workspace. Documente libs de sistema requeridas nos comandos/CI de plataforma.
-- Prefira bindings Rust existentes e versionados. Se FFI for necessária, mantenha-a dentro do adapter do SO, com bloco `unsafe` mínimo, invariantes escritas perto do código, ownership claro, tratamento de erros nativos e testes de contrato.
-- Não transmute handles entre plataformas nem reinterprete ponteiros/FDs como formatos comuns. Diferencie `Owned`/`Borrowed` e transferência de ownership; duplicar FD/handle deve ser explícito.
-- Não capture panics para ocultar corrupção/erro de protocolo. Em fronteiras de callback, converta erros para estado/telemetria controlados sem unwinding através de FFI.
-- Fixe/atualize `Cargo.lock` do workspace de forma intencional. Dependência nova exige razão: API necessária, maturidade/manutenção, licença, impacto em build dos três SOs e possibilidade de exercitar em CI.
-
-## 10. Documentação: fonte apropriada por pergunta
-
-Antes de mudar uma área, leia `native-media-engine/AGENTS.md` e a documentação específica. Não replique tabelas de arquitetura em um documento novo quando uma seção já for autoridade; atualize a fonte e os resumos afetados.
-
-| Preciso decidir ou alterar… | Leia primeiro |
-|---|---|
-| Fronteiras, crates, ownership e fluxo da engine | [`docs/media-engine/ARCHITECTURE.md`](../docs/media-engine/ARCHITECTURE.md), [`DECISIONS.md`](../docs/media-engine/DECISIONS.md) |
-| API/backend por SO, Linux runtime e fallbacks | [`PLATFORM_CAPABILITIES.md`](../docs/media-engine/PLATFORM_CAPABILITIES.md), `TECHNOLOGY_RESEARCH.md` |
-| Pixel buffers, DMA-BUF, GPU import, surfaces e cópias | [`NATIVE_RENDERING.md`](../docs/media-engine/NATIVE_RENDERING.md), [`PERFORMANCE_BASELINE.md`](../docs/media-engine/PERFORMANCE_BASELINE.md) |
-| Onde ficam e que evidência exigem os testes | [`TEST_MATRIX.md`](../docs/media-engine/TEST_MATRIX.md), este arquivo |
-| Limitações conhecidas, confiança e validação faltante | [`KNOWN_LIMITATIONS.md`](../docs/media-engine/KNOWN_LIMITATIONS.md), [`README.md`](../docs/media-engine/README.md) |
-| Ordem de trabalho, gates e futura integração RTC/Teams | [`MIGRATION_ROADMAP.md`](../docs/media-engine/MIGRATION_ROADMAP.md), `TEAMS_INTEROPERABILITY.md` |
-
-Quando alterar implementação, atualize os documentos cujo conteúdo ficou diferente do código, especialmente `TEST_MATRIX.md` e `KNOWN_LIMITATIONS.md`. Diferencie sempre “planejado”, “compila”, “probe/inventário”, “API aberta”, “stream ativo”, “hardware testado” e “benchmark medido”. Não mantenha contagens antigas de testes, devices, frames ou importações.
-
-## 11. Processo obrigatório para implementar uma fatia
-
-1. Confirme o estado do workspace, o diff preexistente e as instruções locais. Preserve trabalho não relacionado.
-2. Leia o contrato, a matriz e a limitação relevante antes de editar; localize todos os callers e o adapter dono do recurso.
-3. Declare internamente o escopo da mudança: `common`, `macos`, `linux`, `windows` ou `cross-platform`. Se for específica, mantenha diff específico.
-4. Defina semântica de erro, lifecycle, permission, formato, ownership, sincronização e telemetria antes de adicionar happy path.
-5. Implemente a fatia menor, nativa e reversível no adapter apropriado. Preserve os outros adapters inalterados.
-6. Acrescente os testes em arquivos externos na pasta correta; use mocks/fixtures para cobrir variantes indisponíveis sem hardware.
-7. Execute as verificações autorizadas para o alvo; para mudanças comuns, teste a matriz de alvos suportados quando a fase permitir. Na reorganização hexagonal vigente, a autorização de build/teste é macOS; não compile nem execute Linux/Windows, e registre esses alvos como pendentes de validação nativa. Se uma ferramenta/plataforma não estiver disponível, registre a limitação exata em vez de declarar sucesso.
-8. Atualize arquitetura/matriz/limitações e comando de reprodução. Atualize CI se uma nova dependência de build/target for necessária.
-9. Revise `git diff` e `git diff --check`; confirme que nenhum SO alheio ou aplicação Tauri recebeu mudança incidental.
-10. Informe o que mudou, por que, quais comandos realmente passaram, testes ignorados e o que continua sem prova em hardware.
-
-### Comandos de validação do workspace
-
-Executados a partir de `native-media-engine/` quando autorizados pela tarefa:
+Executar quando autorizado e disponível:
 
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --bin media-engine-lab -- capabilities
+git diff --check
 ```
 
-Fluxos de hardware são manuais e separados da suíte padrão. Exemplos documentados incluem `cargo run --bin media-engine-lab -- camera-capture --seconds 5`, captura Metal opcional no Mac e `screen-capture`/câmera V4L2 em Linux gráfico/com dispositivos. Confirme o comando exato na documentação atual; não rode captura física, abra picker ou altere permissão só para “validar um build”.
+Manter CI nativo nos três SOs. Não confundir mock, cross-compilation, execução de API e validação física. Respeitar o alvo autorizado na tarefa; não declarar sucesso em plataformas não executadas.
 
-Mantenha CI com uma matriz real de macOS, Windows e Linux. Em cada runner execute formatação, todos os testes externos de workspace e Clippy. Instale somente dependências de desenvolvimento documentadas para aquele runner. O teste CI prova o alvo e os casos que executou; não substitui teste manual de câmera, áudio, GPU, compositor, picker ou codec.
+## 11. Processo de desenvolvimento
 
-## 12. Critérios de conclusão de uma mudança
+1. Ler o código existente, AGENTS.md e PLATFORM_CHECKLIST.md aplicável; preservar alterações não relacionadas.
+2. Identificar a menor fatia funcional e o adapter responsável. Não pular itens obrigatórios do checklist vigente; registrar bloqueios.
+3. Reutilizar código existente. Implementar somente os contratos e dependências necessários à fatia.
+4. Expor a funcionalidade pela API pública e validá-la com testes ou exemplo standalone.
+5. Executar verificações disponíveis, revisar o diff e atualizar somente documentação afetada.
+6. Reportar o que funciona, comandos executados, limitações, testes pendentes e próximo passo.
 
-Uma fatia só está concluída quando:
+Manter instruções permanentes neste arquivo; prioridades temporárias, perfis ativos e restrições de execução pertencem à tarefa ou roadmap. Documentação arquitetural e exemplos devem acompanhar a engine e não depender de caminhos externos ao workspace para seu uso standalone. Preservar documentos existentes até que sejam migrados explicitamente.
 
-- A implementação reside no core neutro ou no adapter correto e preserva a separação entre SOs.
-- O contrato e os erros são testáveis sem hardware; os testes vivem exclusivamente em `tests/` e cobrem sucesso, limites e falhas relevantes.
-- Os alvos afetados compilam e suas suítes disponíveis passam. Se outro OS não pôde ser validado, isso aparece como limitação e não como suporte confirmado.
-- Ownership, memória limitada, sincronização, lifecycle, permissões e recuperação estão definidos; nenhum callback depende de operação sem limite.
-- Capabilities/relatórios mostram a evidência real e distinguem API anunciada, probe e backend ativo.
-- Métricas contabilizam cópias/readbacks/blits quando há transferência; não há alegação de “zero-copy” ou aceleração sem prova.
-- Documentação e estado do roadmap refletem o que foi implementado e o que permanece pendente.
-- `git diff --check` passa e mudanças de outra plataforma/aplicação permanecem intactas.
+## 12. Critério de conclusão
 
-O marco standalone só termina após os gates descritos em `docs/media-engine/MIGRATION_ROADMAP.md`. Um mock ou compilação cruzada não fecha gate de hardware nem autoriza integração à chamada Teams.
+Uma fatia está implementada quando possui API consumível, backend real ou limitação explícita, lifecycle seguro, erros acionáveis, testes proporcionais e exemplo de uso quando necessário. Só declarar suporte nativo validado após execução no ambiente correspondente.
 
+Não exigir integração com qualquer produto para concluir a engine. Não exigir a conclusão de toda a engine para que um consumidor utilize capacidades já implementadas.
 
-ESTE É UM LINUX TEMPORARIO, senha never123
+**Entregar primeiro. Estabilizar depois. Otimizar com evidência.**
+
+## 13. Validação manual de hot-plug no macOS
+
+Quando for necessário validar desconexão e reconexão físicas, o operador deve executar a ação no dispositivo; não use script, CLI ou automação para simular ou controlar a remoção.
+
+- **Monitor externo:** confirme que a tela interna está ativa e que continuará disponível. Peça ao operador para desconectar e reconectar somente o monitor externo de menor resolução, mantendo ligados a tela interna e o monitor externo de maior resolução. Nunca desconecte a tela interna. Registre o dispositivo e o identificador observados antes e depois, o evento de remoção, o comportamento do stream, a liberação dos recursos e a recuperação após reconexão.
+- **Câmera externa:** peça ao operador para desconectar e reconectar o cabo USB da câmera identificada. Não remova hubs compartilhados nem outros dispositivos. Observe a enumeração AVFoundation e o stream pela API pública: dispositivo indisponível/desconectado, ausência de novos frames, erro ou término esperado, liberação de recursos, reenumeração e entrega de frames após reabrir a captura.
+- Use testes físicos opt-in. Não altere permissões TCC, SIP ou extensões do sistema sem solicitação explícita. Parar uma captura ou provocar erro de leitura testa lifecycle/falha do stream; não classifique isso como hot-plug físico.
+- Registre se a remoção foi física, qual dispositivo/identificador foi afetado, estados antes/depois, tempo observado até a detecção, se o stream parou, se os recursos foram liberados e se a captura voltou após reconectar. Só marque o critério correspondente em `docs/media-engine/PLATFORM_CHECKLIST.md` como concluído quando a evidência cumprir o nível de validação pedido.
+
+O marco standalone só termina após os gates descritos em `docs/media-engine/MIGRATION_ROADMAP.md`. Mock ou compilação cruzada não fecha gate de hardware nem autoriza integração à chamada Teams. Credenciais de ambientes temporários devem ficar fora do repositório.

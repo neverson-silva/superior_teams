@@ -12,7 +12,7 @@ use superiorteams_media_core::{
 };
 use superiorteams_media_platform::{
     MacCoreVideoPixelBuffer, MacMetalFrameImportError, MacMetalFrameImporter, MacVideoEncoder,
-    MacVideoEncoderError, wrap_core_video_pixel_buffer,
+    MacVideoEncoderError, MacVideoEncoderRequest, wrap_core_video_pixel_buffer,
 };
 
 const WIDTH: usize = 64;
@@ -48,6 +48,15 @@ fn videotoolbox_encoder_rejects_cpu_backed_pixel_buffer_before_submission() {
     )
     .expect("encoder configuration should be valid")
     .with_input_pixel_format(PixelFormat::Bgra8);
+    let request = MacVideoEncoderRequest {
+        config,
+        packet_queue_capacity: 2,
+        max_packet_bytes: 1024 * 1024,
+    };
+    assert!(matches!(
+        request.negotiate_native_input(&frame),
+        Err(MacVideoEncoderError::InputPixelBufferNotIOSurfaceBacked)
+    ));
     let mut encoder = MacVideoEncoder::new(config, 2, 1024 * 1024)
         .expect("VideoToolbox should create a software H.264 session");
 

@@ -14,6 +14,8 @@ mod linux_screen_picker;
 #[cfg(target_os = "macos")]
 mod macos_benchmark;
 #[cfg(target_os = "macos")]
+mod macos_encode_benchmark;
+#[cfg(target_os = "macos")]
 mod macos_playback;
 #[cfg(target_os = "macos")]
 mod macos_preview;
@@ -169,6 +171,37 @@ fn main() {
                     std::process::exit(2);
                 }
             };
+            if args.iter().any(|arg| arg == "--encode-route") {
+                let result = (|| {
+                    let route = option_optional_string(&args, "--encode-route")?
+                        .ok_or("missing encode route")?;
+                    let default_fps = format_request
+                        .and_then(|format| format.frame_rate_fps)
+                        .unwrap_or(24);
+                    let fps =
+                        u32::try_from(option_u64(&args, "--encode-fps", u64::from(default_fps))?)
+                            .map_err(|_| "encode FPS out of range")?;
+                    let mut request = superiorteams_media_engine::MacCameraCaptureRequest::by_index(
+                        device_index,
+                        4,
+                    );
+                    request.device_id = device_id;
+                    request.format = format_request;
+                    macos_encode_benchmark::run(
+                        request,
+                        &route,
+                        fps,
+                        warmup_seconds,
+                        seconds,
+                        output_path.as_deref(),
+                    )
+                })();
+                if let Err(error) = result {
+                    eprintln!("camera encode benchmark failed: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             if let Err(error) = macos_benchmark::run_camera_benchmark(
                 device_index,
                 device_id.as_deref(),
@@ -685,6 +718,10 @@ fn print_help() {
     println!("    --device-id ID select a macOS camera by AVFoundation unique ID");
     println!("    camera-benchmark accepts --warmup-seconds N (default: 3)");
     println!("    camera-benchmark accepts --seconds N (default: 30) and --output PATH for JSON");
+    #[cfg(target_os = "macos")]
+    println!(
+        "    camera-benchmark accepts --encode-route auto|direct|metal with --encode-fps N for H.264 Main"
+    );
     println!(
         "    Linux camera-benchmark accepts --require-vulkan and measures camera→Vulkan→H.264 roundtrip"
     );

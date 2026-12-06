@@ -77,6 +77,53 @@ pub fn run_ignored_hardware_test_with_timeout(
     );
 }
 
+/// Run a manual hardware scenario whose progress prompts must reach the
+/// operator while native streams are active (for example, unplugging a
+/// display). Output is inherited instead of buffered until child exit.
+#[allow(dead_code)]
+pub fn run_interactive_hardware_test_with_timeout(
+    test_name: &str,
+    child_marker: &str,
+    child_timeout: Duration,
+) {
+    let test_binary = std::env::current_exe().expect("test executable path should be available");
+    let mut child = Command::new(test_binary)
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
+        .env(child_marker, "1")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("interactive hardware test child should start");
+
+    let deadline = Instant::now() + child_timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                assert!(
+                    status.success(),
+                    "interactive physical-device test {test_name} exited with {status}"
+                );
+                return;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let status = child.wait().expect("timed-out child status should be available");
+                panic!(
+                    "interactive physical-device test {test_name} exceeded {child_timeout:?}; subprocess terminated with {status}"
+                );
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("could not supervise interactive test {test_name}: {error}");
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn run_hardware_test_child(
     test_binary: &Path,

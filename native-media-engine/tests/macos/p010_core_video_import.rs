@@ -12,10 +12,14 @@ use objc2_core_video::{
     kCVPixelBufferMetalCompatibilityKey, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
 };
-use superiorteams_media_core::frame::{ColorRange, NativeResourceKind, PixelFormat};
+use superiorteams_media_core::{
+    codec::{HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig},
+    frame::{ColorRange, NativeResourceKind, PixelFormat},
+};
 use superiorteams_media_platform::{
     ImportedMetalPixelFormat, MacCoreVideoPixelBuffer, MacMetalFrameImporter,
     MacMetalVideoProcessor, MacMetalYuvConversion, MacMetalYuvMatrix, MacMetalYuvRange,
+    MacVideoEncoderError, MacVideoEncoderInputRoute, MacVideoEncoderRequest,
     wrap_core_video_pixel_buffer,
 };
 
@@ -62,6 +66,39 @@ fn core_video_p010_iosurface_imports_and_runs_metal_compute_in_both_ranges() {
         assert_eq!(frame.metadata().format.bit_depth, 10);
         assert_eq!(frame.metadata().format.colorimetry.range, expected_range);
         assert_eq!(frame.metadata().format.planes.len(), 2);
+
+        let encoder_request = |codec, profile| MacVideoEncoderRequest {
+            config: VideoEncoderConfig::new(
+                codec,
+                profile,
+                2,
+                2,
+                30,
+                1,
+                500_000,
+                60,
+                HardwareAccelerationPolicy::RequireHardware,
+            )
+            .unwrap(),
+            packet_queue_capacity: 2,
+            max_packet_bytes: 1024 * 1024,
+        };
+        let mut h264 = encoder_request(VideoCodec::H264, VideoCodecProfile::H264Main);
+        h264.config.input_pixel_format = Some(PixelFormat::Bgra8);
+        assert!(matches!(
+            h264.negotiate_native_input(&frame),
+            Err(MacVideoEncoderError::InputPixelFormatUnsupported(
+                PixelFormat::P010
+            ))
+        ));
+        let (hevc, route) = encoder_request(VideoCodec::Hevc, VideoCodecProfile::HevcMain10)
+            .negotiate_native_input(&frame)
+            .unwrap();
+        assert_eq!(route, MacVideoEncoderInputRoute::Direct);
+        assert_eq!(
+            hevc.config.input_pixel_format,
+            (expected_range == ColorRange::Limited).then_some(PixelFormat::P010)
+        );
 
         let imported = importer
             .import_frame(&frame)

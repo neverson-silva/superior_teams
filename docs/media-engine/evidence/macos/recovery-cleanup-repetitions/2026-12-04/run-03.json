@@ -1,0 +1,66 @@
+{
+  "recorded_on_local": "2026-12-04",
+  "recorded_at_utc": "2026-12-05T02:36:31Z",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "execution": {
+    "profile": "release",
+    "method": "Serial physical-adapter tests in the current checkout",
+    "tcc_configuration": "Existing camera, microphone and screen permissions remained authorized; denial behavior used test fault injection.",
+    "linux_or_windows_modified": false,
+    "workspace_test_suite": {
+      "command": "cargo test --release --workspace --all-targets",
+      "status": "passed; exit code 0",
+      "note": "Opt-in tests requiring live TCC prompts or manual hardware actions remain ignored by the default suite; the three partial-startup tests and permission-denial test listed below were run separately and passed."
+    }
+  },
+  "results": {
+    "camera_partial_startup": {
+      "test": "startup_failure_after_format_lease_restores_mode_and_reopens_camera",
+      "command": "SUPERIORTEAMS_TEST_CAMERA_FAIL_AFTER_FORMAT_LEASE=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path native-media-engine/tests/Cargo.toml --test macos_camera_partial_startup_failure -- --ignored --exact startup_failure_after_format_lease_restores_mode_and_reopens_camera --nocapture",
+      "status": "passed",
+      "device": "HD Pro Webcam C920",
+      "requested_mode": "160x90 yuvs",
+      "previous_format_restored": true,
+      "previous_fps_restored": true,
+      "reopened_with_native_frame": true,
+      "reopened_frames": 1,
+      "identity_matched": true,
+      "clean_stop": true
+    },
+    "microphone_partial_startup": {
+      "test": "startup_failure_after_audio_unit_initialize_releases_input_and_reopens",
+      "command": "SUPERIORTEAMS_TEST_AUDIO_FAIL_AFTER_INITIALIZE=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path native-media-engine/tests/Cargo.toml --test macos_audio_partial_startup_failure -- --ignored --exact startup_failure_after_audio_unit_initialize_releases_input_and_reopens --nocapture",
+      "status": "passed",
+      "frames_rendered_after_reopen": 4096,
+      "render_failures": 0,
+      "clean_stop": true
+    },
+    "screen_partial_startup": {
+      "test": "startup_failure_after_screen_stream_start_stops_and_reopens",
+      "command": "SUPERIORTEAMS_TEST_SCREEN_FAIL_AFTER_STREAM_START=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path native-media-engine/tests/Cargo.toml --test macos_screen_partial_startup_failure -- --ignored --exact startup_failure_after_screen_stream_start_stops_and_reopens --nocapture",
+      "status": "passed",
+      "display_id": 1,
+      "resolution": "1512x982",
+      "failed_stream_stopped": true,
+      "reopened_complete_frames": 1,
+      "clean_stop": true
+    },
+    "permission_denial": {
+      "test": "denied_tcc_permissions_are_reported_and_block_native_start_without_prompt",
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path native-media-engine/tests/Cargo.toml --test macos_permission_denial -- --exact denied_tcc_permissions_are_reported_and_block_native_start_without_prompt --nocapture",
+      "status": "passed",
+      "resources": ["camera", "microphone", "screen"],
+      "behavior": "Denied permission was returned before native stream startup; the test did not mutate system TCC settings."
+    }
+  },
+  "combined_with_existing_physical_evidence": {
+    "real_tcc_denied_start_and_reconsent_recovery": "evidence/macos/permission-revocation/2026-12-04/",
+    "three_serial_runs_per_partial_start_case": "evidence/macos/recovery-cleanup-repetitions/2026-12-04/run-01.json",
+    "concurrent_five_stream_soak_and_recovery": "evidence/macos/screen-share-system-audio/2026-12-04/concurrent-soak-30min.json"
+  },
+  "scope": "These results close the standalone macOS startup permission, partial-startup cleanup/reopen, and native five-stream reliability criteria for the tested host/configuration. Live camera and ScreenCaptureKit streams remained active in the already-authorized process during TCC-off tests; fresh processes were denied and recovered after consent was restored. This observed lifecycle is recorded as a platform limitation, not represented as an in-process stop event."
+}

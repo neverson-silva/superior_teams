@@ -24,6 +24,7 @@ use super::core_video::{MacCoreVideoFrameError, wrap_core_video_pixel_buffer};
 /// VideoToolbox input. The allocation threshold bounds outstanding frames.
 pub struct MacCoreVideoOutputPool {
     pool: CFRetained<CVPixelBufferPool>,
+    auxiliary_attributes: CFRetained<CFDictionary>,
     width: u32,
     height: u32,
     maximum_buffers: usize,
@@ -46,8 +47,17 @@ impl MacCoreVideoOutputPool {
             return Err(MacCoreVideoOutputPoolError::InvalidConfiguration);
         }
 
+        let threshold = CFNumber::new_i32(maximum_buffers as i32);
+        let attributes = CFMutableDictionary::<CFString, CFType>::with_capacity(1);
+        // SAFETY: Core Video expects a CFNumber allocation threshold. This
+        // privately owned dictionary stays immutable throughout the session.
+        let auxiliary_attributes = unsafe {
+            attributes.set(kCVPixelBufferPoolAllocationThresholdKey, &threshold);
+            CFRetained::cast_unchecked::<CFDictionary>(attributes)
+        };
         Ok(Self {
             pool,
+            auxiliary_attributes,
             width,
             height,
             maximum_buffers,
@@ -70,14 +80,6 @@ impl MacCoreVideoOutputPool {
         timestamp_ns: u64,
         colorimetry: Colorimetry,
     ) -> Result<VideoFrame, MacCoreVideoOutputPoolError> {
-        let threshold = CFNumber::new_i32(self.maximum_buffers as i32);
-        let auxiliary_attributes = CFMutableDictionary::<CFString, CFType>::with_capacity(1);
-        // SAFETY: Core Video expects a CFNumber allocation threshold.
-        unsafe { auxiliary_attributes.set(kCVPixelBufferPoolAllocationThresholdKey, &threshold) };
-        // SAFETY: The dictionary stores a retained Core Foundation number.
-        let auxiliary_attributes =
-            unsafe { CFRetained::cast_unchecked::<CFDictionary>(auxiliary_attributes) };
-
         let mut raw_buffer = std::ptr::null_mut();
         // SAFETY: The pool, auxiliary dictionary, and output slot are live for
         // the duration of allocation. The threshold bounds pool growth.
@@ -85,7 +87,7 @@ impl MacCoreVideoOutputPool {
             CVPixelBufferPool::create_pixel_buffer_with_aux_attributes(
                 None,
                 &self.pool,
-                Some(&auxiliary_attributes),
+                Some(&self.auxiliary_attributes),
                 NonNull::from(&mut raw_buffer),
             )
         };

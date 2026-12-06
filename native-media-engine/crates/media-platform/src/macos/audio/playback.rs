@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+use super::super::callback_timing::CallbackDurationHistogram;
 use coreaudio::audio_unit::{
     Element, Scope, StreamFormat,
     audio_format::LinearPcmFlags,
@@ -258,6 +259,7 @@ impl std::error::Error for MacAudioPlaybackError {}
 
 #[derive(Default)]
 struct PlaybackCounters {
+    callback_duration: CallbackDurationHistogram,
     callbacks: AtomicU64,
     frames_requested: AtomicU64,
     frames_from_queue: AtomicU64,
@@ -279,6 +281,11 @@ struct PlaybackCounters {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacAudioPlaybackMetrics {
+    pub callback_duration_samples: u64,
+    pub callback_duration_p50_ns: u64,
+    pub callback_duration_p95_ns: u64,
+    pub callback_duration_p99_ns: u64,
+    pub callback_duration_max_ns: u64,
     pub callbacks: u64,
     pub frames_requested: u64,
     pub frames_from_queue: u64,
@@ -885,7 +892,13 @@ impl MacAudioPlayback {
 
     pub fn metrics(&self) -> MacAudioPlaybackMetrics {
         let counters = &self.shared.counters;
+        let callback_duration = counters.callback_duration.snapshot();
         MacAudioPlaybackMetrics {
+            callback_duration_samples: callback_duration.samples,
+            callback_duration_p50_ns: callback_duration.p50_ns,
+            callback_duration_p95_ns: callback_duration.p95_ns,
+            callback_duration_p99_ns: callback_duration.p99_ns,
+            callback_duration_max_ns: callback_duration.maximum_ns,
             callbacks: counters.callbacks.load(Ordering::Relaxed),
             frames_requested: counters.frames_requested.load(Ordering::Relaxed),
             frames_from_queue: counters.frames_from_queue.load(Ordering::Relaxed),
@@ -946,6 +959,7 @@ unsafe extern "C-unwind" fn audio_queue_output_callback(
     // SAFETY: The callback context Box remains alive until AudioQueueDispose
     // has synchronously stopped all callbacks.
     let context = unsafe { &*user_data.cast::<PlaybackCallbackContext>() };
+    let _callback_duration = context.counters.callback_duration.measure();
     let active = context.callbacks_active.fetch_add(1, Ordering::Acquire);
     let _active_guard = CallbackActiveGuard(&context.callbacks_active);
     let counters = &context.counters;

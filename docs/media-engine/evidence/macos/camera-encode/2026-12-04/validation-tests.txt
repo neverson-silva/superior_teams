@@ -1,0 +1,94 @@
+macOS 27.2.1 (26B131), Apple M4. Commands run from native-media-engine/.
+
+$ cargo test --release --manifest-path tests/Cargo.toml --test macos_video_toolbox_session --test macos_iosurface_backing_policy --test macos_p010_core_video_import --test macos_p010_videotoolbox_roundtrip
+   Compiling superiorteams-media-engine-tests v0.1.0 (/Users/neverson/myspace/superior_teams/native-media-engine/tests)
+    Finished `release` profile [optimized] target(s) in 0.72s
+warning: the following packages contain code that will be rejected by a future version of Rust: block v0.1.6
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running macos/iosurface_backing_policy.rs (target/release/deps/macos_iosurface_backing_policy-6dc1460d2024661b)
+
+running 2 tests
+test metal_import_rejects_cpu_backed_pixel_buffer_without_copy_fallback ... ok
+test videotoolbox_encoder_rejects_cpu_backed_pixel_buffer_before_submission ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running macos/p010_core_video_import.rs (target/release/deps/macos_p010_core_video_import-5c34215b6f994ce0)
+
+running 1 test
+test core_video_p010_iosurface_imports_and_runs_metal_compute_in_both_ranges ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running macos/p010_videotoolbox_roundtrip.rs (target/release/deps/macos_p010_videotoolbox_roundtrip-bfac1376445f084b)
+
+running 1 test
+test videotoolbox_hevc_main10_round_trip_decodes_native_p010_for_metal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running macos/video_toolbox_session.rs (target/release/deps/macos_video_toolbox_session-20be370529c501c4)
+
+running 2 tests
+test software_h264_session_initializes_and_finishes_without_capture_permission ... ok
+test encoder_reopen_uses_new_geometry_and_pool_recycles_at_its_limit ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+
+$ SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path tests/Cargo.toml --test macos_compute_videotoolbox_pool --test macos_video_toolbox_encoder -- --ignored --test-threads=1 --nocapture
+   Compiling superiorteams-media-engine-tests v0.1.0 (/Users/neverson/myspace/superior_teams/native-media-engine/tests)
+    Finished `release` profile [optimized] target(s) in 0.91s
+warning: the following packages contain code that will be rejected by a future version of Rust: block v0.1.6
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running macos/compute_videotoolbox_pool.rs (target/release/deps/macos_compute_videotoolbox_pool-b9e6f5e9495e451f)
+
+running 2 tests
+test camera_frames_compute_into_videotoolbox_pool_and_encode_without_cpu_readback ... stdout:
+
+running 1 test
+test camera_frames_compute_into_videotoolbox_pool_and_encode_without_cpu_readback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.87s
+
+
+stderr:
+selected camera for Metal→VideoToolbox pool path: name="HD Pro Webcam C920"; external=true
+Mac GPU→VideoToolbox evidence: input=Nv12 1920x1080; frames=6; hardware=Some(true); encoded native packets=6; native packet bytes wrapped=166751; Metal metrics=MacMetalVideoMetrics { compute_dispatches_encoded: 6, frames_in_flight: 0, frames_retired: 6 }
+ok
+test camera_nv12_frames_encode_directly_without_pixel_conversion ... stdout:
+
+running 1 test
+test camera_nv12_frames_encode_directly_without_pixel_conversion ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.93s
+
+
+stderr:
+selected camera for direct VideoToolbox path: name="HD Pro Webcam C920"; external=true
+Mac direct camera→VideoToolbox evidence: input=NV12 1920x1080; frames=6; hardware=Some(true); native packets=6; native packet bytes wrapped=166149; source-colorimetry=Colorimetry { primaries: SmpteC, transfer: Bt709, matrix: Bt601, range: Limited }
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+
+     Running macos/video_toolbox_encoder.rs (target/release/deps/macos_video_toolbox_encoder-b3517a9d2298dff1)
+
+running 1 test
+test avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox ... stdout:
+
+running 1 test
+test avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.70s
+
+
+stderr:
+VideoToolbox roundtrip camera: "HD Pro Webcam C920" ("0x3112000046d082d")
+H264 encoder hardware: Some(true); metrics: MacVideoEncoderMetrics { frames_submitted: 24, frames_encoded: 24, frames_dropped: 0, callback_errors: 0, native_packet_bytes_wrapped: 547087, outputs_rejected_oversized: 0, last_callback_status: None, queue: EncodedVideoPacketQueueMetrics { accepted: 24, full: 0, oversized: 0, accepted_bytes: 547087, queued: 0, capacity: 8, max_packet_bytes: 8388608 } }
+H264 decoder hardware: Some(true); metrics: MacVideoDecoderMetrics { packets_submitted: 24, frames_decoded: 24, frames_dropped: 0, callback_errors: 0, input_packet_bytes_wrapped: 547087, last_callback_status: None, frames: VideoFrameQueueMetrics { accepted: 24, dropped_oldest: 0, queued: 0, capacity: 3 } }
+Hevc encoder hardware: Some(true); metrics: MacVideoEncoderMetrics { frames_submitted: 24, frames_encoded: 24, frames_dropped: 0, callback_errors: 0, native_packet_bytes_wrapped: 479350, outputs_rejected_oversized: 0, last_callback_status: None, queue: EncodedVideoPacketQueueMetrics { accepted: 24, full: 0, oversized: 0, accepted_bytes: 479350, queued: 0, capacity: 8, max_packet_bytes: 8388608 } }
+Hevc decoder hardware: Some(true); metrics: MacVideoDecoderMetrics { packets_submitted: 24, frames_decoded: 24, frames_dropped: 0, callback_errors: 0, input_packet_bytes_wrapped: 479350, last_callback_status: None, frames: VideoFrameQueueMetrics { accepted: 24, dropped_oldest: 0, queued: 0, capacity: 3 } }
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.72s
+

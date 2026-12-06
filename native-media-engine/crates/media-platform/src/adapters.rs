@@ -25,5 +25,5 @@ pub use linux::{LinuxCameraCaptureRequest, LinuxPipeWireAudioCaptureRequest};
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacCameraCaptureRequest, MacMetalCoreVideoOutputRequest, MacScreenCaptureRequest,
-    MacVideoDecoderRequest, MacVideoEncoderRequest,
+    MacVideoDecoderRequest, MacVideoEncoderInputRoute, MacVideoEncoderRequest,
 };

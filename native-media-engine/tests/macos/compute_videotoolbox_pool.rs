@@ -10,7 +10,7 @@ use superiorteams_media_core::{
     frame::{NativeResourceKind, PixelFormat},
 };
 use superiorteams_media_engine::{
-    CameraAccess, NativeMediaEngine,
+    CameraAccess, MacVideoEncoderInputRoute, NativeMediaEngine,
     host::{
         MacCameraCaptureRequest, MacMetalCoreVideoOutputRequest, MacMetalYuvConversion,
         MacVideoEncoderRequest,
@@ -108,7 +108,6 @@ fn run_direct_encode_assertions() {
     );
     let (width, height) = (metadata.format.width, metadata.format.height);
     let source_colorimetry = metadata.format.colorimetry;
-    let mut pending_frame = Some(first_frame);
 
     let config = VideoEncoderConfig::new(
         VideoCodec::H264,
@@ -121,16 +120,19 @@ fn run_direct_encode_assertions() {
         60,
         HardwareAccelerationPolicy::RequireHardware,
     )
-    .expect("camera dimensions should be valid for an H.264 session")
-    .with_input_pixel_format(PixelFormat::Nv12);
-    assert_eq!(config.input_pixel_format, Some(PixelFormat::Nv12));
+    .expect("camera dimensions should be valid for an H.264 session");
+    let (request, route) = MacVideoEncoderRequest {
+        config,
+        packet_queue_capacity: 16,
+        max_packet_bytes: 8 * 1024 * 1024,
+    }
+    .negotiate_native_input(&first_frame)
+    .expect("the native NV12 frame should negotiate direct encoding");
+    assert_eq!(route, MacVideoEncoderInputRoute::Direct);
+    let mut pending_frame = Some(first_frame);
     let mut encoder = engine
         .video()
-        .open_encoder(MacVideoEncoderRequest {
-            config,
-            packet_queue_capacity: 16,
-            max_packet_bytes: 8 * 1024 * 1024,
-        })
+        .open_encoder(request)
         .expect("VideoToolbox should create a hardware H.264 encoder");
     assert_eq!(encoder.hardware_accelerated(), Some(true));
 
@@ -308,13 +310,17 @@ fn run_native_pipeline_assertions() {
     )
     .expect("camera dimensions should be valid for an H.264 session")
     .with_input_pixel_format(PixelFormat::Bgra8);
+    let (request, route) = MacVideoEncoderRequest {
+        config,
+        packet_queue_capacity: 16,
+        max_packet_bytes: 8 * 1024 * 1024,
+    }
+    .negotiate_native_input(&first_frame)
+    .expect("a requested BGRA input should negotiate Metal conversion");
+    assert_eq!(route, MacVideoEncoderInputRoute::MetalBgraRequested);
     let mut encoder = engine
         .video()
-        .open_encoder(MacVideoEncoderRequest {
-            config,
-            packet_queue_capacity: 16,
-            max_packet_bytes: 8 * 1024 * 1024,
-        })
+        .open_encoder(request)
         .expect("VideoToolbox should create a hardware H.264 encoder");
     assert_eq!(encoder.hardware_accelerated(), Some(true));
 

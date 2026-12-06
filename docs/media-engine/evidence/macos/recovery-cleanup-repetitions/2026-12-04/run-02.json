@@ -1,0 +1,47 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "execution": {
+    "method": "One serial physical-adapter execution per startup failure case, release profile",
+    "concurrent_cross_adapter_load": false,
+    "authorization": "Existing TCC grants were already authorized; fault injection occurred after native resources were opened/configured."
+  },
+  "camera_partial_startup": {
+    "test": "startup_failure_after_format_lease_restores_mode_and_reopens_camera",
+    "device": "HD Pro Webcam C920",
+    "injected_error": "SessionDidNotStart",
+    "requested_mode": "160x90 yuvs",
+    "previous_format_restored": true,
+    "previous_fps_restored": true,
+    "reopened_with_native_frame": true,
+    "reopened_frames": 1,
+    "identity_matched": true,
+    "clean_stop": true
+  },
+  "microphone_partial_startup": {
+    "test": "startup_failure_after_audio_unit_initialize_releases_input_and_reopens",
+    "injected_error": "AudioUnit initialization failure after native initialization",
+    "frames_rendered_after_reopen": 4096,
+    "render_failures": 0,
+    "clean_stop": true
+  },
+  "screen_partial_startup": {
+    "test": "startup_failure_after_screen_stream_start_stops_and_reopens",
+    "display_id": 1,
+    "resolution": "1512x982",
+    "failed_stream_stopped": true,
+    "reopened_complete_frames": 1,
+    "clean_stop": true
+  },
+  "concurrent_lowest_resolution_display_hotplug_attempt": {
+    "test": "concurrent_media_recovers_after_lowest_resolution_display_hotplug",
+    "external_display": "1920x1080",
+    "prompt_was_visible_live": true,
+    "manual_disconnect_received": false,
+    "status": "timed_out_waiting_for_operator_removal; no hotplug transition was claimed"
+  }
+}
