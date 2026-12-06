@@ -1,0 +1,19 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T20:53:03-03:00",
+  "command": "target/release/media-engine-lab screen-capture --window-only --seconds 3",
+  "result": "failed: Portal picker response timeout",
+  "portal": {
+    "backend": "KDE ScreenCast",
+    "source_types": ["window"],
+    "picker_timeout_seconds": 120,
+    "dialog_visibility": "confirmed by a prior one-screen inspection in run-44",
+    "selection_returned": false,
+    "pipewire_stream_created": false,
+    "frames_received": 0,
+    "portal_error": "timed out waiting for the system ScreenCast picker"
+  },
+  "process_exit_code": 1,
+  "profile_status": "partial",
+  "remaining_gate": "complete an interactive window selection and verify the returned source metadata and frames"
+}

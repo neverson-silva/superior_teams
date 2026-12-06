@@ -1,0 +1,80 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:40:17-03:00",
+  "test": "30-second live KDE window Portal + PipeWire sink-monitor soak after user returned to select a source",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=30 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "passed",
+  "wall_time_seconds": 38.33,
+  "selection": {
+    "portal": "KDE ScreenCast",
+    "selected_source_kind": "Window",
+    "pipewire_node_id": 97,
+    "pipewire_serial": 3356,
+    "width": 1280,
+    "height": 972
+  },
+  "screen": {
+    "frames_consumed": 988,
+    "frames_received_at_stop": 989,
+    "payload_bytes_received": 4921896960,
+    "cpu_copy_bytes": 0,
+    "cpu_mapped_frames": 989,
+    "cpu_mapped_bytes": 4921896960,
+    "mem_fd_frames": 989,
+    "dma_buf_frames": 0,
+    "native_buffers_held": 989,
+    "native_buffers_released": 989,
+    "queue_dropped_oldest": 0,
+    "release_queue_overflows": 0,
+    "frame_copy_failures": 0,
+    "timestamp_pipewire_clock_buffers": 8,
+    "timestamp_host_monotonic_fallback_buffers": 981
+  },
+  "system_audio": {
+    "sink_id": "57",
+    "stream_node_id": 113,
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_consumed": 703,
+    "blocks_received_at_stop": 703,
+    "frames_per_channel": 1439744,
+    "peak_absolute_sample_f32": 0.4041185,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "release_queue_overflows": 0,
+    "malformed_buffers": 0,
+    "native_buffers_held": 703,
+    "native_buffers_released": 703
+  },
+  "synchronization": {
+    "samples": 987,
+    "unknown_clock_samples": 0,
+    "clock_domain_mismatches": 0,
+    "timestamp_regressions": 0,
+    "max_absolute_skew_ms": 217.523194,
+    "max_jitter_ms": 233.513276,
+    "mean_absolute_skew_ms": 21.147792
+  },
+  "lifecycle": {
+    "baseline_threads": 2,
+    "peak_threads": 6,
+    "threads_after_stop": 2,
+    "baseline_descriptors": 4,
+    "peak_descriptors": 48,
+    "descriptors_after_stop": 7,
+    "allowed_process_global_descriptors_after_stop": [
+      "anon_inode:[eventfd]",
+      "anon_inode:[eventpoll]",
+      "socket:[...]"
+    ],
+    "rss_baseline_kib": 10260,
+    "rss_peak_kib": 26740,
+    "rss_after_stop_kib": 19048,
+    "rss_delta_after_stop_kib": 8788
+  },
+  "limitations": [
+    "Portal negotiated MemFd; this run does not prove screen DMA-BUF or GPU-resident screen processing.",
+    "The Portal did not provide a stable PipeWire clock timestamp on most frames; the adapter used its monotonic fallback.",
+    "This 30-second verification supplements, and does not replace, the passing 15-minute soak in run-58.json."
+  ]
+}

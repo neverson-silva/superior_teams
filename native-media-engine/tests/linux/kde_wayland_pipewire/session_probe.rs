@@ -1,10 +1,25 @@
 #![cfg(target_os = "linux")]
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_engine::{MediaEngine, MicrophoneAccess};
 use superiorteams_media_platform::collect_host_report;
 use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PipeWireServerIdentity, Probe, build_report,
 };
+
+#[test]
+#[ignore = "requires a live PipeWire registry; this is a desktop integration check, not a headless CI test"]
+fn microphone_inventory_reads_pipewire_registry_without_starting_a_stream() {
+    let devices = MediaEngine::for_host()
+        .devices()
+        .discover_devices(MicrophoneAccess)
+        .expect("PipeWire registry inventory should connect to the current session");
+    assert!(
+        devices
+            .iter()
+            .all(|node| node.media_class == "Audio/Source")
+    );
+}
 
 #[test]
 fn empty_registry_is_distinct_from_a_refused_server_connection() {

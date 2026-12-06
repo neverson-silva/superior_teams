@@ -1,0 +1,46 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "failed: active media flowed without queue loss, but Portal video timestamps froze while PipeWire audio advanced; the sync calculation therefore reached approximately 900 seconds of skew. Cleanup was also sampled before dropping the managed capture object.",
+  "portal_selection": {
+    "returned_source_kind": "Window",
+    "window_geometry": "1280x972",
+    "memory_type": "MemFd",
+    "frames_received_after_900_seconds": 32184,
+    "cpu_copy_bytes": 0,
+    "queue_dropped_oldest": 0,
+    "frame_copy_failures": 0,
+    "native_buffers_balanced_after_stop": true,
+    "video_timestamp_behavior": "PipeWire pw_time.now stayed at its initial value while successive window frames arrived"
+  },
+  "system_audio": {
+    "sink_node_id": "57",
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_received_after_900_seconds": 21153,
+    "peak_absolute_sample_nonzero": true,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "timestamp_behavior": "PipeWire graph timestamps advanced normally"
+  },
+  "synchronization": {
+    "pairs_observed": 32182,
+    "max_absolute_skew_approximately_ns": 900000000000,
+    "mean_absolute_skew_approximately_ns": 444200000000,
+    "max_jitter_approximately_ns": 341000000,
+    "result": "failed; video clock sample was stale and was incorrectly labelled SystemMonotonic"
+  },
+  "resource_sample": {
+    "active_threads": 6,
+    "active_descriptors": 47,
+    "after_stop_threads": 3,
+    "after_stop_descriptors": 7,
+    "baseline_threads": 2,
+    "baseline_descriptors": 4,
+    "cleanup_note": "The managed capture object was not dropped before the original post-stop footprint measurement; later diagnostics added drop(capture) and found no persistent capture worker thread."
+  },
+  "media_storage": "No audio/video media was saved; only timestamps and bounded metrics were retained.",
+  "follow_up": "Reject stale PipeWire graph time against CLOCK_MONOTONIC, use host monotonic time with PipeWire delay normalization, expose fallback metrics, then repeat a short diagnostic and the full soak.",
+  "profile_status": "partial"
+}

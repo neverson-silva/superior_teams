@@ -1,0 +1,25 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T00:53:59-03:00",
+  "test": "15-minute Portal window + PipeWire sink-monitor soak attempt",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 SUPERIORTEAMS_SCREEN_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "inconclusive: picker shown but no source selection returned",
+  "portal": {
+    "selection_requested": "Window",
+    "dialog_visible": true,
+    "firefox_window_visible_in_list": true,
+    "listed_title": "YouTube — Mozilla Firefox",
+    "user_selection_returned": false,
+    "timeout_seconds": 120,
+    "frames_received": 0,
+    "soak_started": false
+  },
+  "audio_probe": {
+    "sink_node_id": 57,
+    "pulse_sink_inputs_observed": 0,
+    "active_firefox_audio_stream_observed": false
+  },
+  "privacy": "One live desktop screenshot was inspected to confirm the picker and Firefox entry; the temporary screenshot was deleted. No media content was saved.",
+  "interpretation": "The Portal opened and listed Firefox, but no selection response started capture. This run does not test screen/audio capture or soak stability and does not supersede the successful run-61.",
+  "profile_status": "partial"
+}

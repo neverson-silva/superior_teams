@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     env, fs,
     path::PathBuf,
+    process::{Command, Output, Stdio},
     rc::Rc,
     sync::Once,
     thread,
@@ -31,38 +32,77 @@ static PIPEWIRE_INIT: Once = Once::new();
 
 mod audio_capture;
 mod audio_playback;
+mod ffmpeg_h264;
+#[cfg(feature = "test-fault-injection")]
+pub use ffmpeg_h264::test_support as ffmpeg_h264_test_support;
+mod permissions;
 mod screencast;
 mod v4l2_capture;
 mod video_capture;
+mod video_codec;
 mod vulkan_dmabuf;
+mod vulkan_video_processor;
 pub use audio_capture::{
     LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
-    capture_pipewire_audio, capture_pipewire_system_audio, resolve_pipewire_audio_timestamp,
-    resolve_pipewire_timestamp,
+    PipeWireGraphTime, PipeWireTimestampSource, capture_pipewire_audio,
+    capture_pipewire_system_audio, resolve_pipewire_audio_timestamp,
+    resolve_pipewire_capture_timestamp, resolve_pipewire_timestamp,
+    resolve_pipewire_timestamp_with_clock,
 };
 pub(crate) use audio_playback::tone_profile;
 pub use audio_playback::{
     LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
     LinuxPipeWireAudioPlaybackMetrics, PipeWireAudioPlaybackSubmitError,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use permissions::test_support as permission_test_support;
+pub use permissions::{
+    LinuxCameraAccessGrant, LinuxCameraPermissionOutcome, LinuxCameraPermissionRequest,
+    LinuxMicrophonePermissionDecision, request_camera_access,
+};
+#[cfg(feature = "test-fault-injection")]
+pub use screencast::test_support as screencast_test_support;
 pub use screencast::{
-    LinuxDmaBufPlaneDescriptor, LinuxPortalNativeVideoFrame, LinuxScreenCaptureMetrics,
-    LinuxScreenCaptureResult, PipeWireBufferDataCounts, PipeWireMemoryType,
+    LinuxDmaBufPlaneDescriptor, LinuxPortalNativeVideoFrame, LinuxPortalScreenCaptureRequest,
+    LinuxPortalScreenCaptureSession, LinuxPortalSourceKind, LinuxPortalSourceSelection,
+    LinuxScreenCaptureError, LinuxScreenCaptureMetrics, LinuxScreenCaptureResult,
+    LinuxScreenCaptureSource, PipeWireBufferDataCounts, PipeWireMemoryType,
     PipeWireVideoFrameError, capture_portal_screencast,
-    capture_portal_screencast_with_wayland_parent, classify_pipewire_memory_type,
-    copy_pipewire_packed_video_frame,
+    capture_portal_screencast_with_wayland_parent, capture_portal_window_screencast,
+    classify_pipewire_memory_type, copy_pipewire_packed_video_frame, start_portal_screen_capture,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use v4l2_capture::test_support as v4l2_test_support;
 pub use v4l2_capture::{
-    LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics, LinuxV4l2FailureClass,
-    LinuxV4l2NativeVideoFrame, classify_linux_v4l2_failure, linux_v4l2_video_format,
-    preferred_linux_v4l2_fourcc,
+    LinuxCameraDeviceAccess, LinuxCameraDeviceInfo, LinuxV4l2Capture, LinuxV4l2CaptureError,
+    LinuxV4l2CaptureMetrics, LinuxV4l2CaptureModeRequest, LinuxV4l2FailureClass,
+    LinuxV4l2NativeVideoFrame, LinuxV4l2NegotiatedMode, classify_linux_v4l2_failure,
+    discover_v4l2_cameras, linux_v4l2_colorimetry, linux_v4l2_multiplanar_video_format,
+    linux_v4l2_video_format, preferred_linux_v4l2_fourcc,
 };
+#[cfg(feature = "test-fault-injection")]
+pub use video_capture::test_support as video_capture_test_support;
 pub use video_capture::{
     LinuxPipeWireNativeVideoFrame, LinuxPipeWireVideoCaptureMetrics,
-    LinuxPipeWireVideoCaptureResult, capture_pipewire_video, copy_pipewire_video_frame,
+    LinuxPipeWireVideoCaptureResult, LinuxPipeWireVideoFrameFailureStage,
+    LinuxPortalCameraCaptureRequest, capture_pipewire_video,
+    capture_pipewire_video_with_camera_access, copy_pipewire_video_frame,
+};
+pub use video_codec::{
+    LinuxVideoCodecBackend, LinuxVideoCodecMetrics, LinuxVideoDecoder, LinuxVideoDecoderMetrics,
+    LinuxVideoDecoderRequest, LinuxVideoEncoder, LinuxVideoEncoderError, LinuxVideoEncoderRequest,
 };
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImage;
 pub use vulkan_dmabuf::LinuxVulkanDmaBufImporter;
+#[cfg(feature = "test-fault-injection")]
+pub use vulkan_dmabuf::test_support as vulkan_dmabuf_test_support;
+#[cfg(feature = "test-fault-injection")]
+pub use vulkan_video_processor::test_support as vulkan_video_test_support;
+pub use vulkan_video_processor::{
+    LinuxVulkanCompositionMetrics, LinuxVulkanCompositionRect, LinuxVulkanCompositionSubmission,
+    LinuxVulkanCompositionTile, LinuxVulkanVideoProcessRequest, LinuxVulkanVideoProcessSubmission,
+    LinuxVulkanVideoProcessor, LinuxVulkanVideoProcessorMetrics,
+};
 
 #[derive(Default)]
 struct WaylandRegistryState;
@@ -343,6 +383,37 @@ fn probe_vulkan_gpus() -> Vec<GpuProbe> {
             )),
         )],
     };
+    unsafe { instance.destroy_instance(None) };
+    result
+}
+
+pub(super) fn vulkan_hardware_device_indices() -> Result<Vec<usize>, String> {
+    use ash::{Entry, vk};
+    use std::ffi::CString;
+
+    let entry = unsafe { Entry::load() }
+        .map_err(|error| format!("Vulkan loader could not be loaded: {error}"))?;
+    let application_name = CString::new("SuperiorTeams H.264 Vulkan Video probe")
+        .expect("static Vulkan application name has no nul byte");
+    let application_info = vk::ApplicationInfo::default()
+        .application_name(&application_name)
+        .engine_name(&application_name)
+        .api_version(vk::API_VERSION_1_0);
+    let instance_info = vk::InstanceCreateInfo::default().application_info(&application_info);
+    let instance = unsafe { entry.create_instance(&instance_info, None) }
+        .map_err(|error| format!("Vulkan instance creation failed: {error}"))?;
+    let result = unsafe { instance.enumerate_physical_devices() }
+        .map(|devices| {
+            devices
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, device)| {
+                    let properties = unsafe { instance.get_physical_device_properties(device) };
+                    (properties.device_type != vk::PhysicalDeviceType::CPU).then_some(index)
+                })
+                .collect()
+        })
+        .map_err(|error| format!("Vulkan device enumeration failed: {error}"));
     unsafe { instance.destroy_instance(None) };
     result
 }
@@ -1148,27 +1219,28 @@ fn probe_pipewire() -> (
     )
 }
 
+/// Lists PipeWire audio-source nodes from the registry without opening media
+/// streams or requesting microphone access.
+pub fn discover_linux_pipewire_audio_sources() -> Result<Vec<PipeWireNode>, String> {
+    let (server, _, nodes, _) = probe_pipewire();
+    match server {
+        Probe::Connected(()) => Ok(nodes
+            .into_iter()
+            .filter(|node| node.media_class == "Audio/Source")
+            .collect()),
+        Probe::Unavailable(reason) | Probe::Failed(reason) | Probe::Denied(reason) => Err(reason),
+        Probe::Cancelled => Err("PipeWire registry probe was cancelled".to_owned()),
+        Probe::NotAttempted => Err("PipeWire registry probe was not attempted".to_owned()),
+        Probe::Advertised(()) => Err("PipeWire was advertised but not connected".to_owned()),
+    }
+}
+
 fn add_unprobed_capabilities(report: &mut CapabilityReport) {
     for (resource, backend, reason) in [
         (
             ResourceKind::Gpu,
             "vulkan-egl",
-            "GPU and driver probes are not implemented",
-        ),
-        (
-            ResourceKind::VideoEncoder,
-            "vaapi-nvenc",
-            "hardware encoder probes are not implemented",
-        ),
-        (
-            ResourceKind::VideoDecoder,
-            "vaapi-nvdec",
-            "hardware decoder probes are not implemented",
-        ),
-        (
-            ResourceKind::SharedFrame,
-            "dma-buf",
-            "DMA-BUF import/export probes are not implemented",
+            "EGL interop probes are not implemented",
         ),
         (
             ResourceKind::Compositor,
@@ -1186,6 +1258,423 @@ fn add_unprobed_capabilities(report: &mut CapabilityReport) {
             Some(reason),
         ));
     }
+    add_linux_hardware_codec_capabilities(report);
+}
+
+pub(super) const CODEC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
+    let render_nodes = drm_render_nodes();
+    let decoder_probe = ffmpeg_h264::probe_h264_hardware_decoder(64, 48);
+    match &decoder_probe {
+        Ok(device) => {
+            let backend = match device {
+                ffmpeg_h264::H264HardwareDecoderDevice::Nvdec { .. } => "nvdec:h264",
+                ffmpeg_h264::H264HardwareDecoderDevice::VulkanVideo { .. } => "vulkan-video:h264",
+                ffmpeg_h264::H264HardwareDecoderDevice::Vaapi { .. } => "vaapi:h264",
+            };
+            report.push(
+                CapabilityRecord::new(
+                    ResourceKind::VideoDecoder,
+                    "ffmpeg-h264-hardware-decoder",
+                    EvidenceLevel::Probed,
+                    Some("FFmpeg decoded one OpenH264-generated H.264 frame through the selected hardware device"),
+                )
+                .with_fact("selected_backend", backend)
+                .with_fact("session_created", "true")
+                .with_fact("engine_adapter_integrated", "true")
+                .with_fact("active_in_pipeline", "false"),
+            );
+        }
+        Err(reason) => report.push(
+            CapabilityRecord::new(
+                ResourceKind::VideoDecoder,
+                "ffmpeg-h264-hardware-decoder",
+                EvidenceLevel::Failed,
+                Some(reason.clone()),
+            )
+            .with_fact("session_created", "false")
+            .with_fact("engine_adapter_integrated", "true")
+            .with_fact("software_fallback_backend", "OpenH264Software")
+            .with_fact("software_fallback_implemented", "true")
+            .with_fact("active_in_pipeline", "false"),
+        ),
+    }
+    let encoder_probe = superiorteams_media_core::codec::VideoEncoderConfig::new(
+        superiorteams_media_core::codec::VideoCodec::H264,
+        superiorteams_media_core::codec::VideoCodecProfile::H264Baseline,
+        64,
+        48,
+        30,
+        1,
+        250_000,
+        30,
+        superiorteams_media_core::codec::HardwareAccelerationPolicy::PreferHardware,
+    )
+    .map_err(|error| error.to_string())
+    .and_then(ffmpeg_h264::probe_h264_hardware_encoder);
+    match &encoder_probe {
+        Ok(device) => {
+            let backend = match device {
+                ffmpeg_h264::H264HardwareEncoderDevice::Nvenc { cuda_ordinal } => {
+                    format!("nvenc:cuda:{cuda_ordinal}")
+                }
+                ffmpeg_h264::H264HardwareEncoderDevice::VulkanVideo {
+                    physical_device_index,
+                } => format!("vulkan-video:device:{physical_device_index}"),
+                ffmpeg_h264::H264HardwareEncoderDevice::Vaapi { render_node } => {
+                    format!("vaapi:{}", render_node.display())
+                }
+            };
+            report.push(
+                CapabilityRecord::new(
+                    ResourceKind::VideoEncoder,
+                    "ffmpeg-h264-hardware-encoder",
+                    EvidenceLevel::Probed,
+                    Some("FFmpeg encoded synthetic H.264 frames through the selected hardware device"),
+                )
+                .with_fact("selected_backend", backend)
+                .with_fact("session_created", "true")
+                .with_fact("engine_adapter_integrated", "true")
+                .with_fact("active_in_pipeline", "false"),
+            );
+        }
+        Err(reason) => report.push(
+            CapabilityRecord::new(
+                ResourceKind::VideoEncoder,
+                "ffmpeg-h264-hardware-encoder",
+                EvidenceLevel::Failed,
+                Some(format!(
+                    "FFmpeg hardware H.264 encoder probe failed: {reason}"
+                )),
+            )
+            .with_fact("session_created", "false")
+            .with_fact("engine_adapter_integrated", "true")
+            .with_fact("software_fallback_backend", "OpenH264Software")
+            .with_fact("software_fallback_implemented", "true")
+            .with_fact("active_in_pipeline", "false"),
+        ),
+    }
+    for render_node in &render_nodes {
+        let node_name = render_node
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown-render-node");
+        let args = [
+            "--display",
+            "drm",
+            "--device",
+            render_node.to_str().unwrap_or_default(),
+        ];
+        match run_bounded_command("vainfo", &args) {
+            Ok(output) if output.status.success() => {
+                let text = command_output_text(&output);
+                let (encode, decode) = parse_vaapi_h264_profiles(&text);
+                push_vaapi_h264_record(
+                    report,
+                    ResourceKind::VideoEncoder,
+                    node_name,
+                    &encode,
+                    "VAEntrypointEncSlice",
+                );
+                push_vaapi_h264_record(
+                    report,
+                    ResourceKind::VideoDecoder,
+                    node_name,
+                    &decode,
+                    "VAEntrypointVLD",
+                );
+            }
+            Ok(output) => {
+                let detail = command_output_text(&output);
+                for resource in [ResourceKind::VideoEncoder, ResourceKind::VideoDecoder] {
+                    report.push(
+                        CapabilityRecord::new(
+                            resource,
+                            format!("vaapi:h264:{node_name}"),
+                            EvidenceLevel::Failed,
+                            Some(format!(
+                                "vainfo could not initialize this DRM node: {detail}"
+                            )),
+                        )
+                        .with_fact("device_path", render_node.display().to_string()),
+                    );
+                }
+            }
+            Err(reason) => {
+                for resource in [ResourceKind::VideoEncoder, ResourceKind::VideoDecoder] {
+                    report.push(
+                        CapabilityRecord::new(
+                            resource,
+                            format!("vaapi:h264:{node_name}"),
+                            EvidenceLevel::Unknown,
+                            Some(reason.clone()),
+                        )
+                        .with_fact("device_path", render_node.display().to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    let nvidia_gpu_count = fs::read_dir("/proc/driver/nvidia/gpus")
+        .ok()
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    for ordinal in 0..nvidia_gpu_count {
+        let cuda_label = format!("cuda{ordinal}");
+        let cuda_name = format!("nvenc_probe_{ordinal}");
+        let device_spec = format!("cuda={cuda_name}:{ordinal}");
+        let args = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            &device_spec,
+            "-filter_hw_device",
+            &cuda_name,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=1",
+            "-frames:v",
+            "1",
+            "-vf",
+            "format=nv12,hwupload",
+            "-c:v",
+            "h264_nvenc",
+            "-f",
+            "null",
+            "-",
+        ];
+        match run_bounded_command("ffmpeg", &args) {
+            Ok(output) if output.status.success() => report.push(
+                CapabilityRecord::new(
+                    ResourceKind::VideoEncoder,
+                    format!("nvenc:h264:{cuda_label}"),
+                    EvidenceLevel::Probed,
+                    Some("FFmpeg encoded one synthetic H.264 frame through this CUDA ordinal"),
+                )
+                .with_fact("cuda_device", cuda_label)
+                .with_fact("session_created", "true")
+                .with_fact("engine_adapter_integrated", "true")
+                .with_fact("active_in_pipeline", "false"),
+            ),
+            Ok(output) => report.push(
+                CapabilityRecord::new(
+                    ResourceKind::VideoEncoder,
+                    format!("nvenc:h264:{cuda_label}"),
+                    EvidenceLevel::Failed,
+                    Some(format!(
+                        "NVENC synthetic-frame probe failed: {}",
+                        command_output_text(&output)
+                    )),
+                )
+                .with_fact("cuda_device", cuda_label)
+                .with_fact("session_created", "false")
+                .with_fact("engine_adapter_integrated", "true")
+                .with_fact("active_in_pipeline", "false"),
+            ),
+            Err(reason) => report.push(
+                CapabilityRecord::new(
+                    ResourceKind::VideoEncoder,
+                    format!("nvenc:h264:{cuda_label}"),
+                    EvidenceLevel::Unknown,
+                    Some(reason),
+                )
+                .with_fact("cuda_device", cuda_label)
+                .with_fact("session_created", "false")
+                .with_fact("engine_adapter_integrated", "true")
+                .with_fact("active_in_pipeline", "false"),
+            ),
+        }
+    }
+
+    if nvidia_gpu_count > 0 {
+        let nvdec_library = [
+            "/usr/lib64/libnvcuvid.so.1",
+            "/lib64/libnvcuvid.so.1",
+            "/usr/lib/x86_64-linux-gnu/libnvcuvid.so.1",
+            "/lib/x86_64-linux-gnu/libnvcuvid.so.1",
+            "/usr/lib/aarch64-linux-gnu/libnvcuvid.so.1",
+        ]
+        .into_iter()
+        .find(|path| PathBuf::from(path).exists());
+        let nvdec_selected = matches!(
+            &decoder_probe,
+            Ok(ffmpeg_h264::H264HardwareDecoderDevice::Nvdec { .. })
+        );
+        let nvdec_reason = match &decoder_probe {
+            Ok(ffmpeg_h264::H264HardwareDecoderDevice::Nvdec { .. }) => {
+                "FFmpeg decoded one synthetic H.264 frame with NVDEC".to_owned()
+            }
+            Ok(ffmpeg_h264::H264HardwareDecoderDevice::Vaapi { .. }) => {
+                "FFmpeg selected VA-API; NVDEC was not selected".to_owned()
+            }
+            Ok(ffmpeg_h264::H264HardwareDecoderDevice::VulkanVideo { .. }) => {
+                "FFmpeg selected Vulkan Video; NVDEC was not selected".to_owned()
+            }
+            Err(reason) => format!("NVDEC H.264 session probe failed: {reason}"),
+        };
+        report.push(
+            CapabilityRecord::new(
+                ResourceKind::VideoDecoder,
+                "nvdec:h264",
+                if nvdec_selected {
+                    EvidenceLevel::Probed
+                } else {
+                    EvidenceLevel::Failed
+                },
+                Some(nvdec_reason),
+            )
+            .with_fact("nvidia_device_count", nvidia_gpu_count.to_string())
+            .with_fact(
+                "driver_library_path",
+                nvdec_library.unwrap_or("not_found").to_owned(),
+            )
+            .with_fact("session_created", nvdec_selected.to_string())
+            .with_fact("engine_adapter_integrated", "true")
+            .with_fact("active_in_pipeline", "false"),
+        );
+    }
+
+    if render_nodes.is_empty() {
+        for resource in [ResourceKind::VideoEncoder, ResourceKind::VideoDecoder] {
+            report.push(CapabilityRecord::new(
+                resource,
+                "vaapi:h264",
+                EvidenceLevel::Unknown,
+                Some("no DRM render nodes were found for a VA-API H.264 probe"),
+            ));
+        }
+    }
+    if !report
+        .capabilities
+        .iter()
+        .any(|record| record.resource == ResourceKind::VideoDecoder)
+    {
+        report.push(CapabilityRecord::new(
+            ResourceKind::VideoDecoder,
+            "linux-hardware-codec-probe",
+            EvidenceLevel::Unknown,
+            Some("no VA-API H.264 decoder profile was found; NVDEC session probing is unavailable"),
+        ));
+    }
+}
+
+pub(super) fn drm_render_nodes() -> Vec<PathBuf> {
+    let mut nodes = fs::read_dir("/dev/dri")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("renderD"))
+        })
+        .collect::<Vec<_>>();
+    nodes.sort();
+    nodes
+}
+
+fn push_vaapi_h264_record(
+    report: &mut CapabilityReport,
+    resource: ResourceKind,
+    node_name: &str,
+    profiles: &[String],
+    entrypoint: &str,
+) {
+    let evidence = if profiles.is_empty() {
+        EvidenceLevel::Failed
+    } else {
+        EvidenceLevel::Advertised
+    };
+    let reason = profiles
+        .is_empty()
+        .then(|| format!("VA-API did not advertise an H.264 {entrypoint} profile on {node_name}"));
+    let mut record = CapabilityRecord::new(
+        resource,
+        format!("vaapi:h264:{node_name}"),
+        evidence,
+        reason,
+    )
+    .with_fact("device_path", format!("/dev/dri/{node_name}"))
+    .with_fact("entrypoint", entrypoint)
+    .with_fact("session_created", "false")
+    .with_fact("active_in_pipeline", "false")
+    .with_fact("engine_adapter_integrated", "true");
+    if !profiles.is_empty() {
+        record = record.with_fact("profiles", profiles.join(","));
+    }
+    report.push(record);
+}
+
+pub(super) fn parse_vaapi_h264_profiles(output: &str) -> (Vec<String>, Vec<String>) {
+    let mut encode = Vec::new();
+    let mut decode = Vec::new();
+    for line in output.lines().filter(|line| line.contains("VAProfileH264")) {
+        let profile = line.split(':').next().unwrap_or(line).trim().to_owned();
+        if line.contains("VAEntrypointEncSlice") && !encode.contains(&profile) {
+            encode.push(profile.clone());
+        }
+        if line.contains("VAEntrypointVLD") && !decode.contains(&profile) {
+            decode.push(profile);
+        }
+    }
+    (encode, decode)
+}
+
+pub(super) fn run_bounded_command(program: &str, args: &[&str]) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start {program}: {error}"))?;
+    let deadline = Instant::now() + CODEC_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|error| format!("could not read {program} output: {error}"));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} probe exceeded its 3 second timeout"));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not poll {program}: {error}"));
+            }
+        }
+    }
+}
+
+pub(super) fn command_output_text(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return format!(
+            "process exited with status {} and no diagnostic output",
+            output.status
+        );
+    }
+    text.chars().take(512).collect()
 }
 
 fn kernel_release() -> Option<String> {
@@ -1193,4 +1682,13 @@ fn kernel_release() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(feature = "test-fault-injection")]
+pub mod hardware_codec_test_support {
+    use super::parse_vaapi_h264_profiles;
+
+    pub fn vaapi_h264_profiles(output: &str) -> (Vec<String>, Vec<String>) {
+        parse_vaapi_h264_profiles(output)
+    }
 }

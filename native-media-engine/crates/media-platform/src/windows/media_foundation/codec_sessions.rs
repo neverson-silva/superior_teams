@@ -910,6 +910,8 @@ impl MediaFoundationCodecSession {
                         VideoFrameMetadata {
                             sequence: self.sequence,
                             timestamp_ns: (timestamp as u64).saturating_mul(100),
+                            clock_domain:
+                                superiorteams_media_core::clock::TimestampClockDomain::Unknown,
                             format,
                         },
                         resource,
@@ -925,6 +927,7 @@ impl MediaFoundationCodecSession {
                                 VideoFrameMetadata {
                                     sequence: self.sequence,
                                     timestamp_ns: (timestamp as u64).saturating_mul(100),
+                                    clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
                                     format,
                                 },
                                 Arc::from(bytes.into_boxed_slice()),
@@ -946,6 +949,7 @@ impl MediaFoundationCodecSession {
                                 VideoFrameMetadata {
                                     sequence: self.sequence,
                                     timestamp_ns: (timestamp as u64).saturating_mul(100),
+                                    clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
                                     format,
                                 },
                                 resource,

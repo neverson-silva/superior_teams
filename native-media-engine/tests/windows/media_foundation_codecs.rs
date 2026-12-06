@@ -94,6 +94,7 @@ fn nv12_frame(sequence: u64) -> VideoFrame {
     let metadata = VideoFrameMetadata {
         sequence,
         timestamp_ns: sequence * 33_333_333,
+        clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
         format: VideoFormat {
             pixel_format: PixelFormat::Nv12,
             width: width as u32,

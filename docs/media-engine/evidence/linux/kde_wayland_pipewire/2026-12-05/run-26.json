@@ -1,0 +1,57 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:14:00-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --release --workspace --locked",
+      "result": "passed",
+      "duration_seconds": 14.5
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed",
+      "duration_seconds": 3.11
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 193,
+      "tests_failed": 0,
+      "tests_ignored": 16
+    },
+    {
+      "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_runtime_detection",
+      "result": "passed",
+      "tests_passed": 34,
+      "tests_failed": 0
+    },
+    {
+      "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_vulkan_extensions",
+      "result": "passed",
+      "tests_passed": 6,
+      "tests_failed": 0
+    }
+  ],
+  "result": "local_workspace_debug_release_clippy_and_test_validation_passed",
+  "limits": [
+    "The hosted CI workflow still awaits a runner result.",
+    "The 16 ignored tests include opt-in device, permission, and interactive-session cases; their physical outcomes are recorded separately.",
+    "This validates build and tests, not hardware codec integration or end-to-end zero-copy.",
+    "An earlier full-suite invocation returned exit code 101 without its captured output preserved; three subsequent full-suite reruns passed. The first invocation cause is undetermined."
+  ]
+}

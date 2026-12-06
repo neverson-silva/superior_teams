@@ -16,8 +16,8 @@ pub use ports::camera_video::{
 };
 pub use ports::foundation::{CapabilityDiscoveryPort, DeviceInventoryPort, PermissionPort};
 pub use ports::gpu_video::{
-    GpuVideoPort, NativeFrameImportPort, VideoCompositorPort, VideoPresentationPort,
-    VideoProcessingPort,
+    GpuVideoPort, NativeFrameImportPort, NativeFrameProcessingPort, VideoCompositorPort,
+    VideoPresentationPort, VideoProcessingPort,
 };
 pub use ports::screen_sharing::{
     ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
@@ -35,7 +35,8 @@ pub use services::camera::{CameraCaptureStartError, CameraService, ManagedCamera
 pub use services::foundation::{DeviceService, DiagnosticsService, PermissionService};
 pub use services::screen_sharing::{
     ManagedScreenAudioCapture, ManagedScreenCapture, ScreenAudioCaptureStartError,
-    ScreenAudioCaptureStopError, ScreenCaptureStartError, ScreenSharingService,
+    ScreenAudioCaptureStopError, ScreenAudioSnapshotCapture, ScreenAudioSnapshotError,
+    ScreenCaptureStartError, ScreenSharingService,
 };
 pub use services::session::{
     ManagedMediaSession, ManagedMediaSessionControlError, ManagedMediaSessionStopError,

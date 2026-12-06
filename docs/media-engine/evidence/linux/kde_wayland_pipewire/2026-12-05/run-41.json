@@ -1,0 +1,81 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T19:52:29-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "vulkan_device": "NVIDIA GeForce MX450",
+    "nvidia_driver": "620.73.04"
+  },
+  "benchmark": {
+    "scope": "exploratory Linux camera to Vulkan compute to H.264 software encode/decode; not a product performance gate",
+    "build": "release",
+    "format": "1280x720 YUYV 8-bit",
+    "frames_per_run": 100,
+    "runs": 3,
+    "warmup": "no separate warmup interval; each process was started from the same idle host",
+    "command": "/usr/bin/time -f 'elapsed=%e s user=%U s system=%S s cpu=%P max_rss=%M KiB' target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 100 --seconds 30",
+    "run_results": [
+      {
+        "elapsed_seconds": 12.06,
+        "user_cpu_seconds": 2.10,
+        "system_cpu_seconds": 1.01,
+        "cpu_percent_one_core": 25,
+        "max_rss_kib": 344884,
+        "capture_drops": 0,
+        "gpu_fallbacks": 0,
+        "encoded_frames": 100,
+        "decoded_frames": 100
+      },
+      {
+        "elapsed_seconds": 12.06,
+        "user_cpu_seconds": 2.14,
+        "system_cpu_seconds": 0.93,
+        "cpu_percent_one_core": 25,
+        "max_rss_kib": 345088,
+        "capture_drops": 0,
+        "gpu_fallbacks": 0,
+        "encoded_frames": 100,
+        "decoded_frames": 100
+      },
+      {
+        "elapsed_seconds": 12.08,
+        "user_cpu_seconds": 2.07,
+        "system_cpu_seconds": 0.96,
+        "cpu_percent_one_core": 25,
+        "max_rss_kib": 344312,
+        "capture_drops": 0,
+        "gpu_fallbacks": 0,
+        "encoded_frames": 100,
+        "decoded_frames": 100
+      }
+    ],
+    "medians": {
+      "elapsed_seconds": 12.06,
+      "throughput_fps": 8.29,
+      "cpu_percent_one_core": 25,
+      "max_rss_kib": 344884,
+      "max_rss_mib": 336.8
+    },
+    "route": {
+      "gpu": "Vulkan compute YUYV to NV12 on NVIDIA MX450",
+      "codec": "OpenH264 software encode and decode",
+      "dma_buf_imports": "0/100 accepted per run; both Intel and NVIDIA rejected the camera format/modifier",
+      "bytes_per_run": {
+        "source_read": 184320000,
+        "row_pack_copies": 184320000,
+        "upload": 184320000,
+        "readback": 138240000
+      }
+    }
+  },
+  "limitations": [
+    "no separate warmup interval",
+    "single integrated camera and one YUYV mode",
+    "no capture-to-present, acoustic latency, power, thermal, or sustained soak measurement",
+    "the result describes this hardware/software route and is not an approved threshold"
+  ]
+}

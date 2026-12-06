@@ -267,6 +267,7 @@ impl CaptureQueues<'_> {
             metadata: AudioBlockMetadata {
                 sequence: counters.sequence.fetch_add(1, Ordering::Relaxed) + 1,
                 timestamp_ns,
+                clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
                 format: self.audio_format,
                 frames_per_channel: frame_count as usize,
             },

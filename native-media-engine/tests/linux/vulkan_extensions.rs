@@ -1,8 +1,9 @@
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
 use superiorteams_media_platform::linux_model::{
     GpuProbe, LinuxRuntimeSnapshot, Probe, VK_EXT_EXTERNAL_MEMORY_DMA_BUF,
-    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER, VK_KHR_EXTERNAL_MEMORY_FD, build_report,
-    vulkan_dmabuf_image_import_extensions_advertised,
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER, VK_KHR_EXTERNAL_MEMORY_FD, VK_KHR_VIDEO_DECODE_H264,
+    VK_KHR_VIDEO_DECODE_QUEUE, VK_KHR_VIDEO_ENCODE_H264, VK_KHR_VIDEO_ENCODE_QUEUE,
+    VK_KHR_VIDEO_QUEUE, build_report, vulkan_dmabuf_image_import_extensions_advertised,
 };
 
 fn required_extensions() -> Vec<String> {
@@ -72,6 +73,9 @@ fn advertised_vulkan_extensions_do_not_claim_a_dma_buf_import_was_tested() {
         "true"
     );
     assert_eq!(gpu.facts["device_extension_count"], "3");
+    assert_eq!(gpu.facts["vulkan_video_queue_advertised"], "false");
+    assert_eq!(gpu.facts["vulkan_video_encode_queue_advertised"], "false");
+    assert_eq!(gpu.facts["vulkan_video_decode_queue_advertised"], "false");
 
     let shared_frame = report
         .records_for(ResourceKind::SharedFrame)
@@ -82,6 +86,48 @@ fn advertised_vulkan_extensions_do_not_claim_a_dma_buf_import_was_tested() {
         shared_frame.reason.as_deref(),
         Some("no DMA-BUF import probe was supplied")
     );
+}
+
+#[test]
+fn reports_vulkan_video_queue_and_h264_extensions_without_claiming_an_active_codec() {
+    let extensions = [
+        VK_KHR_VIDEO_QUEUE,
+        VK_KHR_VIDEO_ENCODE_QUEUE,
+        VK_KHR_VIDEO_DECODE_QUEUE,
+        VK_KHR_VIDEO_ENCODE_H264,
+        VK_KHR_VIDEO_DECODE_H264,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let snapshot = LinuxRuntimeSnapshot {
+        gpus: vec![GpuProbe {
+            vendor: "NVIDIA".into(),
+            device: "GPU with advertised Vulkan Video".into(),
+            device_type: "discrete".into(),
+            driver_version_raw: Some(1),
+            api_version: Some("1.4.0".into()),
+            vulkan_loader: Probe::Connected(()),
+            physical_device: Probe::Connected(()),
+            vulkan_device_extensions: Probe::Connected(extensions),
+            logical_device_created: false,
+            logical_device_creation: Probe::NotAttempted,
+            vaapi: Vec::new(),
+            nvenc: Vec::new(),
+            nvdec: Vec::new(),
+            active_in_pipeline: false,
+        }],
+        ..LinuxRuntimeSnapshot::default()
+    };
+
+    let report = build_report(&snapshot, "x86_64");
+    let gpu = report.records_for(ResourceKind::Gpu).next().unwrap();
+    assert_eq!(gpu.facts["vulkan_video_queue_advertised"], "true");
+    assert_eq!(gpu.facts["vulkan_video_encode_queue_advertised"], "true");
+    assert_eq!(gpu.facts["vulkan_video_decode_queue_advertised"], "true");
+    assert_eq!(gpu.facts["vulkan_video_h264_encode_advertised"], "true");
+    assert_eq!(gpu.facts["vulkan_video_h264_decode_advertised"], "true");
+    assert_eq!(gpu.evidence, EvidenceLevel::Probed);
 }
 
 #[test]

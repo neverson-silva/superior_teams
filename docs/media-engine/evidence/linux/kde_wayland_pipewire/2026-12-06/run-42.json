@@ -1,0 +1,49 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T07:38:08-03:00",
+  "test": "fresh H.264 hardware encode-session probes after confirming the installed NVIDIA driver is active",
+  "result": "vulkan_compute_driver_active_hardware_encode_unavailable",
+  "driver_and_vulkan": {
+    "nvidia_smi_binary": "not installed",
+    "loaded_kernel_modules": [
+      "nvidia",
+      "nvidia_uvm",
+      "nvidia_drm",
+      "nvidia_modeset"
+    ],
+    "devices": [
+      {
+        "device": "NVIDIA GeForce MX450",
+        "driver": "NVIDIA 620.73.04",
+        "api_version": "1.4.357",
+        "vulkan_device_initialization": "passed"
+      },
+      {
+        "device": "Intel Iris Xe Graphics (TGL GT2)",
+        "driver": "Intel Mesa 26.2.8",
+        "api_version": "1.4.354",
+        "vulkan_device_initialization": "passed"
+      }
+    ]
+  },
+  "encoder_inventory_is_not_session_evidence": [
+    "h264_nvenc",
+    "h264_vaapi",
+    "h264_vulkan",
+    "libopenh264"
+  ],
+  "h264_hardware_encode_session_probes": {
+    "nvenc_on_nvidia_mx450": "OpenEncodeSessionEx failed: unsupported device (2); No capable devices found",
+    "vaapi_on_intel_renderD128": "No usable encoding profile found",
+    "vulkan_video_on_nvidia": "Device does not support the VK_KHR_video_encode_queue extension",
+    "vulkan_video_on_intel": "Device does not support the VK_KHR_video_encode_queue extension"
+  },
+  "vulkan_compute": "available; this is independent of Vulkan Video encode support",
+  "software_fallback": {
+    "encoder": "OpenH264",
+    "decoder": "OpenH264",
+    "roundtrip_evidence": "run-21.json and run-12.json"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

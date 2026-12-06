@@ -1,0 +1,105 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T17:10:11-03:00",
+  "host": {
+    "os": "Fedora Linux 45",
+    "architecture": "x86_64",
+    "device": "Dell Inspiron 15 5510",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_driver": "620.73.04",
+    "nvidia_gpu": "GeForce MX450",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 206,
+      "tests_failed": 0,
+      "tests_ignored": 18
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed",
+      "duration_seconds": 22.70
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "camera_vulkan_h264_roundtrip": {
+    "command": "media-engine-lab camera-roundtrip --frames 5",
+    "result": "passed",
+    "camera": "/dev/video0",
+    "format": "YUYV 1280x720",
+    "vulkan_device": "NVIDIA GeForce MX450",
+    "vulkan_driver": "620.73.04",
+    "vulkan_compute_frames": 5,
+    "vulkan_fallback_frames": 0,
+    "dma_buf_imports_accepted": 0,
+    "dma_buf_imports_refused": 5,
+    "h264_backend": "OpenH264Software",
+    "encoded_packets": 5,
+    "decoded_frames": 5,
+    "capture_queue_drops": 0,
+    "codec_queue_drops": 0,
+    "explicit_copies": {
+      "source_read_bytes": 9216000,
+      "row_pack_bytes": 9216000,
+      "vulkan_upload_bytes": 9216000,
+      "vulkan_readback_bytes": 6912000,
+      "codec_source_read_bytes": 6912000,
+      "i420_conversion_bytes_written": 6912000,
+      "encoded_packet_bytes_copied": 7912
+    }
+  },
+  "hardware_codec_probes": {
+    "nvidia_nvenc": {
+      "result": "unavailable_for_this_device",
+      "detail": "FFmpeg loaded NVENC 13.1, but OpenEncodeSessionEx returned unsupported device for the GeForce MX450"
+    },
+    "nvidia_nvdec": {
+      "result": "not_runtime_validated",
+      "detail": "The installed FFmpeg build exposes no H.264 hardware decoder; a CUDA hwaccel trial selected its OpenH264 CPU decoder, so it is not evidence of NVDEC"
+    },
+    "intel_vaapi": {
+      "result": "h264_encode_unavailable",
+      "driver": "Intel iHD 26.3.5",
+      "detail": "VA-API initialized on /dev/dri/renderD128; no H.264 encode profile was advertised and h264_vaapi returned No usable encoding profile"
+    },
+    "vulkan_video": {
+      "result": "unavailable",
+      "detail": "NVIDIA MX450, Intel Iris Xe and llvmpipe do not advertise Vulkan Video encode/decode queues or H.264 profiles"
+    },
+    "vulkan_compute": {
+      "result": "working",
+      "detail": "The proprietary NVIDIA driver initialized Vulkan and processed five real camera frames with the YUYV-to-NV12 compute path"
+    },
+    "engine_hardware_codec_adapter": "not_implemented",
+    "fallback": "OpenH264Software"
+  },
+  "continuous_portal_capture": {
+    "result": "not_runtime_validated",
+    "detail": "Two picker attempts timed out without returning a selection; earlier snapshot/window capture evidence remains in run-21.json"
+  },
+  "result": "workspace_validation_and_real_camera_vulkan_software_h264_roundtrip_passed; Linux KDE PipeWire profile remains partial",
+  "limits": [
+    "No Linux VA-API, NVENC or V4L2 M2M codec adapter is integrated; PreferHardware still selects OpenH264 even on a machine with a compatible hardware codec.",
+    "The current MX450 driver works for Vulkan compute, but this GPU rejects NVENC and the active Intel VA-API driver does not provide H.264 encoding.",
+    "H.264 hardware decode was not established; the installed FFmpeg build exposed only its OpenH264 H.264 decoder.",
+    "DMA-BUF import for the active camera format/modifier was refused by both Intel and NVIDIA; the tested Vulkan path uses measured CPU packing, upload and readback copies.",
+    "The new continuous Portal session and normalized screen-plus-audio timing path have not been physically exercised because no selection was returned.",
+    "External camera and monitor hotplug remains TODO by agreement; permission denial/revocation, Portal source recovery, continuous Portal/A-V soak and drift correction remain open."
+  ]
+}

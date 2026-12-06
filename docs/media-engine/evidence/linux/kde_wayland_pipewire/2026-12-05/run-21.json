@@ -1,0 +1,43 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T14:45:23-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "portal": "KDE ScreenCast v6",
+    "pipewire": "1.6.12"
+  },
+  "command": "target/debug/media-engine-lab screen-capture --window-only --seconds 15",
+  "result": "window_capture_frames_received",
+  "source": {
+    "portal_source_type": "Window",
+    "window_title_reported_by_cli": false,
+    "pipewire_node_id": 86,
+    "pipewire_object_serial": 775
+  },
+  "capture": {
+    "frames_received": 3,
+    "payload_bytes_received": 23823360,
+    "last_format": "1920x1034, SPA video format 12",
+    "owned_cpu_frames_retained": 3,
+    "cpu_frames_copied": 0,
+    "cpu_copy_bytes": 0,
+    "frame_copy_failures": 0,
+    "queue_drops": 0,
+    "portal_recovery_attempts": 0,
+    "pipewire_data_blocks": {
+      "MemPtr": 0,
+      "MemFd": 3,
+      "DmaBuf": 0,
+      "MemId": 0,
+      "invalid": 0,
+      "unknown": 0
+    }
+  },
+  "limits": [
+    "The Portal returned a Window source and the engine received three frames; the CLI does not report the selected window title.",
+    "This does not validate pause/resume, permission denial/revocation, source loss recovery, DMA-BUF import, or external monitor hotplug."
+  ]
+}

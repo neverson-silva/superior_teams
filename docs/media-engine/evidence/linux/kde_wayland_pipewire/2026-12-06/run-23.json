@@ -1,0 +1,28 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:26:18-03:00",
+  "test": "full local workspace verification after Camera Portal outcome classification changes",
+  "result": "passed",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "tests": "cargo test --workspace --all-targets --locked --offline -- --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "check": "cargo check --workspace --all-targets --locked --offline",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff": "git diff --check"
+  },
+  "workspace_tests": {
+    "targets_with_summary": 99,
+    "passed": 235,
+    "failed": 0,
+    "ignored": 26
+  },
+  "camera_portal_outcomes": {
+    "model": "Granted / Denied / Cancelled / Restricted / Failed",
+    "mapping_unit_tests": "4 passed",
+    "live_request": "run-22 returned Cancelled; no scoped remote or frames"
+  },
+  "hosted_ci": "pending",
+  "profile_status": "partial",
+  "media_saved": false
+}

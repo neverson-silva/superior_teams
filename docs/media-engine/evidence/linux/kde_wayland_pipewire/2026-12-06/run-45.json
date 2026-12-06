@@ -1,0 +1,32 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T08:02:01-03:00",
+  "test": "Portal session cleanup after selection failure and stream shutdown",
+  "result": "passed",
+  "implementation": {
+    "setup_error_after_session_creation": "close the XDG ScreenCast session and preserve the original setup error; append close failure when present",
+    "snapshot_worker_exit": "close the session after returned PipeWire buffer leases are released",
+    "managed_session_stop_or_failure": "close the session after the PipeWire worker exits",
+    "thread_spawn_or_early_return": "bounded cleanup guard attempts Session.Close",
+    "external_portal_close": "treat the observed Closed signal as already terminated"
+  },
+  "portal_session_lifecycle_tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_session_lifecycle",
+    "passed": 6,
+    "failed": 0,
+    "ignored": 1
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "result": "passed",
+    "aggregate_count_recorded": false
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline"
+  },
+  "live_picker_selection_retested": false,
+  "profile_status": "partial",
+  "media_saved": false
+}

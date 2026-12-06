@@ -47,6 +47,7 @@ fn frame(sequence: u64) -> VideoFrame {
         VideoFrameMetadata {
             sequence,
             timestamp_ns: sequence * 33_333_333,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format,
         },
         Arc::new(NativeFrame { sequence }),

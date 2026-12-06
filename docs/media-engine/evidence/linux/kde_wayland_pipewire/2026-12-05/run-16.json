@@ -1,0 +1,21 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T13:58:25-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "portal_service": "org.freedesktop.portal.Desktop",
+    "portal_backend": "KDE ScreenCast"
+  },
+  "command": "target/debug/media-engine-lab screen-capture --pick --seconds 8",
+  "result": "timed_out",
+  "scope": "The process opened an XDG ScreenCast request. A live D-Bus request and session object were observed while it waited. The Portal returned no selected source before the configured 120-second picker timeout.",
+  "error": "Portal Timeout failed: timed out waiting for the system ScreenCast picker",
+  "limits": [
+    "This run did not verify whether the KDE dialog was visible to the user.",
+    "No source type was returned, so it does not validate window capture.",
+    "The previously successful monitor selection is separate evidence."
+  ]
+}

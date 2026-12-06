@@ -1,0 +1,22 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T07:44:37-03:00",
+  "test": "current workspace validation after Linux camera, Vulkan, Portal and codec changes",
+  "result": "passed",
+  "commands": {
+    "workspace_tests": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "passed": true,
+    "failed": 0,
+    "ignored_integrations_remain_opt_in": true,
+    "aggregate_count_recorded": false
+  },
+  "portal_picker_repeat": "run-43 timed out before source selection; it is not counted as a soak",
+  "profile_status": "partial",
+  "media_saved": false
+}

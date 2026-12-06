@@ -1,0 +1,94 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T19:49:34-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "live_pipeline": {
+    "command": "target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 5 --seconds 5",
+    "result": "passed",
+    "device": "/dev/video0",
+    "source_format": "1280x720 YUYV 8-bit",
+    "source_frames_submitted": 5,
+    "v4l2_frames_received": 8,
+    "capture_queue_drops": 0,
+    "vulkan_processor": "NVIDIA GeForce MX450, driver 620.73.04",
+    "vulkan_compute": "YUYV to NV12 completed for 5 frames with 0 processor fallbacks",
+    "dma_buf_import": "0 accepted; 5 refused by Vulkan device format/modifier compatibility checks",
+    "transfer_metrics_bytes": {
+      "source_read": 9216000,
+      "row_pack_copies": 9216000,
+      "upload": 9216000,
+      "readback": 6912000
+    },
+    "encoder": "OpenH264 software",
+    "decoder": "OpenH264 software",
+    "roundtrip_frames": 5,
+    "video_queue_drops": 0,
+    "hardware_fallback_reason": "NVENC returned unsupported device for MX450; Intel VA-API exposes no H.264 encode/decode profile; NVIDIA VA-API failed initialization; installed FFmpeg has no usable H.264 NVDEC decoder"
+  },
+  "current_gpu_codec_probe": {
+    "command": "target/release/media-engine-lab capabilities --json",
+    "vulkan_api": "1.4.357",
+    "vulkan_device": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "logical_device_created": true,
+    "compute_pipeline_observed": true,
+    "vulkan_video_queue_advertised": false,
+    "vulkan_video_h264_encode_advertised": false,
+    "vulkan_video_h264_decode_advertised": false,
+    "nvenc_h264_session": "failed: unsupported device",
+    "vaapi_h264_encode_decode": "no H.264 profile on Intel; NVIDIA VA-API driver did not initialize",
+    "nvdec_h264_session": "failed: no usable FFmpeg H.264 hardware decoder"
+  },
+  "portal_window_picker": {
+    "command": "cargo run --release --locked --bin media-engine-lab -- screen-capture --pick --window-only --seconds 5",
+    "result": "timed_out",
+    "source_selected": false,
+    "error": "Portal Timeout failed: timed out waiting for the system ScreenCast picker"
+  },
+  "checks": [
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 221,
+      "tests_failed": 0,
+      "tests_ignored": 21
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "profile_status": "partial",
+  "remaining_gates": [
+    "live selection for the newly opened window-only Portal picker; this attempt timed out before returning a source",
+    "live Camera Portal grant and capture through the scoped remote",
+    "runtime permission denial, cancellation, and revocation behavior",
+    "sustained screen-plus-system-audio clock synchronization and sink-monitor/Portal soak",
+    "DMA-BUF import compatibility and zero-copy camera-to-GPU path; this camera format/modifier is refused by both GPUs",
+    "physical camera-source loss recovery and independent-source clock drift validation",
+    "preview occlusion and confirmed fullscreen/minimize lifecycle",
+    "hosted Linux CI execution and approved Linux performance thresholds; the exploratory three-run sample is in run-41",
+    "external camera/monitor hotplug, unavailable on this host by agreement"
+  ]
+}

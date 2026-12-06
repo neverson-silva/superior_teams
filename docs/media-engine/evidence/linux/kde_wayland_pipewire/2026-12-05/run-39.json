@@ -1,0 +1,97 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T19:36:55-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "implementation": {
+    "v4l2_mode_inventory": "non-streaming inventory enumerates pixel formats, discrete sizes, stepwise size ranges, and frame intervals",
+    "v4l2_mode_request": "LinuxCameraCaptureRequest can request resolution, raw pixel format, and frame rate; actual V4L2 result is exposed as LinuxV4l2NegotiatedMode",
+    "v4l2_mode_restore": "saved format and frame interval are restored after MMAP REQBUFS(0) and final native frame lease release; stop reports restore failure or outstanding leases",
+    "v4l2_frame_metadata": "reads resolved colorspace, YCbCr encoding, quantization and transfer values; V4L2 monotonic timestamps use the shared SystemMonotonic clock domain; fallback timestamps remain Unknown"
+  },
+  "live_v4l2_validation": {
+    "command": "cargo test -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_requested_mode_is_reported_and_previous_mode_is_restored --locked -- --ignored --nocapture",
+    "result": "passed",
+    "device": "/dev/video0",
+    "baseline_mode": {
+      "width": 1280,
+      "height": 720,
+      "pixel_format": "YUYV",
+      "frame_interval_seconds": "1/10"
+    },
+    "requested_mode": {
+      "width": 640,
+      "height": 480,
+      "pixel_format": "YUYV",
+      "frame_rate": "30/1 fps"
+    },
+    "negotiated_mode": {
+      "width": 640,
+      "height": 480,
+      "pixel_format": "YUYV",
+      "frame_interval_seconds": "1/30"
+    },
+    "frames_received": "at least 1",
+    "frame_metadata": {
+      "color_primaries": "BT.709",
+      "transfer": "BT.709",
+      "matrix": "BT.601",
+      "range": "limited",
+      "clock_domain": "SystemMonotonic",
+      "frame_transform": null,
+      "frame_transform_unavailable_reason": "the integrated camera did not expose both V4L2 rotation and horizontal-flip controls"
+    },
+    "retained_frame_lease": "first stop reported ModeRestorePending; releasing the held frame completed restoration; a second stop returned success",
+    "mode_after_stop": {
+      "width": 1280,
+      "height": 720,
+      "pixel_format": "YUYV",
+      "frame_interval_seconds": "1/10"
+    }
+  },
+  "checks": [
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 217,
+      "tests_failed": 0,
+      "tests_ignored": 21
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "profile_status": "partial",
+  "remaining_gates": [
+    "live managed Portal buffer-recycle and pause/resume integration pending source selection",
+    "live Camera Portal grant and capture through the scoped remote",
+    "runtime permission denial, cancellation, and revocation behavior",
+    "sustained screen-plus-system-audio clock synchronization and sink-monitor/Portal soak",
+    "DMA-BUF import compatibility and zero-copy camera-to-GPU path",
+    "physical camera-source loss recovery and independent-source clock drift validation",
+    "preview occlusion and confirmed fullscreen/minimize lifecycle",
+    "hosted Linux CI execution and performance baseline",
+    "external camera/monitor hotplug, unavailable on this host by agreement"
+  ]
+}

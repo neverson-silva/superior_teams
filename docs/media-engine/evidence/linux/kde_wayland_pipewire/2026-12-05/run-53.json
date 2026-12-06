@@ -1,0 +1,39 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T22:13:54-03:00",
+  "commands": [
+    "cargo fmt --all",
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked",
+    "target/release/media-engine-lab capabilities --json"
+  ],
+  "result": "formatting, workspace tests, strict Clippy, release build, and host capability probe passed",
+  "vulkan_video": {
+    "vulkan_compute": "available on NVIDIA GeForce MX450; real camera roundtrip evidence is run-52",
+    "physical_devices": ["NVIDIA GeForce MX450", "Intel Iris Xe Graphics (TGL GT2)"],
+    "video_encode_queue": "not advertised by either physical device",
+    "h264_vulkan_probe": "rejected by both physical devices because VK_KHR_video_encode_queue is missing"
+  },
+  "h264": {
+    "hardware_encoder_probe": "failed",
+    "nvenc": "unsupported device on MX450 (this SKU has no NVENC)",
+    "intel_vaapi": "no H.264 encode profile",
+    "nvidia_vaapi": "failed to initialize",
+    "hardware_decoder_probe": "failed: this FFmpeg build has no native H.264 or h264_cuvid decoder",
+    "software_fallback": "OpenH264; real camera encode/decode roundtrip passed in run-52"
+  },
+  "capability_report": {
+    "hardware_encoder_entry": "ffmpeg-h264-hardware-encoder",
+    "probe_scope": "bounded synthetic frames; no camera, screen, microphone, or Portal permission opened",
+    "active_in_pipeline": false
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "DMA-BUF import for the negotiated camera format/modifier is rejected by both GPUs; copies remain measured",
+    "Portal window plus system-audio common-clock soak still needs a successful window selection",
+    "Camera Portal consent and scoped-remote capture have not been authorized",
+    "Hosted CI runner result is pending",
+    "No external camera or monitor is available for physical hotplug testing"
+  ]
+}

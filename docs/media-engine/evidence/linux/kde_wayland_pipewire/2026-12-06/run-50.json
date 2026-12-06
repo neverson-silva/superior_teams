@@ -1,0 +1,33 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T08:58:35-03:00",
+  "test": "repeat the live 15-minute KDE window Portal plus PipeWire sink-monitor soak",
+  "result": "inconclusive_portal_picker_timeout",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "portal": {
+    "picker_request_opened": true,
+    "picker_visibility_confirmed_by_screenshot": true,
+    "firefox_youtube_window_listed": true,
+    "source_selected": false,
+    "timeout_seconds": 120,
+    "failure": "Portal Timeout failed: timed out waiting for the system ScreenCast picker"
+  },
+  "pipewire": {
+    "sink_id": 57,
+    "sink_is_default": true,
+    "firefox_audio_stream_active_at_preflight": false
+  },
+  "capture": {
+    "started": false,
+    "duration_seconds": 0,
+    "screen_frames": 0,
+    "audio_blocks": 0,
+    "media_saved": false
+  },
+  "test_process": {
+    "exit_code": 101,
+    "classification": "requires_manual_source_selection"
+  },
+  "evidence_note": "The Portal dialog was visibly open and included the Firefox window, but no selection response arrived. This attempt is not a soak pass and provides no new A/V capture evidence.",
+  "profile_status": "partial"
+}

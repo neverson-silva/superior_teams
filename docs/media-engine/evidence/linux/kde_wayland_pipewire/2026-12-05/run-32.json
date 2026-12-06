@@ -1,0 +1,37 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:50:18-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 196,
+      "tests_failed": 0,
+      "tests_ignored": 17
+    },
+    {
+      "command": "cargo build --workspace --release --locked",
+      "result": "passed",
+      "duration_seconds": 14.64
+    }
+  ],
+  "result": "portal_identity_metadata_changes_build_and_workspace_validation_passed",
+  "limits": [
+    "The interactive Portal metadata output was not runtime-verified because the picker timed out without a confirmed selection ([run-31](run-31.json))."
+  ]
+}

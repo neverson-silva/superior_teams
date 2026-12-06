@@ -18,10 +18,12 @@ use pw::{properties::properties, spa};
 use superiorteams_media_core::audio::{
     AudioBlock, AudioBlockQueue, AudioFormat, NativeAudioSamples,
 };
+use superiorteams_media_core::clock::TimestampClockDomain;
 
 const AUDIO_QUEUE_CAPACITY: usize = 16;
 const AUDIO_MAX_SAMPLES_PER_BLOCK: usize = 16_384;
 const PIPEWIRE_STREAM_START_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPEWIRE_GRAPH_CLOCK_HOST_TOLERANCE_NS: u64 = 250_000_000;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LinuxPipeWireAudioMetrics {
@@ -40,6 +42,10 @@ pub struct LinuxPipeWireAudioMetrics {
     pub release_queue_overflows: u64,
     pub malformed_buffers: u64,
     pub timestamp_metadata_buffers: u64,
+    /// Buffers normalized from per-stream capture delay into PipeWire's graph clock.
+    pub timestamp_pipewire_clock_buffers: u64,
+    /// Buffers timestamped by the host monotonic clock because graph time was stale or invalid.
+    pub timestamp_host_monotonic_fallback_buffers: u64,
     pub timestamp_fallbacks: u64,
     pub recovery_attempts: u64,
 }
@@ -57,6 +63,111 @@ pub fn resolve_pipewire_audio_timestamp(
     fallback_ns: u64,
 ) -> (u64, bool) {
     resolve_pipewire_timestamp(header_pts_ns, fallback_ns)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipeWireTimestampSource {
+    BufferMetadata,
+    GraphClock,
+    HostMonotonicFallback,
+    LocalFallback,
+}
+
+/// PipeWire's graph-clock report sampled for one capture callback. `delay`
+/// represents the time already traveled from a capture device to this stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PipeWireGraphTime {
+    pub graph_now_ns: i64,
+    pub host_now_ns: Option<i64>,
+    pub delay_ticks: i64,
+    pub rate_num: u32,
+    pub rate_denom: u32,
+}
+
+pub(super) fn sample_pipewire_graph_time(stream: &pw::stream::Stream) -> Option<PipeWireGraphTime> {
+    let time = stream.time().ok()?;
+    let rate = time.as_raw().rate;
+    Some(PipeWireGraphTime {
+        graph_now_ns: time.now(),
+        host_now_ns: host_monotonic_now_ns(),
+        delay_ticks: time.delay(),
+        rate_num: rate.num,
+        rate_denom: rate.denom,
+    })
+}
+
+fn host_monotonic_now_ns() -> Option<i64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: clock_gettime initializes the timespec on success and does not
+    // retain the pointer. CLOCK_MONOTONIC is available on supported Linux hosts.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: the successful clock_gettime call initialized the timespec.
+    let time = unsafe { time.assume_init() };
+    let nanoseconds = i128::from(time.tv_sec)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i128::from(time.tv_nsec));
+    i64::try_from(nanoseconds).ok()
+}
+
+/// Convert the current capture stream time into the shared PipeWire graph
+/// clock. PTS remains available as a stream-relative fallback when the graph
+/// does not provide a valid time report.
+pub fn resolve_pipewire_capture_timestamp(
+    header_pts_ns: Option<i64>,
+    graph_time: Option<PipeWireGraphTime>,
+    fallback_ns: u64,
+) -> (u64, PipeWireTimestampSource) {
+    if let Some(time) = graph_time {
+        let valid_rate = time.rate_num > 0 && time.rate_denom > 0;
+        let delay_ns = valid_rate.then(|| {
+            i128::from(time.delay_ticks)
+                .saturating_mul(i128::from(time.rate_num))
+                .saturating_mul(1_000_000_000)
+                / i128::from(time.rate_denom)
+        });
+        let host_now_ns = time.host_now_ns.filter(|timestamp| *timestamp >= 0);
+        let graph_clock_is_current = valid_rate
+            && time.graph_now_ns >= 0
+            && host_now_ns.is_none_or(|host_now_ns| {
+                i128::from(time.graph_now_ns)
+                    .saturating_sub(i128::from(host_now_ns))
+                    .unsigned_abs()
+                    <= u128::from(PIPEWIRE_GRAPH_CLOCK_HOST_TOLERANCE_NS)
+            });
+        if graph_clock_is_current {
+            let capture_timestamp_ns =
+                i128::from(time.graph_now_ns).saturating_sub(delay_ns.unwrap_or_default());
+            if let Ok(timestamp_ns) = u64::try_from(capture_timestamp_ns) {
+                return (timestamp_ns, PipeWireTimestampSource::GraphClock);
+            }
+        }
+        if valid_rate && let Some(host_now_ns) = host_now_ns {
+            let capture_timestamp_ns =
+                i128::from(host_now_ns).saturating_sub(delay_ns.unwrap_or_default());
+            if let Ok(timestamp_ns) = u64::try_from(capture_timestamp_ns) {
+                return (timestamp_ns, PipeWireTimestampSource::HostMonotonicFallback);
+            }
+        }
+    }
+
+    resolve_pipewire_timestamp_with_clock(header_pts_ns, None, fallback_ns)
+}
+
+pub fn resolve_pipewire_timestamp_with_clock(
+    header_pts_ns: Option<i64>,
+    graph_clock_ns: Option<i64>,
+    fallback_ns: u64,
+) -> (u64, PipeWireTimestampSource) {
+    if let Some(timestamp) = header_pts_ns.filter(|timestamp| *timestamp >= 0) {
+        (timestamp as u64, PipeWireTimestampSource::BufferMetadata)
+    } else if let Some(timestamp) = graph_clock_ns.filter(|timestamp| *timestamp >= 0) {
+        (timestamp as u64, PipeWireTimestampSource::GraphClock)
+    } else {
+        (fallback_ns, PipeWireTimestampSource::LocalFallback)
+    }
 }
 
 /// Prefer valid PipeWire PTS metadata and otherwise use the callback's
@@ -85,6 +196,8 @@ struct CaptureStats {
     release_queue_overflows: AtomicU64,
     malformed_buffers: AtomicU64,
     timestamp_metadata_buffers: AtomicU64,
+    timestamp_pipewire_clock_buffers: AtomicU64,
+    timestamp_host_monotonic_fallback_buffers: AtomicU64,
     timestamp_fallbacks: AtomicU64,
     recovery_attempts: AtomicU64,
     sequence: AtomicU64,
@@ -384,9 +497,9 @@ impl LinuxPipeWireAudioCapture {
             let target_object = target_object.to_owned();
             thread::Builder::new()
                 .name(if captures_sink_monitor {
-                    "superiorteams-pipewire-monitor".into()
+                    "st-pw-monitor".into()
                 } else {
-                    "superiorteams-pipewire-audio".into()
+                    "st-pw-capture".into()
                 })
                 .spawn(move || {
                     run_pipewire_audio_worker(
@@ -495,6 +608,14 @@ impl LinuxPipeWireAudioCapture {
             timestamp_metadata_buffers: self
                 .stats
                 .timestamp_metadata_buffers
+                .load(Ordering::Relaxed),
+            timestamp_pipewire_clock_buffers: self
+                .stats
+                .timestamp_pipewire_clock_buffers
+                .load(Ordering::Relaxed),
+            timestamp_host_monotonic_fallback_buffers: self
+                .stats
+                .timestamp_host_monotonic_fallback_buffers
                 .load(Ordering::Relaxed),
             timestamp_fallbacks: self.stats.timestamp_fallbacks.load(Ordering::Relaxed),
             recovery_attempts: self.stats.recovery_attempts.load(Ordering::Relaxed),
@@ -892,9 +1013,29 @@ fn run_pipewire_audio_worker_once(
                 .elapsed()
                 .as_nanos()
                 .min(u128::from(u64::MAX)) as u64;
-            let (timestamp_ns, used_fallback) =
-                resolve_pipewire_audio_timestamp(header_pts_ns, callback_timestamp_ns);
-            if used_fallback {
+            let graph_time = sample_pipewire_graph_time(stream);
+            let (timestamp_ns, timestamp_source) = resolve_pipewire_capture_timestamp(
+                header_pts_ns,
+                graph_time,
+                callback_timestamp_ns,
+            );
+            if timestamp_source == PipeWireTimestampSource::GraphClock {
+                user_data
+                    .stats
+                    .timestamp_pipewire_clock_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if timestamp_source == PipeWireTimestampSource::HostMonotonicFallback {
+                user_data
+                    .stats
+                    .timestamp_host_monotonic_fallback_buffers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if matches!(
+                timestamp_source,
+                PipeWireTimestampSource::HostMonotonicFallback
+                    | PipeWireTimestampSource::LocalFallback
+            ) {
                 user_data
                     .stats
                     .timestamp_fallbacks
@@ -935,7 +1076,28 @@ fn run_pipewire_audio_worker_once(
             let samples: Arc<dyn NativeAudioSamples> = unsafe { Arc::from_raw(slot) };
             let release_on_error = Arc::clone(&samples);
             buffer.retain();
-            let block = match AudioBlock::from_native(sequence, timestamp_ns, format, samples) {
+            let clock_domain = match timestamp_source {
+                PipeWireTimestampSource::BufferMetadata => {
+                    let node_id = user_data.stats.stream_node_id.load(Ordering::Relaxed);
+                    if node_id == u32::MAX {
+                        TimestampClockDomain::Unknown
+                    } else {
+                        TimestampClockDomain::StreamPresentation(u64::from(node_id))
+                    }
+                }
+                PipeWireTimestampSource::GraphClock
+                | PipeWireTimestampSource::HostMonotonicFallback => {
+                    TimestampClockDomain::SystemMonotonic
+                }
+                PipeWireTimestampSource::LocalFallback => TimestampClockDomain::Unknown,
+            };
+            let block = match AudioBlock::from_native_with_clock_domain(
+                sequence,
+                timestamp_ns,
+                clock_domain,
+                format,
+                samples,
+            ) {
                 Ok(block) => block,
                 Err(_) => {
                     release_on_error.release_lease();
@@ -1000,7 +1162,9 @@ fn run_pipewire_audio_worker_once(
                 spa::pod::Value::Int(AUDIO_QUEUE_CAPACITY as i32),
             ),
             spa::pod::Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_metaType,
+                // Older libspa bindings omit this generated enum symbol even
+                // though the C SPA enum includes it immediately after dataType.
+                spa::sys::SPA_PARAM_BUFFERS_dataType + 1,
                 spa::pod::Value::Int(1_i32 << spa::sys::SPA_META_Header),
             ),
         ],

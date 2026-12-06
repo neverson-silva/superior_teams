@@ -1,0 +1,21 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T01:18:33-03:00",
+  "test": "V4L2 same-device recovery after one injected disconnect",
+  "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 SUPERIORTEAMS_V4L2_TEST_DISCONNECT_AFTER_FRAMES=1 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_recovers_after_one_injected_disconnect_on_the_same_device -- --ignored --exact --nocapture",
+  "result": "passed",
+  "camera": {
+    "device": "/dev/video0",
+    "frames_received": 3,
+    "native_frames": 3,
+    "owned_cpu_copy_bytes": 0,
+    "cpu_mapped_bytes": 5529600,
+    "recovery_attempts": 1,
+    "successful_recoveries": 1,
+    "recovery_failures": 0,
+    "recovery_stale_frames_flushed": 1,
+    "queue_dropped_oldest": 0
+  },
+  "interpretation": "The V4L2 adapter recovered after a test-injected disconnect and reopened the same device identity. This validates recovery logic but is not a physical unplug/replug test.",
+  "profile_status": "partial"
+}

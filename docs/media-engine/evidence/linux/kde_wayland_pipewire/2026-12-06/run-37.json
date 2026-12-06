@@ -1,0 +1,28 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T05:37:44-03:00",
+  "test": "use overflow-resistant online mean and revalidate the locked Linux CI command set",
+  "result": "passed",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "workspace_tests": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "workspace_tests": {
+    "test_targets_with_result_summaries": 107,
+    "passed": 243,
+    "failed": 0,
+    "ignored": 28
+  },
+  "benchmark_statistics_tests": {
+    "passed": 8,
+    "failed": 0,
+    "coverage_added": "finite extreme samples keep the incremental mean finite without overflowing an intermediate sum"
+  },
+  "clippy_warnings": 0,
+  "release_build": "passed",
+  "profile_status": "partial",
+  "media_saved": false
+}

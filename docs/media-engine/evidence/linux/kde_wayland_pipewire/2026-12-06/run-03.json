@@ -1,0 +1,17 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T00:16:33-03:00",
+  "commands": [
+    "cargo fmt --all -- --check",
+    "cargo test --workspace --all-targets --locked --offline -- --quiet",
+    "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked --offline",
+    "git diff --check",
+    "jq empty ../docs/media-engine/evidence/linux/kde_wayland_pipewire/2026-12-06/*.json"
+  ],
+  "result": "all commands passed",
+  "screen_audio_contracts": "4 passed, including the new test that stops the managed system-audio session while confirming screen capture remains running",
+  "release_build": "passed",
+  "hosted_ci": "not run; hosted runner is still pending",
+  "profile_status": "partial"
+}

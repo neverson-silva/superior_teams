@@ -1,0 +1,33 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T02:36:28-03:00",
+  "validation": "workspace validation after serializing native Vulkan queue submission and adding DMA-BUF-preferred camera benchmark mode",
+  "commands": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked --offline -- --quiet",
+      "result": "passed",
+      "tests_passed": 233,
+      "tests_failed": 0,
+      "tests_ignored": 25
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked --offline",
+      "result": "passed"
+    },
+    {
+      "command": "cargo check --workspace --all-targets --locked --offline",
+      "result": "passed"
+    }
+  ],
+  "hosted_ci": "workflow exists but has not run on GitHub Actions",
+  "profile_status": "partial",
+  "media_saved": false
+}

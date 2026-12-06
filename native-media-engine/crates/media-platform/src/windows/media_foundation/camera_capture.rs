@@ -987,6 +987,7 @@ impl SourceReaderCallback_Impl {
         let metadata = VideoFrameMetadata {
             sequence: self.shared.sequence.fetch_add(1, Ordering::Relaxed),
             timestamp_ns,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format,
         };
         let frame = match VideoFrame::from_native(metadata, resource) {

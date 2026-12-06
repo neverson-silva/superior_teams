@@ -1,0 +1,90 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T17:23:30-03:00",
+  "host": {
+    "os": "Fedora Linux 45",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 208,
+      "tests_failed": 0,
+      "tests_ignored": 18,
+      "hardware_codec_probe_unit_tests_added": 2
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "capability_probe": {
+    "command": "media-engine-lab capabilities --json",
+    "result": "passed",
+    "probe_timeout_seconds": 3,
+    "synthetic_input_only": true,
+    "opened_camera_or_screen_capture": false,
+    "vaapi": [
+      {
+        "device_path": "/dev/dri/renderD128",
+        "driver": "Intel iHD 26.3.5",
+        "h264_encode": "failed: no VAEntrypointEncSlice H.264 profile advertised",
+        "h264_decode": "failed: no VAEntrypointVLD H.264 profile advertised"
+      },
+      {
+        "device_path": "/dev/dri/renderD129",
+        "h264_encode": "failed: NVIDIA VA-API driver did not initialize",
+        "h264_decode": "failed: NVIDIA VA-API driver did not initialize"
+      }
+    ],
+    "nvenc": {
+      "cuda_device": 0,
+      "result": "failed",
+      "detail": "FFmpeg created the CUDA context, but NVENC OpenEncodeSessionEx returned unsupported device for GeForce MX450"
+    },
+    "nvdec": {
+      "result": "unknown",
+      "driver_library": "/usr/lib64/libnvcuvid.so.1",
+      "detail": "The driver decode library is installed, but H.264 session capability was not probed and the engine has no NVDEC adapter"
+    },
+    "vulkan_compute": {
+      "result": "working",
+      "detail": "The current NVIDIA driver and Vulkan compute camera roundtrip are recorded in run-34.json"
+    },
+    "vulkan_video_h264": "not_advertised_by_nvidia_intel_or_llvmpipe",
+    "engine_hardware_codec_adapter_integrated": false,
+    "software_fallback": "OpenH264"
+  },
+  "implementation": {
+    "capability_report": "VA-API per-render-node profiles and a bounded NVENC synthetic-frame session probe are now reported; NVDEC driver-library presence is distinguished from an active H.264 decode session.",
+    "limits": "The Linux video codec session still always uses OpenH264; detected hardware codec support is not yet wired to encoder/decoder selection."
+  },
+  "result": "capability_detection_and_workspace_validation_passed; the Linux KDE PipeWire profile remains partial",
+  "limits": [
+    "Hardware encoder/decoder adapters and runtime backend selection are not implemented; PreferHardware therefore still uses OpenH264 on any host.",
+    "This MX450 has a functional Vulkan compute driver but the probed NVENC session is unsupported; the Intel iHD driver has no H.264 profile, and Vulkan Video queues/profiles are absent.",
+    "The installed NVIDIA decode library alone does not prove NVDEC supports or has decoded H.264; this remains unvalidated.",
+    "DMA-BUF import remains refused for the active camera format/modifier; camera Vulkan compute uses measured CPU packing/upload/readback copies.",
+    "Continuous Portal capture and common-clock screen-plus-audio timing still lack fresh physical validation because the latest picker attempts timed out without returning a selection.",
+    "External camera/monitor hotplug remains TODO by agreement; negative permission paths, extended Portal A/V soak, source recovery and clock drift correction remain open."
+  ]
+}

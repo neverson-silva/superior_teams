@@ -1,0 +1,85 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T18:54:22-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo check --workspace --all-targets --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "failures": 0,
+      "added_inventory_tests": 2,
+      "tests_passed": 214,
+      "tests_failed": 0,
+      "tests_ignored": 19
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "device_inventory": {
+    "v4l2_camera_inventory": "passed; non-streaming and reports accessible capture nodes and categorized access failures",
+    "pipewire_microphone_inventory": "passed; lists Audio/Source registry nodes without opening a stream",
+    "camera_permission_route": "implemented; live consent and capture through the scoped PipeWire remote remain unverified"
+  },
+  "capability_probe": {
+    "command": "media-engine-lab capabilities --json",
+    "result": "passed",
+    "vulkan_compute": "working on NVIDIA GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "nvenc_h264": "session rejected as unsupported device",
+    "vaapi_intel_h264": "active iHD driver advertises no H.264 encode/decode profile",
+    "vaapi_nvidia": "driver failed to initialize",
+    "nvdec_h264": "no usable FFmpeg H.264 hardware decoder/session; libopenh264 is available",
+    "vulkan_video_h264_encode_decode": "not advertised by NVIDIA, Intel or llvmpipe",
+    "fallback": "OpenH264 software"
+  },
+  "portal_window_picker": {
+    "attempt": "reopened at the user's request",
+    "result": "timed out after 120 seconds without a selected source",
+    "picker_visible": true,
+    "visible_choices": [
+      "internal laptop screen",
+      "Visual Studio Code window",
+      "Konsole window"
+    ],
+    "selected_source": null,
+    "capture_frames": 0
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "live camera-portal grant and capture through the scoped remote",
+    "runtime permission denial, cancellation and revocation behavior",
+    "fresh window/screen selection and sustained screen-plus-system-audio sync/soak",
+    "DMA-BUF import compatibility and a zero-copy camera-to-GPU path",
+    "physical camera-source loss recovery and independent-source clock drift validation",
+    "preview occlusion and confirmed fullscreen/minimize lifecycle",
+    "hosted Linux CI execution and performance baseline",
+    "external camera/monitor hotplug, unavailable on this host by agreement"
+  ]
+}

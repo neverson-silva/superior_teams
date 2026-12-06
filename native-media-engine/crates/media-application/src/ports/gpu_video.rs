@@ -19,6 +19,19 @@ pub trait NativeFrameImportPort {
     fn import_native_frame(&self, frame: &VideoFrame) -> Result<Self::ImportedFrame, Self::Error>;
 }
 
+/// Processes a frame from its native backing without first mapping its pixels
+/// into application memory. Adapters may reject unsupported format/modifier
+/// pairs so the caller can choose an explicitly measured CPU-backed path.
+pub trait NativeFrameProcessingPort {
+    type Submission;
+    type Error;
+
+    fn submit_native_frame_processing(
+        &self,
+        frame: &VideoFrame,
+    ) -> Result<Self::Submission, Self::Error>;
+}
+
 pub trait VideoProcessingPort<R> {
     type Submission;
     type Error;

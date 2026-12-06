@@ -68,6 +68,7 @@ fn interleaved_block_preserves_format_clock_sequence_and_frame_count() {
         superiorteams_media_core::audio::AudioBlockMetadata {
             sequence: 7,
             timestamp_ns: 123_456,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format: format(2),
             frames_per_channel: 2,
         }

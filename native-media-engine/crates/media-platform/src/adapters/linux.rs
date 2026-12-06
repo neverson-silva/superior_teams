@@ -1,6 +1,9 @@
 use std::{path::PathBuf, time::Duration};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use superiorteams_media_application::ports::foundation::{
+    CameraAccess, MicrophoneAccess, PermissionPort,
+};
 use superiorteams_media_application::ports::{
     audio::{
         AudioCaptureSessionPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
@@ -12,7 +15,11 @@ use superiorteams_media_application::ports::{
         CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
         VideoSourceCapturePort,
     },
-    screen_sharing::ScreenCaptureSnapshotPort,
+    foundation::DeviceInventoryPort,
+    screen_sharing::{
+        ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort,
+        ScreenCaptureSnapshotPort,
+    },
     session::ManagedMediaSessionPort,
 };
 use superiorteams_media_core::{
@@ -21,18 +28,26 @@ use superiorteams_media_core::{
 };
 
 use super::NativePlatformAdapters;
+use crate::linux::LinuxV4l2CaptureModeRequest;
 use crate::{
+    LinuxCameraDeviceInfo, LinuxCameraPermissionRequest, LinuxMicrophonePermissionDecision,
     LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
     LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireVideoCaptureResult,
-    LinuxScreenCaptureResult, LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
-    PipeWireAudioPlaybackSubmitError, capture_pipewire_video, capture_portal_screencast,
-    capture_portal_screencast_with_wayland_parent,
+    LinuxPortalCameraCaptureRequest, LinuxPortalScreenCaptureRequest,
+    LinuxPortalScreenCaptureSession, LinuxScreenCaptureError, LinuxScreenCaptureResult,
+    LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
+    PipeWireAudioPlaybackSubmitError, PipeWireNode, capture_pipewire_video,
+    capture_pipewire_video_with_camera_access, capture_portal_screencast,
+    capture_portal_screencast_with_wayland_parent, discover_linux_pipewire_audio_sources,
+    discover_v4l2_cameras, request_camera_access, start_portal_screen_capture,
 };
 
 #[derive(Clone, Debug)]
 pub struct LinuxCameraCaptureRequest {
     pub device_path: PathBuf,
     pub queue_capacity: usize,
+    /// Optional requested resolution, raw format, and frame rate.
+    pub mode: Option<LinuxV4l2CaptureModeRequest>,
 }
 
 impl CameraCapturePort for NativePlatformAdapters {
@@ -41,7 +56,50 @@ impl CameraCapturePort for NativePlatformAdapters {
     type Error = LinuxV4l2CaptureError;
 
     fn start_camera(&self, request: Self::Request) -> Result<Self::Session, Self::Error> {
-        LinuxV4l2Capture::start(request.device_path, request.queue_capacity)
+        match request.mode {
+            Some(mode) => {
+                LinuxV4l2Capture::start_with_mode(request.device_path, request.queue_capacity, mode)
+            }
+            None => LinuxV4l2Capture::start(request.device_path, request.queue_capacity),
+        }
+    }
+}
+
+impl DeviceInventoryPort<CameraAccess> for NativePlatformAdapters {
+    type Output = Vec<LinuxCameraDeviceInfo>;
+    type Error = std::io::Error;
+
+    fn discover_devices(&self, _: CameraAccess) -> Result<Self::Output, Self::Error> {
+        discover_v4l2_cameras()
+    }
+}
+
+impl DeviceInventoryPort<MicrophoneAccess> for NativePlatformAdapters {
+    type Output = Vec<PipeWireNode>;
+    type Error = String;
+
+    fn discover_devices(&self, _: MicrophoneAccess) -> Result<Self::Output, Self::Error> {
+        discover_linux_pipewire_audio_sources()
+    }
+}
+
+impl PermissionPort<CameraAccess> for NativePlatformAdapters {
+    type Decision = LinuxCameraPermissionRequest;
+    type Error = std::io::Error;
+
+    fn request_permission(&self, _: CameraAccess) -> Result<Self::Decision, Self::Error> {
+        request_camera_access()
+    }
+}
+
+impl PermissionPort<MicrophoneAccess> for NativePlatformAdapters {
+    type Decision = LinuxMicrophonePermissionDecision;
+    type Error = std::io::Error;
+
+    fn request_permission(&self, _: MicrophoneAccess) -> Result<Self::Decision, Self::Error> {
+        // Linux desktop audio has no app-facing XDG microphone permission
+        // portal. PipeWire/WirePlumber evaluates access when a stream opens.
+        Ok(LinuxMicrophonePermissionDecision::EnforcedWhenPipeWireStreamStarts)
     }
 }
 
@@ -67,6 +125,51 @@ impl VideoFrameCaptureSessionPort for LinuxV4l2Capture {
 impl CameraCaptureSessionPort for LinuxV4l2Capture {
     fn negotiated_format(&self) -> Option<&VideoFormat> {
         Some(self.format())
+    }
+}
+
+impl ScreenCapturePort for NativePlatformAdapters {
+    type Request = LinuxPortalScreenCaptureRequest;
+    type Session = LinuxPortalScreenCaptureSession;
+    type Error = LinuxScreenCaptureError;
+
+    fn start_screen_capture(&self, request: Self::Request) -> Result<Self::Session, Self::Error> {
+        start_portal_screen_capture(request).map_err(LinuxScreenCaptureError)
+    }
+}
+
+impl ManagedMediaSessionPort for LinuxPortalScreenCaptureSession {
+    type Metrics = crate::LinuxScreenCaptureMetrics;
+    type Error = LinuxScreenCaptureError;
+
+    fn metrics(&self) -> Self::Metrics {
+        LinuxPortalScreenCaptureSession::metrics(self)
+    }
+
+    fn stop(&mut self) -> Result<(), Self::Error> {
+        LinuxPortalScreenCaptureSession::stop(self)
+    }
+}
+
+impl ScreenCaptureSessionPort for LinuxPortalScreenCaptureSession {
+    type Source = crate::LinuxScreenCaptureSource;
+
+    fn source(&self) -> &Self::Source {
+        LinuxPortalScreenCaptureSession::source(self)
+    }
+
+    fn try_next_screen_frame(&mut self) -> Result<Option<VideoFrame>, Self::Error> {
+        LinuxPortalScreenCaptureSession::try_next_screen_frame(self)
+    }
+}
+
+impl ScreenCapturePausePort for LinuxPortalScreenCaptureSession {
+    fn pause(&mut self) -> Result<(), Self::Error> {
+        LinuxPortalScreenCaptureSession::pause(self)
+    }
+
+    fn resume(&mut self) -> Result<(), Self::Error> {
+        LinuxPortalScreenCaptureSession::resume(self)
     }
 }
 
@@ -205,6 +308,18 @@ impl VideoSourceCapturePort<(Duration, &str)> for NativePlatformAdapters {
         (duration, target): (Duration, &str),
     ) -> Result<Self::Output, Self::Error> {
         capture_pipewire_video(duration, target)
+    }
+}
+
+impl VideoSourceCapturePort<LinuxPortalCameraCaptureRequest> for NativePlatformAdapters {
+    type Output = LinuxPipeWireVideoCaptureResult;
+    type Error = String;
+
+    fn capture_video_source(
+        &self,
+        request: LinuxPortalCameraCaptureRequest,
+    ) -> Result<Self::Output, Self::Error> {
+        capture_pipewire_video_with_camera_access(request)
     }
 }
 

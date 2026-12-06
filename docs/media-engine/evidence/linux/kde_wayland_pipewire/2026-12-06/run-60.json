@@ -1,0 +1,40 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:29:38-03:00",
+  "test": "final local workspace validation after Portal runtime fix, worker naming, evidence, and checklist updates",
+  "workspace": {
+    "command": "cargo test --workspace --all-targets --locked --offline",
+    "targets": 107,
+    "passed": 258,
+    "failed": 0,
+    "ignored": 28
+  },
+  "checks": {
+    "format": {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    "clippy": {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "result": "passed"
+    },
+    "release_build": {
+      "command": "cargo build --workspace --all-targets --release --locked --offline",
+      "result": "passed"
+    },
+    "git_diff_check_workspace_and_native_media_engine": "passed",
+    "evidence_json_validation": "passed"
+  },
+  "runtime_fixes": [
+    "Portal PipeWire worker creates and polls Tokio timer futures inside the runtime context",
+    "Portal screen and PipeWire audio worker names are distinct after Linux task-name truncation"
+  ],
+  "profile_status": "partial",
+  "remaining_gates": [
+    "Installed KDE desktop portal does not implement Camera; consented scoped-remote capture and revocation cannot be proven on this host",
+    "No external camera or monitor is available for physical hotplug",
+    "No hosted GitHub Actions runner has executed the current workflow",
+    "Portal screen capture negotiated MemFd; screen DMA-BUF and GPU-resident encode remain unproven",
+    "Current GPUs expose Vulkan compute but no usable H.264 hardware encoder here; OpenH264 fallback uses CPU readback"
+  ]
+}

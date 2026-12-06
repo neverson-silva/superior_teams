@@ -1,0 +1,42 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T20:43:02-03:00",
+  "command": "target/release/media-engine-lab camera-preview --window-validation",
+  "result": "passed with partial lifecycle confirmation",
+  "host": {
+    "camera": "/dev/video0",
+    "capture_format": "1280x720 YUYV 8-bit",
+    "vulkan_processor": "NVIDIA GeForce MX450",
+    "vulkan_driver": "620.73.04"
+  },
+  "capture": {
+    "frames_received": 72,
+    "frames_processed": 71,
+    "frames_presented": 79,
+    "queue_drops": 0,
+    "source_bytes_read": 130867200,
+    "row_pack_copy_bytes": 130867200,
+    "vulkan_upload_bytes": 130867200,
+    "nv12_readback_bytes": 98150400,
+    "nv12_texture_upload_bytes": 98150400
+  },
+  "window_validation": {
+    "resize_requests": 3,
+    "resize_events": 3,
+    "scale_factor_events": 1,
+    "fullscreen_requests": 2,
+    "fullscreen_enter_confirmed_by_kwin_configure": true,
+    "fullscreen_exit_confirmed_by_kwin_configure": true,
+    "minimize_requests": 1,
+    "winit_minimized_state": null,
+    "occlusion_events": 0,
+    "occluded_events": 0,
+    "visible_events": 0
+  },
+  "interpretation": {
+    "fullscreen": "confirmed through KWin xdg_toplevel configure state",
+    "minimize": "request issued; winit reports minimized state as unavailable on Wayland and ignores set_minimized(false), so the run does not claim restoration",
+    "occlusion": "not observed during this run"
+  },
+  "profile_status": "partial"
+}

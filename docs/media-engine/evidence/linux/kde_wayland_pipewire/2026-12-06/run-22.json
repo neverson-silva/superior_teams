@@ -1,0 +1,23 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:24:21-03:00",
+  "test": "XDG Camera Portal request with integrated camera",
+  "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture camera_portal_permission_captures_through_its_scoped_pipewire_remote -- --ignored --exact --nocapture",
+  "result": "cancelled before consent grant",
+  "portal": {
+    "interface": "org.freedesktop.portal.Camera",
+    "version": 1,
+    "camera_present": true,
+    "access_request_sent": true,
+    "response": "Cancelled",
+    "remote_opened": false,
+    "frames_captured": 0
+  },
+  "implementation": {
+    "permission_outcomes": "Granted / Denied / Cancelled / Restricted / Failed",
+    "response_mapping_tests": "4 passed"
+  },
+  "privacy": "No camera frames were captured or saved.",
+  "profile_status": "partial",
+  "media_saved": false
+}

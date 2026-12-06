@@ -1,0 +1,38 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T13:08:05-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "camera": "/dev/video0"
+  },
+  "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-preview --seconds 60",
+  "camera": {
+    "format": "1280x720 YUYV 8-bit",
+    "frames_received": 593,
+    "frames_processed": 591,
+    "frames_presented": 592,
+    "queue_drops": 0,
+    "v4l2_owned_cpu_copy_bytes": 0
+  },
+  "vulkan": {
+    "processor_adapter": "NVIDIA GeForce MX450",
+    "presentation_adapter": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "backend": "Vulkan",
+    "source_bytes_read": 1089331200,
+    "cpu_row_pack_copy_bytes": 1089331200,
+    "upload_bytes": 1089331200,
+    "nv12_readback_bytes": 816998400,
+    "presentation_texture_upload_bytes": 816998400
+  },
+  "result": "The 60-second local preview completed with no camera queue drops and no device or renderer error.",
+  "limits": [
+    "This is a short stability check, not the prolonged soak required by the profile and not a performance baseline.",
+    "The path includes CPU row packing, Vulkan upload, compute conversion, readback, and texture upload; it is not zero-copy.",
+    "The run does not validate window occlusion/fullscreen state, screen capture, permissions, camera recovery, or external hotplug."
+  ]
+}

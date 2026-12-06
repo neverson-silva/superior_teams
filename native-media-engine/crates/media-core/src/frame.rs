@@ -6,6 +6,8 @@
 
 use std::{any::Any, fmt, sync::Arc};
 
+use crate::clock::TimestampClockDomain;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PixelFormat {
     Bgra8,
@@ -246,6 +248,9 @@ pub struct VideoFrameMetadata {
     pub sequence: u64,
     /// Monotonic timestamp in nanoseconds from the source clock.
     pub timestamp_ns: u64,
+    /// Clock origin for `timestamp_ns`; unknown timestamps must not be paired
+    /// with another stream for synchronization.
+    pub clock_domain: TimestampClockDomain,
     pub format: VideoFormat,
 }
 

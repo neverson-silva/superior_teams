@@ -1,0 +1,208 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T10:24:54-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "kernel": "7.3.6-300.fc45.x86_64",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "pipewire_pulse_compatibility": "PulseAudio on PipeWire 1.6.12",
+    "portal": "xdg-desktop-portal-kde, ScreenCast v6",
+    "displays": [
+      {
+        "name": "eDP-1",
+        "resolution": "1920x1080",
+        "refresh_hz": 60,
+        "external": false
+      }
+    ],
+    "external_monitor_connected": false,
+    "external_camera_connected": false
+  },
+  "toolchain": {
+    "rustc": "1.100.0",
+    "cargo": "1.100.0",
+    "rustfmt_installed": true,
+    "clippy_installed": true
+  },
+  "gpus": [
+    {
+      "name": "Intel Iris Xe Graphics (TGL GT2)",
+      "driver": "Mesa Intel open-source driver",
+      "vulkan_api": "1.4.354",
+      "dmabuf_import_extensions_advertised": true
+    },
+    {
+      "name": "NVIDIA GeForce MX450 (NVK TU117)",
+      "kernel_driver": "nouveau",
+      "vulkan_driver": "NVK / Mesa 26.2.8",
+      "vulkan_api": "1.4.354",
+      "dmabuf_import_extensions_advertised": true
+    },
+    {
+      "name": "llvmpipe (LLVM 23.1.5, 256 bits)",
+      "type": "CPU fallback"
+    }
+  ],
+  "build_and_static_checks": {
+    "command": "cargo build --workspace --locked --offline",
+    "result": "passed",
+    "warning": "Cargo reported the existing superiorteams-media-platform dependency in tests/Cargo.toml as unused during workspace build.",
+    "linux_profile_test_suite": {
+      "command": "cargo test --locked --offline -p superiorteams-media-engine-tests",
+      "result": "passed"
+    },
+    "linux_changed_rust_files_format_check": "passed",
+    "workspace_format_check": {
+      "command": "cargo fmt --all -- --check",
+      "result": "failed only on existing formatting differences in tests/macos/screen_share_system_audio.rs; all Linux files changed for this profile pass rustfmt"
+    },
+    "media_platform_clippy": {
+      "command": "cargo clippy -p superiorteams-media-platform --all-targets --no-deps --locked --offline -- -D warnings",
+      "result": "passed"
+    },
+    "media_engine_tests_clippy": {
+      "command": "cargo clippy -p superiorteams-media-engine-tests --all-targets --no-deps --locked --offline -- -D warnings",
+      "result": "passed"
+    },
+    "full_workspace_clippy": {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "result": "failed on an existing clippy::type_complexity warning",
+      "location": "crates/media-application/src/services/screen_sharing.rs:51"
+    }
+  },
+  "camera": {
+    "integrated_device": "/dev/video0 Integrated_Webcam_HD",
+    "v4l2_test": {
+      "result": "passed",
+      "format": "YUYV",
+      "resolution": "1280x720",
+      "frames_delivered": 2,
+      "dmabuf_exports": 8,
+      "cpu_copy_bytes": 0,
+      "vulkan_dmabuf_import": "passed",
+      "selected_gpu": "NVIDIA GeForce MX450 (NVK TU117)"
+    },
+    "pipewire_video_test": {
+      "result": "passed",
+      "target_node_id": 81,
+      "format": "YUYV",
+      "resolution": "1280x720",
+      "frames_delivered": 9,
+      "dmabuf_buffers": 9,
+      "cpu_copy_bytes": 0,
+      "cpu_mapped_bytes": 16588800,
+      "native_buffers_held_at_result": 9,
+      "native_buffers_released_during_capture": 7,
+      "frames_returned_still_leased": 2,
+      "bounded_queue_drops": 7,
+      "frame_failures": 0,
+      "malformed_buffers": 0
+    },
+    "hotplug": "TODO: no external camera connected"
+  },
+  "audio": {
+    "microphone_capture": {
+      "result": "passed",
+      "target_node_id": 53,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "blocks_received": 91,
+      "frames_per_channel": 93184,
+      "peak_absolute_sample": 0.5837331414,
+      "native_buffers_held": 91,
+      "native_buffers_released": 91,
+      "queue_overflows": 0,
+      "buffer_pool_starvations": 0
+    },
+    "simultaneous_microphone_and_playback": {
+      "result": "passed",
+      "microphone": {
+        "sample_rate_hz": 48000,
+        "channels": 2,
+        "blocks_received": 138,
+        "frames_per_channel": 141312,
+        "peak_absolute_sample": 0.3065625131,
+        "native_buffers_held": 138,
+        "native_buffers_released": 138,
+        "queue_overflows": 0,
+        "buffer_pool_starvations": 0
+      },
+      "playback": {
+        "sample_rate_hz": 48000,
+        "channels": 2,
+        "frames_submitted": 68400,
+        "frames_played": 68400,
+        "callback_underflows": 0,
+        "queue_overflows": 0,
+        "staging_copy_bytes": 0,
+        "output_copy_bytes": 0,
+        "empty_buffer_acquire_retries": 749,
+        "retry_metric_note": "Counts nonblocking BufferPoolEmpty returns from producer polling; callback underflows remained 0."
+      }
+    },
+    "playback_and_sink_monitor": {
+      "result": "passed",
+      "sink_node_id": 51,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "frames_submitted": 70800,
+      "frames_played": 70800,
+      "monitor_blocks": 146,
+      "monitor_peak": 0.12,
+      "callback_underflows": 0,
+      "queue_overflows": 0,
+      "output_buffer_failures": 0,
+      "staging_copy_bytes": 0,
+      "output_copy_bytes": 0,
+      "empty_buffer_acquire_retries": 726,
+      "retry_metric_note": "Counts nonblocking BufferPoolEmpty returns from producer polling; callback underflows remained 0."
+    },
+    "system_audio_capture": "sink monitor confirmed; long-running A/V synchronization remains untested",
+    "recovery": {
+      "result": "passed",
+      "scope": "active microphone capture only; video and Portal streams were not restarted",
+      "test_date": "2026-12-05",
+      "command": "SUPERIORTEAMS_PIPEWIRE_AUDIO_TARGET=53 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_pipewire_audio_recovery active_pipewire_audio_capture_reconnects_after_server_restart -- --ignored --exact --nocapture",
+      "pipewire_service_restarted_during_capture": true,
+      "capture_window_seconds": 20,
+      "recovery_attempts": 1,
+      "blocks_received_assertion": "greater than zero",
+      "queue_overflows": 0,
+      "buffer_pool_starvations": 0,
+      "native_buffers_held_equal_released": true,
+      "release_queue_overflows": 0,
+      "user_services_active_after_test": [
+        "pipewire.service",
+        "pipewire-pulse.service",
+        "wireplumber.service"
+      ],
+      "audio_source_available_after_test": true,
+      "endpoint_change_test": "TODO"
+    }
+  },
+  "screen_capture": {
+    "portal_advertised": true,
+    "portal_backend": "KDE",
+    "interface_version": 6,
+    "capture_test": {
+      "result": "passed after explicit user selection and consent",
+      "selected_source": "internal display eDP-1",
+      "resolution": "1920x1080",
+      "spa_video_format_raw": 12,
+      "pixel_format": "BGRA",
+      "frames_received": 3,
+      "payload_bytes_received": 24883200,
+      "pipewire_memory": "MemFd",
+      "memfd_buffers": 3,
+      "dmabuf_buffers": 0,
+      "cpu_copy_bytes": 0,
+      "cpu_mapped_bytes": 24883200,
+      "native_frame_storage": true
+    },
+    "window_capture_test": "TODO: not selected in the Portal picker",
+    "external_monitor_hotplug": "TODO: no external monitor connected"
+  }
+}

@@ -8,15 +8,18 @@ publish = false
 build = "build.rs"
 
 [dependencies]
-superiorteams-media-core = { path = "../crates/media-core" }
-superiorteams-media-platform = { path = "../crates/media-platform", features = ["test-fault-injection"] }
 
 [dev-dependencies]
+superiorteams-media-core = { path = "../crates/media-core" }
 superiorteams-media-engine = { path = "../crates/media-engine" }
+superiorteams-media-engine-lab = { path = "../crates/media-engine-lab" }
 superiorteams-media-application = { path = "../crates/media-application" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
+superiorteams-media-platform = { path = "../crates/media-platform", features = ["test-fault-injection"] }
 pipewire = "0.10.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+futures-util = "0.3.31"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "HostTime", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
@@ -38,6 +41,10 @@ name = "audio_contracts"
 path = "common/audio_contracts.rs"
 
 [[test]]
+name = "clock_synchronization"
+path = "common/clock_synchronization.rs"
+
+[[test]]
 name = "codec_contracts"
 path = "common/codec_contracts.rs"
 
@@ -52,6 +59,10 @@ path = "common/screen_capture_pause_resume.rs"
 [[test]]
 name = "screen_audio_capture_contracts"
 path = "common/screen_audio_capture.rs"
+
+[[test]]
+name = "screen_audio_snapshot_contracts"
+path = "common/screen_audio_snapshot.rs"
 
 [[test]]
 name = "selection_and_transfer_contracts"
@@ -110,6 +121,18 @@ name = "linux_vulkan_dmabuf_import"
 path = "linux/vulkan_dmabuf_import.rs"
 
 [[test]]
+name = "linux_h264_software_roundtrip"
+path = "linux/h264_software_roundtrip.rs"
+
+[[test]]
+name = "linux_vulkan_yuyv_to_nv12"
+path = "linux/vulkan_yuyv_to_nv12.rs"
+
+[[test]]
+name = "linux_vulkan_video_compositor"
+path = "linux/vulkan_video_compositor.rs"
+
+[[test]]
 name = "linux_v4l2_capture"
 path = "linux/v4l2_capture.rs"
 
@@ -120,6 +143,34 @@ path = "linux/screen_capture_route.rs"
 [[test]]
 name = "linux_portal_screen_capture"
 path = "linux/kde_wayland_pipewire/portal_screen_capture.rs"
+
+[[test]]
+name = "linux_portal_session_lifecycle"
+path = "linux/kde_wayland_pipewire/portal_session_lifecycle.rs"
+
+[[test]]
+name = "linux_permission_classification"
+path = "linux/permission_classification.rs"
+
+[[test]]
+name = "linux_h264_probe_policies"
+path = "linux/h264_probe_policies.rs"
+
+[[test]]
+name = "linux_vaapi_profile_parsing"
+path = "linux/vaapi_profile_parsing.rs"
+
+[[test]]
+name = "linux_vulkan_composition_clock_policy"
+path = "linux/vulkan_composition_clock_policy.rs"
+
+[[test]]
+name = "linux_pipewire_video_recovery_policy"
+path = "linux/pipewire_video_recovery_policy.rs"
+
+[[test]]
+name = "linux_benchmark_statistics"
+path = "linux/benchmark_statistics.rs"
 
 [[test]]
 name = "linux_pipewire_buffer_memory"

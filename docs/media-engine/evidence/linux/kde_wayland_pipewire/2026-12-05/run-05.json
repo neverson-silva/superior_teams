@@ -1,0 +1,44 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T12:31:54-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "camera": "/dev/video0"
+  },
+  "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-preview --seconds 5",
+  "capture": {
+    "format": "1280x720 YUYV 8-bit",
+    "frames_received": 43,
+    "queue_drops": 0,
+    "v4l2_owned_cpu_copy_bytes": 0
+  },
+  "processing": {
+    "adapter": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "backend": "Vulkan",
+    "operation": "YUYV to NV12 compute conversion with vertical chroma reduction",
+    "frames_processed": 41,
+    "source_bytes_read": 75571200,
+    "cpu_row_pack_copy_bytes": 75571200,
+    "vulkan_upload_bytes": 75571200,
+    "nv12_readback_bytes": 56678400,
+    "presentation_texture_upload_bytes": 56678400
+  },
+  "presentation": {
+    "window_system": "Wayland",
+    "adapter": "NVIDIA GeForce MX450",
+    "surface_backend": "Vulkan",
+    "frames_presented": 42,
+    "shader_color_assumption": "BT.709 limited-range YUV to sRGB",
+    "result": "camera frames were presented in the local Wayland window; transfer copies were counted and this path is not zero-copy"
+  },
+  "limitations": [
+    "This five-second run is a functional preview check, not a performance baseline or soak.",
+    "Resize, scale changes, occlusion, explicit close-event lifecycle, and visual color accuracy were not validated.",
+    "The preview uses CPU-readable V4L2 frames, Vulkan upload/compute/readback, and a second upload to Vulkan presentation textures."
+  ]
+}

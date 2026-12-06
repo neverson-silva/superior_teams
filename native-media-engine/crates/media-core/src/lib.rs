@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod capability;
+pub mod clock;
 pub mod codec;
 pub mod frame;
 pub mod metrics;

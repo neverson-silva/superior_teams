@@ -4,6 +4,34 @@
 
 Há medições reproduzíveis no Mac M4 para C920 → Metal, C920 → VideoToolbox H.264 pelas rotas direta e com compute Metal, e cinco fluxos concorrentes com e sem compute. A configuração e o alcance de cada medição estão nas seções abaixo.
 
+### Amostra exploratória — Linux KDE + PipeWire, 05/12/2026
+
+Três processos `release` no Fedora 45 x86_64 / Dell Inspiron 15 5510 / MX450 (driver 620.73.04) capturaram 100 frames cada da câmera integrada `/dev/video0` em 1280×720 YUYV. O fluxo executado foi V4L2 → Vulkan compute YUYV→NV12 → H.264 OpenH264 software encode/decode. Cada rodada decodificou 100/100 frames, sem drops nem fallback do compute. A mediana foi **12,06 s**, **8,29 FPS**, **25% de um core** e **344.884 KiB (336,8 MiB) de RSS máximo**.
+
+Por rodada, a rota reportou 184.320.000 bytes lidos, empacotados e enviados por upload, e 138.240.000 bytes de readback. Nenhum dos 100 DMA-BUFs foi importado em cada execução: Intel e NVIDIA recusaram o formato/modifier negociado pela câmera. A aceleração H.264 por hardware também não abriu sessão neste host; o fallback OpenH264 foi o backend medido.
+
+Esta é uma amostra exploratória, não uma meta aprovada. O harness não usou janela separada de warmup e não mediu captura→apresentação, latência acústica, energia, termal ou soak. Para repetir no mesmo host, gere o build release e execute três vezes:
+
+```sh
+/usr/bin/time -f 'elapsed=%e s user=%U s system=%S s cpu=%P max_rss=%M KiB' target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 100 --seconds 30
+```
+
+Resultados completos: [run-41](evidence/linux/kde_wayland_pipewire/2026-12-05/run-41.json). A baseline Apple continua sendo a única configuração com limites de performance aprovados.
+
+O laboratório agora tem benchmark Linux próprio, com warmup separado e relatório JSON. Em 05/12, uma rodada `release` com 1 s de warmup e 3 s medidos capturou 30 frames 1280×720 YUYV (~9,94 FPS), processou 30 por Vulkan compute e completou encode/decode OpenH264 30/30, sem drops ou fallback Vulkan. P50/P95: compute por frame **2,93/8,53 ms**; submissão do frame até drenagem do packet **19,76/30,31 ms**. CPU **18,88% de um core**, RSS máximo **333.152.256 bytes** (317,8 MiB). Foram medidos 55.296.000 bytes de source read, row-pack e upload cada, e 41.472.000 bytes de readback; cinco frames que já estavam na fila ao encerrar o warmup foram descartados antes do início da janela medida.
+
+Reprodução no mesmo host: `cargo run --release --locked -p superiorteams-media-engine-lab -- camera-benchmark --warmup-seconds 3 --seconds 30 --require-vulkan --output /tmp/native-media-engine-linux-camera-benchmark.json`. O harness registra também motivo do fallback de hardware e intervalos de PTS; a rodada em [run-42](evidence/linux/kde_wayland_pipewire/2026-12-05/run-42.json) é exploratória, não fixa metas para Linux. O modo padrão mantém essa rota CPU para preservar comparabilidade; `--prefer-dma-buf` mede a rota direta quando o driver aceita o buffer.
+
+### Rota direta DMA-BUF — verificação funcional, sem baseline de desempenho
+
+Em 06/12/2026, o importador raw Vulkan abriu os buffers DMA-BUF da webcam como storage buffers na Intel Iris Xe e processou 30 frames de 1280×720 YUYV. A aplicação leu zero bytes de origem pela CPU, empacotou zero bytes e fez zero upload; o shader leu 55.296.000 bytes logicamente do DMA-BUF. O output NV12 foi lido de volta em 41.472.000 bytes para OpenH264 software, que codificou e decodificou 30/30 frames. Uma comparação física em um frame confirmou igualdade byte a byte com a rota explícita de upload ([run-12](evidence/linux/kde_wayland_pipewire/2026-12-06/run-12.json)).
+
+O benchmark DMA-BUF-first completou 150/150 frames em 15,002 s (~10 FPS, taxa negociada pela câmera), sem drops nem recusas no compute Intel. A submissão compute teve p50/p95 de 2,624/3,174 ms; CPU foi 16,26% de um core e RSS máximo 213.708.800 bytes. O shader leu 276.480.000 bytes do DMA-BUF, sem CPU source read, row-pack ou upload; 207.360.000 bytes de NV12 foram lidos de volta para o encoder. O comando foi `cargo run --release --locked --offline -p superiorteams-media-engine-lab -- camera-benchmark --warmup-seconds 2 --seconds 15 --require-vulkan --prefer-dma-buf --output /tmp/native-media-engine-direct-camera-benchmark.json` ([run-15](evidence/linux/kde_wayland_pipewire/2026-12-06/run-15.json)).
+
+A partir de [run-32](evidence/linux/kde_wayland_pipewire/2026-12-06/run-32.json), cada fase do benchmark retém no máximo 4096 valores em cada uma das quatro séries de latência (128 KiB no total) e 16 rótulos de formato. Warmup e medição juntos mantêm no máximo 256 KiB de amostras de latência, além de um buffer temporário de ordenação por resumo. Contagem, média, mínimo e máximo continuam exatos; p50/p95 são exatos até 4096 amostras e passam a estimativas por reservoir sampling depois desse limite.
+
+Esta amostra mede a rota direta em uma janela curta, mas não é zero-copy ponta a ponta: o encoder acelerado não abre sessão neste host e a saída precisa de readback para OpenH264 software. Os valores caracterizam apenas esta câmera/driver/resolução e não são metas aprovadas de FPS, latência, CPU ou memória. A validação local completa após integrar a source PipeWire DMA-BUF passou com 235 testes, 27 integrações ignoradas, Clippy estrito, `cargo check` e build Release ([run-25](evidence/linux/kde_wayland_pipewire/2026-12-06/run-25.json)); CI hospedada permanece sem execução.
+
 Energia/termal, Instruments, stalls GPU por estágio e latência capture→present continuam sem medida. As métricas de memória Metal são device-wide e podem incluir outros processos.
 
 ### Gate inicial do MVP standalone — Mac M4 + C920

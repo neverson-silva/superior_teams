@@ -1,0 +1,85 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T12:38:51-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_driver": "620.73.04; Vulkan compute is functional on GeForce MX450"
+  },
+  "cpu_fallback_roundtrip": {
+    "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-roundtrip --cpu-only --frames 3 --seconds 10",
+    "device": "/dev/video0",
+    "capture_format": "1280x720 YUYV 8-bit",
+    "frames_submitted": 3,
+    "v4l2_frames_received": 4,
+    "capture_queue_drops": 0,
+    "vulkan_processing": "intentionally skipped by --cpu-only",
+    "dmabuf_import_probe": "skipped in CPU-only mode",
+    "codec": {
+      "encoder_backend": "OpenH264Software",
+      "encoded_packets": 3,
+      "decoded_frames": 3,
+      "encoder_source_bytes_read": 5529600,
+      "i420_conversion_bytes_written": 4147200,
+      "encoded_payload_bytes_copied": 10273,
+      "queue_drops": 0
+    },
+    "result": "explicit CPU fallback encoded and decoded three real camera frames"
+  },
+  "automatic_fallback_without_vulkan_icd": {
+    "command": "env VK_ICD_FILENAMES=/dev/null cargo run --locked -p superiorteams-media-engine-lab -- camera-roundtrip --frames 3 --seconds 10",
+    "device": "/dev/video0",
+    "frames_submitted": 3,
+    "v4l2_frames_received": 4,
+    "capture_queue_drops": 0,
+    "vulkan_processor": "unavailable: no hardware Vulkan adapter is available for video processing",
+    "dmabuf_import_refusals": 3,
+    "import_error": "Vulkan instance creation failed: ERROR_INCOMPATIBLE_DRIVER",
+    "codec": {
+      "encoder_backend": "OpenH264Software",
+      "encoded_packets": 3,
+      "decoded_frames": 3,
+      "encoder_source_bytes_read": 5529600,
+      "i420_conversion_bytes_written": 4147200,
+      "encoded_payload_bytes_copied": 10238,
+      "queue_drops": 0
+    },
+    "result": "automatic CPU codec fallback encoded and decoded real camera frames after Vulkan discovery failed; the ICD override applied to this process only"
+  },
+  "host_hardware_encoder_probes": {
+    "ffmpeg_h264_nvenc": {
+      "result": "failed to open encoder",
+      "error": "OpenEncodeSessionEx failed: unsupported device; No capable devices found"
+    },
+    "ffmpeg_h264_vaapi_intel": {
+      "result": "failed to open encoder",
+      "error": "No usable encoding profile found",
+      "driver": "Intel iHD 26.3.5"
+    },
+    "nvidia_vulkan_compute": "passed in run-03.json; this does not demonstrate codec acceleration"
+  },
+  "workspace_validation": {
+    "command": "cargo test --workspace --all-targets --locked --quiet",
+    "test_groups": 96,
+    "passed": 186,
+    "failed": 0,
+    "ignored": 13,
+    "build": "cargo build --workspace --locked passed",
+    "format": "cargo fmt --all -- --check passed",
+    "clippy": "cargo clippy --workspace --all-targets --locked -- -D warnings passed"
+  },
+  "portal_window_selection": {
+    "last_successful_source_kind": "Monitor",
+    "window_capture": "not verified",
+    "recent_picker_attempts": "two parented --pick runs and one normal Portal run timed out waiting for the system ScreenCast picker; no new selection was returned"
+  },
+  "remaining_profile_limits": [
+    "No Linux hardware codec adapter is integrated; OpenH264 software is the exercised fallback.",
+    "Vulkan compute works, but direct camera DMA-BUF import fails for the negotiated format/modifier on Intel and NVIDIA; upload/readback copies remain measured.",
+    "Portal window selection, permission denial/revocation, camera stream recovery, renderer/presentation, soak/performance baseline, and hosted CI remain pending.",
+    "Physical external camera/monitor hotplug remains TODO by user agreement."
+  ]
+}

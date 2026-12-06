@@ -1,0 +1,31 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T14:11:14-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "portal_service": "org.freedesktop.portal.Desktop",
+    "portal_backend": "KDE ScreenCast"
+  },
+  "command": "target/debug/media-engine-lab screen-capture --window-only --seconds 5",
+  "result": "timed_out_without_user_selection",
+  "scope": "The selector was opened with the Portal source type restricted to windows and without a visible diagnostic host window. A local screen inspection confirmed the KDE dialog was visible and listed the Visual Studio Code and Konsole windows. The Portal request and session were active, but no source was returned before the picker timeout.",
+  "error": "Portal Timeout failed: timed out waiting for the system ScreenCast picker",
+  "validation": {
+    "commands": [
+      "cargo fmt --all -- --check",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "cargo test --workspace --all-targets --locked --quiet",
+      "cargo build --workspace --release --locked"
+    ],
+    "result": "passed",
+    "scope": "The source-type filter, no-host-window picker harness, and the rest of the workspace passed formatting, strict Clippy, workspace tests, and an optimized release build."
+  },
+  "limits": [
+    "The Portal did not return a selected source, so no window frame was captured.",
+    "The brief screen image used to verify dialog visibility was removed after inspection.",
+    "A successful window capture still requires selecting and confirming a window in the KDE dialog."
+  ]
+}

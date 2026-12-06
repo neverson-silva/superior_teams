@@ -658,6 +658,7 @@ impl WindowsGraphicsCaptureSession {
         let metadata = VideoFrameMetadata {
             sequence: self.metrics.frames_delivered.load(Ordering::Relaxed),
             timestamp_ns,
+            clock_domain: superiorteams_media_core::clock::TimestampClockDomain::Unknown,
             format: VideoFormat {
                 pixel_format: core_pixel_format,
                 width,

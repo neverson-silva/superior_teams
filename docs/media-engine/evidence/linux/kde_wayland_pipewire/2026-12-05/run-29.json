@@ -1,0 +1,31 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:34:16-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "session": "Wayland with XWayland",
+    "camera": "/dev/video0"
+  },
+  "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 SUPERIORTEAMS_V4L2_TEST_DISCONNECT_AFTER_FRAMES=1 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_recovers_after_one_injected_disconnect_on_the_same_device -- --ignored --exact --nocapture",
+  "result": "v4l2_worker_reopened_same_device_after_injected_disconnect",
+  "metrics": {
+    "frames_received": 3,
+    "frames_rejected": 0,
+    "owned_cpu_copy_bytes": 0,
+    "native_frames": 3,
+    "native_buffers_held": 3,
+    "native_buffers_released": 1,
+    "mmap_buffer_count": 8,
+    "dmabuf_exported_buffers": 16,
+    "recovery_attempts": 1,
+    "successful_recoveries": 1,
+    "recovery_failures": 0,
+    "recovery_stale_frames_flushed": 0,
+    "queue_drops": 0
+  },
+  "limits": [
+    "The test injected one DeviceDisconnected result after a real camera frame, then reopened /dev/video0 and verified the same V4L2 driver/card/bus identity before streaming again.",
+    "This exercises bounded recovery and identity guarding but is not a physical camera removal or external hotplug test."
+  ]
+}

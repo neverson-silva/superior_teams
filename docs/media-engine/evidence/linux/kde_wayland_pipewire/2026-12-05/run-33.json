@@ -1,0 +1,70 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T16:12:54-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 201,
+      "tests_failed": 0,
+      "tests_ignored": 17
+    },
+    {
+      "command": "cargo build --release --workspace --locked",
+      "result": "passed",
+      "duration_seconds": 15.28
+    },
+    {
+      "command": "git diff --check and parse all evidence JSON",
+      "result": "passed",
+      "evidence_json_files_parsed": 33
+    }
+  ],
+  "av_sync_contract": {
+    "clock_domains": [
+      "Unknown",
+      "SystemMonotonic",
+      "StreamPresentation(stream_id)"
+    ],
+    "linux_pipewire_mapping": {
+      "graph_clock": "SystemMonotonic",
+      "buffer_pts": "StreamPresentation keyed by PipeWire stream node id",
+      "per_capture_elapsed_fallback": "Unknown"
+    },
+    "core_monitor": "AvSyncMonitor computes signed/absolute skew, mean absolute skew, jitter, timestamp regressions, and rejects unknown or incompatible domains; it stores aggregate metrics only.",
+    "integration": "ManagedScreenAudioCapture is generic and exposes explicit pair observation; Linux does not yet implement ScreenCapturePort for the Portal stream. The diagnostic lab captures bounded Portal output and PipeWire sink monitor concurrently, and uses the same clock-domain contract.",
+    "tests_added": {
+      "core_monitor_contracts": 3,
+      "managed_screen_audio_pair_metrics": 1,
+      "vulkan_composition_clock_domain_validation": 1
+    },
+    "vulkan_composition": "Preserves the input clock domain and rejects unknown or mixed source domains before comparing timestamp skew."
+  },
+  "live_capture": {
+    "rerun": false,
+    "previous_observation": "run-02.json raw numeric nearest delta was 2.730 ms median / 6.604 ms max; screen buffer PTS and audio graph clock were not proven to share an origin.",
+    "new_monitor_metrics": "pending; the Linux Portal adapter is snapshot-based and not wired to ManagedScreenAudioCapture"
+  },
+  "result": "explicit_timestamp_domains_sync_metrics_and_composition_guard_passed_build_lint_and_tests",
+  "limits": [
+    "The monitor records pairs selected by the caller; it does not resample, pace playout, or correct clock drift.",
+    "PipeWire buffer PTS is kept in a per-stream presentation domain; cross-stream normalization and a fresh live A/V measurement remain pending.",
+    "No Portal picker was opened during this validation.",
+    "External camera/monitor hotplug remains TODO by agreement because those devices are unavailable."
+  ]
+}

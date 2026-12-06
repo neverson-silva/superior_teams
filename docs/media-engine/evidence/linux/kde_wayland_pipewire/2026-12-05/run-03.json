@@ -1,0 +1,85 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T12:05:20-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "portal": "xdg-desktop-portal-kde, ScreenCast v6",
+    "gpus": [
+      {
+        "name": "Intel Iris Xe Graphics (TGL GT2)",
+        "driver": "Intel Mesa 26.2.8"
+      },
+      {
+        "name": "NVIDIA GeForce MX450",
+        "driver": "proprietary NVIDIA 620.73.04"
+      }
+    ]
+  },
+  "camera_vulkan_h264_roundtrip": {
+    "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-roundtrip --require-vulkan --frames 5 --seconds 15",
+    "device": "/dev/video0",
+    "capture_format": "1280x720 YUYV 8-bit",
+    "frames_submitted": 5,
+    "v4l2_frames_received": 7,
+    "capture_queue_drops": 0,
+    "dmabuf_import": {
+      "accepted": 0,
+      "refused": 5,
+      "reason": "Intel and NVIDIA refused the camera's negotiated DMA-BUF format/modifier"
+    },
+    "vulkan_compute": {
+      "adapter": "NVIDIA GeForce MX450",
+      "driver": "620.73.04",
+      "backend": "Vulkan",
+      "operation": "YUYV to NV12 compute conversion with vertical chroma reduction",
+      "frames_processed": 5,
+      "fallbacks": 0,
+      "source_bytes_read": 9216000,
+      "row_pack_bytes_copied": 9216000,
+      "upload_bytes": 9216000,
+      "readback_bytes": 6912000,
+      "compute_dispatches": 5
+    },
+    "codec": {
+      "format_to_encoder": "NV12",
+      "encoder_backend": "OpenH264 software",
+      "encoded_packets": 5,
+      "decoded_frames": 5,
+      "encoder_source_bytes_read": 6912000,
+      "i420_conversion_bytes_written": 6912000,
+      "encoded_payload_bytes_copied": 24103,
+      "queue_drops": 0
+    },
+    "result": "real V4L2 camera frames passed through Vulkan compute, explicit GPU upload/readback, H.264 software encode and decode; zero-copy and hardware codec are not proven"
+  },
+  "vulkan_compute_fixture": {
+    "command": "cargo test --locked --manifest-path tests/Cargo.toml --test linux_vulkan_yuyv_to_nv12 -- --ignored --exact --nocapture",
+    "result": "passed",
+    "tests_passed": 1,
+    "tests_failed": 0,
+    "assertions": "known YUYV luma/chroma bytes, NV12 layout, sequence/timestamp preservation, adapter backend, and transfer byte counters"
+  },
+  "portal_picker": {
+    "selected_source_kind": "Monitor",
+    "resolution": "1920x1080",
+    "frames_received": 3,
+    "memory_type": "MemFd",
+    "cpu_copy_bytes": 0,
+    "window_capture": "not verified; the last selection returned Monitor"
+  },
+  "screen_and_system_audio": {
+    "evidence": "run-02.json",
+    "status": "screen and sink monitor captured concurrently; 2.730 ms median and 6.604 ms maximum nearest-PTS delta; not end-to-end latency or playout synchronization"
+  },
+  "remaining_profile_limits": [
+    "Direct camera DMA-BUF import fails for the negotiated format/modifier on both enumerated GPUs; current Vulkan processing stages mapped YUYV through CPU memory and reads NV12 back for the software encoder.",
+    "VA-API/NVENC hardware H.264 was not usable on this host; the native Linux hardware codec adapter is not implemented. HEVC is not supported by the OpenH264 fallback.",
+    "Portal window capture has not been confirmed; a Portal response with source_type=Monitor is not window evidence.",
+    "Portal permission denial/revocation, camera stream recovery, soak/performance baseline, and hosted CI remain pending.",
+    "Physical external camera/monitor hotplug remains TODO by user agreement."
+  ]
+}
