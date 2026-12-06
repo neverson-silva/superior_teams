@@ -154,43 +154,13 @@ Não exigir integração com qualquer produto para concluir a engine. Não exigi
 
 **Entregar primeiro. Estabilizar depois. Otimizar com evidência.**
 
-## 13. Testes macOS de hot-plug de monitor e câmera
+## 13. Validação manual de hot-plug no macOS
 
-Quando uma tarefa precisar validar desconexão, reconexão, remoção ou recuperação de monitor/câmera no macOS, siga este procedimento antes de abrir uma sessão de captura:
+Quando for necessário validar desconexão e reconexão físicas, o operador deve executar a ação no dispositivo; não use script, CLI ou automação para simular ou controlar a remoção.
 
-1. Leia `native-media-engine/tools/device-simulator/README.md` e o registro de evidências mais recente em `native-media-engine/tools/device-simulator/evidence/`. Refaça o diagnóstico a cada sessão; nomes, UUIDs, IDs, portas, dependências, versões e capacidades encontrados anteriormente são observações daquele host e podem mudar.
-2. Confirme que o CLI está instalado e obtenha o inventário inicial:
-
-   ```sh
-   device-simulator doctor --json
-   device-simulator list monitors --json
-   device-simulator list cameras --json
-   device-simulator list usb
-   device-simulator list microphones
-   device-simulator list speakers
-   device-simulator status --json
-   ```
-
-   Se o comando não estiver instalado, use `native-media-engine/tools/device-simulator/install.sh`. Registre a saída antes da operação e identifique cada dispositivo por UUID/ID persistente, não apenas por nome.
-
-3. **Monitor externo:** a operação suportada pelo CLI usa BetterDisplay para retirar logicamente o monitor da topologia e CoreGraphics para confirmar a ausência/presença. É adequada para testar consumidores de inventário/eventos de topologia; não representa cabo removido, perda de sinal, renegociação Thunderbolt/EDID ou desligamento físico. Nunca mire no display interno. Antes de cada remoção, confirme que o interno está online e continuará disponível para recuperação. Execute um ciclo reversível e observe a topologia independentemente:
-
-   ```sh
-   device-simulator watch monitors --json
-   device-simulator cycle monitor <uuid> --count 1 --offline 2 --online 2 --json
-   device-simulator status --json
-   ```
-
-   Rode `watch` em outro terminal enquanto `cycle` executa; encerre o observador com Ctrl-C depois do retorno. O watcher consulta snapshots em intervalos de aproximadamente um segundo; ele não é uma notificação nativa instantânea. A confirmação do comando usa CoreGraphics; registre separadamente método, tempo até a CLI observar cada estado, evento do watcher e qualquer callback/evento recebido pelo adapter sendo testado. Para validar hot-plug físico, peça ao operador que desconecte/reconecte somente o monitor externo de menor resolução (polegadas não são inferíveis com segurança pelo sistema); mantenha a tela interna e o monitor externo de maior resolução conectados. Não retire o cabo por conta própria. Marque a evidência como física somente após o evento real. Não apresente a operação BetterDisplay como teste físico.
-
-4. **Câmera externa:** primeiro confirme a câmera no inventário AVFoundation e descubra sua ligação/porta na topologia USB. Use corte de energia apenas se `uhubctl` anunciar um hub compatível com chaveamento individual, a câmera estiver associada sem ambiguidade a uma porta controlável e a porta não alimentar tela, armazenamento, rede, teclado ou outro dispositivo essencial. Não use `uhubctl -f`, não force hub desconhecido e não execute `sudo` para contornar ausência de capacidade anunciada. Se não houver suporte comprovado, interrompa a automação: peça/planeje remoção física controlada do cabo pelo operador ou registre como bloqueada. Parar `AVCaptureSession`, liberar a câmera no app ou provocar falha de leitura testa lifecycle/falha de captura; isso **não** é hot-plug.
-
-   Se a remoção física da câmera for necessária, peça ao operador para desconectar/reconectar o cabo USB da câmera externa identificada; não desconecte hubs compartilhados. Depois da remoção real, observe `AVFoundation`/inventário e o stream pela API pública da engine. Confirme a transição para dispositivo indisponível/desconectado, ausência de frames novos, término ou erro esperado do stream, liberação de recursos e reenumeração do mesmo dispositivo após reconectar. Reabra pela API pública e confirme que a captura volta a entregar frames. Inclua falha parcial e stop/reabertura quando fizerem parte do cenário. Não use identificador de webcam ou estado virtual como prova de remoção USB física.
-
-5. Se o CLI persistir um display externo removido e uma execução falhar ou for interrompida, preserve o arquivo de recuperação e execute `device-simulator restore`. Em seguida confirme o UUID em `device-simulator list monitors` e `savedRestoreState: null` em `device-simulator status --json`. O ciclo automático tenta restaurar após SIGINT/SIGTERM; ainda assim, confirme o estado do sistema antes de iniciar outro ciclo. Se a restauração falhar, pare os testes e recupere o monitor antes de continuar.
-6. Use sessões físicas opt-in e não transforme prompts de câmera/Screen Recording, mudanças de TCC, SIP ou instalação de extensões em precondições silenciosas. Não desative a tela interna, não desconecte hubs compartilhados ou armazenamento e não deixe execução de ciclo concorrente. Para cada resultado, informe claramente: remoção física ou lógica, fonte que observou a mudança (API nativa, snapshot/polling ou comando), dispositivo/identificador, estados antes/depois, tempo de detecção, se o stream parou, se recursos foram liberados e se a reconexão/recaptura passou.
-7. Coloque testes de software em `native-media-engine/tests/`; mantenha o harness CLI e as evidências sob `native-media-engine/tools/device-simulator/`. Atualize a documentação de suporte/limitações diretamente afetada. Não marque uma linha do `docs/media-engine/PLATFORM_CHECKLIST.md` como completa só porque a CLI compilou ou um ciclo lógico passou; o nível de validação deve corresponder ao critério dessa linha.
-
-No host que serviu de referência em 2026-12-04, BetterDisplay + CoreGraphics validaram remoção lógica do display externo, enquanto `uhubctl` não encontrou hub USB compatível e nenhuma desconexão da C920 foi executada. A topologia mudou desde outros testes: o monitor observado foi `S22A33x`, e o Dell U3425WE não estava presente. Esses dados são evidência histórica, não constantes da implementação; execute `doctor` e inventários de novo antes de reutilizar qualquer identificador ou concluir que o hardware permanece igual.
+- **Monitor externo:** confirme que a tela interna está ativa e que continuará disponível. Peça ao operador para desconectar e reconectar somente o monitor externo de menor resolução, mantendo ligados a tela interna e o monitor externo de maior resolução. Nunca desconecte a tela interna. Registre o dispositivo e o identificador observados antes e depois, o evento de remoção, o comportamento do stream, a liberação dos recursos e a recuperação após reconexão.
+- **Câmera externa:** peça ao operador para desconectar e reconectar o cabo USB da câmera identificada. Não remova hubs compartilhados nem outros dispositivos. Observe a enumeração AVFoundation e o stream pela API pública: dispositivo indisponível/desconectado, ausência de novos frames, erro ou término esperado, liberação de recursos, reenumeração e entrega de frames após reabrir a captura.
+- Use testes físicos opt-in. Não altere permissões TCC, SIP ou extensões do sistema sem solicitação explícita. Parar uma captura ou provocar erro de leitura testa lifecycle/falha do stream; não classifique isso como hot-plug físico.
+- Registre se a remoção foi física, qual dispositivo/identificador foi afetado, estados antes/depois, tempo observado até a detecção, se o stream parou, se os recursos foram liberados e se a captura voltou após reconectar. Só marque o critério correspondente em `docs/media-engine/PLATFORM_CHECKLIST.md` como concluído quando a evidência cumprir o nível de validação pedido.
 
 O marco standalone só termina após os gates descritos em `docs/media-engine/MIGRATION_ROADMAP.md`. Mock ou compilação cruzada não fecha gate de hardware nem autoriza integração à chamada Teams. Credenciais de ambientes temporários devem ficar fora do repositório.
