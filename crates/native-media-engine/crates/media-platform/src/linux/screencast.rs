@@ -1,7 +1,9 @@
 use ashpd::WindowIdentifier;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
+    any::Any,
     cell::UnsafeCell,
+    collections::HashMap,
     os::fd::OwnedFd,
     sync::{
         Arc, Mutex,
@@ -592,6 +594,9 @@ struct PortalPlaneView {
     address: usize,
     length: usize,
     row_stride: usize,
+    allocation_base: usize,
+    allocation_size: usize,
+    allocation_offset: usize,
     dma_buf: Option<NativeDmaBufPlaneDescriptor>,
 }
 
@@ -606,8 +611,39 @@ struct PortalBufferDataView {
     address: usize,
     size: usize,
     row_stride: usize,
+    allocation_base: usize,
+    allocation_size: usize,
+    allocation_offset: usize,
     dma_buf: Option<NativeDmaBufPlaneDescriptor>,
 }
+
+#[cfg(feature = "test-fault-injection")]
+struct PortalTestOwnedMapping {
+    address: usize,
+    size: usize,
+}
+
+#[cfg(feature = "test-fault-injection")]
+unsafe impl Send for PortalTestOwnedMapping {}
+#[cfg(feature = "test-fault-injection")]
+unsafe impl Sync for PortalTestOwnedMapping {}
+
+#[cfg(feature = "test-fault-injection")]
+impl Drop for PortalTestOwnedMapping {
+    fn drop(&mut self) {
+        // SAFETY: created by mmap for exactly this address and length.
+        unsafe { libc::munmap(self.address as *mut libc::c_void, self.size) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LinuxPortalHostAllocation {
+    pub base: usize,
+    pub size: usize,
+    pub plane_offset: usize,
+}
+
+type PortalGpuImportCache = Mutex<HashMap<(u64, usize, usize), Arc<dyn Any + Send + Sync>>>;
 
 /// A borrowed view into an already mapped PipeWire buffer retained until its
 /// last VideoFrame lease is dropped.
@@ -618,6 +654,11 @@ pub struct LinuxPortalNativeVideoFrame {
     release_queue: Arc<ArrayQueue<usize>>,
     outstanding_buffers: Arc<AtomicUsize>,
     stats: Arc<CaptureStats>,
+    gpu_import_cache: PortalGpuImportCache,
+    #[cfg(feature = "test-fault-injection")]
+    _test_owned_bytes: Option<Arc<[u8]>>,
+    #[cfg(feature = "test-fault-injection")]
+    _test_owned_mapping: Option<Arc<PortalTestOwnedMapping>>,
 }
 
 impl LinuxPortalNativeVideoFrame {
@@ -634,6 +675,11 @@ impl LinuxPortalNativeVideoFrame {
             release_queue,
             outstanding_buffers,
             stats,
+            gpu_import_cache: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-fault-injection")]
+            _test_owned_bytes: None,
+            #[cfg(feature = "test-fault-injection")]
+            _test_owned_mapping: None,
         }
     }
 
@@ -670,6 +716,53 @@ impl LinuxPortalNativeVideoFrame {
             .get(index)
             .filter(|_| index < view.plane_count)
             .map(|plane| plane.row_stride)
+    }
+
+    pub(crate) fn host_allocation(&self, index: usize) -> Option<LinuxPortalHostAllocation> {
+        // SAFETY: callers hold a live frame lease, so the PipeWire mapping and
+        // its immutable per-frame view remain valid during processing.
+        let view = unsafe { *self.view.get() };
+        let plane = *view
+            .planes
+            .get(index)
+            .filter(|_| index < view.plane_count)?;
+        (plane.allocation_base != 0 && plane.allocation_size != 0).then_some(
+            LinuxPortalHostAllocation {
+                base: plane.allocation_base,
+                size: plane.allocation_size,
+                plane_offset: plane.allocation_offset,
+            },
+        )
+    }
+
+    pub(crate) fn get_or_create_gpu_import<T, F>(
+        &self,
+        key: (u64, usize, usize),
+        create: F,
+    ) -> Result<(Arc<T>, bool), String>
+    where
+        T: Any + Send + Sync,
+        F: FnOnce() -> Result<Arc<T>, String>,
+    {
+        let mut cache = self
+            .gpu_import_cache
+            .lock()
+            .map_err(|_| "Portal Vulkan host-import cache was poisoned".to_owned())?;
+        if let Some(existing) = cache.get(&key) {
+            return Arc::clone(existing)
+                .downcast::<T>()
+                .map(|cached| (cached, true))
+                .map_err(|_| "Portal Vulkan host-import cache type mismatch".to_owned());
+        }
+        let imported = create()?;
+        cache.insert(key, imported.clone());
+        Ok((imported, false))
+    }
+
+    fn clear_gpu_import_cache(&self) {
+        if let Ok(mut cache) = self.gpu_import_cache.lock() {
+            cache.clear();
+        }
     }
 
     unsafe fn update(&self, view: PortalFrameView) {
@@ -1477,6 +1570,7 @@ fn receive_pipewire_stream_worker(
                 let raw = (*buffer).user_data as *const LinuxPortalNativeVideoFrame;
                 if !raw.is_null() {
                     (*buffer).user_data = std::ptr::null_mut();
+                    (*raw).clear_gpu_import_cache();
                     drop(Arc::from_raw(raw));
                 }
             }
@@ -1718,6 +1812,13 @@ fn receive_pipewire_stream_worker(
                     address,
                     size: required_size,
                     row_stride,
+                    allocation_base: if data.data.is_null() {
+                        0
+                    } else {
+                        data.data as usize
+                    },
+                    allocation_size: data.maxsize as usize,
+                    allocation_offset: offset,
                     dma_buf: dma_buf_fd.map(|fd| NativeDmaBufPlaneDescriptor {
                         fd,
                         offset: dma_offset,
@@ -1786,6 +1887,9 @@ fn receive_pipewire_stream_worker(
                     address: source.address,
                     length: y_size,
                     row_stride: source.row_stride,
+                    allocation_base: source.allocation_base,
+                    allocation_size: source.allocation_size,
+                    allocation_offset: source.allocation_offset,
                     dma_buf: source.dma_buf.map(|mut descriptor| {
                         descriptor.size = y_size;
                         descriptor
@@ -1795,6 +1899,9 @@ fn receive_pipewire_stream_worker(
                     address: uv_address,
                     length: uv_size,
                     row_stride: source.row_stride,
+                    allocation_base: source.allocation_base,
+                    allocation_size: source.allocation_size,
+                    allocation_offset: source.allocation_offset.saturating_add(y_size),
                     dma_buf: uv_dma_buf,
                 };
                 for index in 0..2 {
@@ -1811,6 +1918,9 @@ fn receive_pipewire_stream_worker(
                         address: source.address,
                         length: source.size,
                         row_stride: source.row_stride,
+                        allocation_base: source.allocation_base,
+                        allocation_size: source.allocation_size,
+                        allocation_offset: source.allocation_offset,
                         dma_buf: source.dma_buf,
                     };
                     layouts.push(VideoPlaneLayout {
@@ -2273,6 +2383,132 @@ fn video_format_pod_bytes() -> Result<Vec<u8>, String> {
 #[cfg(feature = "test-fault-injection")]
 pub mod test_support {
     use super::*;
+
+    pub fn mapped_bgra_portal_frame(
+        metadata: VideoFrameMetadata,
+        bytes: Arc<[u8]>,
+    ) -> Result<VideoFrame, String> {
+        if metadata.format.pixel_format != PixelFormat::Bgra8 {
+            return Err("synthetic Portal mapped frame requires BGRA8 pixels".into());
+        }
+        if metadata.format.planes.len() != 1 {
+            return Err("synthetic Portal mapped BGRA frame requires exactly one plane".into());
+        }
+        metadata
+            .format
+            .validate(Some(bytes.len()))
+            .map_err(|error| format!("invalid synthetic Portal BGRA frame: {error:?}"))?;
+
+        let plane = &metadata.format.planes[0];
+        let native = Arc::new(LinuxPortalNativeVideoFrame {
+            view: UnsafeCell::new(PortalFrameView {
+                planes: [
+                    PortalPlaneView {
+                        address: bytes.as_ptr() as usize,
+                        length: bytes.len(),
+                        row_stride: plane.row_stride,
+                        allocation_base: bytes.as_ptr() as usize,
+                        allocation_size: bytes.len(),
+                        allocation_offset: 0,
+                        dma_buf: None,
+                    },
+                    PortalPlaneView::default(),
+                ],
+                plane_count: 1,
+            }),
+            buffer_id: 0,
+            leases: AtomicUsize::new(0),
+            release_queue: Arc::new(ArrayQueue::new(1)),
+            outstanding_buffers: Arc::new(AtomicUsize::new(0)),
+            stats: Arc::new(CaptureStats::default()),
+            gpu_import_cache: Mutex::new(HashMap::new()),
+            _test_owned_bytes: Some(bytes),
+            _test_owned_mapping: None,
+        });
+        let resource: Arc<dyn NativeFrameResource> = native;
+        VideoFrame::from_native(metadata, resource)
+            .map_err(|error| format!("could not construct synthetic Portal frame: {error:?}"))
+    }
+
+    pub fn mapped_bgra_portal_frame_page_aligned(
+        metadata: VideoFrameMetadata,
+        bytes: &[u8],
+    ) -> Result<VideoFrame, String> {
+        if metadata.format.pixel_format != PixelFormat::Bgra8 {
+            return Err("synthetic Portal mapped frame requires BGRA8 pixels".into());
+        }
+        if metadata.format.planes.len() != 1 {
+            return Err("synthetic Portal mapped BGRA frame requires exactly one plane".into());
+        }
+        metadata
+            .format
+            .validate(Some(bytes.len()))
+            .map_err(|error| format!("invalid synthetic Portal BGRA frame: {error:?}"))?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = usize::try_from(page_size)
+            .ok()
+            .filter(|size| *size > 0)
+            .ok_or_else(|| "could not determine the host page size".to_owned())?;
+        let allocation_size = bytes
+            .len()
+            .checked_add(page_size - 1)
+            .map(|rounded| rounded / page_size * page_size)
+            .ok_or_else(|| "synthetic Portal mapping size overflow".to_owned())?;
+        // SAFETY: anonymous mmap returns page-aligned storage that remains
+        // alive in PortalTestOwnedMapping until the native frame is dropped.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                allocation_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(format!(
+                "could not allocate a page-aligned synthetic Portal mapping: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast::<u8>(), bytes.len());
+        }
+        let mapping = Arc::new(PortalTestOwnedMapping {
+            address: address as usize,
+            size: allocation_size,
+        });
+        let plane = &metadata.format.planes[0];
+        let native = Arc::new(LinuxPortalNativeVideoFrame {
+            view: UnsafeCell::new(PortalFrameView {
+                planes: [
+                    PortalPlaneView {
+                        address: address as usize,
+                        length: bytes.len(),
+                        row_stride: plane.row_stride,
+                        allocation_base: address as usize,
+                        allocation_size,
+                        allocation_offset: 0,
+                        dma_buf: None,
+                    },
+                    PortalPlaneView::default(),
+                ],
+                plane_count: 1,
+            }),
+            buffer_id: 0,
+            leases: AtomicUsize::new(0),
+            release_queue: Arc::new(ArrayQueue::new(1)),
+            outstanding_buffers: Arc::new(AtomicUsize::new(0)),
+            stats: Arc::new(CaptureStats::default()),
+            gpu_import_cache: Mutex::new(HashMap::new()),
+            _test_owned_bytes: None,
+            _test_owned_mapping: Some(mapping),
+        });
+        let resource: Arc<dyn NativeFrameResource> = native;
+        VideoFrame::from_native(metadata, resource)
+            .map_err(|error| format!("could not construct synthetic Portal frame: {error:?}"))
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ScreenStreamStateSnapshot {

@@ -1903,6 +1903,14 @@ fn run_camera_capture(
             "Driver monotonic timestamps: {}; fallback timestamps: {}",
             metrics.driver_monotonic_timestamps, metrics.fallback_timestamps
         );
+        println!(
+            "V4L2 recovery: attempts={}, successes={}, failures={}, stable-identity path redirects={}, stale frames flushed={}",
+            metrics.recovery_attempts,
+            metrics.successful_recoveries,
+            metrics.recovery_failures,
+            metrics.recovery_path_redirects,
+            metrics.recovery_stale_frames_flushed
+        );
         if consumed == 0 {
             return Err("no camera frames arrived during the capture interval".into());
         }
@@ -2182,6 +2190,14 @@ fn run_linux_camera_roundtrip(
         "Source frames submitted: {input_frames}; V4L2 received: {}; capture queue drops: {}",
         camera_metrics.frames_received, camera_metrics.queue.dropped_oldest
     );
+    println!(
+        "V4L2 recovery: attempts={}, successes={}, failures={}, stable-identity path redirects={}, stale frames flushed={}",
+        camera_metrics.recovery_attempts,
+        camera_metrics.successful_recoveries,
+        camera_metrics.recovery_failures,
+        camera_metrics.recovery_path_redirects,
+        camera_metrics.recovery_stale_frames_flushed
+    );
     if cpu_only {
         println!("Native DMA-BUF processing: skipped (--cpu-only)");
     } else {
@@ -2226,7 +2242,7 @@ fn run_linux_camera_roundtrip(
         );
     }
     println!(
-        "Vulkan YUYV→NV12: {gpu_processed_frames} frames processed, {gpu_process_failures} processor fallback(s); CPU source read={gpu_source_bytes_read}, DMA-BUF shader input={gpu_dmabuf_source_bytes_read}, row-pack copies={gpu_row_pack_bytes_copied}, upload={gpu_upload_bytes}, readback={gpu_readback_bytes} bytes"
+        "Vulkan YUYV→NV12: {gpu_processed_frames} frames processed, {gpu_process_failures} processor fallback(s); CPU source read={gpu_source_bytes_read}, DMA-BUF shader input={gpu_dmabuf_source_bytes_read}, row-pack copies={gpu_row_pack_bytes_copied}, upload={gpu_upload_bytes}, processing readback={gpu_readback_bytes} bytes"
     );
     if let Some((adapter, driver)) = gpu_dmabuf_adapter {
         println!("Direct DMA-BUF Vulkan adapter: {adapter} ({driver})");
@@ -2246,12 +2262,16 @@ fn run_linux_camera_roundtrip(
         println!("Hardware codec fallback: {reason}");
     }
     println!(
-        "Encoder metrics: source bytes read={}, conversion bytes written={}, hardware input bytes written={}, encoded payload bytes copied={}, queue drops={}",
+        "Encoder metrics: submitted={}, output={}, rate-control skips={}, queue drops={}, source bytes read={}, GPU readback bytes={}, conversion bytes written={}, hardware input bytes written={}, encoded payload bytes copied={}",
+        metrics.frames_submitted,
+        metrics.frames_output,
+        metrics.frames_skipped,
+        metrics.frames_dropped,
         metrics.source_bytes_read,
+        metrics.gpu_readback_bytes,
         metrics.conversion_bytes_written,
         metrics.hardware_input_bytes_written,
-        metrics.encoded_packet_bytes_copied,
-        metrics.frames_dropped
+        metrics.encoded_packet_bytes_copied
     );
     println!("H.264 decoder backend: {:?}", decoder.backend());
     if let Some(reason) = decoder.hardware_fallback_reason() {

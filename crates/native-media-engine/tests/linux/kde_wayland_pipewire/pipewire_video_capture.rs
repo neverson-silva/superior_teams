@@ -244,10 +244,12 @@ fn pipewire_dma_buf_camera_frames_round_trip_through_vulkan_and_h264() {
         assert!(direct.metrics.dma_buf_source_bytes_read > 0);
         assert_eq!(direct.metrics.row_pack_bytes_copied, 0);
         assert_eq!(direct.metrics.upload_bytes, 0);
-        assert_eq!(
-            direct.metrics.readback_bytes,
-            u64::from(first_format.width * first_format.height) * 3 / 2
+        assert!(
+            direct.metrics.native_output,
+            "Vulkan output should remain a DMA-BUF surface: {:?}",
+            direct.metrics.output_export_fallback_reason
         );
+        assert_eq!(direct.metrics.readback_bytes, 0);
         direct_input_bytes =
             direct_input_bytes.saturating_add(direct.metrics.dma_buf_source_bytes_read);
         output_readback_bytes = output_readback_bytes.saturating_add(direct.metrics.readback_bytes);
@@ -263,8 +265,11 @@ fn pipewire_dma_buf_camera_frames_round_trip_through_vulkan_and_h264() {
                     },
                 )
                 .expect("upload fallback should process the same PipeWire source frame");
+            let direct_readback = importer
+                .readback_nv12_frame(&direct.frame)
+                .expect("explicit parity check should read back the native NV12 surface");
             assert_eq!(
-                direct.frame.cpu_bytes(),
+                direct_readback.cpu_bytes(),
                 uploaded.frame.cpu_bytes(),
                 "PipeWire DMA-BUF Vulkan output must match the explicit upload path"
             );
@@ -314,12 +319,13 @@ fn pipewire_dma_buf_camera_frames_round_trip_through_vulkan_and_h264() {
             && frame.metadata().format.height == first_format.height
     }));
     println!(
-        "PipeWire DMA-BUF→Vulkan→H.264 roundtrip: source={} frames={} adapter={} shader_input_bytes={} cpu_source_read=0 row_pack=0 upload=0 output_readback_bytes={} parity_checked_frames=1 encoder={encoder_backend:?} decoder={:?}",
+        "PipeWire DMA-BUF→Vulkan→H.264 roundtrip: source={} frames={} adapter={} shader_input_bytes={} cpu_source_read=0 row_pack=0 upload=0 processing_readback_bytes={} encoder_readback_bytes={} parity_checked_frames=1 encoder={encoder_backend:?} decoder={:?}",
         capture.metrics.stream_node_id,
         decoded.len(),
         direct_adapter.expect("at least one direct Vulkan frame should be processed"),
         direct_input_bytes,
         output_readback_bytes,
+        encoder.metrics().gpu_readback_bytes,
         decoder.backend(),
     );
 }

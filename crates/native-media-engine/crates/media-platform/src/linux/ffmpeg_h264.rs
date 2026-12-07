@@ -4,7 +4,7 @@
 //! queues; the OpenH264 path remains the explicit fallback.
 
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -14,6 +14,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[cfg(feature = "test-fault-injection")]
+use std::cell::Cell;
 
 use crossbeam_queue::ArrayQueue;
 use openh264::{
@@ -40,9 +43,15 @@ use super::{
 const PROCESS_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 const ANNEX_B_READ_CHUNK: usize = 64 * 1024;
 
+#[cfg(feature = "test-fault-injection")]
+thread_local! {
+    static FORCE_NVENC_PROBE_ONCE: Cell<bool> = const { Cell::new(false) };
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum H264HardwareDecoderDevice {
     Nvdec { cuda_ordinal: u32, cuvid: bool },
+    Qsv { render_node: PathBuf },
     VulkanVideo { physical_device_index: usize },
     Vaapi { render_node: PathBuf },
 }
@@ -50,6 +59,7 @@ pub(super) enum H264HardwareDecoderDevice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum H264HardwareEncoderDevice {
     Nvenc { cuda_ordinal: u32 },
+    Qsv { render_node: PathBuf },
     VulkanVideo { physical_device_index: usize },
     Vaapi { render_node: PathBuf },
 }
@@ -74,6 +84,16 @@ pub(super) fn probe_h264_hardware_encoder(
     config: VideoEncoderConfig,
 ) -> Result<H264HardwareEncoderDevice, String> {
     let mut failures = Vec::new();
+
+    #[cfg(feature = "test-fault-injection")]
+    if FORCE_NVENC_PROBE_ONCE.with(|force| force.replace(false)) {
+        let device = H264HardwareEncoderDevice::Nvenc { cuda_ordinal: 0 };
+        match probe_ffmpeg_encoder(&device, config) {
+            Ok(()) => return Ok(device),
+            Err(reason) => failures.push(format!("injected NVENC candidate: {reason}")),
+        }
+    }
+
     let nvidia_gpu_count = std::fs::read_dir("/proc/driver/nvidia/gpus")
         .ok()
         .map(|entries| entries.filter_map(Result::ok).count())
@@ -87,6 +107,25 @@ pub(super) fn probe_h264_hardware_encoder(
             Ok(()) => return Ok(device),
             Err(reason) => failures.push(format!("NVENC cuda:{ordinal}: {reason}")),
         }
+    }
+
+    match ffmpeg_h264_encoder_names() {
+        Ok(names) if names.iter().any(|name| name == "h264_qsv") => {
+            for render_node in drm_render_nodes() {
+                let device = H264HardwareEncoderDevice::Qsv {
+                    render_node: render_node.clone(),
+                };
+                match probe_ffmpeg_encoder(&device, config) {
+                    Ok(()) => return Ok(device),
+                    Err(reason) => failures.push(format!(
+                        "Intel Quick Sync {}: {reason}",
+                        render_node.display()
+                    )),
+                }
+            }
+        }
+        Ok(_) => failures.push("FFmpeg build does not include the h264_qsv encoder".into()),
+        Err(reason) => failures.push(format!("FFmpeg encoder enumeration failed: {reason}")),
     }
 
     for render_node in drm_render_nodes() {
@@ -173,6 +212,7 @@ pub(super) fn probe_h264_hardware_decoder(
     })?;
     let has_native_h264 = decoder_names.iter().any(|name| name == "h264");
     let has_cuvid = decoder_names.iter().any(|name| name == "h264_cuvid");
+    let has_qsv = decoder_names.iter().any(|name| name == "h264_qsv");
     let has_vulkan_hwaccel = has_native_h264
         && ffmpeg_h264_hwaccel_names().is_ok_and(|names| names.iter().any(|name| name == "vulkan"));
     if !has_native_h264 && !has_cuvid {
@@ -232,6 +272,21 @@ pub(super) fn probe_h264_hardware_decoder(
                 }
             }
             Err(reason) => failures.push(format!("Vulkan Video device probe: {reason}")),
+        }
+    }
+
+    if has_qsv {
+        for render_node in drm_render_nodes() {
+            let device = H264HardwareDecoderDevice::Qsv {
+                render_node: render_node.clone(),
+            };
+            match probe_ffmpeg_decoder(&device, width, height, &bitstream) {
+                Ok(()) => return Ok(device),
+                Err(reason) => failures.push(format!(
+                    "Intel Quick Sync {}: {reason}",
+                    render_node.display()
+                )),
+            }
         }
     }
 
@@ -491,6 +546,19 @@ fn ffmpeg_decoder_arguments(
                 "vulkan".into(),
             ]);
         }
+        H264HardwareDecoderDevice::Qsv { render_node } => {
+            let name = "superiorteams_qsv";
+            args.extend([
+                "-init_hw_device".into(),
+                format!("qsv={name},child_device={}", render_node.display()),
+                "-hwaccel".into(),
+                "qsv".into(),
+                "-hwaccel_device".into(),
+                name.into(),
+                "-hwaccel_output_format".into(),
+                "qsv".into(),
+            ]);
+        }
         H264HardwareDecoderDevice::Vaapi { render_node } => {
             let name = "superiorteams_vaapi";
             args.extend([
@@ -628,7 +696,32 @@ fn run_bounded_ffmpeg_decode(
 }
 
 fn short_diagnostic(text: &str) -> String {
-    let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+    let lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    let actionable_line = lines.iter().copied().find(|line| {
+        let lowercase = line.to_ascii_lowercase();
+        [
+            "error",
+            "failed",
+            "unsupported",
+            "not supported",
+            "does not support",
+        ]
+        .iter()
+        .any(|marker| lowercase.contains(marker))
+    });
+    let line = actionable_line
+        .or_else(|| {
+            lines
+                .iter()
+                .copied()
+                .find(|line| !line.to_ascii_lowercase().contains("libva"))
+        })
+        .or_else(|| lines.first().copied());
+    let Some(line) = line else {
         return "FFmpeg did not open a hardware H.264 decode session".into();
     };
     line.chars().take(256).collect()
@@ -649,7 +742,12 @@ fn probe_ffmpeg_encoder(
     if output.status.success() {
         Ok(())
     } else {
-        Err(short_diagnostic(&command_output_text(&output)))
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            Err(short_diagnostic(&command_output_text(&output)))
+        } else {
+            Err(short_diagnostic(&stderr))
+        }
     }
 }
 
@@ -686,6 +784,15 @@ fn ffmpeg_encoder_arguments(
             args.extend([
                 "-init_hw_device".into(),
                 format!("vaapi={name}:{}", render_node.display()),
+                "-filter_hw_device".into(),
+                name.into(),
+            ]);
+        }
+        H264HardwareEncoderDevice::Qsv { render_node } => {
+            let name = "superiorteams_qsv";
+            args.extend([
+                "-init_hw_device".into(),
+                format!("qsv={name},child_device={}", render_node.display()),
                 "-filter_hw_device".into(),
                 name.into(),
             ]);
@@ -758,6 +865,15 @@ fn ffmpeg_encoder_arguments(
             };
             ("h264_vaapi", profile)
         }
+        H264HardwareEncoderDevice::Qsv { .. } => {
+            let profile = match config.profile {
+                VideoCodecProfile::H264Baseline => "baseline",
+                VideoCodecProfile::H264Main => "main",
+                VideoCodecProfile::H264High => "high",
+                _ => "baseline",
+            };
+            ("h264_qsv", profile)
+        }
         H264HardwareEncoderDevice::VulkanVideo { .. } => {
             let profile = match config.profile {
                 VideoCodecProfile::H264Baseline => "constrained_baseline",
@@ -777,6 +893,12 @@ fn ffmpeg_encoder_arguments(
             "format=nv12,hwupload"
         }
         (H264HardwareEncoderDevice::Vaapi { .. }, EncoderInput::RawPipe) => "hwupload",
+        (H264HardwareEncoderDevice::Qsv { .. }, EncoderInput::Synthetic) => {
+            "format=nv12,hwupload=extra_hw_frames=64"
+        }
+        (H264HardwareEncoderDevice::Qsv { .. }, EncoderInput::RawPipe) => {
+            "hwupload=extra_hw_frames=64"
+        }
         (H264HardwareEncoderDevice::VulkanVideo { .. }, EncoderInput::Synthetic) => {
             "format=nv12,hwupload"
         }
@@ -812,6 +934,14 @@ fn ffmpeg_encoder_arguments(
             "-zerolatency".into(),
             "1".into(),
             "-delay".into(),
+            "0".into(),
+        ]),
+        H264HardwareEncoderDevice::Qsv { .. } => args.extend([
+            "-preset".into(),
+            "veryfast".into(),
+            "-async_depth".into(),
+            "1".into(),
+            "-look_ahead".into(),
             "0".into(),
         ]),
         H264HardwareEncoderDevice::Vaapi { .. } | H264HardwareEncoderDevice::VulkanVideo { .. } => {
@@ -924,15 +1054,21 @@ impl FfmpegH264Encoder {
         if let Some(error) = self.terminal_error.lock().ok().and_then(|e| e.clone()) {
             return Err(error);
         }
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "FFmpeg H.264 encoder input is closed".to_owned())?;
+        if self.stdin.is_none() {
+            return Err("FFmpeg H.264 encoder input is closed".into());
+        }
         self.metadata
             .push(metadata)
             .map_err(|_| "FFmpeg H.264 encoder metadata queue is full".to_owned())?;
-        if let Err(error) = stdin.write_all(nv12) {
-            let detail = format!("could not submit NV12 frame to FFmpeg: {error}");
+        let write_result = {
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "FFmpeg H.264 encoder input is closed".to_owned())?;
+            stdin.write_all(nv12)
+        };
+        if let Err(error) = write_result {
+            let detail = self.failed_submission_detail(&error);
             if let Ok(mut terminal) = self.terminal_error.lock() {
                 *terminal = Some(detail.clone());
             }
@@ -942,6 +1078,60 @@ impl FfmpegH264Encoder {
             .input_bytes_written
             .fetch_add(nv12.len() as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn failed_submission_detail(&mut self, write_error: &io::Error) -> String {
+        // A broken pipe usually means FFmpeg already exited. Reap it before
+        // joining stderr so the fallback reason includes the driver's actual
+        // diagnostic instead of hiding it behind the generic EPIPE.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut status = None;
+        let mut wait_error = None;
+        if let Some(child) = self.child.as_mut() {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(exit)) => {
+                        status = Some(exit);
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        status = child.wait().ok();
+                        break;
+                    }
+                    Err(error) => {
+                        wait_error = Some(error.to_string());
+                        stop_child(child);
+                        status = child.try_wait().ok().flatten();
+                        break;
+                    }
+                }
+            }
+        }
+
+        let stderr = self
+            .stderr_thread
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
+        let mut detail = format!("could not submit NV12 frame to FFmpeg: {write_error}");
+        if let Some(status) = status {
+            detail.push_str(&format!("; FFmpeg hardware encoder exited with {status}"));
+        }
+        if let Some(error) = wait_error {
+            detail.push_str(&format!(
+                "; could not reap FFmpeg hardware encoder: {error}"
+            ));
+        }
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            let diagnostic: String = stderr.chars().take(512).collect();
+            detail.push_str(&format!("; FFmpeg stderr: {diagnostic}"));
+        }
+        detail
     }
 
     pub(super) fn finish(&mut self) -> Result<(), String> {
@@ -1684,11 +1874,15 @@ fn rbsp_bit(bytes: &[u8], index: usize) -> Option<u8> {
 #[cfg(feature = "test-fault-injection")]
 pub mod test_support {
     use super::{
-        AnnexBAccessUnitParser, EncoderInput, H264HardwareDecoderDevice, H264HardwareEncoderDevice,
-        ffmpeg_decoder_arguments, ffmpeg_encoder_arguments, h264_first_mb_in_slice,
-        parse_ffmpeg_decoder_names, parse_ffmpeg_h264_codec_names, parse_ffmpeg_hwaccel_names,
-        short_diagnostic,
+        AnnexBAccessUnitParser, EncoderInput, FORCE_NVENC_PROBE_ONCE, H264HardwareDecoderDevice,
+        H264HardwareEncoderDevice, ffmpeg_decoder_arguments, ffmpeg_encoder_arguments,
+        h264_first_mb_in_slice, parse_ffmpeg_decoder_names, parse_ffmpeg_h264_codec_names,
+        parse_ffmpeg_hwaccel_names, short_diagnostic,
     };
+
+    pub fn force_nvenc_probe_once_on_current_thread() {
+        FORCE_NVENC_PROBE_ONCE.with(|force| force.set(true));
+    }
     use superiorteams_media_core::codec::{
         HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
     };
@@ -1740,6 +1934,38 @@ pub mod test_support {
             },
             64,
             48,
+            false,
+        );
+        (encoder, decoder)
+    }
+
+    pub fn qsv_arguments() -> (Vec<String>, Vec<String>) {
+        let config = VideoEncoderConfig::new(
+            VideoCodec::H264,
+            VideoCodecProfile::H264Baseline,
+            640,
+            480,
+            30,
+            1,
+            1_000_000,
+            30,
+            HardwareAccelerationPolicy::PreferHardware,
+        )
+        .expect("test encoder configuration should be valid");
+        let encoder = ffmpeg_encoder_arguments(
+            &H264HardwareEncoderDevice::Qsv {
+                render_node: std::path::PathBuf::from("/dev/dri/renderD128"),
+            },
+            config,
+            EncoderInput::RawPipe,
+            false,
+        );
+        let decoder = ffmpeg_decoder_arguments(
+            &H264HardwareDecoderDevice::Qsv {
+                render_node: std::path::PathBuf::from("/dev/dri/renderD128"),
+            },
+            640,
+            480,
             false,
         );
         (encoder, decoder)

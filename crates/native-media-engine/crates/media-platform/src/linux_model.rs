@@ -9,6 +9,21 @@ use std::collections::BTreeMap;
 use superiorteams_media_core::capability::{
     CapabilityRecord, CapabilityReport, EvidenceLevel, ResourceKind,
 };
+use superiorteams_media_core::codec::HardwareAccelerationPolicy;
+
+/// Permit an H.264 backend switch only while no output packet, queued packet,
+/// or stream configuration has become visible to the caller.
+pub const fn should_fallback_h264_before_output(
+    policy: HardwareAccelerationPolicy,
+    packets_emitted: u64,
+    queued_packets: usize,
+    stream_config_published: bool,
+) -> bool {
+    matches!(policy, HardwareAccelerationPolicy::PreferHardware)
+        && packets_emitted == 0
+        && queued_packets == 0
+        && !stream_config_published
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "detail", rename_all = "snake_case")]

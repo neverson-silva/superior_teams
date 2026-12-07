@@ -58,7 +58,19 @@ A partir de [run-32](evidence/linux/kde_wayland_pipewire/2026-12-06/run-32.json)
 
 Esta amostra mede a rota direta em uma janela curta, mas não é zero-copy ponta a ponta: o encoder acelerado não abre sessão neste host e a saída precisa de readback para OpenH264 software. Os valores caracterizam apenas esta câmera/driver/resolução e não são metas aprovadas de FPS, latência, CPU ou memória. A validação local completa após integrar a source PipeWire DMA-BUF passou com 235 testes, 27 integrações ignoradas, Clippy estrito, `cargo check` e build Release ([run-25](evidence/linux/kde_wayland_pipewire/2026-12-06/run-25.json)); CI hospedada permanece sem execução.
 
-Energia/termal, Instruments, stalls GPU por estágio e latência capture→present continuam sem medida. As métricas de memória Metal são device-wide e podem incluir outros processos.
+### Repetição em três rodadas — V4L2 DMA-BUF → Vulkan → H.264, 06/12/2026
+
+Três execuções `release`, cada uma com 3 s de warmup e 15 s medidos, repetiram a câmera integrada em 1280×720 YUYV a 10 FPS negociados. Todas as 450 amostras foram capturadas, importadas diretamente como DMA-BUF `VkBuffer`, processadas pela Intel Iris Xe, codificadas e decodificadas via OpenH264; não houve drops, recusas, timestamps inválidos nem fallback Vulkan. A rota DMA-BUF leu 276.480.000 bytes por shader por rodada sem CPU source read, row-pack ou upload.
+
+| Rodada | Vulkan compute p50/p95 | Submissão até packet p50/p95 | CPU de um core | RSS máximo |
+|---|---:|---:|---:|---:|
+| 1 | 2,187 / 3,213 ms | 11,972 / 31,435 ms | 14,33% | 264.097.792 B |
+| 2 | 2,955 / 3,364 ms | 11,793 / 27,986 ms | 14,73% | 214.147.072 B |
+| 3 | 1,765 / 2,309 ms | 8,560 / 28,974 ms | 12,47% | 213.364.736 B |
+
+Em cada rodada, 207.360.000 bytes de NV12 foram lidos de volta à CPU e entregues ao encoder OpenH264. A repetição confirma a rota direta de entrada; não confirma zero-copy até o encoder. É uma medição exploratória, sem limites Linux aprovados, e não substitui soak prolongado nem captura→apresentação. Relatório: [run-86](evidence/linux/kde_wayland_pipewire/2026-12-06/run-86.json); JSONs brutos foram gerados em `/tmp/native-media-linux-camera-benchmark-01.json` a `-03.json`.
+
+Run-90/91 acrescentou uma prova funcional de 2 frames na rota direta de câmera, com saída NV12 Vulkan exportada como DMA-BUF e sem readback do processor, e readback OpenH264 contado na entrada do encoder. Esse microteste valida o novo local da cópia, não mede throughput nem substitui as três rodadas run-86: estas foram executadas antes da saída nativa e reportaram a cópia no estágio do processor. Os números não são comparáveis como baseline. Energia/termal, stalls GPU por estágio e latência capture→present continuam sem medida. As métricas de memória Metal são device-wide e podem incluir outros processos.
 
 ### Gate inicial do MVP standalone — Mac M4 + C920
 

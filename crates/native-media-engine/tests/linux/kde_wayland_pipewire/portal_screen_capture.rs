@@ -7,11 +7,16 @@ use std::{
 };
 
 use superiorteams_media_core::capability::{EvidenceLevel, ResourceKind};
+use superiorteams_media_core::codec::{
+    HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
+};
 use superiorteams_media_core::frame::NativeResourceKind;
+use superiorteams_media_core::frame::PixelFormat;
 use superiorteams_media_engine::{
     CameraAccess, LinuxCameraPermissionOutcome, LinuxPipeWireAudioCaptureRequest,
     LinuxPortalCameraCaptureRequest, LinuxPortalScreenCaptureRequest, LinuxPortalSourceSelection,
-    MediaEngine, MicrophoneAccess, NativePlatformAdapters,
+    LinuxVideoCodecBackend, LinuxVideoDecoderRequest, LinuxVideoEncoderRequest,
+    LinuxVulkanVideoProcessRequest, MediaEngine, MicrophoneAccess, NativePlatformAdapters,
 };
 use superiorteams_media_platform::linux_model::{
     LinuxRuntimeSnapshot, PortalCaptureFailureStage, PortalCaptureOutcome, Probe, build_report,
@@ -266,6 +271,25 @@ fn portal_picker_connects_pipewire_and_delivers_real_screen_frames() {
 }
 
 #[test]
+#[ignore = "opens the KDE ScreenCast picker; cancel the dialog to verify the live denial path"]
+fn live_portal_picker_cancellation_is_reported_without_starting_capture() {
+    let engine = MediaEngine::for_host();
+    let result = engine.screen_sharing().start_capture(
+        "linux-portal-cancellation-test",
+        LinuxPortalScreenCaptureRequest {
+            selection: LinuxPortalSourceSelection::MonitorOrWindow,
+        },
+    );
+    let Err(error) = result else {
+        panic!("Portal cancellation test must not select a source or start capture");
+    };
+    assert!(
+        error.to_string().to_ascii_lowercase().contains("cancel"),
+        "Portal should report cancellation distinctly: {error}"
+    );
+}
+
+#[test]
 #[ignore = "opens the system ScreenCast picker and exercises a live managed Portal session"]
 fn portal_managed_session_delivers_frames_until_stopped() {
     use std::{thread, time::Instant};
@@ -359,6 +383,255 @@ fn portal_managed_session_pauses_without_ending_portal_consent_and_resumes_frame
     capture
         .stop()
         .expect("Portal session stops cleanly after resume");
+}
+
+#[test]
+#[ignore = "select a window in the KDE picker, then stop sharing from the KDE screen-share control"]
+fn portal_session_revocation_stops_the_active_capture_without_reopening_picker() {
+    use std::{thread, time::Instant};
+
+    let engine = MediaEngine::for_host();
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture(
+            "linux-portal-session-revocation-test",
+            LinuxPortalScreenCaptureRequest {
+                selection: LinuxPortalSourceSelection::Window,
+            },
+        )
+        .expect("select the Firefox window in the KDE ScreenCast picker");
+
+    let first_frame_deadline = Instant::now() + Duration::from_secs(15);
+    let mut received_frames = 0_u64;
+    while Instant::now() < first_frame_deadline && received_frames == 0 {
+        match capture
+            .try_next_screen_frame()
+            .expect("Portal session should remain active until the user stops sharing")
+        {
+            Some(_) => received_frames += 1,
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(
+        received_frames > 0,
+        "Portal should deliver a frame before revocation"
+    );
+    println!("PORTAL_SESSION_ACTIVE frames={received_frames}; stop sharing from KDE now");
+
+    let close_deadline = Instant::now() + Duration::from_secs(90);
+    let mut terminal_error = None;
+    while Instant::now() < close_deadline {
+        match capture.try_next_screen_frame() {
+            Ok(Some(_)) => received_frames += 1,
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(error) => {
+                terminal_error = Some(error.to_string());
+                break;
+            }
+        }
+    }
+    let terminal_error = terminal_error.expect(
+        "KDE revocation should close the Portal session and stop capture without requesting new consent",
+    );
+    assert!(
+        terminal_error.to_ascii_lowercase().contains("closed"),
+        "Portal revocation should produce a session-closed error: {terminal_error}"
+    );
+    let cleanup_error = capture.stop().err().map(|error| error.to_string());
+    assert!(
+        cleanup_error
+            .as_deref()
+            .is_none_or(|error| error.to_ascii_lowercase().contains("closed")),
+        "closing a revoked session should clean up without a new failure: {cleanup_error:?}"
+    );
+    println!(
+        "PORTAL_SESSION_REVOKED frames={received_frames} terminal_error={terminal_error:?} cleanup_error={cleanup_error:?}"
+    );
+}
+
+#[test]
+#[ignore = "opens the KDE ScreenCast picker; select the Firefox window to exercise Portal→Vulkan→H.264→decode"]
+fn portal_window_frames_complete_vulkan_h264_roundtrip() {
+    use std::{thread, time::Instant};
+
+    let engine = MediaEngine::for_host();
+    let processor = engine
+        .video()
+        .open_processor()
+        .expect("hardware Vulkan processor should initialize before Portal capture");
+    let mut capture = engine
+        .screen_sharing()
+        .start_capture(
+            "linux-portal-vulkan-h264-roundtrip",
+            LinuxPortalScreenCaptureRequest {
+                selection: LinuxPortalSourceSelection::Window,
+            },
+        )
+        .expect("select the Firefox window in the KDE ScreenCast picker");
+
+    let mut encoder = None;
+    let mut captured_format = None;
+    let mut vulkan_frames = 0_u64;
+    let mut vulkan_host_pointer_source_bytes = 0_u64;
+    let mut vulkan_upload_bytes = 0_u64;
+    let mut vulkan_readback_bytes = 0_u64;
+    let mut vulkan_host_pointer_cache_hits = 0_u64;
+    let mut vulkan_host_pointer_fallback_reason = None;
+    let mut source_frames_submitted = 0_u64;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while source_frames_submitted < 30 && Instant::now() < deadline {
+        let Some(source) = capture
+            .try_next_screen_frame()
+            .expect("Portal stream should remain active")
+        else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let metadata = source.metadata();
+        let source_pixel_format = metadata.format.pixel_format;
+        let (frame, processor_submission) = match source_pixel_format {
+            PixelFormat::Bgra8 | PixelFormat::Yuyv => {
+                let submission = engine
+                    .video()
+                    .submit_processing(&processor, LinuxVulkanVideoProcessRequest { frame: source })
+                    .expect("Portal CPU-mapped screen frame should process through Vulkan");
+                (submission.frame.clone(), Some(submission))
+            }
+            PixelFormat::Nv12 => (source, None),
+            unsupported => {
+                panic!("Portal screen encoder path does not support {unsupported:?} frames")
+            }
+        };
+        let frame_metadata = frame.metadata();
+        let format_key = (
+            source_pixel_format,
+            frame_metadata.format.width,
+            frame_metadata.format.height,
+        );
+        if let Some(expected) = captured_format {
+            assert_eq!(
+                format_key, expected,
+                "Portal changed its negotiated format mid-session"
+            );
+        } else {
+            captured_format = Some(format_key);
+        }
+
+        if let Some(submission) = processor_submission {
+            vulkan_frames += submission.metrics.frames_processed;
+            vulkan_host_pointer_source_bytes += submission.metrics.host_pointer_source_bytes_read;
+            vulkan_upload_bytes += submission.metrics.upload_bytes;
+            vulkan_readback_bytes += submission.metrics.readback_bytes;
+            vulkan_host_pointer_cache_hits += if submission.metrics.host_pointer_import_cache_hit {
+                1
+            } else {
+                0
+            };
+            if vulkan_host_pointer_fallback_reason.is_none() {
+                vulkan_host_pointer_fallback_reason = submission
+                    .metrics
+                    .host_pointer_import_fallback_reason
+                    .clone();
+            }
+        }
+        if encoder.is_none() {
+            let config = VideoEncoderConfig::new(
+                VideoCodec::H264,
+                VideoCodecProfile::H264Baseline,
+                frame_metadata.format.width,
+                frame_metadata.format.height,
+                30,
+                1,
+                2_500_000,
+                30,
+                HardwareAccelerationPolicy::PreferHardware,
+            )
+            .expect("Portal dimensions should form a valid H.264 configuration");
+            encoder = Some(
+                engine
+                    .video()
+                    .open_encoder(LinuxVideoEncoderRequest {
+                        config,
+                        packet_queue_capacity: 64,
+                        max_packet_bytes: 4 * 1024 * 1024,
+                    })
+                    .expect("H.264 hardware encoder or explicit software fallback should open"),
+            );
+        }
+        engine
+            .video()
+            .submit_encoder_frame(encoder.as_mut().unwrap(), &frame)
+            .expect("Portal or Vulkan frame should be accepted by the H.264 encoder");
+        source_frames_submitted += 1;
+    }
+    capture.stop().expect("Portal capture should stop cleanly");
+    assert_eq!(
+        source_frames_submitted, 30,
+        "Portal did not deliver 30 frames in time"
+    );
+
+    let mut encoder = encoder.expect("at least one Portal frame should initialize H.264");
+    engine.video().finish_encoder(&mut encoder).unwrap();
+    let packets: Vec<_> =
+        std::iter::from_fn(|| engine.video().try_next_encoded_packet(&encoder)).collect();
+    let encoder_metrics = encoder.metrics();
+    assert!(!packets.is_empty(), "H.264 encoder produced no packets");
+    assert_eq!(encoder_metrics.frames_submitted, source_frames_submitted);
+    assert_eq!(encoder_metrics.frames_output, packets.len() as u64);
+    assert_eq!(encoder_metrics.frames_dropped, 0);
+    let stream_config = encoder
+        .stream_config()
+        .expect("H.264 encoder should publish stream configuration");
+    let encoder_backend = encoder.backend();
+    if encoder_backend == LinuxVideoCodecBackend::OpenH264Software {
+        assert_eq!(
+            encoder_metrics.frames_output + encoder_metrics.frames_skipped,
+            source_frames_submitted,
+            "every submitted frame must produce a packet or count as a rate-control skip"
+        );
+    }
+    let mut decoder = engine
+        .video()
+        .open_decoder(LinuxVideoDecoderRequest {
+            stream_config,
+            acceleration: HardwareAccelerationPolicy::PreferHardware,
+            frame_queue_capacity: 64,
+        })
+        .expect("H.264 hardware decoder or explicit software fallback should open");
+    for packet in &packets {
+        engine
+            .video()
+            .submit_decoder_packet(&mut decoder, packet)
+            .unwrap();
+    }
+    engine.video().finish_decoder(&mut decoder).unwrap();
+    let decoded: Vec<_> =
+        std::iter::from_fn(|| engine.video().try_next_decoded_frame(&decoder)).collect();
+    assert_eq!(decoded.len(), packets.len());
+    assert_eq!(decoder.metrics().frames_output, packets.len() as u64);
+    assert_eq!(decoder.metrics().frames_dropped, 0);
+
+    println!(
+        "Portal format={:?} size={}x{} source_frames={} encoded_packets={} decoded_frames={} Vulkan frames={} host_pointer_source_bytes={} host_pointer_cache_hits={} upload_bytes={} processor_readback_bytes={} encoder={encoder_backend:?} encoder_source_read_bytes={} encoder_gpu_readback_bytes={} encoder_packets={} encoder_skipped={} encoder_drops={} decoder={:?} host_pointer_fallback={:?}",
+        captured_format.unwrap().0,
+        decoded[0].metadata().format.width,
+        decoded[0].metadata().format.height,
+        source_frames_submitted,
+        packets.len(),
+        decoded.len(),
+        vulkan_frames,
+        vulkan_host_pointer_source_bytes,
+        vulkan_host_pointer_cache_hits,
+        vulkan_upload_bytes,
+        vulkan_readback_bytes,
+        encoder_metrics.source_bytes_read,
+        encoder_metrics.gpu_readback_bytes,
+        encoder_metrics.frames_output,
+        encoder_metrics.frames_skipped,
+        encoder_metrics.frames_dropped,
+        decoder.backend(),
+        vulkan_host_pointer_fallback_reason,
+    );
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

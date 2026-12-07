@@ -127,6 +127,10 @@ name = "linux_h264_software_roundtrip"
 path = "linux/h264_software_roundtrip.rs"
 
 [[test]]
+name = "linux_h264_hardware_fallback"
+path = "linux/h264_hardware_fallback.rs"
+
+[[test]]
 name = "linux_vulkan_yuyv_to_nv12"
 path = "linux/vulkan_yuyv_to_nv12.rs"
 
@@ -145,6 +149,10 @@ path = "linux/screen_capture_route.rs"
 [[test]]
 name = "linux_portal_screen_capture"
 path = "linux/kde_wayland_pipewire/portal_screen_capture.rs"
+
+[[test]]
+name = "linux_kde_live_multi_source_composition"
+path = "linux/kde_wayland_pipewire/multi_source_composition.rs"
 
 [[test]]
 name = "linux_portal_session_lifecycle"
