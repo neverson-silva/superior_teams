@@ -188,6 +188,7 @@ Item {
         id: pointer
         anchors.fill: parent
         hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
         property bool profileHovering: false
         function updateProfileHover() {
             const avatarPoint = avatarVisual.mapToItem(root, 0, 0)

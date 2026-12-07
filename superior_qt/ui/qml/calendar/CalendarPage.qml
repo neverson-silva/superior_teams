@@ -1012,7 +1012,7 @@ Item {
                             }
                         }
                         ColumnLayout {
-                            Layout.preferredWidth: 58; Layout.fillHeight: true; spacing: 1
+                            Layout.preferredWidth: 58; Layout.minimumWidth: 58; Layout.maximumWidth: 58; Layout.fillHeight: true; spacing: 1
                             Text { text: overflowEvent.modelData.allDay ? (root.catalog["calendar-screen.allDay"] || "Dia todo") : overflowEvent.modelData.hour; color: root.theme.muted; font.pixelSize: 12; Layout.fillWidth: true }
                             Text { text: root.eventDurationLabel(overflowEvent.modelData); color: root.theme.muted; font.pixelSize: 12; Layout.fillWidth: true }
                         }

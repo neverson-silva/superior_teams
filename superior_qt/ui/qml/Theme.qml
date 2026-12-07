@@ -35,6 +35,12 @@ QtObject {
     // Matches the React/Tauri `bg-search-surface` token.
     readonly property color searchInputBackground: highContrast ? surface1 : "#292929"
     readonly property color profileDialogBackground: highContrast ? surface1 : dark ? "#292929" : "#ffffff"
+    readonly property color profileDialogBorder: highContrast ? line : dark ? "#525252" : "#c8c8cc"
+    readonly property color profileQuickMessageBackground: highContrast ? surface1 : dark ? "#1f1f1f" : surface1
+    readonly property color profileDialogShadow: highContrast ? Qt.rgba(0, 0, 0, 0.7) : dark ? Qt.rgba(0, 0, 0, 0.42) : Qt.rgba(0, 0, 0, 0.18)
+    readonly property real profileDialogShadowBlur: 0.72
+    readonly property real profileDialogShadowOffset: 8
+    readonly property color linkedinBrand: "#0a66c2"
     readonly property color calendarPopoverBackground: highContrast ? surface1 : dark ? "#1f1f1f" : "#ffffff"
     // CalendarEventPopover mirrors the React/Tailwind h-1 + rounded-xl panel.
     readonly property real calendarPopoverRadius: 12

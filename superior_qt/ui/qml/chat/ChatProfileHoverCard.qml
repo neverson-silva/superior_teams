@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Effects
 import QtQuick.Layouts
 import ".."
 
@@ -41,7 +42,15 @@ Popup {
         radius: 6
         color: root.theme.profileDialogBackground
         border.width: 1
-        border.color: root.theme.chatRowHoverBorder
+        border.color: root.theme.profileDialogBorder
+        layer.enabled: true
+        layer.effect: MultiEffect {
+            shadowEnabled: true
+            shadowColor: root.theme.profileDialogShadow
+            shadowBlur: root.theme.profileDialogShadowBlur
+            shadowVerticalOffset: root.theme.profileDialogShadowOffset
+            autoPaddingEnabled: true
+        }
     }
     enter: Transition {
         ParallelAnimation {
@@ -69,7 +78,7 @@ Popup {
 
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 145
+            Layout.preferredHeight: 151
             color: "transparent"
             border.width: 0
 
@@ -79,24 +88,47 @@ Popup {
                 RowLayout {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 88
-                    Layout.leftMargin: 16
+                    Layout.leftMargin: 24
                     Layout.rightMargin: 16
                     Layout.topMargin: 12
-                    spacing: 16
+                    spacing: 20
 
                     Item {
                         Layout.preferredWidth: 72
                         Layout.preferredHeight: 72
                         Rectangle {
+                            id: avatarMask
+                            anchors.fill: parent
+                            radius: width / 2
+                            color: "white"
+                            visible: false
+                            layer.enabled: true
+                        }
+                        Rectangle {
                             anchors.fill: parent
                             radius: width / 2
                             color: root.profile ? root.profile.tint : root.theme.surface3
+                            visible: !root.profile || !root.profile.photo
                             Text {
                                 anchors.centerIn: parent
                                 text: root.profile ? root.profile.initials : ""
                                 color: "white"
                                 font.pixelSize: 20
                                 font.weight: Font.DemiBold
+                            }
+                        }
+                        Image {
+                            anchors.fill: parent
+                            visible: !!root.profile && !!root.profile.photo
+                            source: visible ? Qt.resolvedUrl(root.profile.photo) : ""
+                            sourceSize.width: 144
+                            sourceSize.height: 144
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            layer.enabled: visible
+                            layer.effect: MultiEffect {
+                                maskEnabled: true
+                                maskSource: avatarMask
                             }
                         }
                         Rectangle {
@@ -142,7 +174,7 @@ Popup {
                 RowLayout {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 45
-                    Layout.leftMargin: 16
+                    Layout.leftMargin: 24
                     Layout.rightMargin: 16
                     spacing: 6
                     Repeater {
@@ -158,6 +190,7 @@ Popup {
                             Layout.preferredWidth: 32
                             Layout.preferredHeight: 32
                             enabled: modelData.action === "chat" || modelData.action === "org"
+                            opacity: enabled ? 1 : 0.55
                             background: Rectangle {
                                 radius: 3
                                 color: parent.hovered && parent.enabled ? root.theme.brandWash : "transparent"
@@ -173,8 +206,8 @@ Popup {
                                 Rectangle {
                                     anchors.centerIn: parent
                                     visible: modelData.action === "linkedin"
-                                    width: 14; height: 14; radius: 2
-                                    color: "#0a66c2"
+                                    width: 16; height: 16; radius: 2
+                                    color: root.theme.linkedinBrand
                                     Text { anchors.centerIn: parent; text: "in"; color: "white"; font.pixelSize: 10; font.bold: true }
                                 }
                             }
@@ -203,6 +236,9 @@ Popup {
                 width: body.availableWidth - 28
                 x: 14
                 spacing: 0
+
+                // React's profile card body uses p-3.5 before its quick message form.
+                Item { width: 1; height: 14 }
 
                 Column {
                     visible: root.organizationView
@@ -251,18 +287,20 @@ Popup {
                         placeholderText: root.tr("profile-hover.quickMessage", "Enviar uma mensagem rápida")
                         color: root.theme.appText
                         placeholderTextColor: root.theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         selectByMouse: true
                         onTextEdited: root.quickMessageStatus = ""
-                        background: Rectangle { radius: 3; color: root.theme.surface1; border.color: root.theme.line }
+                        background: Rectangle { radius: 3; color: root.theme.profileQuickMessageBackground; border.color: root.theme.line }
                         Keys.onReturnPressed: root.sendQuickMessage()
                     }
                     ToolButton {
+                        id: quickSendButton
                         Layout.preferredWidth: 32
                         Layout.preferredHeight: 32
                         enabled: quickMessage.text.trim().length > 0
-                        background: Rectangle { radius: 3; color: parent.enabled ? root.theme.brandWash : "transparent" }
-                        contentItem: FluentIcon { anchors.centerIn: parent; name: "ArrowUpRegular"; tone: root.iconTone(); iconSize: 17 }
+                        background: Item {}
+                        contentItem: FluentIcon { anchors.centerIn: parent; name: "SendRegular"; tone: root.iconTone(); iconSize: 17 }
+                        HoverHandler { cursorShape: quickSendButton.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                         ToolTip.text: root.tr("profile-hover.sendQuickMessage", "Enviar mensagem")
                         ToolTip.visible: hovered
                         onClicked: root.sendQuickMessage()
@@ -296,7 +334,7 @@ Popup {
                                 Layout.preferredWidth: 16; Layout.preferredHeight: 16
                                 Rectangle {
                                     anchors.centerIn: parent
-                                    width: 12; height: 12; radius: 6
+                                    width: 14; height: 14; radius: 7
                                     color: !root.profile ? root.theme.muted
                                         : root.profile.presence === "online" ? root.theme.chatPresenceAvailable
                                         : root.profile.presence === "busy" ? root.theme.chatPresenceBusy
@@ -308,8 +346,26 @@ Popup {
                                 Layout.fillWidth: true
                                 topPadding: 10; bottomPadding: 10
                                 spacing: 2
-                                Text { text: root.presenceLabel(); color: root.theme.chatRowUnread; font.pixelSize: 12; font.weight: Font.DemiBold; wrapMode: Text.Wrap; width: parent.width }
-                                Text { text: root.tr("profile-hover.currentPresence", "Presença atual do Teams"); color: root.theme.muted; font.pixelSize: 10; wrapMode: Text.Wrap; width: parent.width }
+                                Text {
+                                    text: root.profile && root.profile.presenceText ? root.profile.presenceText : root.presenceLabel()
+                                    color: root.theme.chatRowUnread; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    wrapMode: Text.Wrap; width: parent.width
+                                }
+                                Text {
+                                    visible: !!root.profile && !!root.profile.busyUntilText
+                                    text: root.profile ? root.profile.busyUntilText : ""
+                                    color: root.theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
+                                }
+                                Text {
+                                    visible: !!root.profile && !!root.profile.workingHoursText
+                                    text: root.profile ? root.profile.workingHoursText : ""
+                                    color: root.theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
+                                }
+                                Text {
+                                    visible: (!root.profile || (!root.profile.busyUntilText && !root.profile.workingHoursText)) && !!root.profile && root.profile.presence !== "offline"
+                                    text: root.tr("profile-hover.currentPresence", "Presença atual do Teams")
+                                    color: root.theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
+                                }
                             }
                         }
                         Rectangle { width: parent.width; height: 1; color: root.theme.line }
@@ -319,9 +375,11 @@ Popup {
                             FluentIcon { name: "ClockRegular"; tone: root.iconTone(); iconSize: 16 }
                             Text {
                                 Layout.fillWidth: true
-                                text: root.tr("profile-hover.localTime", "{time} · Seu horário local").replace("{time}", root.profile ? root.profile.localTime : "09:41")
+                                text: root.profile && root.profile.localTimeLabel
+                                    ? root.profile.localTimeLabel
+                                    : root.tr("profile-hover.localTime", "{time} · Seu horário local").replace("{time}", root.profile ? root.profile.localTime : "09:41")
                                 color: root.theme.appText
-                                font.pixelSize: 11
+                                font.pixelSize: 12
                                 topPadding: 9; bottomPadding: 9
                             }
                         }
@@ -336,21 +394,23 @@ Popup {
                     spacing: 5
                     Text { text: root.tr("profile-hover.profile", "Perfil") + "  ›"; color: root.theme.chatRowUnread; font.pixelSize: 12; font.weight: Font.DemiBold }
                     RowLayout {
+                        visible: !!root.profile && !!root.profile.email
                         width: parent.width - 12
                         spacing: 10
                         FluentIcon { name: "MailRegular"; tone: root.iconTone(); iconSize: 16 }
                         Text { Layout.fillWidth: true; text: root.profile ? root.profile.email : ""; color: root.theme.brandBright; font.pixelSize: 11; wrapMode: Text.WrapAnywhere }
                     }
                     RowLayout {
+                        visible: !!root.profile && !!root.profile.department && !!root.profile.jobTitle && root.profile.department !== root.profile.jobTitle
                         width: parent.width - 12
                         spacing: 10
                         FluentIcon { name: "BriefcaseRegular"; tone: root.iconTone(); iconSize: 16 }
-                        Text { Layout.fillWidth: true; text: root.profile ? root.profile.jobTitle : ""; color: root.theme.muted; font.pixelSize: 11; wrapMode: Text.Wrap }
+                        Text { Layout.fillWidth: true; text: root.profile ? root.profile.jobTitle : ""; color: root.theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap }
                     }
                     Button {
                         flat: true
                         text: root.tr(moreDetailsVisible ? "profile-hover.showLess" : "profile-hover.showMore", moreDetailsVisible ? "Mostrar menos" : "Mostrar mais")
-                        contentItem: Text { text: parent.text; color: root.theme.brandBright; font.pixelSize: 11; font.weight: Font.Medium; verticalAlignment: Text.AlignVCenter }
+                        contentItem: Text { text: parent.text; color: root.theme.brandBright; font.pixelSize: 12; font.weight: Font.Medium; verticalAlignment: Text.AlignVCenter }
                         background: Item {}
                         onClicked: root.moreDetailsVisible = !root.moreDetailsVisible
                     }
@@ -358,15 +418,17 @@ Popup {
                 }
                 Item { visible: !root.organizationView; width: 1; height: 12 }
                 Rectangle { visible: !root.organizationView; width: parent.width; height: 1; color: root.theme.line }
+                Item { visible: !root.organizationView; width: 1; height: 12 }
                 RowLayout {
                     visible: !root.organizationView
-                    width: parent.width
+                    x: 6
+                    width: parent.width - 12
                     spacing: 8
-                    Rectangle { width: 14; height: 14; radius: 2; color: "#0a66c2"; Text { anchors.centerIn: parent; text: "in"; color: "white"; font.pixelSize: 9; font.bold: true } }
+                    Rectangle { Layout.preferredWidth: 16; Layout.preferredHeight: 16; radius: 2; color: root.theme.linkedinBrand; Text { anchors.centerIn: parent; text: "in"; color: "white"; font.pixelSize: 10; font.bold: true } }
                     Text { text: root.tr("profile-hover.linkedinTitle", "LinkedIn"); color: root.theme.chatRowUnread; font.pixelSize: 12; font.weight: Font.DemiBold }
                     Item { Layout.fillWidth: true }
                 }
-                Text { visible: !root.organizationView; width: parent.width; text: root.tr("profile-hover.notProvided", "Não informado"); color: root.theme.muted; font.pixelSize: 11; topPadding: 4; bottomPadding: 4 }
+                Text { visible: !root.organizationView; x: 6; width: parent.width - 12; text: root.tr("profile-hover.notProvided", "Não informado"); color: root.theme.muted; font.pixelSize: 12; topPadding: 4; bottomPadding: 4 }
             }
         }
     }
