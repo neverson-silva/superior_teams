@@ -35,7 +35,7 @@ Identificar sempre o alvo ao reportar o MVP. Exemplos de escopo são **MVP Windo
 
 O funcionamento local da engine dispensa RTC. No mesmo processo, o laboratório pode alimentar o decoder com a saída do encoder, encaminhar frames ao compositor ou a um sink diagnóstico e passar PCM para reprodução local. Esses fluxos exercitam formatos, timestamps, filas e propriedade dos recursos pela API pública.
 
-Um host Tauri pode consumir a engine diretamente no backend Rust. O backend cria `MediaEngine::for_host()`, mantém as sessões e expõe comandos, status e eventos à UI. Frames, PCM e superfícies podem permanecer no código nativo. Para mostrar vídeo numa janela, o host conecta uma superfície nativa e cuida do ciclo de vida dela. A [fachada Rust](../../native-media-engine/crates/media-engine/src/lib.rs) já expõe os serviços, com cobertura de backend indicada por alvo nesta matriz.
+Um host Tauri pode consumir a engine diretamente no backend Rust. O backend cria `MediaEngine::for_host()`, mantém as sessões e expõe comandos, status e eventos à UI. Frames, PCM e superfícies podem permanecer no código nativo. Para mostrar vídeo numa janela, o host conecta uma superfície nativa e cuida do ciclo de vida dela. A [fachada Rust](../../crates/native-media-engine/crates/media-engine/src/lib.rs) já expõe os serviços, com cobertura de backend indicada por alvo nesta matriz.
 
 Para chamadas e reuniões pela rede, o Superior Teams usará a Native Media Engine junto com o crate externo `rtc`, uma implementação de WebRTC em Rust. O backend Tauri fará essa composição. A engine cuida de captura, processamento, codecs e reprodução. O crate fornece os protocolos WebRTC, incluindo ICE, DTLS e RTP/RTCP. O projeto delega esses protocolos ao crate e mantém a dependência de rede no host. [Documentação do crate rtc](https://docs.rs/rtc/latest/rtc/)
 
@@ -324,7 +324,7 @@ Atualização de 05/12: [run-40](evidence/linux/kde_wayland_pipewire/2026-12-05/
 | Compartilhamento | `SHR-001=P`; `SHR-002=P`; `SHR-003=P`; `SHR-004=P`; `SHR-005=P` | Portal KDE capturou o monitor interno e uma janela via MemFd; o soak de 15 min usou a janela Firefox junto ao monitor do sink, com 32.929 frames e skew máximo de 221 ms ([run-21](evidence/linux/kde_wayland_pipewire/2026-12-05/run-21.json), [run-61](evidence/linux/kde_wayland_pipewire/2026-12-05/run-61.json)). A pausa de 500 ms e a retomada receberam frame novo sem encerrar o consentimento ([run-01](evidence/linux/kde_wayland_pipewire/2026-12-06/run-01.json)). Negação/revogação, perda/fechamento da origem, cursor, movimento/oclusão, escala/resolução e hotplug externo ainda não foram validados. |
 | Qualidade | `QA-001=P`; `QA-002=P`; `QA-003=V`; `QA-005=P`; `QA-006=P`; `QA-007=P`; `QA-008=P` | Run-54 passou a suíte locked/all-targets: 258 aprovados, 0 falhas, 28 ignorados em 107 alvos; os 11 testes de permissão, fmt, Clippy estrito e build Release passaram ([run-54](evidence/linux/kde_wayland_pipewire/2026-12-06/run-54.json)). Run-34/35 comprovam limites do inventário e execução local do workflow; o runner GitHub hospedado ainda aguarda execução. Soaks físicos anteriores de câmera, mic, sink e Portal+A/V passaram; o combinado de 15 min segue em run-61. Run-50 mostrou o picker Firefox, mas expirou sem seleção; nenhum frame/bloco foi capturado e não havia stream de áudio Firefox no preflight ([run-50](evidence/linux/kde_wayland_pipewire/2026-12-06/run-50.json)). Pause/resume Portal e controle independente da faixa de áudio têm teste físico/contrato. A permissão Camera Portal tem contratos de cancelamento/cleanup, mas grant/revogação real, perda física da câmera, DMA-BUF direto via Portal, composição de fontes independentes, baseline de release e limitações visuais do KWin seguem pendentes. |
 
-Comandos dos ensaios físicos desta execução, no diretório `native-media-engine/`:
+Comandos dos ensaios físicos desta execução, no diretório `crates/native-media-engine/`:
 
 ```sh
 SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_stream_delivers_retained_mmap_frames_and_stops -- --ignored --exact --nocapture
@@ -393,12 +393,12 @@ A detecção não pode depender somente de `XDG_CURRENT_DESKTOP`, `XDG_SESSION_T
 
 ## Estratégia de testes e organização
 
-Os testes são externos ao código de produção e registrados explicitamente em `native-media-engine/tests/Cargo.toml`, conforme `native-media-engine/AGENTS.md`.
+Os testes são externos ao código de produção e registrados explicitamente em `crates/native-media-engine/tests/Cargo.toml`, conforme `crates/native-media-engine/AGENTS.md`.
 
 Árvore encontrada na auditoria:
 
 ```text
-native-media-engine/tests/
+crates/native-media-engine/tests/
   common/                         # contratos de capability, áudio, codec, lifecycle, frame e queue
   linux/                          # detectors, políticas e integrações Linux
     kde_wayland_pipewire/         # único perfil de runtime Linux presente hoje
@@ -409,7 +409,7 @@ native-media-engine/tests/
 Árvore alvo para manter perfis Linux independentes sem duplicar contratos neutros:
 
 ```text
-native-media-engine/tests/
+crates/native-media-engine/tests/
   common/
   linux/common/                   # fixtures de desktop, sessão, Portal, server e GPU
   linux/kde_pulseaudio/
@@ -512,7 +512,7 @@ A tabela localiza os IDs standalone e as respectivas evidências históricas. Re
 ## Atualização futura do checklist
 
 1. Antes de editar estado, verificar o código e a entrada de teste no manifest, não confiar no texto anterior deste arquivo.
-2. Implementar só a fatia autorizada no adapter dono; conservar contratos neutros e isolation rule de `native-media-engine/AGENTS.md`.
+2. Implementar só a fatia autorizada no adapter dono; conservar contratos neutros e isolation rule de `crates/native-media-engine/AGENTS.md`.
 3. Atualizar primeiro o ID atômico no ledger do OS/perfil que executou; uma execução Linux atualiza apenas o perfil observado.
 4. Registrar comando, OS/distro/versão, arquitetura, sessão, compositor, servidor de áudio, Portal, device/GPU/driver e nível de evidência em `TEST_MATRIX.md`/JSON.
 5. Atualizar a matriz resumida a partir dos checklists por alvo. Registrar mudanças nas limitações da engine em [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).

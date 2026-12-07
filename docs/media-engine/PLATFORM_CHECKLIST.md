@@ -354,12 +354,12 @@ A detecção não pode depender somente de `XDG_CURRENT_DESKTOP`, `XDG_SESSION_T
 
 ## Estratégia de testes e organização
 
-Todos os testes continuam externos ao código de produção e registrados explicitamente em `native-media-engine/tests/Cargo.toml`, conforme `native-media-engine/AGENTS.md`. Não mover nem alterar testes nesta tarefa documental.
+Todos os testes continuam externos ao código de produção e registrados explicitamente em `crates/native-media-engine/tests/Cargo.toml`, conforme `crates/native-media-engine/AGENTS.md`. Não mover nem alterar testes nesta tarefa documental.
 
 Árvore encontrada na auditoria:
 
 ```text
-native-media-engine/tests/
+crates/native-media-engine/tests/
   common/                         # contratos de capability, áudio, codec, lifecycle, frame e queue
   linux/                          # detectors, políticas e integrações Linux
     kde_wayland_pipewire/         # único perfil de runtime Linux presente hoje
@@ -370,7 +370,7 @@ native-media-engine/tests/
 Árvore alvo para manter perfis Linux independentes sem duplicar contratos neutros:
 
 ```text
-native-media-engine/tests/
+crates/native-media-engine/tests/
   common/
   linux/common/                   # fixtures de desktop, sessão, Portal, server e GPU
   linux/kde_pulseaudio/
@@ -475,7 +475,7 @@ Os nomes de seção são mantidos como trilha de origem para que nenhum tópico 
 ## Atualização futura do checklist
 
 1. Antes de editar estado, verificar o código e a entrada de teste no manifest, não confiar no texto anterior deste arquivo.
-2. Implementar só a fatia autorizada no adapter dono; conservar contratos neutros e isolation rule de `native-media-engine/AGENTS.md`.
+2. Implementar só a fatia autorizada no adapter dono; conservar contratos neutros e isolation rule de `crates/native-media-engine/AGENTS.md`.
 3. Atualizar primeiro o ID atômico no ledger do OS/perfil que executou; uma execução Linux atualiza apenas o perfil observado.
 4. Registrar comando, OS/distro/versão, arquitetura, sessão, compositor, servidor de áudio, Portal, device/GPU/driver e nível de evidência em `TEST_MATRIX.md`/JSON.
 5. Recalcular a matriz resumida deste documento a partir dos ledgers; atualizar `KNOWN_LIMITATIONS.md` e `MIGRATION_ROADMAP.md` somente quando a realidade/gate mudar.

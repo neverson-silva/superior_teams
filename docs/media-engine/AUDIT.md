@@ -118,7 +118,7 @@ Essas funções estão espalhadas pelo actor `call/mod.rs`, `signaling.rs`, `vid
 ## Próximos passos da auditoria
 
 1. Manter esta auditoria como baseline do app atual, sem transformar `src-tauri` em destino da primeira implementação.
-2. Definir em documentos a fronteira de um workspace `native-media-engine/` independente de Tauri, React, Graph e dos crates locais antigos.
+2. Definir em documentos a fronteira de um workspace `crates/native-media-engine/` independente de Tauri, React, Graph e dos crates locais antigos.
 3. Definir contratos de mídia, recursos GPU, capacidades e transportes antes de selecionar dependências concretas.
 4. Planejar um `media-engine-lab` independente para experimentar captura, áudio, codecs, GPU e render nativos em macOS.
 5. Documentar backends e testes Linux/Windows desde a arquitetura, mesmo que o primeiro hardware disponível para validação manual seja Mac.

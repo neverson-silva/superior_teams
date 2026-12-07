@@ -1,0 +1,100 @@
+//! Encoded speech and playout at the boundary of the standalone media engine.
+
+use std::sync::mpsc::Receiver;
+
+pub const OPUS_CLOCK_HZ: u32 = 48_000;
+pub const OPUS_CALL_FRAME_SAMPLES: u32 = OPUS_CLOCK_HZ / 50;
+pub const MAX_OPUS_CALL_BYTES: usize = 1200;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NoiseSuppression {
+    #[default]
+    Auto,
+    Low,
+    Off,
+}
+
+impl NoiseSuppression {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "auto" => Some(Self::Auto),
+            "low" => Some(Self::Low),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VoiceProcessingSettings {
+    pub noise_suppression: NoiseSuppression,
+    /// Preserves music dynamics by bypassing speech noise suppression.
+    pub music_mode: bool,
+}
+
+#[derive(Debug)]
+pub enum CallAudioError {
+    Unavailable,
+    PermissionDenied,
+    Backend(String),
+}
+
+impl std::fmt::Display for CallAudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("voice media is unavailable on this host"),
+            Self::PermissionDenied => f.write_str("microphone permission denied or revoked"),
+            Self::Backend(error) => f.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for CallAudioError {}
+
+#[derive(Debug, PartialEq)]
+pub struct VoicePacket {
+    pub payload: Vec<u8>,
+    /// Monotonic capture time expressed in 48 kHz Opus ticks. Wraps at 2^32.
+    pub timestamp: u32,
+    pub rms: f32,
+}
+
+pub trait VoiceCapture {
+    /// Returns an owned Opus access unit if one is ready.
+    fn next_opus(&mut self) -> Result<Option<VoicePacket>, CallAudioError>;
+
+    /// Updates speech processing without reopening the native input device.
+    fn set_processing(&mut self, settings: VoiceProcessingSettings) -> Result<(), CallAudioError>;
+
+    /// Mixes system output into the encoded voice stream when the adapter
+    /// supports a native synchronized input. The default is unsupported.
+    fn set_system_audio_mix(&mut self, _enabled: bool) -> Result<(), CallAudioError> {
+        Err(CallAudioError::Unavailable)
+    }
+}
+
+pub trait VoicePlayback {
+    /// Accepts an Opus access unit. Under pressure the adapter may discard
+    /// audio after decoding, keeping its codec state and latency bounded.
+    fn play_opus(&mut self, input: &[u8]) -> Result<(), CallAudioError>;
+}
+
+/// An outbound media port. The host handles packet transport and identity.
+pub trait CallAudioPort {
+    fn request_voice_capture_access(&self) -> Result<Receiver<bool>, CallAudioError>;
+    fn open_voice_capture(
+        &self,
+        device_id: Option<&str>,
+        processing: VoiceProcessingSettings,
+    ) -> Result<Box<dyn VoiceCapture>, CallAudioError>;
+    /// Opens system-output capture and returns the same bounded Opus voice
+    /// packets as microphone capture. Platforms may request their native
+    /// recording consent while opening this stream.
+    fn open_system_voice_capture(&self) -> Result<Box<dyn VoiceCapture>, CallAudioError> {
+        Err(CallAudioError::Unavailable)
+    }
+    fn open_voice_playback(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<Box<dyn VoicePlayback>, CallAudioError>;
+}

@@ -29,7 +29,7 @@ A auditoria estática consultou o repositório upstream `GStreamer/gstreamer`, c
 
 1. Ler este mapa e o código upstream correspondente ao caminho alterado.
 2. Registrar qual problema do lifecycle/negociação/ownership o padrão resolve e a diferença relevante entre C/Objective-C e Rust.
-3. Implementar somente em `native-media-engine/crates/media-platform/src/macos/**`, exceto por ligação mínima na fachada/manifests/documentação.
-4. Manter cada teste em arquivo próprio sob `native-media-engine/tests/macos/**`; testes comuns ficam em `tests/common/**` apenas quando o contrato é realmente neutro de plataforma.
+3. Implementar somente em `crates/native-media-engine/crates/media-platform/src/macos/**`, exceto por ligação mínima na fachada/manifests/documentação.
+4. Manter cada teste em arquivo próprio sob `crates/native-media-engine/tests/macos/**`; testes comuns ficam em `tests/common/**` apenas quando o contrato é realmente neutro de plataforma.
 5. Validar primeiro contratos determinísticos e depois a API/dispositivo macOS necessário. Se hardware não aparecer, aguardar o intervalo documentado e repetir de forma limitada; não declarar validação física a partir de fixtures.
 6. Atualizar `TEST_MATRIX.md`, `PLATFORM_CHECKLIST.md` e `KNOWN_LIMITATIONS.md` com a evidência exata e com qualquer cenário não executável neste host.

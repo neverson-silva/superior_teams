@@ -10,7 +10,7 @@
 
 ## Evidência estática do Teams instalado
 
-O bundle analisado é o Microsoft Teams com identificador `com.microsoft.teams2`. Os recursos `trusted-ui/hashed-assets` incluem chunks locais comprimidos; o código analisado não equivale à implementação completa do serviço de reunião.
+O bundle analisado é o Microsoft Teams com identificador `com.microsoft.teams2`. Os recursos `trusted-crates/app-desktop/hashed-assets` incluem chunks locais comprimidos; o código analisado não equivale à implementação completa do serviço de reunião.
 
 REA analisou estaticamente o chunk `6981-3087cb88a31a16cf.js.gz` (descomprimido somente em `/tmp`). O parser observou 49.795 nós AST, 59 módulos e 107 fatos no resumo selecionado, mas a cobertura semântica ficou parcial e limitada por orçamento. Entre os símbolos desse chunk constam:
 

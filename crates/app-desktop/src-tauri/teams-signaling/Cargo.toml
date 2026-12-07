@@ -1,0 +1,19 @@
+[package]
+name = "superiorteams-teams-signaling"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chatsvc = { path = "../../../../rusty-teams-main/crates/chatsvc" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+session = { path = "../../../../rusty-teams-main/crates/session" }
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }

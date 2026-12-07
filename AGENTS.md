@@ -1,0 +1,1 @@
+Nunca jamais editar arquivos de better-teams/ ou rusty-teams-main

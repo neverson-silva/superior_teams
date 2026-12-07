@@ -1,0 +1,443 @@
+[package]
+name = "superiorteams-media-engine-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+build = "build.rs"
+
+[dependencies]
+
+[dev-dependencies]
+superiorteams-media-core = { path = "../crates/media-core" }
+superiorteams-media-engine = { path = "../crates/media-engine" }
+superiorteams-media-engine-lab = { path = "../crates/media-engine-lab" }
+superiorteams-media-application = { path = "../crates/media-application" }
+superiorteams-media-platform = { path = "../crates/media-platform", features = ["test-fault-injection"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+futures-util = "0.3.31"
+pipewire = "0.10.1"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+superiorteams-media-core = { path = "../crates/media-core" }
+superiorteams-media-platform = { path = "../crates/media-platform" }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "HostTime", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDictionary", "CFNumber", "CFString", "objc2"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "libc", "objc2"] }
+libc = "0.2"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[[test]]
+name = "capability_contracts"
+path = "common/capability_contracts.rs"
+
+[[test]]
+name = "audio_contracts"
+path = "common/audio_contracts.rs"
+
+[[test]]
+name = "clock_synchronization"
+path = "common/clock_synchronization.rs"
+
+[[test]]
+name = "codec_contracts"
+path = "common/codec_contracts.rs"
+
+[[test]]
+name = "lifecycle_contracts"
+path = "common/lifecycle_contracts.rs"
+
+[[test]]
+name = "screen_capture_pause_resume_contracts"
+path = "common/screen_capture_pause_resume.rs"
+
+[[test]]
+name = "screen_audio_capture_contracts"
+path = "common/screen_audio_capture.rs"
+
+[[test]]
+name = "screen_audio_snapshot_contracts"
+path = "common/screen_audio_snapshot.rs"
+
+[[test]]
+name = "selection_and_transfer_contracts"
+path = "common/selection_and_transfer_contracts.rs"
+
+[[test]]
+name = "video_frame_contracts"
+path = "common/video_frame_contracts.rs"
+
+[[test]]
+name = "video_queue_contracts"
+path = "common/video_queue_contracts.rs"
+
+[[test]]
+name = "linux_runtime_detection"
+path = "linux/runtime_detection.rs"
+
+[[test]]
+name = "linux_desktop_hints"
+path = "linux/desktop_hints.rs"
+
+[[test]]
+name = "linux_compositor_detection"
+path = "linux/compositor_detection.rs"
+
+[[test]]
+name = "linux_x11_extensions"
+path = "linux/x11_extensions.rs"
+
+[[test]]
+name = "linux_audio_backend_detection"
+path = "linux/audio_backend_detection.rs"
+
+[[test]]
+name = "linux_live_runtime_probe"
+path = "linux/live_runtime_probe.rs"
+
+[[test]]
+name = "linux_kde_wayland_pipewire_session_probe"
+path = "linux/kde_wayland_pipewire/session_probe.rs"
+
+[[test]]
+name = "linux_kde_wayland_pipewire_portal_backend"
+path = "linux/kde_wayland_pipewire/portal_backend.rs"
+
+[[test]]
+name = "linux_gpu_vendor_detection"
+path = "linux/gpu_vendor_detection.rs"
+
+[[test]]
+name = "linux_vulkan_extensions"
+path = "linux/vulkan_extensions.rs"
+
+[[test]]
+name = "linux_vulkan_dmabuf_import"
+path = "linux/vulkan_dmabuf_import.rs"
+
+[[test]]
+name = "linux_h264_software_roundtrip"
+path = "linux/h264_software_roundtrip.rs"
+
+[[test]]
+name = "linux_vulkan_yuyv_to_nv12"
+path = "linux/vulkan_yuyv_to_nv12.rs"
+
+[[test]]
+name = "linux_vulkan_video_compositor"
+path = "linux/vulkan_video_compositor.rs"
+
+[[test]]
+name = "linux_v4l2_capture"
+path = "linux/v4l2_capture.rs"
+
+[[test]]
+name = "linux_screen_capture_route"
+path = "linux/screen_capture_route.rs"
+
+[[test]]
+name = "linux_portal_screen_capture"
+path = "linux/kde_wayland_pipewire/portal_screen_capture.rs"
+
+[[test]]
+name = "linux_portal_session_lifecycle"
+path = "linux/kde_wayland_pipewire/portal_session_lifecycle.rs"
+
+[[test]]
+name = "linux_permission_classification"
+path = "linux/permission_classification.rs"
+
+[[test]]
+name = "linux_h264_probe_policies"
+path = "linux/h264_probe_policies.rs"
+
+[[test]]
+name = "linux_vaapi_profile_parsing"
+path = "linux/vaapi_profile_parsing.rs"
+
+[[test]]
+name = "linux_vulkan_composition_clock_policy"
+path = "linux/vulkan_composition_clock_policy.rs"
+
+[[test]]
+name = "linux_pipewire_video_recovery_policy"
+path = "linux/pipewire_video_recovery_policy.rs"
+
+[[test]]
+name = "linux_benchmark_statistics"
+path = "linux/benchmark_statistics.rs"
+
+[[test]]
+name = "linux_pipewire_buffer_memory"
+path = "linux/kde_wayland_pipewire/pipewire_buffer_memory.rs"
+
+[[test]]
+name = "linux_pipewire_video_frames"
+path = "linux/kde_wayland_pipewire/pipewire_video_frames.rs"
+
+[[test]]
+name = "linux_pipewire_video_capture"
+path = "linux/kde_wayland_pipewire/pipewire_video_capture.rs"
+
+[[test]]
+name = "linux_pipewire_stream_recovery"
+path = "linux/kde_wayland_pipewire/pipewire_stream_recovery.rs"
+
+[[test]]
+name = "linux_pipewire_stream_target"
+path = "linux/kde_wayland_pipewire/pipewire_stream_target.rs"
+
+[[test]]
+name = "linux_pipewire_audio_capture"
+path = "linux/kde_wayland_pipewire/pipewire_audio_capture.rs"
+
+[[test]]
+name = "linux_pipewire_audio_playback"
+path = "linux/kde_wayland_pipewire/pipewire_audio_playback.rs"
+
+[[test]]
+name = "linux_pipewire_audio_recovery"
+path = "linux/kde_wayland_pipewire/pipewire_audio_recovery.rs"
+
+[[test]]
+name = "macos_gpu_inventory"
+path = "macos/gpu_inventory.rs"
+
+[[test]]
+name = "macos_camera_inventory"
+path = "macos/camera_inventory.rs"
+
+[[test]]
+name = "macos_audio_inventory"
+path = "macos/audio_inventory.rs"
+
+[[test]]
+name = "macos_permission_denial"
+path = "macos/permission_denial.rs"
+
+[[test]]
+name = "macos_audio_capture_lifecycle"
+path = "macos/audio_capture_lifecycle.rs"
+
+[[test]]
+name = "macos_system_audio_capture"
+path = "macos/system_audio_capture.rs"
+
+[[test]]
+name = "macos_screen_share_system_audio"
+path = "macos/screen_share_system_audio.rs"
+
+[[test]]
+name = "macos_audio_playback_lifecycle"
+path = "macos/audio_playback_lifecycle.rs"
+
+[[test]]
+name = "macos_audio_acoustic_loopback"
+path = "macos/audio_acoustic_loopback.rs"
+
+[[test]]
+name = "macos_retry_policy"
+path = "macos/retry_policy.rs"
+
+[[test]]
+name = "macos_screen_capture_inventory"
+path = "macos/screen_capture_inventory.rs"
+
+[[test]]
+name = "macos_screen_capture_lifecycle"
+path = "macos/screen_capture_lifecycle.rs"
+
+[[test]]
+name = "macos_media_clock_synchronization"
+path = "macos/media_clock_synchronization.rs"
+
+[[test]]
+name = "macos_screen_window_capture"
+path = "macos/screen_window_capture.rs"
+
+[[test]]
+name = "macos_screen_content_picker"
+path = "macos/screen_content_picker.rs"
+
+[[bin]]
+name = "macos-screen-window-capture"
+path = "macos/screen_window_capture_runner.rs"
+test = false
+
+[[bin]]
+name = "macos-screen-picker-capture"
+path = "macos/screen_content_picker_runner.rs"
+test = false
+
+[[test]]
+name = "macos_screen_capture_metal_pipeline"
+path = "macos/screen_capture_metal_pipeline.rs"
+
+[[test]]
+name = "macos_multi_display_capture"
+path = "macos/multi_display_capture.rs"
+
+[[test]]
+name = "macos_screen_capture_pause_resume"
+path = "macos/screen_capture_pause_resume.rs"
+
+[[test]]
+name = "macos_screen_display_hotplug"
+path = "macos/screen_display_hotplug.rs"
+
+[[test]]
+name = "macos_screen_window_lifecycle"
+path = "macos/screen_window_lifecycle.rs"
+
+[[bin]]
+name = "macos-screen-window-lifecycle"
+path = "macos/screen_window_lifecycle_runner.rs"
+test = false
+
+[[test]]
+name = "macos_camera_capture_lifecycle"
+path = "macos/camera_capture_lifecycle.rs"
+
+[[test]]
+name = "macos_camera_busy_state"
+path = "macos/camera_busy_state.rs"
+
+[[test]]
+name = "macos_camera_queue_pressure_cleanup"
+path = "macos/camera_queue_pressure_cleanup.rs"
+
+[[test]]
+name = "macos_preview_window_lifecycle"
+path = "macos/preview_window_lifecycle.rs"
+
+[[test]]
+name = "macos_camera_device_switch"
+path = "macos/camera_device_switch.rs"
+
+[[test]]
+name = "macos_camera_disconnect_hotplug"
+path = "macos/camera_disconnect_hotplug.rs"
+
+[[test]]
+name = "macos_camera_partial_startup_failure"
+path = "macos/camera_partial_startup_failure.rs"
+
+[[test]]
+name = "macos_audio_partial_startup_failure"
+path = "macos/audio_partial_startup_failure.rs"
+
+[[test]]
+name = "macos_screen_partial_startup_failure"
+path = "macos/screen_partial_startup_failure.rs"
+
+[[test]]
+name = "macos_camera_frame_transform"
+path = "macos/camera_frame_transform.rs"
+
+[[test]]
+name = "macos_camera_format_capture"
+path = "macos/camera_format_capture.rs"
+
+[[test]]
+name = "macos_camera_modes_fps_and_recovery"
+path = "macos/camera_modes_fps_and_recovery.rs"
+
+[[test]]
+name = "macos_camera_yuyv_capture"
+path = "macos/camera_yuyv_capture.rs"
+
+[[test]]
+name = "macos_yuyv_core_video_import"
+path = "macos/yuyv_core_video_import.rs"
+
+[[test]]
+name = "macos_metal_frame_import"
+path = "macos/metal_frame_import.rs"
+
+[[test]]
+name = "macos_iosurface_backing_policy"
+path = "macos/iosurface_backing_policy.rs"
+
+[[test]]
+name = "macos_metal_compute"
+path = "macos/metal_compute.rs"
+
+[[test]]
+name = "macos_p010_metal_compute"
+path = "macos/p010_metal_compute.rs"
+
+[[test]]
+name = "macos_p010_core_video_import"
+path = "macos/p010_core_video_import.rs"
+
+[[test]]
+name = "macos_p010_videotoolbox_roundtrip"
+path = "macos/p010_videotoolbox_roundtrip.rs"
+
+[[test]]
+name = "macos_p010_metal_compositor"
+path = "macos/p010_metal_compositor.rs"
+
+[[test]]
+name = "macos_metal_compositor"
+path = "macos/metal_compositor.rs"
+
+[[test]]
+name = "macos_mixed_format_metal_composition"
+path = "macos/mixed_format_metal_composition.rs"
+
+[[test]]
+name = "macos_camera_metal_pipeline"
+path = "macos/camera_metal_pipeline.rs"
+
+[[test]]
+name = "macos_colorimetry_selection"
+path = "macos/colorimetry_selection.rs"
+
+[[test]]
+name = "macos_color_metadata"
+path = "macos/color_metadata.rs"
+
+[[test]]
+name = "macos_hdr_screen_capture"
+path = "macos/hdr_screen_capture.rs"
+
+[[test]]
+name = "macos_video_toolbox_encoder"
+path = "macos/video_toolbox_encoder.rs"
+
+[[test]]
+name = "macos_video_toolbox_session"
+path = "macos/video_toolbox_session.rs"
+
+[[test]]
+name = "macos_compute_videotoolbox_pool"
+path = "macos/compute_videotoolbox_pool.rs"
+
+[[test]]
+name = "windows_media_foundation_inventory"
+path = "windows/media_foundation_inventory.rs"
+
+[[test]]
+name = "windows_media_foundation_camera_capture"
+path = "windows/media_foundation_camera_capture.rs"
+
+[[test]]
+name = "windows_media_foundation_codecs"
+path = "windows/media_foundation_codecs.rs"
+
+[[test]]
+name = "windows_graphics_capture"
+path = "windows/graphics_capture.rs"
+
+
+[[test]]
+name = "application_services"
+path = "common/application_services.rs"
