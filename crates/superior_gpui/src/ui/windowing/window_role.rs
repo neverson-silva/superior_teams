@@ -1,0 +1,204 @@
+use gpui::{AnyWindowHandle, App, Window, WindowKind, WindowOptions};
+
+use super::{
+    native_window,
+    window_chrome_policy::{WindowChromePolicy, WindowPlatform},
+};
+
+/// Product-level window intent, kept independent of GPUI's current window API.
+///
+/// GPUI 0.3.0 has `WindowKind::Dialog`, but no explicit owner or always-on-top
+/// option, and its dialog behavior is not a cross-platform app-modal policy.
+/// Keep product intent separate and apply the supported parts natively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowRole {
+    Main,
+    Splash,
+    Authentication,
+    LoginBrowser,
+    MeetingPrejoin,
+    LiveMeeting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowModality {
+    Modeless,
+    ApplicationModal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRelationship {
+    pub transient_owner: Option<WindowRole>,
+    pub modality: WindowModality,
+    pub topmost: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationIntentKind {
+    Authentication,
+    MeetingPrejoin,
+    Other,
+}
+
+impl WindowRole {
+    pub const fn relationship(self) -> WindowRelationship {
+        match self {
+            Self::Main => WindowRelationship {
+                transient_owner: None,
+                modality: WindowModality::Modeless,
+                topmost: false,
+            },
+            Self::Splash => WindowRelationship {
+                transient_owner: None,
+                modality: WindowModality::Modeless,
+                topmost: true,
+            },
+            Self::Authentication => WindowRelationship {
+                transient_owner: Some(Self::Splash),
+                modality: WindowModality::ApplicationModal,
+                topmost: false,
+            },
+            Self::LoginBrowser => WindowRelationship {
+                transient_owner: Some(Self::Authentication),
+                modality: WindowModality::ApplicationModal,
+                topmost: false,
+            },
+            Self::MeetingPrejoin => WindowRelationship {
+                transient_owner: Some(Self::Main),
+                modality: WindowModality::ApplicationModal,
+                topmost: false,
+            },
+            Self::LiveMeeting => WindowRelationship {
+                transient_owner: Some(Self::Main),
+                modality: WindowModality::Modeless,
+                topmost: false,
+            },
+        }
+    }
+
+    pub const fn gpui_kind(self) -> WindowKind {
+        self.gpui_kind_for_platform(WindowChromePolicy::current().platform)
+    }
+
+    /// Select the closest GPUI window kind for a platform.
+    pub const fn gpui_kind_for_platform(self, platform: WindowPlatform) -> WindowKind {
+        match (self, platform) {
+            // GPUI 0.3.0 creates an NSPanel for Floating, which its macOS window
+            // enumeration does not report as a main window. Keep these windows
+            // listable; native_window still applies their topmost and modal policy.
+            (Self::Splash | Self::Authentication, WindowPlatform::MacOs) => WindowKind::Normal,
+            (Self::Main, _) => WindowKind::Normal,
+            (Self::Splash, _) => WindowKind::PopUp,
+            (
+                Self::Authentication
+                | Self::LoginBrowser
+                | Self::MeetingPrejoin
+                | Self::LiveMeeting,
+                _,
+            ) => WindowKind::Floating,
+        }
+    }
+
+    /// Apply the closest public GPUI 0.3.0 window kind for this product role.
+    ///
+    /// Wayland `Floating` still uses GPUI's focused-window parent, since the
+    /// raw handle exposes a wl_surface and GPUI owns the xdg_toplevel role.
+    pub fn configure_options(self, options: &mut WindowOptions) {
+        options.kind = self.gpui_kind();
+    }
+
+    /// Apply platform hints after GPUI has created the native window. Keep the
+    /// GPUI kind as the fallback when an owner or a platform API is unavailable.
+    pub fn configure_native(
+        self,
+        window: &mut Window,
+        owner: Option<AnyWindowHandle>,
+        cx: &mut App,
+    ) {
+        // The caller may be inside an update of the owner window. Defer until
+        // GPUI returns both windows to the app so their handles are borrowable.
+        window.defer(cx, move |window, cx| {
+            let relationship = self.relationship();
+            let apply = |owner: Option<&Window>| {
+                native_window::apply(
+                    window,
+                    owner,
+                    relationship.topmost,
+                    relationship.modality == WindowModality::ApplicationModal,
+                )
+            };
+            let result =
+                if let Some(owner) = owner.filter(|_| relationship.transient_owner.is_some()) {
+                    owner
+                        .update(cx, |_, owner, _| apply(Some(owner)))
+                        .unwrap_or_else(|_| apply(None))
+                } else {
+                    apply(None)
+                };
+            if let Err(error) = result {
+                eprintln!("Could not apply native settings for {self:?}: {error}");
+            }
+            if relationship.modality == WindowModality::ApplicationModal {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = native_window::begin_modal(window) {
+                    eprintln!(
+                        "Could not register AppKit modal input filtering for {self:?}: {error}"
+                    );
+                }
+                let modal_handle = window.window_handle();
+                for target_handle in cx.windows() {
+                    if target_handle == modal_handle {
+                        continue;
+                    }
+                    match target_handle.update(cx, |_, target, _| {
+                        native_window::block_for_modal(window, target)
+                    }) {
+                        Ok(Err(error)) => {
+                            eprintln!("Could not block a window for {self:?}: {error}");
+                        }
+                        Err(error) => {
+                            eprintln!("Could not access a window for {self:?}: {error}");
+                        }
+                        Ok(Ok(())) => {}
+                    }
+                }
+            }
+        });
+    }
+
+    /// Use native hide/show only when the backend exposes a stable window
+    /// operation; Wayland falls back to GPUI's remove/reopen lifecycle.
+    pub fn set_native_visible(window: &Window, visible: bool) -> Result<bool, String> {
+        native_window::set_visible(window, visible)
+    }
+
+    /// Restore native modal targets and detach a transient relationship before
+    /// GPUI destroys the native window.
+    pub fn release_native_window(window: &Window) {
+        if let Err(error) = native_window::release_modal(window) {
+            eprintln!("Could not release native modal state: {error}");
+        }
+        if let Err(error) = native_window::detach_owner(window) {
+            eprintln!("Could not detach native window owner: {error}");
+        }
+    }
+
+    /// Clear a stale platform modal filter after the last application-modal
+    /// window has closed. GPUI 0.3.0 does not expose native AppKit modality.
+    pub fn clear_native_modal_state() {
+        if let Err(error) = native_window::clear_modal_state() {
+            eprintln!("Could not clear native modal state: {error}");
+        }
+    }
+
+    pub const fn allows_application_intent(self, intent: ApplicationIntentKind) -> bool {
+        match (self, intent) {
+            (Self::Authentication | Self::LoginBrowser, ApplicationIntentKind::Authentication) => {
+                true
+            }
+            (Self::MeetingPrejoin, ApplicationIntentKind::MeetingPrejoin) => true,
+            (Self::Main | Self::Splash | Self::LiveMeeting, _) => true,
+            _ => false,
+        }
+    }
+}

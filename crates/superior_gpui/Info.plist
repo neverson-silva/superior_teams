@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>SuperiorTeamsGpui</string>
+	<key>CFBundleExecutable</key>
+	<string>superior-teams-gpui</string>
+	<key>CFBundleIconFile</key>
+	<string>icon.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.example.SuperiorTeamsGpui</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>SuperiorTeamsGpui</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>10.15</string>
+	<key>NSCameraUsageDescription</key>
+	<string>O Superior Teams usa a câmera para mostrar sua prévia antes de uma reunião.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>O Superior Teams usa o microfone para verificar o acesso ao áudio antes de uma reunião.</string>
+</dict>
+</plist>

@@ -619,9 +619,8 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
                         self.background_effect_retry_after = None;
                     }
                     Err(detail) => {
-                        self.background_effect_retry_after = Some(
-                            std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        );
+                        self.background_effect_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                         if !self.background_effect_failure_reported {
                             self.processing_notice = Some(format!(
                                 "O efeito de fundo não pôde iniciar; a câmera continua disponível. {detail}"
@@ -703,9 +702,8 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
                     self.background_effect_retry_after = None;
                 }
                 Err(detail) => {
-                    self.background_effect_retry_after = Some(
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                    );
+                    self.background_effect_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                     if !self.background_effect_failure_reported {
                         self.processing_notice = Some(format!(
                             "O efeito de fundo não pôde iniciar; a câmera continua disponível. {detail}"
@@ -739,9 +737,8 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
                             } else {
                                 "O desfoque de fundo não pôde continuar"
                             };
-                            self.processing_notice = Some(format!(
-                                "{effect}; a câmera continua disponível. {detail}"
-                            ));
+                            self.processing_notice =
+                                Some(format!("{effect}; a câmera continua disponível. {detail}"));
                             self.background_effect_failure_reported = true;
                         }
                         None

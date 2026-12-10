@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+case "${1:-}" in
+    -h|--help)
+        cat <<'HELP'
+Uso: ./dev [--watch|--hot-reload|--no-watch] [opções]
+
+Sem argumentos, inicia dx serve com hot patch GPUI habilitado.
+  --watch, --hot-reload  Ativa explicitamente hot reload.
+  --no-watch             Usa cargo run sem watcher.
+  --help                 Mostra esta ajuda.
+HELP
+        exit 0
+        ;;
+    --watch|--hot-reload)
+        shift
+        ;;
+    --no-watch|--no-hot-reload|--plain)
+        shift
+        exec cargo run --bin superior-teams-gpui -- "$@"
+        ;;
+esac
+
+if ! command -v dx >/dev/null 2>&1; then
+    printf '%s\n' 'Instale o dx 0.7.10: https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10' >&2
+    exit 127
+fi
+
+# dx 0.7 invalidates the old .fingerprint directory before capturing the linker
+# arguments. Cargo 1.100 moved the fingerprints into per-package directories.
+export __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1
+exec dx serve --desktop --renderer native --hot-reload true --hot-patch \
+    --bin superior-teams-gpui --profile hot-reload --features hot-reload \
+    --cargo-args=--locked "$@"
+

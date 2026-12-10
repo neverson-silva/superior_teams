@@ -1,0 +1,233 @@
+use super::*;
+
+impl Database {
+    pub async fn save_current_user_id(&self, id: String) -> Result<(), AppError> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO app_metadata(key,value) VALUES('current_user_id',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn current_user_id(&self) -> Result<Option<String>, AppError> {
+        self.run(|connection| {
+            connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(AppError::from)
+        })
+        .await
+    }
+
+    pub async fn save_current_user_profile(
+        &self,
+        profile: CurrentUserProfile,
+    ) -> Result<(), AppError> {
+        self.run(move |connection| {
+            let value = serde_json::to_string(&profile)
+                .map_err(|error| AppError::new("current_user_profile_encode", error.to_string()))?;
+            connection.execute(
+                "INSERT INTO app_metadata(key,value) VALUES('current_user_profile',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [value.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn cached_current_user_profile(
+        &self,
+    ) -> Result<Option<CurrentUserProfile>, AppError> {
+        self.run(|connection| {
+            let current_user_id = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let value = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_profile'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let profile = value
+                .map(|value| {
+                    serde_json::from_str(&value).map_err(|error| {
+                        AppError::new("current_user_profile_cache_invalid", error.to_string())
+                    })
+                })
+                .transpose()?;
+            if profile.is_some() {
+                return Ok(profile);
+            }
+            let Some(id) = current_user_id else {
+                return Ok(None);
+            };
+            // Existing databases can contain the account ID and its sent
+            // messages without the newer full profile snapshot. Reuse the
+            // verified sender label for the self chat and profile menu while
+            // network identity fields are being restored.
+            let display_name = connection
+                .query_row(
+                    "SELECT sender_name FROM messages
+                     WHERE is_mine=1 AND trim(sender_name) != ''
+                     ORDER BY created_at DESC LIMIT 1",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(display_name.map(|display_name| CurrentUserProfile {
+                id,
+                display_name: Some(display_name),
+                mail: None,
+                user_principal_name: None,
+            }))
+        })
+        .await
+    }
+
+    pub async fn set_last_selected_chat_id(&self, chat_id: String) -> Result<(), AppError> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO app_metadata(key,value) VALUES('last_selected_chat_id',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [chat_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn last_selected_chat_id(&self) -> Result<Option<String>, AppError> {
+        self.run(|connection| {
+            connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='last_selected_chat_id'",
+                    (),
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(AppError::from)
+        })
+        .await
+    }
+
+    pub async fn cached_profile_photos(
+        &self,
+        user_ids: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, Option<String>>, AppError> {
+        self.run(move |connection| {
+            let mut photos = std::collections::HashMap::with_capacity(user_ids.len());
+            let mut statement = connection.prepare_cached(
+                "SELECT data_url FROM profile_photos WHERE user_id=?1
+                     AND (data_url IS NOT NULL OR updated_at >= unixepoch()-600)",
+            )?;
+            for user_id in user_ids {
+                if let Some(photo) = statement
+                    .query_row([user_id.as_str()], |row| row.get::<_, Option<String>>(0))
+                    .optional()?
+                {
+                    photos.insert(user_id, photo);
+                }
+            }
+            Ok(photos)
+        })
+        .await
+    }
+
+    pub async fn save_profile_photos(
+        &self,
+        photos: std::collections::HashMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        self.write_profile_photos(None, photos).await
+    }
+
+    pub(crate) async fn save_account_profile_photos(
+        &self,
+        account_id: String,
+        photos: std::collections::HashMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        self.write_profile_photos(Some(account_id), photos).await
+    }
+
+    pub async fn account_profile_photo_hydration_complete(
+        &self,
+        account_id: String,
+    ) -> Result<bool, AppError> {
+        self.run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_metadata
+                     WHERE key='profile_photo_splash_hydration_account' AND value=?1)",
+                    [account_id],
+                    |row| row.get(0),
+                )
+                .map_err(AppError::from)
+        })
+        .await
+    }
+
+    pub async fn mark_account_profile_photo_hydration_complete(
+        &self,
+        account_id: String,
+    ) -> Result<bool, AppError> {
+        self.run(move |connection| {
+            let transaction = connection.transaction()?;
+            let matches: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND value=?1)",
+                [account_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !matches {
+                return Ok(false);
+            }
+            transaction.execute(
+                "INSERT INTO app_metadata(key,value) VALUES('profile_photo_splash_hydration_account',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [account_id],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn write_profile_photos(
+        &self,
+        account_id: Option<String>,
+        photos: std::collections::HashMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        self.run(move |connection| {
+            let transaction = connection.transaction()?;
+            if let Some(account) = account_id {
+                let matches: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND value=?1)",
+                    [account], |row| row.get(0),
+                )?;
+                if !matches { return Ok(()); }
+            }
+            let now = chrono::Utc::now().timestamp();
+            for (user_id, data_url) in photos {
+                transaction.execute(
+                    "INSERT INTO profile_photos(user_id,data_url,updated_at) VALUES(?1,?2,?3)
+                     ON CONFLICT(user_id) DO UPDATE SET data_url=excluded.data_url,updated_at=excluded.updated_at",
+                    params![user_id.to_ascii_lowercase(), data_url, now],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(())
+        }).await
+    }
+}

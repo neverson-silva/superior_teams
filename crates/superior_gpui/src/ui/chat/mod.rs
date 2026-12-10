@@ -1,0 +1,9812 @@
+//! Chat, call, profile and conversation views migrated from Qt. Each source
+//! QML component has a correspondingly named GPUI module in this directory.
+mod calls_sidebar;
+mod chat_context_menu;
+mod chat_conversation_window;
+mod chat_list;
+mod chat_list_item;
+mod chat_members_dialog;
+mod chat_profile_hover_card;
+mod chat_section_action;
+mod chat_section_manager_dialog;
+mod circular_avatar_effect;
+mod fluent_glyph;
+mod message_attachment_preview_dialog;
+mod message_composer;
+mod message_content_view;
+mod message_delivery_status;
+mod message_image_tile;
+mod message_link_preview;
+mod message_timeline;
+mod presence_badge;
+mod sidebar_label;
+mod sidebar_scrollbar;
+mod user_profile_dialog;
+
+pub use calls_sidebar::CallsSidebar;
+pub use chat_context_menu::{ChatContextMenu, ChatMenuAction};
+pub use chat_conversation_window::{
+    ChatConversationWindow, ChatConversationWindowIntent, DetachedChatApp, DetachedSharedFile,
+};
+pub use chat_list::ChatList;
+pub use chat_list_item::ChatListItem;
+pub(super) use chat_list_item::avatar_image_source;
+pub use chat_members_dialog::ChatMembersDialog;
+pub use chat_profile_hover_card::{ChatProfileHoverCard, ChatProfileHoverCardIntent, HoverProfile};
+pub use chat_section_action::ChatSectionAction;
+pub use chat_section_manager_dialog::ChatSectionManagerDialog;
+pub use circular_avatar_effect::CircularAvatarEffect;
+pub use fluent_glyph::FluentGlyph;
+pub use message_attachment_preview_dialog::{
+    MessageAttachmentPreviewDialog, MessageAttachmentPreviewDialogIntent,
+};
+pub use message_composer::MessageComposer;
+pub use message_content_view::MessageContentView;
+pub use message_content_view::{MessageAttachmentPreviewRequest, ProtectedMessageImageRequest};
+pub use message_delivery_status::MessageDeliveryStatus;
+pub use message_image_tile::MessageImageTile;
+pub use message_link_preview::MessageLinkPreview;
+pub use presence_badge::PresenceBadge;
+pub(super) use presence_badge::badge as avatar_presence_badge;
+pub use user_profile_dialog::{UserProfileDialog, UserProfileDialogIntent};
+
+use crate::ui::shared::StyledToolTip;
+use crate::ui::teams::{TeamTextArea, TeamTextField};
+use crate::ui::{
+    i18n::{Locale, tr},
+    theme::{Theme, chat_layout},
+};
+use chrono::{DateTime, Local};
+use gpui::{
+    Animation, AnimationExt, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Render,
+    Focusable, ScrollHandle, ScrollWheelEvent, SharedString, Window, div, ease_out_quint, prelude::*,
+    px, rgb,
+};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
+
+/// Chat list projection. It mirrors the roles consumed by ChatList.qml.
+#[derive(Clone, Debug, Default)]
+pub struct ConversationViewModel {
+    pub chat_id: String,
+    pub title: String,
+    pub preview: String,
+    pub typing_names: String,
+    pub profile_id: String,
+    pub initials: String,
+    pub tint: u32,
+    pub time: String,
+    pub unread: String,
+    pub unread_known: bool,
+    pub mention: bool,
+    pub last_message_at: String,
+    pub effective_activity_at: String,
+    pub catalog_order: Option<i64>,
+    pub group: bool,
+    pub muted: bool,
+    pub meeting: bool,
+    pub active_meeting: bool,
+    pub presence: String,
+    pub draft: bool,
+    pub section_id: String,
+    pub members: Vec<String>,
+    pub has_custom_avatar: bool,
+}
+
+/// Cached photo and roster data for the avatar of one conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatAvatarData {
+    pub members: Vec<ChatAvatarMember>,
+    pub profile_photo: Option<String>,
+    pub custom_avatar: Option<String>,
+    pub presence: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatAvatarMember {
+    pub user_id: String,
+    pub display_name: String,
+    pub photo: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChatSectionViewModel {
+    pub section_id: String,
+    pub title: String,
+    pub kind: String,
+    pub expanded: bool,
+    pub chat_ids: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ChatWebsiteTab {
+    app_name: String,
+    site_url: String,
+    app_type: String,
+}
+#[derive(Clone, Debug, Default)]
+pub struct ChatMemberViewModel {
+    pub user_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub initials: String,
+    pub tint: u32,
+}
+/// A message projection that contains presentation-ready content from the app core.
+#[derive(Clone, Debug, Default)]
+pub struct ChatMessage {
+    pub id: String,
+    pub created_at: String,
+    pub sender_id: String,
+    pub author: String,
+    pub initials: String,
+    pub tint: u32,
+    pub time: String,
+    pub date: String,
+    pub body: String,
+    pub content_json: String,
+    pub mine: bool,
+    pub important: bool,
+    pub reaction: Option<String>,
+    pub has_attachment: bool,
+    pub delivery_state: String,
+    pub read_receipt_state: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMention {
+    pub start: usize,
+    pub length: usize,
+    pub user_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatAttachment {
+    pub name: String,
+    pub path: String,
+    pub kind: ChatAttachmentKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatAttachmentKind {
+    Image,
+    #[default]
+    File,
+}
+
+#[derive(Clone, Debug)]
+struct SavedMessage {
+    chat_title: String,
+    author: String,
+    time: String,
+    body: String,
+    message_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MentionItem {
+    author: String,
+    chat_title: String,
+    kind: String,
+    time: String,
+    body: String,
+    read: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MentionQuery {
+    start: usize,
+    end: usize,
+    chat_id: String,
+}
+
+/// Typed chat intents for the application layer. The shell connects these to
+/// existing use cases; this view does not perform I/O itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatAction {
+    OpenChat {
+        chat_id: String,
+        title: String,
+    },
+    StartCall {
+        chat_id: String,
+        video: bool,
+    },
+    OpenCalendar,
+    ScheduleMeeting,
+    ChatListWidthChanged(f32),
+    JoinMeeting {
+        title: String,
+    },
+    OpenMembers {
+        chat_id: String,
+    },
+    RequestGroupAvatarMembers {
+        chat_id: String,
+    },
+    OpenDetachedChat {
+        chat_id: String,
+        title: String,
+    },
+    OpenWorkflows {
+        chat_id: String,
+    },
+    CopyChatLink {
+        chat_id: String,
+    },
+    LoadUnreadStates {
+        chat_ids: Vec<String>,
+    },
+    SendMessage {
+        chat_id: String,
+        client_message_id: String,
+        body: String,
+        mentions: Vec<ChatMention>,
+        important: bool,
+        attachment: Option<ChatAttachment>,
+    },
+    AttachFile {
+        kind: ChatAttachmentKind,
+    },
+    AddReaction {
+        chat_id: String,
+        message_id: String,
+        reaction: String,
+    },
+    MarkRead {
+        chat_id: String,
+    },
+    MarkUnread {
+        chat_id: String,
+    },
+    MuteChat {
+        chat_id: String,
+    },
+    MoveToSection {
+        chat_id: String,
+        section_id: Option<String>,
+    },
+    MoveSection {
+        section_id: String,
+        target_id: String,
+    },
+    RenameSection {
+        section_id: String,
+        name: String,
+    },
+    DeleteSection {
+        section_id: String,
+    },
+    CreateSection {
+        title: String,
+    },
+    RemoveHistory {
+        chat_id: String,
+    },
+    HideChat {
+        chat_id: String,
+    },
+    LoadMore,
+    LoadOlderMessages {
+        chat_id: String,
+        before_created_at: String,
+        before_message_id: String,
+    },
+    LoadNewerMessages {
+        chat_id: String,
+        after_created_at: String,
+        after_message_id: String,
+    },
+    SearchConversation {
+        query: String,
+    },
+    OpenProfile {
+        user_id: String,
+        display_name: String,
+    },
+    OpenExternalUrl {
+        url: String,
+    },
+    OpenSharedFile {
+        name: String,
+    },
+    OpenAttachmentPreview {
+        request: MessageAttachmentPreviewRequest,
+    },
+    LoadMessageImage {
+        request: ProtectedMessageImageRequest,
+        retry: bool,
+    },
+    OpenConversationTab {
+        tab: String,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatFilter {
+    Chats,
+    Unread,
+    Meetings,
+}
+type ActionHandler = Rc<dyn Fn(ChatAction)>;
+
+fn message_projection_key(message: &ChatMessage) -> String {
+    if !message.id.is_empty() {
+        message.id.clone()
+    } else {
+        format!(
+            "local:{}:{}:{}:{}",
+            message.author, message.time, message.body, message.content_json
+        )
+    }
+}
+
+impl ChatView {
+    /// Qt `chatProfileForUser(senderId).photo` for message rows, limited to the
+    /// profile photos this view already received: the selected chat's avatar
+    /// roster and direct-chat profile photo.
+    fn message_sender_photo_sources(
+        &mut self,
+        chat: &ConversationViewModel,
+    ) -> HashMap<String, gpui::ImageSource> {
+        let mut photos: HashMap<String, String> = HashMap::new();
+        if let Some(avatar) = self.avatar_data.get(&chat.chat_id) {
+            for member in &avatar.members {
+                if let Some(photo) = member
+                    .photo
+                    .as_deref()
+                    .filter(|photo| !photo.trim().is_empty())
+                {
+                    photos
+                        .entry(normalize_message_sender(&member.user_id))
+                        .or_insert_with(|| photo.to_owned());
+                }
+            }
+            if !chat.group
+                && !chat.profile_id.trim().is_empty()
+                && let Some(photo) = avatar
+                    .profile_photo
+                    .as_deref()
+                    .filter(|photo| !photo.trim().is_empty())
+            {
+                photos
+                    .entry(normalize_message_sender(&chat.profile_id))
+                    .or_insert_with(|| photo.to_owned());
+            }
+        }
+        if self.sender_photo_images.len() > 96 {
+            self.sender_photo_images
+                .retain(|source, _| photos.values().any(|photo| photo.trim() == source));
+        }
+        photos
+            .into_iter()
+            .filter(|(user_id, _)| !user_id.is_empty())
+            .filter_map(|(user_id, photo)| {
+                chat_profile_hover_card::chat_photo_source(&photo, &mut self.sender_photo_images)
+                    .map(|source| (user_id, source))
+            })
+            .collect()
+    }
+}
+
+fn normalize_message_sender(sender: &str) -> String {
+    let normalized = sender.trim().to_lowercase();
+    normalized
+        .strip_prefix("8:orgid:")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn cubic_bezier_easing(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
+    move |x| {
+        let x = x.clamp(0.0, 1.0);
+        let mut t = x;
+        for _ in 0..8 {
+            let inverse = 1.0 - t;
+            let sample = 3.0 * inverse * inverse * t * x1 + 3.0 * inverse * t * t * x2 + t * t * t;
+            let slope = 3.0 * inverse * inverse * x1
+                + 6.0 * inverse * t * (x2 - x1)
+                + 3.0 * t * t * (1.0 - x2);
+            if slope.abs() < 0.0001 {
+                break;
+            }
+            t = (t - (sample - x) / slope).clamp(0.0, 1.0);
+        }
+        let inverse = 1.0 - t;
+        3.0 * inverse * inverse * t * y1 + 3.0 * inverse * t * t * y2 + t * t * t
+    }
+}
+
+fn compare_message_timeline(left: &ChatMessage, right: &ChatMessage) -> std::cmp::Ordering {
+    let left_time = DateTime::parse_from_rfc3339(&left.created_at).ok();
+    let right_time = DateTime::parse_from_rfc3339(&right.created_at).ok();
+    match (left_time, right_time) {
+        (Some(left_time), Some(right_time)) => left_time
+            .cmp(&right_time)
+            .then_with(|| left.id.cmp(&right.id)),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => left.id.cmp(&right.id),
+    }
+}
+
+fn compare_conversation_activity(
+    left: &ConversationViewModel,
+    right: &ConversationViewModel,
+) -> std::cmp::Ordering {
+    let left_at = DateTime::parse_from_rfc3339(&left.effective_activity_at).ok();
+    let right_at = DateTime::parse_from_rfc3339(&right.effective_activity_at).ok();
+    match (left_at, right_at) {
+        (Some(left_at), Some(right_at)) => right_at
+            .cmp(&left_at)
+            .then_with(|| compare_catalog_order(left, right)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => compare_catalog_order(left, right),
+    }
+    .then_with(|| left.chat_id.cmp(&right.chat_id))
+}
+
+fn compare_catalog_order(
+    left: &ConversationViewModel,
+    right: &ConversationViewModel,
+) -> std::cmp::Ordering {
+    left.catalog_order
+        .unwrap_or(i64::MAX)
+        .cmp(&right.catalog_order.unwrap_or(i64::MAX))
+}
+
+fn utf16_offset_to_byte(text: &str, target: usize) -> usize {
+    let mut units = 0;
+    for (byte_offset, character) in text.char_indices() {
+        if units >= target {
+            return byte_offset;
+        }
+        let next_units = units + character.len_utf16();
+        if next_units > target {
+            return byte_offset;
+        }
+        units = next_units;
+    }
+    text.len()
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn move_mention_ranges(
+    old_text: &str,
+    next_text: &str,
+    mentions: &[ChatMention],
+) -> Vec<ChatMention> {
+    let old_chars = old_text.chars().collect::<Vec<_>>();
+    let next_chars = next_text.chars().collect::<Vec<_>>();
+    let mut prefix_chars = 0;
+    while prefix_chars < old_chars.len()
+        && prefix_chars < next_chars.len()
+        && old_chars[prefix_chars] == next_chars[prefix_chars]
+    {
+        prefix_chars += 1;
+    }
+    let mut suffix_chars = 0;
+    while suffix_chars < old_chars.len().saturating_sub(prefix_chars)
+        && suffix_chars < next_chars.len().saturating_sub(prefix_chars)
+        && old_chars[old_chars.len() - suffix_chars - 1]
+            == next_chars[next_chars.len() - suffix_chars - 1]
+    {
+        suffix_chars += 1;
+    }
+    let prefix_units = old_chars[..prefix_chars]
+        .iter()
+        .map(|character| character.len_utf16())
+        .sum::<usize>();
+    let old_end_units = old_chars[..old_chars.len().saturating_sub(suffix_chars)]
+        .iter()
+        .map(|character| character.len_utf16())
+        .sum::<usize>();
+    let delta = utf16_len(next_text) as isize - utf16_len(old_text) as isize;
+    let mut moved = mentions
+        .iter()
+        .filter_map(|mention| {
+            let end = mention.start.saturating_add(mention.length);
+            if old_end_units <= mention.start {
+                let mut mention = mention.clone();
+                mention.start = mention.start.saturating_add_signed(delta);
+                Some(mention)
+            } else if prefix_units >= end {
+                Some(mention.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    moved.sort_by_key(|mention| mention.start);
+    moved
+}
+
+fn mention_query_at_cursor(
+    text: &str,
+    selection: Range<usize>,
+    chat_id: &str,
+) -> Option<(MentionQuery, String)> {
+    if chat_id.is_empty() || !selection.is_empty() {
+        return None;
+    }
+    let caret = selection.end.min(text.len());
+    if !text.is_char_boundary(caret) {
+        return None;
+    }
+    let before_caret = &text[..caret];
+    let (at_byte, _) = before_caret
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| *ch == '@')?;
+    let before_at = before_caret[..at_byte].chars().next_back();
+    if before_at.is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '{')) {
+        return None;
+    }
+    let query = &before_caret[at_byte + '@'.len_utf8()..];
+    if query.contains('@') || query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((
+        MentionQuery {
+            start: at_byte,
+            end: caret,
+            chat_id: chat_id.to_owned(),
+        },
+        query.to_owned(),
+    ))
+}
+
+fn optimistic_content_json(
+    body: &str,
+    mentions: &[ChatMention],
+    attachment: Option<&ChatAttachment>,
+) -> String {
+    let mut blocks = Vec::<serde_json::Value>::new();
+    if !body.is_empty() {
+        let mut ranges = mentions.to_vec();
+        ranges.sort_by_key(|mention| mention.start);
+        let mut cursor = 0;
+        for mention in ranges {
+            let start = utf16_offset_to_byte(body, mention.start).max(cursor);
+            let end = utf16_offset_to_byte(body, mention.start.saturating_add(mention.length))
+                .max(start)
+                .min(body.len());
+            if start > cursor {
+                blocks.push(serde_json::json!({
+                    "kind": "text",
+                    "text": &body[cursor..start],
+                }));
+            }
+            if end > start {
+                blocks.push(serde_json::json!({
+                    "kind": "mention",
+                    "text": &body[start..end],
+                    "userId": mention.user_id,
+                }));
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < body.len() {
+            blocks.push(serde_json::json!({ "kind": "text", "text": &body[cursor..] }));
+        }
+        if blocks.is_empty() {
+            blocks.push(serde_json::json!({ "kind": "text", "text": body }));
+        }
+    }
+    let mut attachments = Vec::<serde_json::Value>::new();
+    if let Some(attachment) = attachment {
+        if attachment.kind == ChatAttachmentKind::Image {
+            blocks.push(serde_json::json!({
+                "kind": "image",
+                "source": { "kind": "local", "url": attachment.path },
+                "url": attachment.path,
+                "alt": attachment.name,
+                "width": 0,
+                "height": 0,
+            }));
+        } else {
+            attachments.push(serde_json::json!({
+                "name": attachment.name,
+                "contentType": "application/octet-stream",
+                "path": attachment.path,
+            }));
+        }
+    }
+    serde_json::json!({ "blocks": blocks, "attachments": attachments, "mentions": [] }).to_string()
+}
+
+fn is_near_message_list_bottom(handle: &message_timeline::MessageTimeline) -> bool {
+    let offset = handle.offset();
+    let max_offset = handle.max_offset();
+    max_offset.y + offset.y <= px(72.)
+}
+
+fn trim_messages_from_start(
+    messages: &mut Vec<ChatMessage>,
+    pinned_keys: &HashMap<String, HashSet<String>>,
+    chat_id: &str,
+) -> bool {
+    let pinned = pinned_keys.get(chat_id);
+    let mut removed = false;
+    while messages.len() > 500 {
+        let Some(index) = messages.iter().position(|message| {
+            !pinned.is_some_and(|keys| keys.contains(&message_projection_key(message)))
+        }) else {
+            break;
+        };
+        messages.remove(index);
+        removed = true;
+    }
+    removed
+}
+
+fn trim_messages_from_end(
+    messages: &mut Vec<ChatMessage>,
+    pinned_keys: &HashMap<String, HashSet<String>>,
+    chat_id: &str,
+) -> bool {
+    let pinned = pinned_keys.get(chat_id);
+    let mut removed = false;
+    while messages.len() > 500 {
+        let Some(index) = messages.iter().rposition(|message| {
+            !pinned.is_some_and(|keys| keys.contains(&message_projection_key(message)))
+        }) else {
+            break;
+        };
+        messages.remove(index);
+        removed = true;
+    }
+    removed
+}
+
+fn initials_for_name(value: &str) -> String {
+    let words = value.split_whitespace().collect::<Vec<_>>();
+    let initials = if words.len() > 1 {
+        format!(
+            "{}{}",
+            words
+                .first()
+                .and_then(|word| word.chars().next())
+                .unwrap_or('?'),
+            words
+                .last()
+                .and_then(|word| word.chars().next())
+                .unwrap_or('?')
+        )
+    } else {
+        words
+            .first()
+            .map(|word| word.chars().take(2).collect::<String>())
+            .unwrap_or_else(|| "?".into())
+    };
+    initials.to_uppercase()
+}
+
+fn normalize_chat_user_id(value: &str) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    normalized
+        .strip_prefix("8:orgid:")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn section_projection_initials(value: &str) -> String {
+    let initials = value
+        .split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect::<String>();
+    if initials.is_empty() {
+        "?".into()
+    } else {
+        initials
+    }
+}
+
+pub(super) fn resolve_chat_asset_path(source: &str) -> String {
+    source.to_owned()
+}
+
+/// Main chat page. It starts empty and is populated with account-scoped
+/// projections from the Rust application layer through the setters below.
+pub struct ChatView {
+    theme: Theme,
+    locale: Locale,
+    action_handler: Option<ActionHandler>,
+    authenticated: bool,
+    conversation_catalog: Vec<ConversationViewModel>,
+    conversations: Vec<ConversationViewModel>,
+    current_user_id: String,
+    current_user_display_name: String,
+    avatar_data: HashMap<String, ChatAvatarData>,
+    /// Decoded message-author photos keyed by their projected source string.
+    sender_photo_images: HashMap<String, Option<std::sync::Arc<gpui::Image>>>,
+    requested_avatar_rosters: HashSet<String>,
+    profile_cards: HashMap<String, Entity<ChatProfileHoverCard>>,
+    profile_hover_generation: u64,
+    profile_hover_avatar_chat_id: Option<String>,
+    profile_hover_card_chat_id: Option<String>,
+    profile_card_open_chat_id: Option<String>,
+    profile_card_visible_chat_id: Option<String>,
+    profile_card_closing_chat_id: Option<String>,
+    profile_card_animation_generation: u64,
+    sections: Vec<ChatSectionViewModel>,
+    messages: Vec<ChatMessage>,
+    message_media_json: String,
+    members: Vec<ChatMemberViewModel>,
+    projection_chat_id: Option<String>,
+    read_overrides: HashMap<String, String>,
+    mute_overrides: HashMap<String, bool>,
+    hidden_chat_ids: HashSet<String>,
+    cleared_history_ids: HashSet<String>,
+    reaction_overrides: HashMap<(String, String), Option<String>>,
+    section_overrides: HashMap<String, String>,
+    section_expanded_overrides: HashMap<String, bool>,
+    search_history: HashMap<String, Vec<ChatMessage>>,
+    local_message_overrides: HashMap<String, HashMap<String, Option<ChatMessage>>>,
+    pinned_message_keys: HashMap<String, HashSet<String>>,
+    pending_send_contexts: HashMap<String, (String, String)>,
+    message_snapshot_chat_id: Option<String>,
+    initial_message_scroll_generation: u64,
+    saved_messages: Vec<SavedMessage>,
+    mention_items: Vec<MentionItem>,
+    pending_mention_chat_title: Option<String>,
+    shared_files: Vec<(String, String, String)>,
+    selected_chat_id: Option<String>,
+    selected_chat_title_override: Option<String>,
+    selected_tab: String,
+    chat_website_tabs: Vec<ChatWebsiteTab>,
+    add_chat_site_open: bool,
+    site_name: String,
+    site_url: String,
+    pending_remove_site: Option<String>,
+    conversation_issue: String,
+    site_name_input: Option<Entity<TeamTextField>>,
+    site_url_input: Option<Entity<TeamTextField>>,
+    new_chat_open: bool,
+    new_chat_name: String,
+    new_chat_input: Option<Entity<TeamTextField>>,
+    new_chat_focus_pending: bool,
+    rename_chat_open: bool,
+    rename_chat_name: String,
+    rename_chat_input: Option<Entity<TeamTextField>>,
+    rename_chat_focus_pending: bool,
+    filter: ChatFilter,
+    filter_text: String,
+    draft: String,
+    outgoing_mentions: Vec<ChatMention>,
+    mention_query: Option<MentionQuery>,
+    mention_candidates: Vec<ChatMemberViewModel>,
+    active_mention_index: usize,
+    pending_mention_choice: Option<(MentionQuery, ChatMemberViewModel)>,
+    pending_composer_selection: Option<Range<usize>>,
+    pending_message_anchor: Option<(String, f32)>,
+    pending_quote: Option<(String, String, String)>,
+    pending_center_message: Option<String>,
+    pending_search_message: Option<(String, usize)>,
+    attachment: Option<ChatAttachment>,
+    important_draft: bool,
+    attachment_menu_open: bool,
+    composer_emoji_open: bool,
+    formatting_open: bool,
+    calls_open: bool,
+    calls_panel_visible: bool,
+    calls_panel_closing: bool,
+    calls_panel_generation: u64,
+    calls_active_tab: String,
+    calls_active_filter: String,
+    section_manager_open: bool,
+    section_manager_target_id: Option<String>,
+    section_manager_new_name: String,
+    section_manager_rename_id: Option<String>,
+    section_manager_rename_name: String,
+    section_manager_delete_id: Option<String>,
+    section_manager_saving: bool,
+    section_manager_issue: Option<String>,
+    section_drag: Option<(String, f32, f32)>,
+    section_drag_moved: bool,
+    section_drag_suppress_click_for: Option<String>,
+    section_drop_target: Option<String>,
+    section_header_positions: HashMap<String, f32>,
+    section_header_move_offsets: HashMap<String, (f32, u64)>,
+    section_header_move_generation: u64,
+    context_menu_open: bool,
+    context_menu_from_header: bool,
+    context_menu_chat_id: Option<String>,
+    context_menu_position: (f32, f32),
+    chat_row_press_generation: u64,
+    chat_row_pressed_chat_id: Option<String>,
+    chat_row_long_press_suppress_click: Option<String>,
+    chat_list_width: f32,
+    chat_list_resize_start: Option<(f32, f32)>,
+    chat_list_scroll_handle: ScrollHandle,
+    chat_list_scrollbar: sidebar_scrollbar::SidebarScrollbar,
+    chat_row_positions: HashMap<String, f32>,
+    chat_row_move_offsets: HashMap<String, (f32, u64)>,
+    chat_row_move_generation: u64,
+    loading_more_chats: bool,
+    message_actions_open: bool,
+    message_action_key: Option<String>,
+    pinned_messages_open: bool,
+    saved_messages_open: bool,
+    mentions_open: bool,
+    forward_message: Option<ChatMessage>,
+    forward_target_chat_id: Option<String>,
+    edit_message_key: Option<String>,
+    edit_message_draft: String,
+    delete_message_key: Option<String>,
+    edit_message_focus: Option<FocusHandle>,
+    remove_history_confirm_open: bool,
+    remove_history_chat_id: Option<String>,
+    reaction_picker_message_index: Option<usize>,
+    message_hovered_index: Option<usize>,
+    conversation_search_open: bool,
+    conversation_search_generation: u64,
+    conversation_search_text: String,
+    conversation_search_sender: String,
+    conversation_search_attachments: bool,
+    conversation_search_mentions: bool,
+    conversation_search_after: String,
+    conversation_search_before: String,
+    search_date_open: bool,
+    search_date_after_input: Option<Entity<TeamTextField>>,
+    search_date_before_input: Option<Entity<TeamTextField>>,
+    conversation_search_focus: Option<FocusHandle>,
+    conversation_sender_focus: Option<FocusHandle>,
+    move_section_open: bool,
+    move_section_target_id: Option<String>,
+    move_section_new_section_open: bool,
+    move_section_new_name: String,
+    members_open: bool,
+    member_add_query: String,
+    member_add_input: Option<Entity<TeamTextField>>,
+    composer_input: Option<Entity<TeamTextArea>>,
+    message_scroll_handle: message_timeline::MessageTimeline,
+    has_more_older_messages: bool,
+    has_more_newer_messages: bool,
+    loading_older_messages: bool,
+    loading_newer_messages: bool,
+    older_page_armed: bool,
+    newer_page_armed: bool,
+    loading: bool,
+    issue: Option<String>,
+    notice: Option<String>,
+    has_more: bool,
+    show_previews: bool,
+}
+impl ChatView {
+    pub fn new(theme: Theme, locale: Locale) -> Self {
+        Self {
+            theme,
+            locale,
+            action_handler: None,
+            authenticated: false,
+            conversation_catalog: Vec::new(),
+            conversations: Vec::new(),
+            current_user_id: String::new(),
+            current_user_display_name: String::new(),
+            avatar_data: HashMap::new(),
+            sender_photo_images: HashMap::new(),
+            requested_avatar_rosters: HashSet::new(),
+            profile_cards: HashMap::new(),
+            profile_hover_generation: 0,
+            profile_hover_avatar_chat_id: None,
+            profile_hover_card_chat_id: None,
+            profile_card_open_chat_id: None,
+            profile_card_visible_chat_id: None,
+            profile_card_closing_chat_id: None,
+            profile_card_animation_generation: 0,
+            sections: Vec::new(),
+            messages: Vec::new(),
+            message_media_json: "{}".into(),
+            members: Vec::new(),
+            projection_chat_id: None,
+            read_overrides: HashMap::new(),
+            mute_overrides: HashMap::new(),
+            hidden_chat_ids: HashSet::new(),
+            cleared_history_ids: HashSet::new(),
+            reaction_overrides: HashMap::new(),
+            section_overrides: HashMap::new(),
+            section_expanded_overrides: HashMap::new(),
+            search_history: HashMap::new(),
+            local_message_overrides: HashMap::new(),
+            pinned_message_keys: HashMap::new(),
+            pending_send_contexts: HashMap::new(),
+            message_snapshot_chat_id: None,
+            initial_message_scroll_generation: 0,
+            saved_messages: Vec::new(),
+            mention_items: Vec::new(),
+            pending_mention_chat_title: None,
+            shared_files: Vec::new(),
+            selected_chat_id: None,
+            selected_chat_title_override: None,
+            selected_tab: "chat".into(),
+            chat_website_tabs: Vec::new(),
+            add_chat_site_open: false,
+            site_name: String::new(),
+            site_url: String::new(),
+            pending_remove_site: None,
+            conversation_issue: String::new(),
+            site_name_input: None,
+            site_url_input: None,
+            new_chat_open: false,
+            new_chat_name: String::new(),
+            new_chat_input: None,
+            new_chat_focus_pending: false,
+            rename_chat_open: false,
+            rename_chat_name: String::new(),
+            rename_chat_input: None,
+            rename_chat_focus_pending: false,
+            filter: ChatFilter::Chats,
+            filter_text: String::new(),
+            draft: String::new(),
+            outgoing_mentions: Vec::new(),
+            mention_query: None,
+            mention_candidates: Vec::new(),
+            active_mention_index: 0,
+            pending_mention_choice: None,
+            pending_composer_selection: None,
+            pending_message_anchor: None,
+            pending_quote: None,
+            pending_center_message: None,
+            pending_search_message: None,
+            attachment: None,
+            important_draft: false,
+            attachment_menu_open: false,
+            composer_emoji_open: false,
+            formatting_open: false,
+            calls_open: false,
+            calls_panel_visible: false,
+            calls_panel_closing: false,
+            calls_panel_generation: 0,
+            calls_active_tab: "calls".into(),
+            calls_active_filter: "all".into(),
+            section_manager_open: false,
+            section_manager_target_id: None,
+            section_manager_new_name: String::new(),
+            section_manager_rename_id: None,
+            section_manager_rename_name: String::new(),
+            section_manager_delete_id: None,
+            section_manager_saving: false,
+            section_manager_issue: None,
+            section_drag: None,
+            section_drag_moved: false,
+            section_drag_suppress_click_for: None,
+            section_drop_target: None,
+            section_header_positions: HashMap::new(),
+            section_header_move_offsets: HashMap::new(),
+            section_header_move_generation: 0,
+            context_menu_open: false,
+            context_menu_from_header: false,
+            context_menu_chat_id: None,
+            context_menu_position: (8., 56.),
+            chat_row_press_generation: 0,
+            chat_row_pressed_chat_id: None,
+            chat_row_long_press_suppress_click: None,
+            chat_list_width: 353.,
+            chat_list_resize_start: None,
+            chat_list_scroll_handle: ScrollHandle::new(),
+            chat_list_scrollbar: sidebar_scrollbar::SidebarScrollbar::default(),
+            chat_row_positions: HashMap::new(),
+            chat_row_move_offsets: HashMap::new(),
+            chat_row_move_generation: 0,
+            loading_more_chats: false,
+            message_actions_open: false,
+            message_action_key: None,
+            pinned_messages_open: false,
+            saved_messages_open: false,
+            mentions_open: false,
+            forward_message: None,
+            forward_target_chat_id: None,
+            edit_message_key: None,
+            edit_message_draft: String::new(),
+            delete_message_key: None,
+            edit_message_focus: None,
+            remove_history_confirm_open: false,
+            remove_history_chat_id: None,
+            reaction_picker_message_index: None,
+            message_hovered_index: None,
+            conversation_search_open: false,
+            conversation_search_generation: 0,
+            conversation_search_text: String::new(),
+            conversation_search_sender: String::new(),
+            conversation_search_attachments: false,
+            conversation_search_mentions: false,
+            conversation_search_after: String::new(),
+            conversation_search_before: String::new(),
+            search_date_open: false,
+            search_date_after_input: None,
+            search_date_before_input: None,
+            conversation_search_focus: None,
+            conversation_sender_focus: None,
+            move_section_open: false,
+            move_section_target_id: None,
+            move_section_new_section_open: false,
+            move_section_new_name: String::new(),
+            members_open: false,
+            member_add_query: String::new(),
+            member_add_input: None,
+            composer_input: None,
+            message_scroll_handle: message_timeline::MessageTimeline::new(),
+            has_more_older_messages: false,
+            has_more_newer_messages: false,
+            loading_older_messages: false,
+            loading_newer_messages: false,
+            older_page_armed: false,
+            newer_page_armed: false,
+            loading: false,
+            issue: None,
+            notice: None,
+            has_more: false,
+            show_previews: true,
+        }
+    }
+    pub fn with_action_handler(
+        theme: Theme,
+        locale: Locale,
+        on_action: impl Fn(ChatAction) + 'static,
+    ) -> Self {
+        let mut view = Self::new(theme, locale);
+        view.action_handler = Some(Rc::new(on_action));
+        view
+    }
+    pub fn set_action_handler(&mut self, on_action: impl Fn(ChatAction) + 'static) {
+        self.action_handler = Some(Rc::new(on_action));
+    }
+    pub fn set_authenticated(&mut self, authenticated: bool) {
+        self.authenticated = authenticated;
+    }
+    pub fn set_theme_locale(&mut self, theme: Theme, locale: Locale) {
+        self.theme = theme;
+        self.locale = locale;
+    }
+    pub fn set_calls_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open_calls_panel(cx);
+        } else {
+            self.close_calls_panel(cx);
+        }
+    }
+    pub fn toggle_calls(&mut self, cx: &mut Context<Self>) {
+        if self.calls_open {
+            self.close_calls_panel(cx);
+        } else {
+            self.open_calls_panel(cx);
+        }
+    }
+    pub fn calls_open(&self) -> bool {
+        self.calls_open
+    }
+
+    fn open_calls_panel(&mut self, cx: &mut Context<Self>) {
+        self.calls_panel_generation = self.calls_panel_generation.wrapping_add(1);
+        self.calls_open = true;
+        self.calls_panel_visible = true;
+        self.calls_panel_closing = false;
+        cx.notify();
+    }
+
+    fn close_calls_panel(&mut self, cx: &mut Context<Self>) {
+        self.calls_open = false;
+        if !self.calls_panel_visible || self.calls_panel_closing {
+            cx.notify();
+            return;
+        }
+        self.calls_panel_closing = true;
+        self.calls_panel_generation = self.calls_panel_generation.wrapping_add(1);
+        let generation = self.calls_panel_generation;
+        cx.spawn(
+            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.calls_panel_generation == generation && !this.calls_open {
+                        this.calls_panel_visible = false;
+                        this.calls_panel_closing = false;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+    /// Current preferred width of the chat list, in logical pixels.
+    pub fn chat_list_width(&self) -> f32 {
+        self.chat_list_width
+    }
+    /// Apply the persisted chat-list width from the shell.
+    pub fn set_chat_list_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.chat_list_width = width.clamp(280., 500.);
+        cx.notify();
+    }
+    /// Open the conversation-search drawer and focus its query control.
+    /// The shell calls this for Ctrl/Meta+F from any main page.
+    pub fn open_conversation_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.conversation_search_open {
+            self.conversation_search_generation =
+                self.conversation_search_generation.wrapping_add(1);
+        }
+        self.conversation_search_open = true;
+        let focus = self
+            .conversation_search_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+    /// Close the shell-owned conversation-search drawer.
+    pub fn close_conversation_search(&mut self, cx: &mut Context<Self>) {
+        if self.conversation_search_open {
+            self.conversation_search_open = false;
+            cx.notify();
+        }
+    }
+    /// Render the existing search panel in the app shell, even when ChatView is not the page.
+    pub fn render_conversation_search_overlay(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.conversation_search_open {
+            return None;
+        }
+        if self.conversation_search_focus.is_none() {
+            self.conversation_search_focus = Some(cx.focus_handle());
+        }
+        if self.conversation_sender_focus.is_none() {
+            self.conversation_sender_focus = Some(cx.focus_handle());
+        }
+        Some(self.render_conversation_search(cx).into_any_element())
+    }
+    pub fn set_conversations(&mut self, conversations: Vec<ConversationViewModel>) {
+        let mut catalog = conversations;
+        let mut known = catalog
+            .iter()
+            .map(|conversation| conversation.chat_id.clone())
+            .collect::<HashSet<_>>();
+        for local in self
+            .conversation_catalog
+            .iter()
+            .filter(|conversation| conversation.chat_id.starts_with("local:"))
+        {
+            if known.insert(local.chat_id.clone()) {
+                catalog.push(local.clone());
+            }
+        }
+        self.conversation_catalog = catalog;
+        self.reproject_conversations();
+    }
+    /// Append the backend's next chat catalog page without replacing rows
+    /// already projected into the list.
+    pub fn append_conversations(
+        &mut self,
+        conversations: Vec<ConversationViewModel>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut existing = self
+            .conversation_catalog
+            .iter()
+            .map(|conversation| conversation.chat_id.clone())
+            .collect::<HashSet<_>>();
+        for conversation in conversations {
+            if existing.insert(conversation.chat_id.clone()) {
+                self.conversation_catalog.push(conversation);
+            }
+        }
+        self.reproject_conversations();
+        cx.notify();
+    }
+    fn create_local_chat(&mut self, cx: &mut Context<Self>) {
+        let title = self.new_chat_name.trim().to_owned();
+        self.new_chat_open = false;
+        self.new_chat_name.clear();
+        if title.is_empty() {
+            cx.notify();
+            return;
+        }
+        let timestamp = Local::now();
+        let chat_id = format!("local:new-chat:{}", uuid::Uuid::new_v4());
+        let section_id = self
+            .sections
+            .iter()
+            .find(|section| section.kind == "conversations")
+            .map(|section| section.section_id.clone())
+            .unwrap_or_else(|| "local:conversations".into());
+        let initials = section_projection_initials(&title);
+        self.conversation_catalog.insert(
+            0,
+            ConversationViewModel {
+                chat_id: chat_id.clone(),
+                title: title.clone(),
+                preview: tr(self.locale, "chat-list.newChatPreview", "Novo chat").to_string(),
+                initials,
+                tint: 0x7772b4,
+                time: tr(self.locale, "chat-list.now", "agora").to_string(),
+                last_message_at: timestamp.to_rfc3339(),
+                effective_activity_at: timestamp.to_rfc3339(),
+                catalog_order: Some(i64::MIN),
+                group: true,
+                section_id,
+                ..ConversationViewModel::default()
+            },
+        );
+        self.hidden_chat_ids.remove(&chat_id);
+        self.reproject_conversations();
+        self.selected_chat_id = Some(chat_id.clone());
+        self.selected_chat_title_override = None;
+        self.projection_chat_id = Some(chat_id.clone());
+        self.messages.clear();
+        self.message_snapshot_chat_id = Some(chat_id.clone());
+        let initial_messages = self.messages.clone();
+        self.merge_search_history(&chat_id, &initial_messages);
+        self.members.clear();
+        self.draft.clear();
+        self.attachment = None;
+        self.outgoing_mentions.clear();
+        self.selected_tab = "chat".into();
+        self.conversation_search_open = false;
+        self.conversation_search_text.clear();
+        self.notice = None;
+        cx.notify();
+    }
+    fn apply_local_chat_rename(&mut self, cx: &mut Context<Self>) {
+        let title = self.rename_chat_name.trim().to_owned();
+        self.rename_chat_open = false;
+        self.rename_chat_name.clear();
+        if title.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(chat_id) = self.selected_chat_id.clone() else {
+            cx.notify();
+            return;
+        };
+        let Some(chat) = self
+            .conversation_catalog
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id && chat.group)
+        else {
+            cx.notify();
+            return;
+        };
+        chat.title = title;
+        chat.initials = section_projection_initials(&chat.title);
+        self.reproject_conversations();
+        self.notice = Some(
+            tr(
+                self.locale,
+                "chat-list.renameLocalNotice",
+                "Nome do grupo atualizado localmente.",
+            )
+            .to_string(),
+        );
+        cx.notify();
+    }
+    /// Update the hydrated direct or group chat avatar projection.
+    pub fn set_chat_avatar_data(
+        &mut self,
+        chat_id: impl Into<String>,
+        data: ChatAvatarData,
+        cx: &mut Context<Self>,
+    ) {
+        let chat_id = chat_id.into();
+        if self.avatar_data.get(&chat_id) == Some(&data) {
+            return;
+        }
+        self.avatar_data.insert(chat_id, data);
+        cx.notify();
+    }
+    pub fn set_current_user_profile(
+        &mut self,
+        user_id: impl Into<String>,
+        display_name: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.current_user_id = user_id.into();
+        self.current_user_display_name = display_name.into();
+        self.reproject_conversations();
+        cx.notify();
+    }
+    pub fn set_sections(&mut self, sections: Vec<ChatSectionViewModel>) {
+        self.sections = sections
+            .into_iter()
+            .map(|mut section| {
+                if section.kind != "favorites" && section.kind != "conversations" {
+                    section.kind = "custom".into();
+                }
+                if let Some(expanded) = self.section_expanded_overrides.get(&section.section_id) {
+                    section.expanded = *expanded;
+                }
+                section
+            })
+            .collect();
+        if !self
+            .sections
+            .iter()
+            .any(|section| section.kind == "favorites")
+        {
+            self.sections.insert(
+                0,
+                ChatSectionViewModel {
+                    section_id: "local:favorites".into(),
+                    title: tr(self.locale, "chat-sections.favorites", "Favoritos").to_string(),
+                    kind: "favorites".into(),
+                    expanded: true,
+                    chat_ids: Vec::new(),
+                },
+            );
+        }
+        if !self
+            .sections
+            .iter()
+            .any(|section| section.kind == "conversations")
+        {
+            self.sections.push(ChatSectionViewModel {
+                section_id: "local:conversations".into(),
+                title: tr(self.locale, "chat-sections.conversations", "Conversas").to_string(),
+                kind: "conversations".into(),
+                expanded: true,
+                chat_ids: Vec::new(),
+            });
+        }
+        self.reproject_conversations();
+    }
+    pub fn set_section_manager_state(&mut self, saving: bool, issue: Option<String>) {
+        self.section_manager_saving = saving;
+        self.section_manager_issue = issue;
+    }
+    pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        let chat_id = self
+            .projection_chat_id
+            .as_deref()
+            .unwrap_or_else(|| self.selected_chat_id())
+            .to_owned();
+        if chat_id.is_empty() {
+            self.messages = messages;
+            return;
+        }
+        if self.hidden_chat_ids.contains(&chat_id) {
+            self.messages.clear();
+            self.projection_chat_id = self.selected_chat_id.clone();
+            return;
+        }
+        if self.cleared_history_ids.contains(&chat_id) {
+            self.search_history.remove(&chat_id);
+            if chat_id == self.selected_chat_id() {
+                self.messages.clear();
+            }
+            return;
+        }
+        let messages = messages
+            .into_iter()
+            .map(|mut message| {
+                let key = (chat_id.clone(), message_projection_key(&message));
+                if let Some(reaction) = self.reaction_overrides.get(&key) {
+                    message.reaction = reaction.clone();
+                }
+                message
+            })
+            .collect::<Vec<_>>();
+        let messages = self.apply_local_message_overrides(&chat_id, messages);
+        self.merge_search_history(&chat_id, &messages);
+        if chat_id == self.selected_chat_id() {
+            self.messages = messages;
+            self.message_scroll_handle.sync(&self.messages);
+            self.message_snapshot_chat_id = Some(chat_id);
+            self.apply_pending_search_message();
+        }
+    }
+
+    pub fn set_message_media_json(&mut self, message_media_json: String, cx: &mut Context<Self>) {
+        if self.message_media_json != message_media_json {
+            self.message_media_json = message_media_json;
+            cx.notify();
+        }
+    }
+    /// Scroll to the message row returned by global search after its
+    /// conversation becomes selected and the backend timeline is available.
+    /// `message_index` is the zero-based chronological index used by the Qt
+    /// message projection. The request remains pending until that row arrives.
+    pub fn set_pending_message_index(
+        &mut self,
+        chat_id: impl Into<String>,
+        message_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_search_message = Some((chat_id.into(), message_index));
+        self.apply_pending_search_message();
+        cx.notify();
+    }
+    fn apply_pending_search_message(&mut self) {
+        let Some((chat_id, message_index)) = self.pending_search_message.as_ref() else {
+            return;
+        };
+        if self.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+            return;
+        }
+        let target_key = self
+            .search_history
+            .get(chat_id)
+            .and_then(|history| history.get(*message_index))
+            .map(message_projection_key);
+        let row_index = target_key
+            .as_ref()
+            .and_then(|key| {
+                self.messages
+                    .iter()
+                    .position(|message| message_projection_key(message).as_str() == key.as_str())
+            })
+            .or_else(|| {
+                target_key
+                    .is_none()
+                    .then_some(*message_index)
+                    .filter(|index| *index < self.messages.len())
+            });
+        if let Some(row_index) = row_index {
+            self.message_scroll_handle.scroll_to_item(row_index);
+            self.pending_search_message = None;
+            self.pending_message_anchor = None;
+        }
+    }
+    /// Merge a backend timeline refresh into the currently selected chat.
+    /// Existing row entities remain stable by message ID, pending local sends
+    /// stay visible, and non-following readers are not pulled to the end.
+    pub fn merge_backend_messages(
+        &mut self,
+        chat_id: &str,
+        incoming: Vec<ChatMessage>,
+        has_more_older: bool,
+        has_more_newer: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_chat_id.as_deref() != Some(chat_id) {
+            return;
+        }
+        if self.hidden_chat_ids.contains(chat_id) {
+            self.messages.clear();
+            self.message_snapshot_chat_id = Some(chat_id.to_owned());
+            cx.notify();
+            return;
+        }
+        if self.cleared_history_ids.contains(chat_id) {
+            self.search_history.remove(chat_id);
+            self.messages.clear();
+            self.message_snapshot_chat_id = Some(chat_id.to_owned());
+            cx.notify();
+            return;
+        }
+
+        let is_new_selection = self.message_snapshot_chat_id.as_deref() != Some(chat_id);
+        let was_following_latest =
+            !is_new_selection && is_near_message_list_bottom(&self.message_scroll_handle);
+        let anchor = self.message_scroll_handle.logical_scroll_top();
+        let anchor_key = self.messages.get(anchor.0).map(message_projection_key);
+        if is_new_selection {
+            self.has_more_newer_messages = false;
+            self.has_more_older_messages = has_more_older;
+            self.initial_message_scroll_generation =
+                self.initial_message_scroll_generation.wrapping_add(1);
+        }
+
+        let mut known = if is_new_selection {
+            HashSet::new()
+        } else {
+            self.messages
+                .iter()
+                .map(message_projection_key)
+                .collect::<HashSet<_>>()
+        };
+        let mut pending_rows = Vec::new();
+        let mut pending_keys = HashSet::new();
+        if is_new_selection {
+            for message in self.messages.iter().chain(
+                self.search_history
+                    .get(chat_id)
+                    .into_iter()
+                    .flat_map(|messages| messages.iter()),
+            ) {
+                if message.delivery_state != "pending" {
+                    continue;
+                }
+                let Some((pending_chat_id, _)) = self.pending_send_contexts.get(&message.id) else {
+                    continue;
+                };
+                let key = message_projection_key(message);
+                if pending_chat_id == chat_id && pending_keys.insert(key) {
+                    pending_rows.push(message.clone());
+                }
+            }
+            self.messages.clear();
+        }
+
+        let mut inserted = 0;
+        for mut message in incoming {
+            self.apply_message_overrides_for(chat_id, &mut message);
+            let key = message_projection_key(&message);
+            if let Some(existing) = self
+                .messages
+                .iter_mut()
+                .find(|row| message_projection_key(row) == key)
+            {
+                *existing = message.clone();
+                self.merge_search_history(chat_id, std::slice::from_ref(&message));
+                continue;
+            }
+            if !known.insert(key) {
+                continue;
+            }
+            if !is_new_selection && !was_following_latest && self.messages.len() >= 500 {
+                self.has_more_newer_messages = true;
+                continue;
+            }
+            self.messages.push(message.clone());
+            self.merge_search_history(chat_id, std::slice::from_ref(&message));
+            inserted += 1;
+        }
+        for message in pending_rows {
+            if known.insert(message_projection_key(&message)) {
+                self.merge_search_history(chat_id, std::slice::from_ref(&message));
+                self.messages.push(message);
+                inserted += 1;
+            }
+        }
+        self.messages.sort_by(compare_message_timeline);
+        if was_following_latest
+            && trim_messages_from_start(&mut self.messages, &self.pinned_message_keys, chat_id)
+        {
+            self.has_more_older_messages = true;
+        }
+        self.has_more_older_messages |= has_more_older;
+        self.has_more_newer_messages = if is_new_selection {
+            false
+        } else {
+            has_more_newer || self.has_more_newer_messages
+        };
+
+        if let Some(latest) = self.messages.last() {
+            if latest.mine
+                && let Some(conversation) = self
+                    .conversation_catalog
+                    .iter_mut()
+                    .find(|conversation| conversation.chat_id == chat_id)
+            {
+                conversation.preview = format!(
+                    "{}: {}",
+                    tr(self.locale, "chat-preview.you", "Você"),
+                    latest.body
+                );
+                conversation.time = latest.time.clone();
+                if !latest.created_at.is_empty() {
+                    conversation.last_message_at = latest.created_at.clone();
+                    conversation.effective_activity_at = latest.created_at.clone();
+                }
+                self.reproject_conversations();
+            }
+        }
+        self.message_scroll_handle.sync(&self.messages);
+        self.message_snapshot_chat_id = Some(chat_id.to_owned());
+        if is_new_selection {
+            self.schedule_initial_message_scroll(chat_id.to_owned(), cx);
+        }
+        if is_new_selection || was_following_latest {
+            self.message_scroll_handle.scroll_to_bottom();
+        } else if inserted > 0 {
+            if let Some(anchor_key) = anchor_key {
+                self.pending_message_anchor = Some((anchor_key, anchor.1 / px(1.)));
+            }
+        }
+        self.apply_pending_search_message();
+        cx.notify();
+    }
+
+    fn schedule_initial_message_scroll(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let generation = self.initial_message_scroll_generation;
+        cx.spawn(
+            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let _ = view.update(cx, |this, _| {
+                    if this.initial_message_scroll_generation == generation
+                        && this.selected_chat_id.as_deref() == Some(chat_id.as_str())
+                        && this.message_snapshot_chat_id.as_deref() == Some(chat_id.as_str())
+                    {
+                        this.message_scroll_handle.scroll_to_bottom();
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub fn set_message_pagination_state(
+        &mut self,
+        loading_older: bool,
+        has_more_older: bool,
+        loading_newer: bool,
+        has_more_newer: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading_older_messages = loading_older;
+        self.has_more_older_messages = has_more_older;
+        self.loading_newer_messages = loading_newer;
+        self.has_more_newer_messages = has_more_newer;
+        cx.notify();
+    }
+    pub fn append_older_messages(
+        &mut self,
+        chat_id: &str,
+        incoming: Vec<ChatMessage>,
+        has_more: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_chat_id.as_deref() != Some(chat_id) {
+            self.loading_older_messages = false;
+            return;
+        }
+        let (anchor_index, anchor_offset) = self.message_scroll_handle.logical_scroll_top();
+        let anchor_key = self.messages.get(anchor_index).map(message_projection_key);
+        let mut existing = self
+            .messages
+            .iter()
+            .map(message_projection_key)
+            .collect::<HashSet<_>>();
+        let mut inserted = 0;
+        let mut appended_messages = Vec::new();
+        for mut message in incoming {
+            let key = message_projection_key(&message);
+            if !existing.insert(key.clone()) {
+                continue;
+            }
+            self.apply_message_overrides_for(chat_id, &mut message);
+            self.messages.push(message.clone());
+            self.merge_search_history(chat_id, std::slice::from_ref(&message));
+            appended_messages.push(message.clone());
+            inserted += 1;
+        }
+        self.messages.sort_by(compare_message_timeline);
+        self.loading_older_messages = false;
+        self.has_more_older_messages = has_more;
+        if inserted > 0 {
+            let trimmed =
+                trim_messages_from_end(&mut self.messages, &self.pinned_message_keys, chat_id);
+            self.has_more_newer_messages |= trimmed;
+            if let Some(anchor_key) = anchor_key {
+                self.pending_message_anchor = Some((anchor_key, anchor_offset / px(1.)));
+            }
+        }
+        self.message_scroll_handle.sync(&self.messages);
+        self.request_protected_message_images(chat_id, &appended_messages);
+        self.apply_pending_search_message();
+        if self.pending_quote.is_some() {
+            let view = cx.entity().downgrade();
+            cx.defer(move |app| {
+                let _ = view.update(app, |this, cx| this.continue_quoted_message_navigation(cx));
+            });
+        }
+        cx.notify();
+    }
+    pub fn append_newer_messages(
+        &mut self,
+        chat_id: &str,
+        incoming: Vec<ChatMessage>,
+        has_more: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_chat_id.as_deref() != Some(chat_id) {
+            self.loading_newer_messages = false;
+            return;
+        }
+        let was_following_latest = is_near_message_list_bottom(&self.message_scroll_handle);
+        let mut existing = self
+            .messages
+            .iter()
+            .map(message_projection_key)
+            .collect::<HashSet<_>>();
+        let mut inserted = 0;
+        let mut appended_messages = Vec::new();
+        for mut message in incoming {
+            let key = message_projection_key(&message);
+            if !existing.insert(key) {
+                continue;
+            }
+            if !was_following_latest && self.messages.len() >= 500 {
+                self.has_more_newer_messages = true;
+                continue;
+            }
+            self.apply_message_overrides_for(chat_id, &mut message);
+            self.messages.push(message.clone());
+            self.merge_search_history(chat_id, std::slice::from_ref(&message));
+            appended_messages.push(message.clone());
+            inserted += 1;
+        }
+        self.messages.sort_by(compare_message_timeline);
+        self.loading_newer_messages = false;
+        self.has_more_newer_messages = has_more;
+        if inserted > 0 {
+            let trimmed =
+                trim_messages_from_start(&mut self.messages, &self.pinned_message_keys, chat_id);
+            self.has_more_older_messages |= trimmed;
+        }
+        self.message_scroll_handle.sync(&self.messages);
+        if inserted > 0 && was_following_latest {
+            self.message_scroll_handle.scroll_to_bottom();
+        }
+        self.request_protected_message_images(chat_id, &appended_messages);
+        self.apply_pending_search_message();
+        cx.notify();
+    }
+    pub fn set_message_issue(&mut self, issue: Option<String>, cx: &mut Context<Self>) {
+        self.notice = issue.filter(|issue| !issue.is_empty());
+        cx.notify();
+    }
+    pub fn reconcile_message_send_result(
+        &mut self,
+        client_message_id: &str,
+        message: Option<ChatMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((chat_id, title)) = self.pending_send_contexts.remove(client_message_id) else {
+            return;
+        };
+        let replacement = message.unwrap_or_else(|| {
+            let mut failed = self
+                .messages
+                .iter()
+                .find(|message| message.id == client_message_id)
+                .cloned()
+                .or_else(|| {
+                    self.search_history.get(&chat_id).and_then(|messages| {
+                        messages
+                            .iter()
+                            .find(|message| message.id == client_message_id)
+                            .cloned()
+                    })
+                })
+                .unwrap_or_default();
+            failed.delivery_state = "failed".into();
+            failed
+        });
+        if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+            if let Some(existing) = self
+                .messages
+                .iter_mut()
+                .find(|existing| existing.id == client_message_id)
+            {
+                *existing = replacement.clone();
+            }
+        }
+        let history = self.search_history.entry(chat_id.clone()).or_default();
+        if let Some(existing) = history
+            .iter_mut()
+            .find(|existing| existing.id == client_message_id)
+        {
+            *existing = replacement.clone();
+        } else {
+            history.push(replacement.clone());
+        }
+        if replacement.delivery_state != "failed"
+            && let Some(conversation) = self
+                .conversation_catalog
+                .iter_mut()
+                .find(|conversation| conversation.chat_id == chat_id)
+        {
+            conversation.preview = format!(
+                "{}: {}",
+                tr(self.locale, "chat-preview.you", "Você"),
+                replacement.body
+            );
+            conversation.time = replacement.time.clone();
+        }
+        self.reproject_conversations();
+        let _ = title;
+        cx.notify();
+    }
+    pub fn accept_detached_messages(
+        &mut self,
+        chat_id: &str,
+        snapshot: Vec<ChatMessage>,
+        added_message: &ChatMessage,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_history
+            .insert(chat_id.to_owned(), snapshot.clone());
+        if self.selected_chat_id.as_deref() == Some(chat_id) {
+            self.projection_chat_id = Some(chat_id.to_owned());
+            self.messages = snapshot;
+            self.message_scroll_handle.sync(&self.messages);
+        }
+        if let Some(conversation) = self
+            .conversations
+            .iter_mut()
+            .find(|conversation| conversation.chat_id == chat_id)
+        {
+            conversation.preview = format!(
+                "{}: {}",
+                tr(self.locale, "chat-preview.you", "Você"),
+                added_message.body
+            );
+            conversation.time = tr(self.locale, "chat-time.now", "agora").to_string();
+        }
+        cx.notify();
+    }
+    pub fn set_members(&mut self, members: Vec<ChatMemberViewModel>) {
+        self.members = members;
+    }
+    pub fn set_shared_files(&mut self, files: Vec<(String, String, String)>) {
+        self.shared_files = files;
+    }
+    pub fn set_attachment_path(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.attachment = path.map(|path| {
+            let name = url::Url::parse(&path)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "arquivo".into())
+                });
+            let extension = name
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let kind = if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+                ChatAttachmentKind::Image
+            } else {
+                ChatAttachmentKind::File
+            };
+            ChatAttachment { name, path, kind }
+        });
+        cx.notify();
+    }
+    pub fn set_attachment_data(
+        &mut self,
+        attachment: Option<ChatAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment = attachment;
+        cx.notify();
+    }
+    pub fn set_outgoing_mentions(&mut self, mentions: Vec<ChatMention>, cx: &mut Context<Self>) {
+        self.outgoing_mentions = mentions;
+        cx.notify();
+    }
+    pub fn set_selected_chat(&mut self, chat_id: Option<String>) {
+        if self.selected_chat_title_override.is_some()
+            && chat_id
+                .as_deref()
+                .is_none_or(|chat_id| Some(chat_id) == self.selected_chat_id.as_deref())
+        {
+            return;
+        }
+        self.selected_chat_title_override = None;
+        let previous = self.selected_chat_id.clone();
+        self.projection_chat_id = chat_id.clone();
+        if !chat_id
+            .as_deref()
+            .is_some_and(|chat_id| self.hidden_chat_ids.contains(chat_id))
+        {
+            self.selected_chat_id = chat_id;
+        } else if self
+            .selected_chat_id
+            .as_deref()
+            .map_or(true, |id| self.hidden_chat_ids.contains(id))
+        {
+            self.selected_chat_id = self
+                .conversations
+                .first()
+                .map(|conversation| conversation.chat_id.clone());
+        }
+        if self.selected_chat_id != previous {
+            self.pending_quote = None;
+            self.pending_center_message = None;
+            self.pending_message_anchor = None;
+            self.message_hovered_index = None;
+            self.messages.clear();
+            self.message_snapshot_chat_id = None;
+            self.has_more_older_messages = false;
+            self.has_more_newer_messages = false;
+            self.loading_older_messages = false;
+            self.loading_newer_messages = false;
+            self.older_page_armed = false;
+            self.newer_page_armed = false;
+            self.members.clear();
+            self.draft.clear();
+            self.attachment = None;
+            self.outgoing_mentions.clear();
+            self.mention_query = None;
+            self.mention_candidates.clear();
+            self.pending_mention_choice = None;
+            self.pending_composer_selection = Some(0..0);
+            self.composer_emoji_open = false;
+            self.attachment_menu_open = false;
+            self.selected_tab = "chat".into();
+            self.conversation_search_open = false;
+            self.conversation_search_text.clear();
+            self.notice = None;
+        }
+    }
+    pub fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+    pub fn set_issue(&mut self, issue: Option<String>) {
+        self.issue = issue;
+    }
+    pub fn set_notice(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = Some(notice.into());
+        cx.notify();
+    }
+    pub fn set_chat_catalog_state(
+        &mut self,
+        has_more: bool,
+        loading_more: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.has_more = has_more;
+        self.loading_more_chats = loading_more;
+        self.resolve_pending_mention_conversation(cx);
+    }
+    pub fn set_show_previews(&mut self, show: bool) {
+        self.show_previews = show;
+    }
+    pub fn selected_chat_id(&self) -> &str {
+        self.selected_chat_id.as_deref().unwrap_or("")
+    }
+    pub fn selected_chat_title(&self) -> &str {
+        if let Some(title) = self.selected_chat_title_override.as_deref() {
+            return title;
+        }
+        self.selected_chat_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|c| c.chat_id == id))
+            .map_or("", |c| c.title.as_str())
+    }
+    pub fn conversation_search_query(&self) -> &str {
+        &self.conversation_search_text
+    }
+    pub fn conversation_search_history(&self, chat_id: &str) -> &[ChatMessage] {
+        self.search_history
+            .get(chat_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    /// Returns the messages available to global search for chats currently
+    /// visible in the sidebar as `(chat_id, title, messages)` rows.
+    pub fn visible_chat_message_history(&self) -> Vec<(String, String, Vec<ChatMessage>)> {
+        let mut visible_chat_ids = HashSet::new();
+        for index in self.visible_indices() {
+            let Some(chat) = self.conversations.get(index) else {
+                continue;
+            };
+            if self.hidden_chat_ids.contains(&chat.chat_id) {
+                continue;
+            }
+            let visible_section = if self.sections.is_empty() {
+                chat.section_id.is_empty()
+            } else {
+                self.sections
+                    .iter()
+                    .any(|section| section.section_id == chat.section_id && section.expanded)
+            };
+            if visible_section {
+                visible_chat_ids.insert(chat.chat_id.clone());
+            }
+        }
+
+        self.conversations
+            .iter()
+            .filter(|chat| visible_chat_ids.contains(&chat.chat_id))
+            .map(|chat| {
+                let messages = if self.cleared_history_ids.contains(&chat.chat_id) {
+                    Vec::new()
+                } else {
+                    let mut messages = self
+                        .search_history
+                        .get(&chat.chat_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    if self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str()) {
+                        for message in &self.messages {
+                            let key = message_projection_key(message);
+                            if let Some(existing) = messages
+                                .iter_mut()
+                                .find(|existing| message_projection_key(existing) == key)
+                            {
+                                *existing = message.clone();
+                            } else {
+                                messages.push(message.clone());
+                            }
+                        }
+                    }
+                    messages
+                        .into_iter()
+                        .map(|mut message| {
+                            let key = (chat.chat_id.clone(), message_projection_key(&message));
+                            if let Some(reaction) = self.reaction_overrides.get(&key) {
+                                message.reaction = reaction.clone();
+                            }
+                            message
+                        })
+                        .collect()
+                };
+                (chat.chat_id.clone(), chat.title.clone(), messages)
+            })
+            .collect()
+    }
+    fn merge_search_history(&mut self, chat_id: &str, incoming: &[ChatMessage]) {
+        let history = self.search_history.entry(chat_id.to_owned()).or_default();
+        for message in incoming {
+            let key = message_projection_key(message);
+            if let Some(existing) = history
+                .iter_mut()
+                .find(|existing| message_projection_key(existing) == key)
+            {
+                *existing = message.clone();
+            } else {
+                history.push(message.clone());
+            }
+        }
+    }
+    fn apply_message_overrides_for(&self, chat_id: &str, message: &mut ChatMessage) {
+        let key = (chat_id.to_owned(), message_projection_key(message));
+        if let Some(reaction) = self.reaction_overrides.get(&key) {
+            message.reaction = reaction.clone();
+        }
+        if let Some(Some(replacement)) = self
+            .local_message_overrides
+            .get(chat_id)
+            .and_then(|overrides| overrides.get(&key.1))
+        {
+            *message = replacement.clone();
+        }
+    }
+    fn apply_local_message_overrides(
+        &self,
+        chat_id: &str,
+        mut messages: Vec<ChatMessage>,
+    ) -> Vec<ChatMessage> {
+        let Some(overrides) = self.local_message_overrides.get(chat_id) else {
+            return messages;
+        };
+        for (key, replacement) in overrides {
+            match replacement {
+                Some(replacement) => {
+                    if let Some(existing) = messages
+                        .iter_mut()
+                        .find(|message| message_projection_key(message) == *key)
+                    {
+                        *existing = replacement.clone();
+                    } else {
+                        messages.push(replacement.clone());
+                    }
+                }
+                None => messages.retain(|message| message_projection_key(message) != *key),
+            }
+        }
+        messages
+    }
+    /// QML `MessageImageTile` asks the backend for each protected source when
+    /// its tile is created. The shell requests sources for the selected page
+    /// only, so pages appended by older/newer pagination request their own
+    /// protected sources here through the existing `LoadMessageImage` intent.
+    fn request_protected_message_images(&self, chat_id: &str, messages: &[ChatMessage]) {
+        if !self.authenticated || chat_id.is_empty() || chat_id.starts_with("local:") {
+            return;
+        }
+        for message in messages {
+            let content = message_content_view::MessageContentView {
+                theme: self.theme,
+                locale: self.locale,
+                body: message.body.clone(),
+                message_id: message.id.clone(),
+                content_json: message.content_json.clone(),
+                outgoing: message.mine,
+                attachment_names: Vec::new(),
+                quote: None,
+                edited: false,
+            };
+            for request in content.protected_image_requests(chat_id) {
+                self.emit(ChatAction::LoadMessageImage {
+                    request,
+                    retry: false,
+                });
+            }
+        }
+    }
+    fn emit(&self, action: ChatAction) {
+        if let Some(handler) = &self.action_handler {
+            handler(action);
+        }
+    }
+    fn request_unknown_unread_states(&self) {
+        let chat_ids = self
+            .conversation_catalog
+            .iter()
+            .filter(|conversation| {
+                !conversation.unread_known
+                    && !self.read_overrides.contains_key(&conversation.chat_id)
+            })
+            .take(200)
+            .map(|conversation| conversation.chat_id.clone())
+            .collect::<Vec<_>>();
+        if !chat_ids.is_empty() {
+            self.emit(ChatAction::LoadUnreadStates { chat_ids });
+        }
+    }
+    fn visible_indices(&self) -> Vec<usize> {
+        self.conversations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chat)| {
+                let search = self.filter_text.trim().to_lowercase();
+                let matches_search = search.is_empty()
+                    || chat.title.to_lowercase().contains(&search)
+                    || chat.preview.to_lowercase().contains(&search)
+                    || chat.typing_names.to_lowercase().contains(&search);
+                let matches_filter = match self.filter {
+                    ChatFilter::Chats => !chat.meeting || chat.active_meeting,
+                    ChatFilter::Unread => {
+                        (!chat.meeting || chat.active_meeting) && !chat.unread.is_empty()
+                    }
+                    ChatFilter::Meetings => chat.meeting,
+                };
+                (matches_search && matches_filter).then_some(index)
+            })
+            .collect()
+    }
+
+    fn schedule_profile_hover(
+        &mut self,
+        chat_id: String,
+        card_target: bool,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if chat_id.is_empty() {
+            return;
+        }
+        if card_target {
+            if hovered {
+                self.profile_hover_card_chat_id = Some(chat_id.clone());
+            } else if self.profile_hover_card_chat_id.as_deref() == Some(chat_id.as_str()) {
+                self.profile_hover_card_chat_id = None;
+            }
+        } else if hovered {
+            self.profile_hover_avatar_chat_id = Some(chat_id.clone());
+        } else if self.profile_hover_avatar_chat_id.as_deref() == Some(chat_id.as_str()) {
+            self.profile_hover_avatar_chat_id = None;
+        }
+
+        self.profile_hover_generation = self.profile_hover_generation.wrapping_add(1);
+        let generation = self.profile_hover_generation;
+        let should_open = !card_target && hovered;
+        if card_target && hovered {
+            return;
+        }
+        let delay = if should_open { 260 } else { 210 };
+        cx.spawn(
+            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.profile_hover_generation != generation {
+                        return;
+                    }
+                    if should_open
+                        && this.profile_hover_avatar_chat_id.as_deref() == Some(chat_id.as_str())
+                    {
+                        this.profile_card_open_chat_id = Some(chat_id.clone());
+                        this.profile_card_visible_chat_id = Some(chat_id.clone());
+                        this.profile_card_closing_chat_id = None;
+                        this.profile_card_animation_generation = generation;
+                        if this.profile_hover_card_chat_id.as_deref() != Some(chat_id.as_str()) {
+                            this.profile_hover_card_chat_id = None;
+                        }
+                        cx.notify();
+                    } else if this.profile_hover_avatar_chat_id.is_none()
+                        && this.profile_hover_card_chat_id.is_none()
+                    {
+                        if let Some(closing_chat_id) = this.profile_card_open_chat_id.take() {
+                            this.profile_card_visible_chat_id = Some(closing_chat_id.clone());
+                            this.profile_card_closing_chat_id = Some(closing_chat_id.clone());
+                            this.profile_card_animation_generation = generation;
+                            let close_generation = generation;
+                            let close_view = view.clone();
+                            cx.spawn(
+                                async move |_: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(130))
+                                        .await;
+                                    let _ = close_view.update(cx, |this, cx| {
+                                        if this.profile_card_animation_generation
+                                            == close_generation
+                                            && this.profile_card_closing_chat_id.as_deref()
+                                                == Some(closing_chat_id.as_str())
+                                            && this.profile_card_open_chat_id.is_none()
+                                        {
+                                            this.profile_card_visible_chat_id = None;
+                                            this.profile_card_closing_chat_id = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                },
+                            )
+                            .detach();
+                            cx.notify();
+                        }
+                    }
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn begin_chat_row_press(
+        &mut self,
+        chat_id: String,
+        position: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_row_press_generation = self.chat_row_press_generation.wrapping_add(1);
+        let generation = self.chat_row_press_generation;
+        self.chat_row_pressed_chat_id = Some(chat_id.clone());
+        self.chat_row_long_press_suppress_click = None;
+        cx.spawn(
+            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                // Qt Quick's default press-and-hold interval is 800 ms.
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.chat_row_press_generation != generation
+                        || this.chat_row_pressed_chat_id.as_deref() != Some(chat_id.as_str())
+                    {
+                        return;
+                    }
+                    this.context_menu_chat_id = Some(chat_id.clone());
+                    this.context_menu_from_header = false;
+                    this.context_menu_position = position;
+                    this.context_menu_open = true;
+                    this.chat_row_long_press_suppress_click = Some(chat_id.clone());
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn finish_chat_row_press(&mut self, chat_id: &str) {
+        if self.chat_row_pressed_chat_id.as_deref() == Some(chat_id) {
+            self.chat_row_pressed_chat_id = None;
+            self.chat_row_press_generation = self.chat_row_press_generation.wrapping_add(1);
+        }
+    }
+
+    fn choose_chat(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(chat) = self.conversations.get(index) {
+            if self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str())
+                && self.selected_chat_title_override.is_none()
+            {
+                return;
+            }
+            let chat_id = chat.chat_id.clone();
+            let title = chat.title.clone();
+            if self.authenticated && !chat_id.starts_with("local:") {
+                self.mark_opened_chat_read(&chat_id);
+            }
+            self.selected_chat_id = Some(chat_id.clone());
+            self.selected_chat_title_override = None;
+            self.messages.clear();
+            self.message_snapshot_chat_id = None;
+            self.draft.clear();
+            self.attachment = None;
+            self.outgoing_mentions.clear();
+            self.mention_query = None;
+            self.mention_candidates.clear();
+            self.active_mention_index = 0;
+            self.pending_mention_choice = None;
+            self.pending_composer_selection = Some(0..0);
+            self.has_more_older_messages = false;
+            self.has_more_newer_messages = false;
+            self.loading_older_messages = false;
+            self.loading_newer_messages = false;
+            self.older_page_armed = false;
+            self.newer_page_armed = false;
+            self.selected_tab = "chat".into();
+            self.conversation_search_open = false;
+            self.conversation_search_text.clear();
+            self.notice = None;
+            self.emit(ChatAction::OpenChat { chat_id, title });
+            cx.notify();
+        }
+    }
+    /// Mirror AppWindow.qml::changeConversation's immediate UI update while
+    /// the existing backend select_chat call confirms the read state.
+    pub(crate) fn mark_opened_chat_read(&mut self, chat_id: &str) {
+        self.read_overrides
+            .insert(chat_id.to_owned(), String::new());
+        if let Some(chat) = self
+            .conversations
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id)
+        {
+            chat.unread.clear();
+            chat.unread_known = true;
+        }
+    }
+
+    pub(crate) fn reconcile_chat_read_overrides(
+        &mut self,
+        cancel_all: bool,
+        refreshed: &HashSet<String>,
+    ) {
+        if cancel_all {
+            self.read_overrides.clear();
+        } else {
+            self.read_overrides
+                .retain(|chat_id, _| !refreshed.contains(chat_id));
+        }
+    }
+    fn request_more_chats(&mut self) {
+        if !self.has_more || self.loading_more_chats {
+            return;
+        }
+        self.loading_more_chats = true;
+        self.emit(ChatAction::LoadMore);
+        if self.filter == ChatFilter::Unread {
+            self.request_unknown_unread_states();
+        }
+    }
+    fn on_chat_list_scroll_wheel(
+        &mut self,
+        _event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_list_scrollbar.activate();
+        self.load_chat_list_at_end();
+        cx.notify();
+    }
+
+    fn load_chat_list_at_end(&mut self) {
+        let offset = self.chat_list_scroll_handle.offset();
+        let max_offset = self.chat_list_scroll_handle.max_offset();
+        if self.has_more && max_offset.y + offset.y <= px(1.) {
+            self.request_more_chats();
+        }
+    }
+    fn wrap_composer_selection(&mut self, opening: &str, closing: &str, cx: &mut Context<Self>) {
+        let selected = self
+            .composer_input
+            .as_ref()
+            .map(|input| input.read(cx).selected_range())
+            .unwrap_or_else(|| self.draft.len()..self.draft.len());
+        let (start, end) = if selected.is_empty() {
+            (selected.start, selected.end)
+        } else {
+            (
+                selected.start.min(self.draft.len()),
+                selected.end.min(self.draft.len()),
+            )
+        };
+        let replacement = if start < end {
+            self.draft[start..end].to_owned()
+        } else {
+            "texto".to_owned()
+        };
+        let old_text = self.draft.clone();
+        let wrapped = format!("{opening}{replacement}{closing}");
+        self.draft.replace_range(start..end, &wrapped);
+        self.outgoing_mentions =
+            move_mention_ranges(&old_text, &self.draft, &self.outgoing_mentions);
+        self.pending_composer_selection =
+            Some(start + opening.len()..start + opening.len() + replacement.len());
+        self.refresh_composer_mentions(
+            start + opening.len() + replacement.len()..start + opening.len() + replacement.len(),
+        );
+        cx.notify();
+    }
+
+    fn insert_composer_text(&mut self, insertion: &str, cx: &mut Context<Self>) {
+        let selection = self
+            .composer_input
+            .as_ref()
+            .map(|input| input.read(cx).selected_range())
+            .unwrap_or_else(|| self.draft.len()..self.draft.len());
+        let start = selection.start.min(self.draft.len());
+        let end = selection.end.min(self.draft.len()).max(start);
+        if !self.draft.is_char_boundary(start) || !self.draft.is_char_boundary(end) {
+            return;
+        }
+        let old_text = self.draft.clone();
+        self.draft.replace_range(start..end, insertion);
+        self.outgoing_mentions =
+            move_mention_ranges(&old_text, &self.draft, &self.outgoing_mentions);
+        let cursor = start + insertion.len();
+        self.pending_composer_selection = Some(cursor..cursor);
+        self.mention_query = None;
+        self.mention_candidates.clear();
+        self.active_mention_index = 0;
+        self.composer_emoji_open = false;
+        cx.notify();
+    }
+
+    fn on_composer_draft_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.outgoing_mentions = move_mention_ranges(&self.draft, &text, &self.outgoing_mentions);
+        self.draft = text;
+        self.pending_composer_selection = None;
+        cx.notify();
+    }
+
+    fn refresh_composer_mentions(&mut self, selection: Range<usize>) {
+        let selected_chat_id = self.selected_chat_id().to_owned();
+        let Some((query, term)) =
+            mention_query_at_cursor(&self.draft, selection, &selected_chat_id)
+                .filter(|_| self.attachment.is_none())
+        else {
+            self.mention_query = None;
+            self.mention_candidates.clear();
+            self.active_mention_index = 0;
+            return;
+        };
+        if self.mention_query.as_ref() != Some(&query) {
+            self.active_mention_index = 0;
+        }
+        self.mention_query = Some(query);
+        let needle = term.to_lowercase();
+        let mut seen = HashSet::new();
+        self.mention_candidates = self
+            .members
+            .iter()
+            .filter(|member| {
+                let user_id = normalize_chat_user_id(&member.user_id);
+                let display_name = member.display_name.trim();
+                !user_id.is_empty()
+                    && !display_name.is_empty()
+                    && seen.insert(user_id)
+                    && display_name.to_lowercase().contains(&needle)
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if self.active_mention_index >= self.mention_candidates.len() {
+            self.active_mention_index = 0;
+        }
+    }
+
+    fn handle_composer_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(query) = self.mention_query.clone() else {
+            return false;
+        };
+        if query.chat_id != self.selected_chat_id() {
+            self.mention_query = None;
+            self.mention_candidates.clear();
+            return false;
+        }
+        match event.keystroke.key.as_str() {
+            "down" if !self.mention_candidates.is_empty() => {
+                self.active_mention_index =
+                    (self.active_mention_index + 1) % self.mention_candidates.len();
+                cx.notify();
+                true
+            }
+            "up" if !self.mention_candidates.is_empty() => {
+                self.active_mention_index =
+                    (self.active_mention_index + self.mention_candidates.len() - 1)
+                        % self.mention_candidates.len();
+                cx.notify();
+                true
+            }
+            "escape" => {
+                self.mention_query = None;
+                self.mention_candidates.clear();
+                self.active_mention_index = 0;
+                cx.notify();
+                true
+            }
+            "enter" | "return" if !self.mention_candidates.is_empty() => {
+                let candidate = self.mention_candidates[self.active_mention_index].clone();
+                self.pending_mention_choice = Some((query, candidate));
+                self.mention_query = None;
+                self.mention_candidates.clear();
+                self.active_mention_index = 0;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_pending_mention_choice(&mut self) {
+        let Some((query, candidate)) = self.pending_mention_choice.take() else {
+            return;
+        };
+        if query.chat_id != self.selected_chat_id()
+            || query.start > query.end
+            || query.end > self.draft.len()
+            || !self.draft.is_char_boundary(query.start)
+            || !self.draft.is_char_boundary(query.end)
+        {
+            return;
+        }
+        let inserted = format!("@{}", candidate.display_name);
+        let old_text = self.draft.clone();
+        self.draft
+            .replace_range(query.start..query.end, &format!("{inserted} "));
+        self.outgoing_mentions =
+            move_mention_ranges(&old_text, &self.draft, &self.outgoing_mentions);
+        self.outgoing_mentions.push(ChatMention {
+            start: utf16_len(&old_text[..query.start]),
+            length: utf16_len(&inserted),
+            user_id: candidate.user_id,
+        });
+        self.outgoing_mentions.sort_by_key(|mention| mention.start);
+        self.mention_query = None;
+        self.mention_candidates.clear();
+        self.active_mention_index = 0;
+        self.pending_composer_selection = None;
+    }
+    fn request_message_pages_if_needed(&mut self) {
+        if !self.authenticated || self.selected_chat_id().is_empty() || self.selected_tab != "chat" {
+            return;
+        }
+        let offset = self.message_scroll_handle.offset();
+        let max_offset = self.message_scroll_handle.max_offset();
+        let near_top = offset.y >= -px(72.);
+        let near_bottom = max_offset.y + offset.y <= px(72.);
+        if self.older_page_armed
+            && self.has_more_older_messages
+            && !self.loading_older_messages
+            && near_top
+            && let Some(oldest) = self.messages.first()
+            && !oldest.created_at.is_empty()
+            && !oldest.id.is_empty()
+        {
+            self.older_page_armed = false;
+            self.newer_page_armed = false;
+            self.loading_older_messages = true;
+            self.emit(ChatAction::LoadOlderMessages {
+                chat_id: self.selected_chat_id().to_owned(),
+                before_created_at: oldest.created_at.clone(),
+                before_message_id: oldest.id.clone(),
+            });
+        }
+        if self.newer_page_armed
+            && self.has_more_newer_messages
+            && !self.loading_newer_messages
+            && near_bottom
+            && let Some(newest) = self.messages.last()
+            && !newest.created_at.is_empty()
+            && !newest.id.is_empty()
+        {
+            self.newer_page_armed = false;
+            self.loading_newer_messages = true;
+            self.emit(ChatAction::LoadNewerMessages {
+                chat_id: self.selected_chat_id().to_owned(),
+                after_created_at: newest.created_at.clone(),
+                after_message_id: newest.id.clone(),
+            });
+        }
+    }
+    fn send_draft(&mut self, cx: &mut Context<Self>) {
+        let body = if self.outgoing_mentions.is_empty() {
+            self.draft.trim().to_owned()
+        } else {
+            self.draft.clone()
+        };
+        if body.is_empty() && self.attachment.is_none() {
+            return;
+        }
+        if self.attachment.is_some() && !self.outgoing_mentions.is_empty() {
+            self.notice = Some(match self.locale {
+                Locale::EnUs => "Send mentions and files in separate messages.".into(),
+                Locale::Es => "Envía las menciones y los archivos en mensajes separados.".into(),
+                Locale::Fr => {
+                    "Envoyez les mentions et les fichiers dans des messages séparés.".into()
+                }
+                Locale::PtBr | Locale::System => {
+                    "Envie menções e arquivos em mensagens separadas.".into()
+                }
+            });
+            cx.notify();
+            return;
+        }
+        let chat_id = self.selected_chat_id().to_owned();
+        if chat_id.is_empty() {
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-composer.selectConversation",
+                    "Selecione uma conversa antes de enviar a mensagem.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.authenticated && chat_id.starts_with("local:") {
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-composer.selectConversation",
+                    "Selecione uma conversa antes de enviar a mensagem.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.cleared_history_ids.remove(&chat_id);
+        self.search_history.remove(&chat_id);
+        self.reaction_overrides
+            .retain(|(override_chat, _), _| override_chat != &chat_id);
+        let important = self.important_draft;
+        let attachment = self.attachment.take();
+        let mentions = std::mem::take(&mut self.outgoing_mentions);
+        let client_message_id = format!("local:{}", uuid::Uuid::new_v4());
+        let created_at = chrono::Utc::now().to_rfc3339();
+        let local_now = Local::now();
+        let time = local_now.format("%H:%M").to_string();
+        let date = local_now.format("%Y-%m-%d").to_string();
+        let author = if self.current_user_display_name.trim().is_empty() {
+            tr(self.locale, "chat-preview.you", "Você").to_string()
+        } else {
+            self.current_user_display_name.clone()
+        };
+        let initials = section_projection_initials(&author);
+        let display_body = if body.is_empty() {
+            attachment
+                .as_ref()
+                .map(|attachment| format!("📎 {}", attachment.name))
+                .unwrap_or_default()
+        } else {
+            body.clone()
+        };
+        let content_json = optimistic_content_json(&body, &mentions, attachment.as_ref());
+        self.messages.push(ChatMessage {
+            id: client_message_id.clone(),
+            created_at: created_at.clone(),
+            sender_id: self.current_user_id.clone(),
+            author,
+            initials,
+            tint: 0x7772b4,
+            time: time.clone(),
+            date,
+            body: display_body.clone(),
+            content_json,
+            mine: true,
+            important,
+            reaction: None,
+            has_attachment: attachment.is_some(),
+            delivery_state: "pending".into(),
+            read_receipt_state: String::new(),
+        });
+        let optimistic = self
+            .messages
+            .last()
+            .cloned()
+            .expect("just inserted message");
+        self.merge_search_history(&chat_id, &[optimistic]);
+        let title = self.selected_chat_title().to_owned();
+        let local_send = !self.authenticated;
+        if local_send {
+            if let Some(message) = self
+                .messages
+                .iter_mut()
+                .find(|message| message.id == client_message_id)
+            {
+                message.delivery_state = "sent".into();
+            }
+            if let Some(message) = self
+                .search_history
+                .entry(chat_id.clone())
+                .or_default()
+                .iter_mut()
+                .find(|message| message.id == client_message_id)
+            {
+                message.delivery_state = "sent".into();
+            }
+        } else {
+            self.pending_send_contexts
+                .insert(client_message_id.clone(), (chat_id.clone(), title));
+        }
+        if let Some(conversation) = self
+            .conversation_catalog
+            .iter_mut()
+            .find(|conversation| conversation.chat_id == chat_id)
+        {
+            conversation.preview = format!(
+                "{}: {display_body}",
+                tr(self.locale, "chat-preview.you", "Você")
+            );
+            conversation.time = tr(self.locale, "chat-time.now", "agora").to_string();
+            conversation.last_message_at = created_at.clone();
+            conversation.effective_activity_at = created_at;
+        }
+        self.reproject_conversations();
+        if !local_send {
+            self.emit(ChatAction::SendMessage {
+                chat_id,
+                body,
+                client_message_id,
+                mentions,
+                important,
+                attachment,
+            });
+        }
+        self.draft.clear();
+        self.outgoing_mentions.clear();
+        self.mention_query = None;
+        self.mention_candidates.clear();
+        self.active_mention_index = 0;
+        self.formatting_open = false;
+        self.composer_emoji_open = false;
+        self.attachment_menu_open = false;
+        self.important_draft = false;
+        self.message_scroll_handle.sync(&self.messages);
+        self.message_scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+    fn on_member_add_query_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "backspace" {
+            self.member_add_query.pop();
+        } else if event.keystroke.key == "escape" {
+            self.member_add_query.clear();
+        } else if let Some(character) = event.keystroke.key_char.as_ref() {
+            self.member_add_query.push_str(character);
+        }
+        cx.notify();
+    }
+
+    fn ensure_member_add_input(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.member_add_input.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let initial_query = self.member_add_query.clone();
+            let change_weak = cx.entity().downgrade();
+            let submit_weak = change_weak.clone();
+            self.member_add_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "chat-members.searchPlaceholder",
+                    "Buscar por nome ou e-mail",
+                    initial_query,
+                    None,
+                    34.,
+                    rgb(theme.surface2),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.member_add_query = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("chat-member-add-query")
+                .with_font_size(10.)
+                .with_line_height(18.)
+                .with_horizontal_padding(10.)
+                .with_submit_handler(move |app| {
+                    if let Some(view) = submit_weak.upgrade() {
+                        view.update(app, |this, cx| this.add_local_member(cx));
+                    }
+                })
+            }));
+        }
+        let input = self
+            .member_add_input
+            .clone()
+            .expect("member add input initialized");
+        let query = self.member_add_query.clone();
+        let theme = self.theme;
+        let locale = self.locale;
+        let placeholder = tr(
+            locale,
+            "chat-members.searchPlaceholder",
+            "Buscar por nome ou e-mail",
+        )
+        .to_string();
+        input.update(cx, |field, field_cx| {
+            field.theme = theme;
+            field.locale = locale;
+            field.configure(true, None, Some(placeholder), field_cx);
+            if field.text != query {
+                field.set_text(query, field_cx);
+            }
+        });
+        input
+    }
+
+    fn add_local_member(&mut self, cx: &mut Context<Self>) {
+        let display_name = self.member_add_query.trim().to_owned();
+        if display_name.is_empty() {
+            return;
+        }
+        let id = format!("local-chat-member-{}", self.members.len());
+        self.members.push(ChatMemberViewModel {
+            user_id: id,
+            display_name: display_name.clone(),
+            role: tr(self.locale, "chat-members.participant", "Participante").to_string(),
+            initials: initials_for_name(&display_name),
+            tint: self.theme.brand,
+        });
+        self.member_add_query.clear();
+        if let Some(input) = self.member_add_input.clone() {
+            input.update(cx, |field, cx| field.set_text(String::new(), cx));
+        }
+        cx.notify();
+    }
+
+    fn on_conversation_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        sender_field: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            self.close_conversation_search(cx);
+            return;
+        }
+        if sender_field {
+            if event.keystroke.key == "backspace" {
+                self.conversation_search_sender.pop();
+            } else if let Some(ch) = &event.keystroke.key_char {
+                self.conversation_search_sender.push_str(ch);
+            }
+        } else {
+            if event.keystroke.key == "backspace" {
+                self.conversation_search_text.pop();
+            } else if let Some(ch) = &event.keystroke.key_char {
+                self.conversation_search_text.push_str(ch);
+            }
+            self.selected_tab = "chat".into();
+        }
+        cx.notify();
+    }
+
+    fn navigate_to_quoted_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return;
+        }
+        self.selected_tab = "chat".into();
+        self.pending_quote = Some((self.selected_chat_id().to_owned(), message_id.to_owned(), String::new()));
+        self.continue_quoted_message_navigation(cx);
+    }
+
+    fn continue_quoted_message_navigation(&mut self, cx: &mut Context<Self>) {
+        let Some((chat_id, message_id, cursor)) = self.pending_quote.take() else {
+            return;
+        };
+        if chat_id != self.selected_chat_id() {
+            return;
+        }
+        if let Some(index) = self.messages.iter().position(|message| message.id == message_id) {
+            self.pending_message_anchor = None;
+            self.pending_center_message = Some(message_id);
+            self.message_scroll_handle.scroll_to_item(index);
+            self.notice = None;
+        } else if self.loading_older_messages {
+            self.pending_quote = Some((chat_id, message_id, cursor));
+        } else if self.authenticated
+            && !chat_id.is_empty()
+            && self.has_more_older_messages
+            && let Some(oldest) = self.messages.first()
+            && !oldest.created_at.is_empty()
+            && !oldest.id.is_empty()
+            && cursor != oldest.id
+        {
+            self.loading_older_messages = true;
+            self.pending_quote = Some((chat_id.clone(), message_id, oldest.id.clone()));
+            self.emit(ChatAction::LoadOlderMessages {
+                chat_id,
+                before_created_at: oldest.created_at.clone(),
+                before_message_id: oldest.id.clone(),
+            });
+        } else {
+            self.notice = Some(tr(self.locale, "chat-message.quotedUnavailable", "A mensagem citada não está disponível nesta conversa.").to_string());
+        }
+        cx.notify();
+    }
+
+    fn toggle_message_reaction(
+        &mut self,
+        message_index: usize,
+        message_id: &str,
+        reaction: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let chat_id = self.selected_chat_id().to_owned();
+        let updated_message = {
+            let Some(message) = self.messages.get_mut(message_index) else {
+                return;
+            };
+            let current = message.reaction.as_deref().unwrap_or_default().trim();
+            let current_emoji = current
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            message.reaction = Some(if current_emoji == reaction {
+                String::new()
+            } else {
+                format!("{reaction} 1")
+            });
+            message.clone()
+        };
+        let key = message_projection_key(&updated_message);
+        self.reaction_overrides
+            .insert((chat_id.clone(), key), updated_message.reaction.clone());
+        self.merge_search_history(&chat_id, &[updated_message]);
+        self.message_scroll_handle.list.remeasure_items(message_index..message_index + 1);
+        self.emit(ChatAction::AddReaction {
+            chat_id,
+            message_id: message_id.to_owned(),
+            reaction: reaction.to_owned(),
+        });
+        cx.notify();
+    }
+
+    fn open_message_actions(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        let Some(message) = self.messages.get(message_index) else {
+            return;
+        };
+        self.message_action_key = Some(message_projection_key(message));
+        self.message_actions_open = true;
+        cx.notify();
+    }
+
+    fn message_for_action(&self) -> Option<(usize, ChatMessage)> {
+        let key = self.message_action_key.as_deref()?;
+        self.messages
+            .iter()
+            .enumerate()
+            .find(|(_, message)| message_projection_key(message) == key)
+            .map(|(index, message)| (index, message.clone()))
+    }
+
+    fn store_local_message_change(
+        &mut self,
+        chat_id: &str,
+        old_key: &str,
+        message: Option<ChatMessage>,
+    ) {
+        let overrides = self
+            .local_message_overrides
+            .entry(chat_id.to_owned())
+            .or_default();
+        if let Some(message) = message {
+            let new_key = message_projection_key(&message);
+            if new_key != old_key {
+                overrides.insert(old_key.to_owned(), None);
+            }
+            overrides.insert(new_key, Some(message.clone()));
+            self.merge_search_history(chat_id, &[message]);
+        } else {
+            overrides.insert(old_key.to_owned(), None);
+            if let Some(history) = self.search_history.get_mut(chat_id) {
+                history.retain(|message| message_projection_key(message) != old_key);
+            }
+        }
+    }
+
+    fn toggle_message_pin(&mut self, cx: &mut Context<Self>) {
+        let Some((_, message)) = self.message_for_action() else {
+            self.message_actions_open = false;
+            cx.notify();
+            return;
+        };
+        let chat_id = self.selected_chat_id().to_owned();
+        let key = message_projection_key(&message);
+        let pins = self.pinned_message_keys.entry(chat_id).or_default();
+        if !pins.remove(&key) {
+            pins.insert(key);
+        }
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn is_message_saved(&self, message: &ChatMessage) -> bool {
+        let chat_title = self.selected_chat_title();
+        self.saved_messages.iter().any(|saved| {
+            saved.chat_title == chat_title
+                && saved.author == message.author
+                && saved.body == message.body
+        })
+    }
+
+    fn toggle_message_saved(&mut self, cx: &mut Context<Self>) {
+        let Some((_, message)) = self.message_for_action() else {
+            self.message_actions_open = false;
+            cx.notify();
+            return;
+        };
+        let chat_title = self.selected_chat_title().to_owned();
+        if let Some(index) = self.saved_messages.iter().position(|saved| {
+            saved.chat_title == chat_title
+                && saved.author == message.author
+                && saved.body == message.body
+        }) {
+            self.saved_messages.remove(index);
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-dialog.removedSavedLocal",
+                    "Mensagem removida das salvas nesta sessão local.",
+                )
+                .to_string(),
+            );
+        } else {
+            self.saved_messages.insert(
+                0,
+                SavedMessage {
+                    chat_title,
+                    author: message.author.clone(),
+                    time: message.time.clone(),
+                    body: message.body.clone(),
+                    message_key: Some(message_projection_key(&message)),
+                },
+            );
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-dialog.savedLocal",
+                    "Mensagem salva nesta sessão local.",
+                )
+                .to_string(),
+            );
+        }
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn toggle_message_important(&mut self, cx: &mut Context<Self>) {
+        let Some((index, mut message)) = self.message_for_action() else {
+            self.message_actions_open = false;
+            cx.notify();
+            return;
+        };
+        let key = message_projection_key(&message);
+        message.important = !message.important;
+        if let Some(current) = self.messages.get_mut(index) {
+            *current = message.clone();
+        }
+        let chat_id = self.selected_chat_id().to_owned();
+        self.store_local_message_change(&chat_id, &key, Some(message));
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn reply_with_quote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, message)) = self.message_for_action() {
+            self.draft = format!("“{}”\n", message.body);
+            if let Some(input) = &self.composer_input {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn open_forward_dialog(&mut self, cx: &mut Context<Self>) {
+        self.forward_message = self.message_for_action().map(|(_, message)| message);
+        self.forward_target_chat_id = self
+            .conversations
+            .iter()
+            .find(|chat| chat.chat_id != self.selected_chat_id())
+            .map(|chat| chat.chat_id.clone());
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn forward_message_to_target(&mut self, cx: &mut Context<Self>) {
+        let (Some(source), Some(target_id)) = (
+            self.forward_message.clone(),
+            self.forward_target_chat_id.clone(),
+        ) else {
+            return;
+        };
+        let Some(target_index) = self
+            .conversations
+            .iter()
+            .position(|conversation| conversation.chat_id == target_id)
+        else {
+            return;
+        };
+        let source_chat_title = self.selected_chat_title().to_string();
+        let forwarded_number = self
+            .local_message_overrides
+            .get(&target_id)
+            .map_or(1, |messages| messages.len() + 1);
+        let now = tr(self.locale, "chat-time.now", "agora").to_string();
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let forwarded = ChatMessage {
+            id: format!("local-forward-{target_id}-{forwarded_number}"),
+            created_at: timestamp.clone(),
+            sender_id: self.current_user_id.clone(),
+            author: tr(self.locale, "chat-preview.you", "Você").to_string(),
+            initials: "NB".into(),
+            tint: 0x52a788,
+            time: now.clone(),
+            date: Local::now().format("%Y-%m-%d").to_string(),
+            body: format!(
+                "{} {}:\n{}",
+                tr(
+                    self.locale,
+                    "message-actions.forwardedFrom",
+                    "Encaminhada de"
+                ),
+                source_chat_title,
+                source.body
+            ),
+            content_json: source.content_json,
+            mine: true,
+            important: false,
+            reaction: None,
+            has_attachment: source.has_attachment,
+            delivery_state: "sent".into(),
+            read_receipt_state: String::new(),
+        };
+        if let Some(target) = self.conversations.get_mut(target_index) {
+            target.preview = format!(
+                "{}: {}",
+                tr(self.locale, "chat-preview.you", "Você"),
+                forwarded.body
+            );
+            target.time = now;
+        }
+        let message_key = message_projection_key(&forwarded);
+        self.local_message_overrides
+            .entry(target_id.clone())
+            .or_default()
+            .insert(message_key, Some(forwarded.clone()));
+        self.merge_search_history(&target_id, &[forwarded.clone()]);
+        if target_id == self.selected_chat_id() {
+            self.messages.push(forwarded);
+        }
+        self.notice = Some(
+            tr(
+                self.locale,
+                "message-actions.forwardedLocal",
+                "Mensagem encaminhada nesta demonstração local.",
+            )
+            .to_string(),
+        );
+        self.forward_message = None;
+        self.forward_target_chat_id = None;
+        cx.notify();
+    }
+
+    fn open_edit_message(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, message)) = self.message_for_action()
+            && message.mine
+        {
+            self.edit_message_key = Some(message_projection_key(&message));
+            self.edit_message_draft = message.body;
+        }
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn edit_message_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.edit_message_key = None;
+                self.edit_message_draft.clear();
+            }
+            "backspace" => {
+                self.edit_message_draft.pop();
+            }
+            "enter" | "return" if !event.keystroke.modifiers.shift => {
+                self.save_edit_message(cx);
+                return;
+            }
+            "enter" | "return" => self.edit_message_draft.push('\n'),
+            _ if !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.platform
+                && let Some(character) = event.keystroke.key_char.as_ref() =>
+            {
+                self.edit_message_draft.push_str(character);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn save_edit_message(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.edit_message_key.take() else {
+            return;
+        };
+        let body = self.edit_message_draft.trim().to_owned();
+        if body.is_empty() {
+            self.edit_message_key = Some(key);
+            return;
+        }
+        let Some(index) = self
+            .messages
+            .iter()
+            .position(|message| message_projection_key(message) == key)
+        else {
+            self.edit_message_key = None;
+            return;
+        };
+        let mut message = self.messages[index].clone();
+        message.body = body;
+        self.messages[index] = message.clone();
+        let chat_id = self.selected_chat_id().to_owned();
+        self.store_local_message_change(&chat_id, &key, Some(message));
+        self.edit_message_draft.clear();
+        self.notice = Some(
+            tr(
+                self.locale,
+                "demo.messageEdited",
+                "Mensagem atualizada nesta demonstração local.",
+            )
+            .to_string(),
+        );
+        cx.notify();
+    }
+
+    fn open_delete_message(&mut self, cx: &mut Context<Self>) {
+        self.delete_message_key = self
+            .message_for_action()
+            .filter(|(_, message)| message.mine)
+            .map(|(_, message)| message_projection_key(&message));
+        self.message_actions_open = false;
+        cx.notify();
+    }
+
+    fn delete_message(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.delete_message_key.take() else {
+            return;
+        };
+        if let Some(index) = self
+            .messages
+            .iter()
+            .position(|message| message_projection_key(message) == key)
+        {
+            let chat_id = self.selected_chat_id().to_owned();
+            self.messages.remove(index);
+            self.store_local_message_change(&chat_id, &key, None);
+            if let Some(pins) = self.pinned_message_keys.get_mut(&chat_id) {
+                pins.remove(&key);
+            }
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "demo.messageDeleted",
+                    "A mensagem foi removida desta demonstração local.",
+                )
+                .to_string(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn mark_selected_unread(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.selected_chat_id().to_owned();
+        if chat_id.is_empty() {
+            return;
+        }
+        if let Some(chat) = self
+            .conversations
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id)
+        {
+            chat.unread = "1".into();
+        }
+        self.read_overrides.insert(chat_id.clone(), "1".into());
+        self.emit(ChatAction::MarkUnread { chat_id });
+        self.message_actions_open = false;
+        self.notice = Some(
+            tr(
+                self.locale,
+                "message-actions.markUnread",
+                "Conversa marcada como não lida nesta demonstração local.",
+            )
+            .to_string(),
+        );
+        cx.notify();
+    }
+
+    fn open_saved_message(&mut self, saved: SavedMessage, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .conversations
+            .iter()
+            .position(|conversation| conversation.title == saved.chat_title)
+        else {
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-dialog.messageUnavailable",
+                    "Mensagem não disponível neste momento.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.saved_messages_open = false;
+        self.choose_chat(index, cx);
+        let selected_key = saved.message_key.clone();
+        let selected_author = saved.author.clone();
+        let selected_body = saved.body.clone();
+        if let Some(target_index) = self.messages.iter().position(|message| {
+            selected_key.as_deref() == Some(message_projection_key(message).as_str())
+                || (message.author == selected_author && message.body == selected_body)
+        }) {
+            self.message_scroll_handle.scroll_to_item(target_index);
+        }
+        cx.notify();
+    }
+
+    fn open_mention_conversation(&mut self, title: &str, cx: &mut Context<Self>) {
+        if let Some(mention) = self
+            .mention_items
+            .iter_mut()
+            .find(|mention| mention.chat_title == title)
+        {
+            mention.read = true;
+        }
+        if let Some(index) = self
+            .conversations
+            .iter()
+            .position(|chat| chat.title == title)
+        {
+            self.pending_mention_chat_title = None;
+            self.mentions_open = false;
+            self.choose_chat(index, cx);
+        } else if self.authenticated {
+            self.pending_mention_chat_title = Some(title.to_owned());
+            self.resolve_pending_mention_conversation(cx);
+            cx.notify();
+        } else {
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "chat-screen-labels.mentionChatMissing",
+                    "A conversa desta menção não está disponível.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn resolve_pending_mention_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some(title) = self.pending_mention_chat_title.clone() else {
+            return;
+        };
+        if let Some(index) = self
+            .conversations
+            .iter()
+            .position(|chat| chat.title == title)
+        {
+            self.pending_mention_chat_title = None;
+            self.mentions_open = false;
+            self.choose_chat(index, cx);
+        } else if self.loading_more_chats {
+            return;
+        } else if self.has_more {
+            self.request_more_chats();
+            cx.notify();
+        } else {
+            self.pending_mention_chat_title = None;
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "chat-screen-labels.mentionChatMissing",
+                    "A conversa desta menção não está disponível.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn update_context_unread(&mut self, unread: bool, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.context_menu_chat_id.clone() else {
+            return;
+        };
+        if let Some(chat) = self
+            .conversations
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id)
+        {
+            chat.unread = if unread { "1" } else { "" }.into();
+        }
+        self.read_overrides
+            .insert(chat_id.clone(), if unread { "1" } else { "" }.into());
+        self.emit(if unread {
+            ChatAction::MarkUnread { chat_id }
+        } else {
+            ChatAction::MarkRead { chat_id }
+        });
+        self.notice = Some(
+            tr(
+                self.locale,
+                if unread {
+                    "chat-context.markUnread"
+                } else {
+                    "chat-context.markRead"
+                },
+                if unread {
+                    "Marcar como não lida"
+                } else {
+                    "Marcar como lida"
+                },
+            )
+            .to_string(),
+        );
+        self.context_menu_open = false;
+        cx.notify();
+    }
+
+    fn toggle_context_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.context_menu_chat_id.clone() else {
+            return;
+        };
+        let mut muted_value = false;
+        if let Some(chat) = self
+            .conversations
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id)
+        {
+            chat.muted = !chat.muted;
+            muted_value = chat.muted;
+        }
+        self.mute_overrides.insert(chat_id.clone(), muted_value);
+        self.emit(ChatAction::MuteChat { chat_id });
+        self.context_menu_open = false;
+        cx.notify();
+    }
+
+    fn confirm_remove_history(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.remove_history_chat_id.take() else {
+            self.remove_history_confirm_open = false;
+            cx.notify();
+            return;
+        };
+        self.cleared_history_ids.insert(chat_id.clone());
+        self.search_history.remove(&chat_id);
+        self.reaction_overrides
+            .retain(|(override_chat, _), _| override_chat != &chat_id);
+        if let Some(chat) = self
+            .conversations
+            .iter_mut()
+            .find(|chat| chat.chat_id == chat_id)
+        {
+            chat.preview.clear();
+        }
+        if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
+            self.messages.clear();
+        }
+        self.emit(ChatAction::RemoveHistory { chat_id });
+        self.notice = Some(
+            tr(
+                self.locale,
+                "chat-context.removeHistory",
+                "Remover histórico de chats",
+            )
+            .to_string(),
+        );
+        self.context_menu_chat_id = None;
+        self.remove_history_confirm_open = false;
+        cx.notify();
+    }
+
+    fn hide_context_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.context_menu_chat_id.take() else {
+            return;
+        };
+        self.hidden_chat_ids.insert(chat_id.clone());
+        let hidden_index = self
+            .conversations
+            .iter()
+            .position(|chat| chat.chat_id == chat_id);
+        let was_selected = self.selected_chat_id.as_deref() == Some(chat_id.as_str());
+        if let Some(index) = hidden_index {
+            self.conversations.remove(index);
+        }
+        for section in &mut self.sections {
+            section.chat_ids.retain(|candidate| candidate != &chat_id);
+        }
+        self.emit(ChatAction::HideChat { chat_id });
+        if was_selected {
+            let next = hidden_index.and_then(|index| {
+                if self.conversations.is_empty() {
+                    None
+                } else {
+                    Some(index.min(self.conversations.len() - 1))
+                }
+            });
+            self.selected_chat_id = next.map(|index| self.conversations[index].chat_id.clone());
+            self.selected_tab = "chat".into();
+            self.messages.clear();
+            if let Some(index) = next {
+                let chat = &self.conversations[index];
+                self.emit(ChatAction::OpenChat {
+                    chat_id: chat.chat_id.clone(),
+                    title: chat.title.clone(),
+                });
+            }
+        }
+        self.notice = Some(tr(self.locale, "chat-context.hide", "Ocultar").to_string());
+        self.context_menu_open = false;
+        cx.notify();
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.message_scroll_handle.list.item_count() != self.messages.len() {
+            self.message_scroll_handle.sync(&self.messages);
+        }
+        if let Some((anchor_key, offset)) = self.pending_message_anchor.take()
+            && let Some(index) = self.messages.iter().position(|row| message_projection_key(row) == anchor_key)
+        {
+            self.message_scroll_handle.scroll_to_item_offset(index, px(offset));
+        }
+        if let Some(message_id) = self.pending_center_message.take() {
+            let chat_id = self.selected_chat_id().to_owned();
+            cx.on_next_frame(window, move |this, _, cx| {
+                if this.selected_chat_id() != chat_id {
+                    return;
+                }
+                let Some(index) = this.messages.iter().position(|message| message.id == message_id) else {
+                    return;
+                };
+                let list = &this.message_scroll_handle.list;
+                if let Some(bounds) = list.bounds_for_item(index) {
+                    let viewport = list.viewport_bounds();
+                    list.scroll_by(bounds.center().y - viewport.center().y);
+                    cx.notify();
+                }
+            });
+        }
+        if self.conversation_search_focus.is_none() {
+            self.conversation_search_focus = Some(cx.focus_handle());
+        }
+        if self.conversation_sender_focus.is_none() {
+            self.conversation_sender_focus = Some(cx.focus_handle());
+        }
+        let available_width: f32 = window.bounds().size.width / px(1.);
+        let calls_panel_width: f32 = (if available_width > 1250. {
+            330.0_f32
+        } else {
+            360.0_f32
+        })
+        .min(available_width * 0.88_f32);
+        let calls_reservation = if available_width > 1250. && self.calls_panel_visible {
+            calls_panel_width
+        } else {
+            0.
+        };
+        let rail_width = if available_width < 900. { 56. } else { 66. };
+        let conversation_width = (available_width - rail_width - self.chat_list_width - 1.).max(0.);
+        let conversation = self
+            .render_conversation(window, cx, conversation_width, calls_reservation)
+            .into_any_element();
+        let mut content = div()
+            .id("chat-root")
+            .flex()
+            .relative()
+            .size_full()
+            .bg(rgb(self.theme.background))
+            .text_color(rgb(self.theme.text))
+            .child(self.render_sidebar(window, cx))
+            .child(self.render_sidebar_divider(cx))
+            .child(conversation)
+            .on_mouse_move(cx.listener(Self::resize_chat_list))
+            .on_mouse_move(cx.listener(Self::drag_sidebar_scrollbar))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.context_menu_open {
+                        this.context_menu_open = false;
+                    }
+                    if this.calls_open {
+                        this.close_calls_panel(cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                    if !this.calls_panel_visible {
+                        return;
+                    }
+                    let panel_left = window.bounds().origin.x + window.bounds().size.width
+                        - px(calls_panel_width);
+                    let top = window.bounds().origin.y + px(45.);
+                    let position = event.position;
+                    if position.x < panel_left || position.y < top {
+                        this.close_calls_panel(cx);
+                    }
+                }),
+            );
+        if self.calls_panel_visible {
+            let panel_width = calls_panel_width;
+            let active_tab = self.calls_active_tab.clone();
+            let active_filter = self.calls_active_filter.clone();
+            let weak_chat = cx.entity().downgrade();
+            let weak_filter_chat = weak_chat.clone();
+            let weak_join_chat = weak_filter_chat.clone();
+            let calls_panel_closing = self.calls_panel_closing;
+            let calls_panel_generation = self.calls_panel_generation;
+            content = content.child({
+                let panel = div()
+                    .absolute()
+                    .top(px(45.))
+                    .bottom(px(0.))
+                    .right(px(0.))
+                    .w(px(panel_width))
+                    .child(calls_sidebar::render(
+                        self.theme,
+                        self.locale,
+                        active_tab,
+                        active_filter,
+                        panel_width,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_calls_panel(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.emit(ChatAction::OpenCalendar);
+                            cx.notify();
+                        }),
+                        move |tab, app| {
+                            if let Some(entity) = weak_chat.upgrade() {
+                                entity.update(app, |this, cx| {
+                                    this.calls_active_tab = tab;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                        move |filter, app| {
+                            if let Some(entity) = weak_filter_chat.upgrade() {
+                                entity.update(app, |this, cx| {
+                                    this.calls_active_filter = filter;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                        move |title, _, _, app| {
+                            if let Some(entity) = weak_join_chat.upgrade() {
+                                entity.update(app, |this, cx| {
+                                    this.emit(ChatAction::JoinMeeting { title });
+                                    this.close_calls_panel(cx);
+                                });
+                            }
+                        },
+                    ));
+                if calls_panel_closing {
+                    panel.with_animation(
+                        ("calls-sidebar-exit", calls_panel_generation),
+                        Animation::new(Duration::from_millis(300))
+                            .with_easing(cubic_bezier_easing(0.42, 0.0, 0.58, 1.0)),
+                        |panel, progress| panel.opacity(1. - progress).right(px(8. * progress)),
+                    )
+                } else {
+                    panel.with_animation(
+                        ("calls-sidebar-enter", calls_panel_generation),
+                        Animation::new(Duration::from_millis(300))
+                            .with_easing(cubic_bezier_easing(0.42, 0.0, 0.58, 1.0)),
+                        |panel, progress| panel.opacity(progress).right(px(8. * (1. - progress))),
+                    )
+                }
+            });
+        }
+        if self.context_menu_open {
+            content = content.child(self.render_context_menu(window, cx));
+        }
+        if self.attachment_menu_open {
+            content = content.child(self.render_attachment_menu(cx));
+        }
+        if self.remove_history_confirm_open {
+            content = content.child(self.render_remove_history_confirmation(cx));
+        }
+        if self.move_section_open {
+            content = content.child(self.render_move_section_dialog(cx));
+        }
+        if self.section_manager_open {
+            content = content.child(self.render_section_manager(cx));
+        }
+        if self.members_open {
+            let group_conversation = self
+                .conversations
+                .iter()
+                .find(|chat| chat.chat_id == self.selected_chat_id())
+                .is_some_and(|chat| chat.group);
+            let weak_chat = cx.entity().downgrade();
+            let member_add_input = self.ensure_member_add_input(cx);
+            content = content.child(chat_members_dialog::render_with_text_field(
+                self.theme,
+                self.locale,
+                self.selected_chat_title(),
+                group_conversation,
+                &self.member_add_query,
+                &self.members,
+                member_add_input,
+                cx.listener(|this, _, _, cx| {
+                    this.members_open = false;
+                    this.member_add_query.clear();
+                    if let Some(input) = &this.member_add_input {
+                        input.update(cx, |field, cx| field.set_text(String::new(), cx));
+                    }
+                    cx.notify();
+                }),
+                cx.listener(|this, event, window, cx| {
+                    this.on_member_add_query_key_down(event, window, cx)
+                }),
+                cx.listener(|this, _, _, cx| this.add_local_member(cx)),
+                move |index, _, _, app| {
+                    if let Some(entity) = weak_chat.upgrade() {
+                        entity.update(app, |this, cx| {
+                            if index < this.members.len() {
+                                this.members.remove(index);
+                            }
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
+        if self.message_actions_open {
+            content = content.child(self.render_message_actions_menu(cx));
+        }
+        if self.pinned_messages_open {
+            content = content.child(self.render_pinned_messages_dialog(cx));
+        }
+        if self.saved_messages_open {
+            content = content.child(self.render_saved_messages_dialog(cx));
+        }
+        if self.mentions_open {
+            content = content.child(self.render_mentions_dialog(cx));
+        }
+        if self.forward_message.is_some() {
+            content = content.child(self.render_forward_message_dialog(cx));
+        }
+        if self.edit_message_key.is_some() {
+            content = content.child(self.render_edit_message_dialog(cx));
+        }
+        if self.delete_message_key.is_some() {
+            content = content.child(self.render_delete_message_dialog(cx));
+        }
+        if self.new_chat_open {
+            content = content.child(self.render_new_chat_dialog(window, cx));
+        }
+        if self.rename_chat_open {
+            content = content.child(self.render_rename_chat_dialog(window, cx));
+        }
+        content
+    }
+}
+
+fn overlay_title(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    theme: Theme,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .id(id)
+                .px(px(6.))
+                .text_size(px(14.))
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .child("×")
+                .on_click(on_close),
+        )
+}
+
+fn dialog_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(4.))
+        .text_size(px(9.))
+        .text_color(rgb(theme.brand_bright))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.surface)))
+        .child(label.into())
+        .on_click(on_click)
+}
+
+fn mention_kind_label(locale: Locale, kind: &str) -> SharedString {
+    match kind {
+        "channel" => tr(locale, "message-dialog.channelMention", "Menção no canal"),
+        "team" => tr(locale, "message-dialog.teamMention", "Menção na equipe"),
+        _ => tr(locale, "message-dialog.personalMention", "Menção pessoal"),
+    }
+}
+
+impl ChatView {
+    fn begin_section_drag(
+        &mut self,
+        section_id: String,
+        section_y: f32,
+        pointer_y: f32,
+        movable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !movable || self.section_manager_saving {
+            return;
+        }
+        self.section_drag = Some((section_id.clone(), pointer_y, section_y));
+        self.section_drag_moved = false;
+        self.section_drag_suppress_click_for = None;
+        self.section_drop_target = Some(section_id);
+        cx.notify();
+    }
+
+    fn update_section_drag(
+        &mut self,
+        pointer_y: f32,
+        section_positions: &[(String, f32, f32)],
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, start_pointer_y, start_section_y)) = &self.section_drag else {
+            return;
+        };
+        let delta_y = pointer_y - *start_pointer_y;
+        if !self.section_drag_moved && delta_y.abs() < 8.0 {
+            return;
+        }
+        self.section_drag_moved = true;
+        let content_y = *start_section_y + 17.0 + delta_y;
+        self.section_drop_target = section_positions
+            .iter()
+            .find(|(_, top, height)| content_y >= *top && content_y <= *top + *height)
+            .map(|(section_id, _, _)| section_id.clone());
+        cx.notify();
+    }
+
+    fn finish_section_drag(&mut self, cx: &mut Context<Self>) {
+        let Some((section_id, _, _)) = self.section_drag.take() else {
+            return;
+        };
+        let moved = self.section_drag_moved;
+        let target_id = self.section_drop_target.take();
+        self.section_drag_moved = false;
+        if moved {
+            self.section_drag_suppress_click_for = Some(section_id.clone());
+            let suppressed_section_id = section_id.clone();
+            cx.spawn(
+                async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        if this.section_drag_suppress_click_for.as_deref()
+                            == Some(suppressed_section_id.as_str())
+                        {
+                            this.section_drag_suppress_click_for = None;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .detach();
+            if let Some(target_id) = target_id.filter(|target_id| {
+                target_id != &section_id
+                    && self.section_is_movable(&section_id)
+                    && self.section_is_movable(target_id)
+            }) {
+                self.emit(ChatAction::MoveSection {
+                    section_id,
+                    target_id,
+                });
+            }
+        }
+        self.section_drop_target = None;
+        cx.notify();
+    }
+
+    fn section_is_movable(&self, section_id: &str) -> bool {
+        !matches!(
+            section_id,
+            "favorites" | "conversations" | "local:favorites" | "local:conversations"
+        ) && self
+            .sections
+            .iter()
+            .find(|section| section.section_id == section_id)
+            .is_some_and(|section| section.kind == "custom")
+    }
+
+    fn reproject_conversations(&mut self) {
+        let mut source = self.conversation_catalog.clone();
+        if let Some(self_chat) = source
+            .iter_mut()
+            .find(|conversation| conversation.chat_id == "48:notes")
+        {
+            if !self.current_user_display_name.is_empty() {
+                self_chat.title = self.current_user_display_name.clone();
+                self_chat.initials = section_projection_initials(&self.current_user_display_name);
+            }
+            if !self.current_user_id.is_empty() {
+                self_chat.profile_id = self.current_user_id.clone();
+            }
+        } else if self
+            .sections
+            .iter()
+            .any(|section| section.chat_ids.iter().any(|id| id == "48:notes"))
+        {
+            let title = if self.current_user_display_name.trim().is_empty() {
+                "Conta".to_owned()
+            } else {
+                self.current_user_display_name.clone()
+            };
+            source.push(ConversationViewModel {
+                chat_id: "48:notes".into(),
+                title: title.clone(),
+                initials: section_projection_initials(&title),
+                tint: 0x7772b4,
+                profile_id: self.current_user_id.clone(),
+                unread_known: false,
+                mention: false,
+                catalog_order: Some(i64::MAX),
+                ..ConversationViewModel::default()
+            });
+        }
+
+        let mut explicit_membership = HashSet::new();
+        for section in &self.sections {
+            if section.kind != "conversations" {
+                explicit_membership.extend(section.chat_ids.iter().cloned());
+            }
+        }
+        let mut assigned = HashSet::new();
+        let mut projected = Vec::new();
+        if self.sections.is_empty() {
+            source.sort_by(compare_conversation_activity);
+            for mut chat in source {
+                chat.section_id = "conversations".into();
+                projected.push(chat);
+            }
+        } else {
+            for section in &self.sections {
+                if section.kind == "conversations" {
+                    let mut remaining = source
+                        .iter()
+                        .filter(|chat| {
+                            !assigned.contains(&chat.chat_id)
+                                && !explicit_membership.contains(&chat.chat_id)
+                                && !section.chat_ids.contains(&chat.chat_id)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    remaining.sort_by(compare_conversation_activity);
+                    for mut chat in remaining {
+                        if assigned.contains(&chat.chat_id)
+                            || explicit_membership.contains(&chat.chat_id)
+                            || section.chat_ids.contains(&chat.chat_id)
+                        {
+                            continue;
+                        }
+                        assigned.insert(chat.chat_id.clone());
+                        chat.section_id = section.section_id.clone();
+                        projected.push(chat);
+                    }
+                    continue;
+                }
+                for chat_id in &section.chat_ids {
+                    if assigned.contains(chat_id) {
+                        continue;
+                    }
+                    let Some(mut chat) =
+                        source.iter().find(|chat| &chat.chat_id == chat_id).cloned()
+                    else {
+                        continue;
+                    };
+                    assigned.insert(chat_id.clone());
+                    chat.section_id = section.section_id.clone();
+                    projected.push(chat);
+                }
+            }
+        }
+
+        self.conversations = projected
+            .into_iter()
+            .filter(|chat| !self.hidden_chat_ids.contains(&chat.chat_id))
+            .map(|mut chat| {
+                if let Some(unread) = self.read_overrides.get(&chat.chat_id) {
+                    chat.unread = unread.clone();
+                    chat.unread_known = true;
+                }
+                if let Some(muted) = self.mute_overrides.get(&chat.chat_id) {
+                    chat.muted = *muted;
+                }
+                if let Some(section_id) = self.section_overrides.get(&chat.chat_id) {
+                    chat.section_id = section_id.clone();
+                }
+                if self.cleared_history_ids.contains(&chat.chat_id) {
+                    chat.preview.clear();
+                }
+                chat
+            })
+            .collect();
+    }
+
+    fn resize_chat_list(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.dragging()
+            && let Some((start_x, start_width)) = self.chat_list_resize_start
+        {
+            let width = (start_width + event.position.x / px(1.) - start_x).clamp(280., 500.);
+            if self.chat_list_width != width {
+                self.chat_list_width = width;
+                self.emit(ChatAction::ChatListWidthChanged(width));
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_sidebar_divider(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let resizing = self.chat_list_resize_start.is_some();
+        let hitbox = div()
+            .id("chat-list-resize-divider")
+            .group("chat-list-resize-divider")
+            .absolute()
+            .left(px(-4.))
+            .top_0()
+            .w(px(9.))
+            .h_full()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top_0()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(rgb(if resizing {
+                        theme.brand_bright
+                    } else {
+                        theme.line
+                    }))
+                    .group_hover("chat-list-resize-divider", move |style| {
+                        style.bg(rgb(theme.brand_bright))
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.chat_list_width = 353.;
+                        this.chat_list_resize_start = None;
+                        this.emit(ChatAction::ChatListWidthChanged(353.));
+                    } else {
+                        this.chat_list_resize_start =
+                            Some((event.position.x / px(1.), this.chat_list_width));
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.chat_list_resize_start = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.chat_list_resize_start = None;
+                    cx.notify();
+                }),
+            );
+        div()
+            .relative()
+            .flex_none()
+            .w(px(1.))
+            .h_full()
+            .child(hitbox)
+    }
+
+    fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let selected_id = self.selected_chat_id.clone();
+        let indices = self.visible_indices();
+        let mut indices_by_section = HashMap::<&str, Vec<usize>>::new();
+        for index in indices {
+            let section = self.conversations[index].section_id.as_str();
+            indices_by_section.entry(section).or_default().push(index);
+        }
+        let list_bounds = self.chat_list_scroll_handle.bounds();
+        let viewport_top = -self.chat_list_scroll_handle.offset().y / px(1.);
+        let viewport_height = if list_bounds.size.height > px(0.) {
+            list_bounds.size.height / px(1.)
+        } else {
+            window.viewport_size().height / px(1.)
+        };
+        // ChatList.qml caches 480 logical px around the viewport. Preserve row
+        // pitch for offscreen spans without constructing their views or loading
+        // their avatar rosters.
+        let row_overdraw = 480.;
+        let first_row_y = viewport_top - row_overdraw;
+        let last_row_y = viewport_top + viewport_height + row_overdraw;
+        let section_header_height = 32.0;
+        let section_gap = 6.0;
+        let row_gap = chat_list_item::CHAT_LIST_ROW_GAP;
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let mut current_chat_row_positions = HashMap::new();
+        let normalized_current_user_id = normalize_chat_user_id(&self.current_user_id);
+        let mut row_layout_y = 8. + 33. + 2. * 34. + 12. + row_gap;
+        items.push(div().flex_none().h(px(8.)).into_any_element());
+        items.push(
+            div()
+                .flex_none()
+                .h(px(33.))
+                .pl(px(7.))
+                .pt(px(12.))
+                .pb(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(crate::ui::assets::fluent_icon(
+                    "ChevronDownRegular",
+                    if theme.is_dark { "muted" } else { "light" },
+                    14.,
+                ))
+                .child({
+                    let title = tr(locale, "chat-list.quickViews", "EXIBIÇÕES RÁPIDAS");
+                    div()
+                        .id("quick-views-title")
+                        .role(gpui::Role::Heading)
+                        .aria_label(title.clone())
+                        .min_w(px(0.))
+                        .flex_1()
+                        .h(px(14.))
+                        .child(sidebar_label::label(
+                            title,
+                            theme.color_rgb("sectionHeaderText"),
+                            10.,
+                            0.7,
+                        ))
+                })
+                .into_any_element(),
+        );
+        items.push(
+            div()
+                .id("chat-quick-view-mentions")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .pl(px(14.))
+                .rounded(px(7.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .child(crate::ui::assets::fluent_icon(
+                    "MentionRegular",
+                    "brand",
+                    17.,
+                ))
+                .child(tr(locale, "chat-list.mentions", "Menções"))
+                .hover(|style| style.bg(rgb(theme.surface2)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mentions_open = true;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        items.push(
+            div()
+                .id("chat-quick-view-saved")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .pl(px(14.))
+                .rounded(px(7.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .child(crate::ui::assets::fluent_icon(
+                    "BookmarkRegular",
+                    "brand",
+                    17.,
+                ))
+                .child(tr(locale, "chat-list.saved", "Salvo"))
+                .hover(|style| style.bg(rgb(theme.surface2)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.saved_messages_open = true;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        items.push(div().flex_none().h(px(12. + row_gap)).into_any_element());
+        let sections = if self.sections.is_empty() {
+            vec![ChatSectionViewModel {
+                section_id: "conversations".into(),
+                title: tr(locale, "chat-sections.conversations", "Conversas").to_string(),
+                kind: "conversations".into(),
+                expanded: true,
+                chat_ids: Vec::new(),
+            }]
+        } else {
+            self.sections.clone()
+        };
+        let mut section_positions = Vec::with_capacity(sections.len());
+        let mut section_position_y = row_layout_y;
+        for (section_index, section) in sections.iter().enumerate() {
+            let top_margin = if section_index == 0 {
+                0.0
+            } else {
+                section_gap - row_gap
+            };
+            let header_height = section_header_height + top_margin;
+            section_positions.push((
+                section.section_id.clone(),
+                section_position_y,
+                header_height,
+            ));
+            section_position_y += header_height + row_gap;
+            if !section.expanded {
+                continue;
+            }
+            section_position_y += indices_by_section
+                .get(section.section_id.as_str())
+                .map_or(0, Vec::len) as f32
+                * (chat_list_item::CHAT_LIST_ROW_HEIGHT + row_gap);
+        }
+        let drag_section_positions = section_positions.clone();
+        let mut current_section_positions = HashMap::new();
+        for (section_index, section) in sections.into_iter().enumerate() {
+            let section_id = section.section_id.clone();
+            let manage_section_id = section.section_id.clone();
+            let manage_section_can_move = section.kind == "custom";
+            let header_y = row_layout_y;
+            current_section_positions.insert(section_id.clone(), header_y);
+            let drag_section_id = section_id.clone();
+            let click_section_id = section_id.clone();
+            let expanded = section.expanded;
+            let header_title = SharedString::from(section.title.to_uppercase());
+            let section_header_top_margin = if section_index == 0 {
+                0.0
+            } else {
+                section_gap - row_gap
+            };
+            let header_delegate_height = section_header_height + section_header_top_margin;
+            let is_dragging = self
+                .section_drag
+                .as_ref()
+                .is_some_and(|(dragged, _, _)| dragged == &section_id);
+            let is_drop_target = self.section_drop_target.as_deref() == Some(section_id.as_str())
+                && self
+                    .section_drag
+                    .as_ref()
+                    .is_some_and(|(dragged, _, _)| dragged != &section_id);
+            let header_content = div()
+                .mt(px(section_header_top_margin))
+                .h(px(section_header_height))
+                .flex()
+                .items_center()
+                .px(px(16.))
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(crate::ui::assets::fluent_icon(
+                    if expanded {
+                        "ChevronDownRegular"
+                    } else {
+                        "ChevronRightRegular"
+                    },
+                    if theme.is_dark { "muted" } else { "light" },
+                    14.,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(sidebar_label::label(
+                            header_title.clone(),
+                            theme.color_rgb("sectionHeaderText"),
+                            10.,
+                            1.05,
+                        )),
+                );
+            let header = div()
+                .id(SharedString::from(format!(
+                    "chat-section-header-{}",
+                    section.section_id
+                )))
+                .role(gpui::Role::Button)
+                .aria_label(header_title)
+                .h(px(header_delegate_height))
+                .mb(px(row_gap))
+                .rounded(px(6.))
+                .when(is_dragging, |element| element.opacity(0.55))
+                .when(is_drop_target, |element| {
+                    element.bg(theme.color("brandWash"))
+                })
+                .cursor_pointer()
+                .child(header_content)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.section_drag_suppress_click_for.take().is_some() {
+                        return;
+                    }
+                    if let Some(section) = this
+                        .sections
+                        .iter_mut()
+                        .find(|s| s.section_id == click_section_id)
+                    {
+                        section.expanded = !section.expanded;
+                        this.section_expanded_overrides
+                            .insert(section.section_id.clone(), section.expanded);
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.begin_section_drag(
+                            drag_section_id.clone(),
+                            header_y,
+                            event.position.y / px(1.),
+                            manage_section_can_move,
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        if !manage_section_can_move {
+                            return;
+                        }
+                        this.section_manager_open = true;
+                        this.section_manager_rename_id = None;
+                        this.section_manager_delete_id = None;
+                        this.section_manager_issue = None;
+                        this.section_manager_target_id = Some(manage_section_id.clone());
+                        cx.notify();
+                    }),
+                );
+            let movement = self
+                .section_header_positions
+                .get(&section_id)
+                .copied()
+                .filter(|previous_y| (previous_y - header_y).abs() > 0.5)
+                .map(|previous_y| {
+                    self.section_header_move_generation =
+                        self.section_header_move_generation.wrapping_add(1);
+                    let movement = (previous_y - header_y, self.section_header_move_generation);
+                    self.section_header_move_offsets
+                        .insert(section_id.clone(), movement);
+                    movement
+                })
+                .or_else(|| self.section_header_move_offsets.get(&section_id).copied());
+            let header = div()
+                .id(SharedString::from(format!(
+                    "chat-section-header-anchor-{}",
+                    section_id
+                )))
+                .relative()
+                .flex_none()
+                .child(header);
+            let header = if let Some((offset, generation)) = movement {
+                header.with_animation(
+                    SharedString::from(format!("chat-section-move-{section_id}")),
+                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                    move |header, progress| header.top(px(offset * (1.0 - progress))),
+                )
+            } else {
+                header.with_animation(
+                    SharedString::from(format!("chat-section-add-{section_id}")),
+                    Animation::new(Duration::from_millis(1)).with_easing(ease_out_quint()),
+                    |header, _| header,
+                )
+            };
+            items.push(header.into_any_element());
+            row_layout_y += header_delegate_height + row_gap;
+            if !expanded {
+                continue;
+            }
+            let mut skipped_height = 0.;
+            for &index in indices_by_section
+                .get(section_id.as_str())
+                .into_iter()
+                .flatten()
+            {
+                let chat = &self.conversations[index];
+                let row_layout_top = row_layout_y;
+                let row_pitch = chat_list_item::CHAT_LIST_ROW_HEIGHT + row_gap;
+                row_layout_y += row_pitch;
+                current_chat_row_positions.insert(chat.chat_id.clone(), row_layout_top);
+                if row_layout_y < first_row_y || row_layout_top > last_row_y {
+                    self.chat_row_move_offsets.remove(&chat.chat_id);
+                    skipped_height += row_pitch;
+                    continue;
+                }
+                if skipped_height > 0. {
+                    items.push(div().flex_none().h(px(skipped_height)).into_any_element());
+                    skipped_height = 0.;
+                }
+                let selected = selected_id.as_deref() == Some(chat.chat_id.as_str());
+                let context_chat_id = chat.chat_id.clone();
+                let menu_chat_id = chat.chat_id.clone();
+                let no_avatar_data = ChatAvatarData::default();
+                let avatar_data = self
+                    .avatar_data
+                    .get(&chat.chat_id)
+                    .unwrap_or(&no_avatar_data);
+                let profile_photo = avatar_data.profile_photo.as_deref();
+                let avatar_members = if normalized_current_user_id.is_empty() {
+                    Vec::new()
+                } else {
+                    avatar_data
+                        .members
+                        .iter()
+                        .filter(|member| {
+                            normalize_chat_user_id(&member.user_id) != normalized_current_user_id
+                        })
+                        .cloned()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                };
+                let avatar_roster_missing = avatar_members.is_empty()
+                    || avatar_members
+                        .iter()
+                        .any(|member| member.photo.as_deref().is_none_or(str::is_empty));
+                let custom_avatar_missing = chat.has_custom_avatar
+                    && avatar_data
+                        .custom_avatar
+                        .as_deref()
+                        .is_none_or(str::is_empty);
+                if chat.group
+                    && !chat.meeting
+                    && (avatar_roster_missing || custom_avatar_missing)
+                    && self.requested_avatar_rosters.insert(chat.chat_id.clone())
+                {
+                    self.emit(ChatAction::RequestGroupAvatarMembers {
+                        chat_id: chat.chat_id.clone(),
+                    });
+                }
+                let avatar_presence = if !avatar_data.presence.is_empty() {
+                    avatar_data.presence.as_str()
+                } else {
+                    chat.presence.as_str()
+                };
+                let hover_profile = HoverProfile {
+                    id: chat.profile_id.clone(),
+                    chat_title: chat.title.clone(),
+                    display_name: chat.title.clone(),
+                    initials: chat.initials.clone(),
+                    tint: chat.tint,
+                    photo: profile_photo.map(str::to_owned),
+                    presence: avatar_presence.to_owned(),
+                    presence_text: if avatar_presence.is_empty() {
+                        tr(
+                            locale,
+                            "profile-hover.presenceUnavailable",
+                            "Presença indisponível",
+                        )
+                        .to_string()
+                    } else {
+                        tr(
+                            locale,
+                            &format!("presence.status.{avatar_presence}"),
+                            avatar_presence,
+                        )
+                        .to_string()
+                    },
+                    ..HoverProfile::default()
+                };
+                let card_chat_id = chat.chat_id.clone();
+                let card_chat_title = chat.title.clone();
+                let card_action_handler = self.action_handler.clone();
+                let card_initial_profile = hover_profile.clone();
+                let profile_card = self
+                    .profile_cards
+                    .entry(chat.chat_id.clone())
+                    .or_insert_with(|| {
+                        cx.new(move |_| {
+                            ChatProfileHoverCard::with_action_handler(
+                                theme,
+                                locale,
+                                card_initial_profile,
+                                move |intent| {
+                                    let Some(handler) = card_action_handler.as_ref() else {
+                                        return;
+                                    };
+                                    match intent {
+                                        ChatProfileHoverCardIntent::ConversationRequested {
+                                            ..
+                                        } => {
+                                            handler(ChatAction::OpenChat {
+                                                chat_id: card_chat_id.clone(),
+                                                title: card_chat_title.clone(),
+                                            });
+                                        }
+                                        ChatProfileHoverCardIntent::ProfileDetailsRequested {
+                                            profile,
+                                            ..
+                                        } => {
+                                            handler(ChatAction::OpenProfile {
+                                                user_id: profile.id,
+                                                display_name: profile.display_name,
+                                            });
+                                        }
+                                        ChatProfileHoverCardIntent::DismissRequested => {}
+                                    }
+                                },
+                            )
+                        })
+                    })
+                    .clone();
+                profile_card.update(cx, |card, cx| {
+                    card.set_theme_locale(theme, locale);
+                    if card.profile != hover_profile {
+                        card.set_profile(hover_profile, cx);
+                    }
+                });
+                let has_profile = !chat.group && !chat.meeting && !chat.profile_id.is_empty();
+                let profile_hover_card =
+                    has_profile.then(|| profile_card.clone().into_any_element());
+                let profile_hover_open =
+                    self.profile_card_visible_chat_id.as_deref() == Some(chat.chat_id.as_str());
+                let profile_hover_closing =
+                    self.profile_card_closing_chat_id.as_deref() == Some(chat.chat_id.as_str());
+                let profile_hover_animation_generation = self.profile_card_animation_generation;
+                let avatar_hover_chat_id = chat.chat_id.clone();
+                let on_profile_avatar_hover = cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.schedule_profile_hover(avatar_hover_chat_id.clone(), false, *hovered, cx);
+                });
+                let card_hover_chat_id = chat.chat_id.clone();
+                let on_profile_card_hover = cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.schedule_profile_hover(card_hover_chat_id.clone(), true, *hovered, cx);
+                });
+                let long_press_chat_id = context_chat_id.clone();
+                let release_chat_id = context_chat_id.clone();
+                let hover_cancel_chat_id = context_chat_id.clone();
+                let click_chat_id = context_chat_id.clone();
+                let row = chat_list_item::render_row_with_profile_hover(
+                    theme,
+                    locale,
+                    &chat.chat_id,
+                    &chat.initials,
+                    chat.tint,
+                    &chat.title,
+                    if self.show_previews {
+                        &chat.preview
+                    } else {
+                        ""
+                    },
+                    &chat.time,
+                    &chat.unread,
+                    avatar_presence,
+                    selected,
+                    chat.group,
+                    chat.has_custom_avatar,
+                    chat.muted,
+                    chat.meeting,
+                    chat.active_meeting,
+                    chat.draft,
+                    &chat.typing_names,
+                    &avatar_members,
+                    profile_photo,
+                    avatar_data.custom_avatar.as_deref(),
+                    profile_hover_open,
+                    profile_hover_closing,
+                    profile_hover_animation_generation,
+                    profile_hover_card,
+                    on_profile_avatar_hover,
+                    on_profile_card_hover,
+                    cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu_chat_id = Some(menu_chat_id.clone());
+                        this.context_menu_from_header = false;
+                        let list = &this.chat_list_scroll_handle;
+                        let bounds = list.bounds();
+                        // ChatList.qml maps the (delegateWidth - 4, 7) point
+                        // through the section delegate, which owns the insets.
+                        this.context_menu_position = (
+                            (bounds.origin.x + bounds.size.width) / px(1.) - 18. - 19. - 4.,
+                            (bounds.origin.y + list.offset().y) / px(1.) + row_layout_top + 7.,
+                        );
+                        this.context_menu_open = true;
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.chat_row_long_press_suppress_click.as_deref()
+                        == Some(click_chat_id.as_str())
+                    {
+                        this.chat_row_long_press_suppress_click = None;
+                        return;
+                    }
+                    this.chat_row_long_press_suppress_click = None;
+                    this.choose_chat(index, cx);
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.begin_chat_row_press(
+                            long_press_chat_id.clone(),
+                            (event.position.x / px(1.) - 18., event.position.y / px(1.)),
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, _| {
+                        this.finish_chat_row_press(&release_chat_id);
+                    }),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+                    if !*hovered {
+                        this.finish_chat_row_press(&hover_cancel_chat_id);
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.context_menu_chat_id = Some(context_chat_id.clone());
+                        this.context_menu_from_header = false;
+                        this.context_menu_position =
+                            (event.position.x / px(1.) - 18., event.position.y / px(1.));
+                        this.context_menu_open = true;
+                        cx.notify();
+                    }),
+                );
+                let movement = self
+                    .chat_row_positions
+                    .get(&chat.chat_id)
+                    .copied()
+                    .filter(|previous_top| (previous_top - row_layout_top).abs() > 0.5)
+                    .map(|previous_top| {
+                        self.chat_row_move_generation =
+                            self.chat_row_move_generation.wrapping_add(1);
+                        let offset = previous_top - row_layout_top;
+                        let generation = self.chat_row_move_generation;
+                        let movement = (offset, generation);
+                        self.chat_row_move_offsets
+                            .insert(chat.chat_id.clone(), movement);
+                        movement
+                    })
+                    .or_else(|| self.chat_row_move_offsets.get(&chat.chat_id).copied());
+                let mut row_key_hasher = std::collections::hash_map::DefaultHasher::new();
+                chat.chat_id.hash(&mut row_key_hasher);
+                let row_animation_key = row_key_hasher.finish();
+                let row = div()
+                    .id(SharedString::from(format!(
+                        "chat-row-anchor-{}",
+                        chat.chat_id
+                    )))
+                    .relative()
+                    .flex_none()
+                    .mb(px(chat_list_item::CHAT_LIST_ROW_GAP))
+                    .child(row);
+                let row = if let Some((offset, generation)) = movement {
+                    row.with_animation(
+                        ("chat-row-move", generation),
+                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                        move |row, progress| row.top(px(offset * (1. - progress))),
+                    )
+                    .into_any_element()
+                } else if !self.chat_row_positions.contains_key(&chat.chat_id) {
+                    row.with_animation(
+                        ("chat-row-add", row_animation_key),
+                        Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                        |row, progress| row.opacity(progress),
+                    )
+                    .into_any_element()
+                } else {
+                    row.into_any_element()
+                };
+                items.push(row);
+            }
+            if skipped_height > 0. {
+                items.push(div().flex_none().h(px(skipped_height)).into_any_element());
+            }
+        }
+        self.section_header_positions = current_section_positions;
+        self.section_header_move_offsets
+            .retain(|section_id, _| self.section_header_positions.contains_key(section_id));
+        self.chat_row_positions = current_chat_row_positions;
+        self.chat_row_move_offsets
+            .retain(|chat_id, _| self.chat_row_positions.contains_key(chat_id));
+        self.profile_cards.retain(|chat_id, _| {
+            self.profile_card_visible_chat_id.as_ref() == Some(chat_id)
+                || self.profile_card_closing_chat_id.as_ref() == Some(chat_id)
+                || self.chat_row_positions.get(chat_id).is_some_and(|top| {
+                    *top <= last_row_y && *top + chat_list_item::CHAT_LIST_ROW_HEIGHT >= first_row_y
+                })
+        });
+        let filters = [
+            (
+                ChatFilter::Unread,
+                tr(locale, "chat-list.unread", "Não lido"),
+            ),
+            (ChatFilter::Chats, tr(locale, "chat-list.chats", "Chats")),
+            (
+                ChatFilter::Meetings,
+                tr(locale, "chat-list.meetings", "Reuniões"),
+            ),
+        ];
+        let filter_buttons = filters.into_iter().map(|(filter, label)| {
+            let active = self.filter == filter;
+            div()
+                .id(SharedString::from(format!("chat-filter-{filter:?}")))
+                .relative()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(29.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(if active {
+                    rgb(theme.brand)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .text_color(rgb(if active { 0xffffff } else { theme.muted }))
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if active { theme.brand } else { theme.line })),
+                )
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.filter = filter;
+                    if filter == ChatFilter::Unread {
+                        this.request_unknown_unread_states();
+                    }
+                    cx.notify();
+                }))
+        });
+        let empty_issue = self
+            .conversations
+            .is_empty()
+            .then(|| self.issue.clone())
+            .flatten();
+        let list = div()
+            .id("chat-list-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.chat_list_scroll_handle)
+            .on_scroll(cx.listener(Self::on_chat_list_scroll_wheel))
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    this.update_section_drag(
+                        event.position.y / px(1.),
+                        &drag_section_positions,
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_section_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_section_drag(cx)),
+            )
+            .children(items);
+        let chat_title = tr(locale, "chat-list.chat", "Chat");
+        let title = div()
+            .id("chat-list-title")
+            .role(gpui::Role::Heading)
+            .aria_label(chat_title.clone())
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(sidebar_label::label(chat_title, theme.text, 17., -0.68));
+        let icon_tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+            "brand"
+        } else if theme.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        let refresh_label = tr(locale, "chat-list.refresh", "Atualizar conversas");
+        let filter_label = tr(locale, "chat-list.filter", "Filtrar chats");
+        let refresh_tooltip = refresh_label.clone();
+        let filter_tooltip = filter_label.clone();
+        let refresh_icon = div()
+            .id("chat-list-refresh")
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(crate::ui::assets::fluent_icon(
+                "ArrowClockwiseRegular",
+                icon_tone,
+                16.,
+            ))
+            .tooltip(move |_, cx| {
+                cx.new(|_| StyledToolTip::new(theme, refresh_tooltip.clone()))
+                    .into()
+            });
+        let filter_icon = div()
+            .id("chat-list-filter")
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(crate::ui::assets::fluent_icon(
+                "FilterRegular",
+                icon_tone,
+                18.,
+            ))
+            .tooltip(move |_, cx| {
+                cx.new(|_| StyledToolTip::new(theme, filter_tooltip.clone()))
+                    .into()
+            });
+        let new_chat_label = tr(locale, "chat-list.newMessage", "Nova mensagem");
+        let new_chat_tooltip = new_chat_label.clone();
+        let new_chat = div()
+            .id("chat-list-new-message")
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child(crate::ui::assets::fluent_icon(
+                "AddCircleRegular",
+                icon_tone,
+                18.,
+            ))
+            .tooltip(move |_, cx| {
+                cx.new(|_| StyledToolTip::new(theme, new_chat_tooltip.clone()))
+                    .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.new_chat_open = true;
+                this.new_chat_focus_pending = true;
+                cx.notify();
+            }));
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .child(refresh_icon)
+            .child(filter_icon)
+            .child(new_chat);
+        let sidebar_header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(60.))
+            .pl(px(12.))
+            .pr(px(10.))
+            .bg(theme.color("chatListHeaderBackground"))
+            .gap(px(3.))
+            .child(title)
+            .child(actions);
+        let filters_row = div()
+            .flex()
+            .flex_none()
+            .h(px(38.))
+            .gap(px(7.))
+            .pl(px(13.))
+            .pr(px(9.))
+            .pt(px(8.))
+            .children(filter_buttons);
+        div()
+            .flex()
+            .flex_col()
+            .w(px(self.chat_list_width))
+            .flex_none()
+            .h_full()
+            .bg(theme.color("chatList"))
+            .child(sidebar_header)
+            .child(div().flex_none().h(px(1.)).bg(rgb(theme.line)))
+            .child(filters_row)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(list)
+                    .children(self.render_sidebar_scrollbar(window, cx))
+                    .when_some(empty_issue, |el, issue| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(20.))
+                                .text_center()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme.color_rgb("chatItemSecondaryText")))
+                                .child(issue),
+                        )
+                    }),
+            )
+    }
+    fn header_action(
+        &self,
+        icon: &'static str,
+        label: SharedString,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .size(px(30.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.))
+            .text_color(rgb(self.theme.muted))
+            .cursor_pointer()
+            .id(label.clone())
+            .child(icon)
+            .on_click(on_click)
+    }
+    fn header_icon_action(
+        &self,
+        icon: &'static str,
+        label: SharedString,
+        tone: &'static str,
+        enabled: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .size(px(32.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |element| element.cursor_pointer())
+            .when(!enabled, |element| element.opacity(0.5))
+            .when(enabled, |element| {
+                element.hover(|style| style.bg(rgb(theme.color_rgb("surface3"))))
+            })
+            .id(label)
+            .child(crate::ui::assets::fluent_icon(icon, tone, 17.))
+            .on_click(move |event, window, app| {
+                if enabled {
+                    on_click(event, window, app);
+                }
+            })
+    }
+    fn conversation_icon_action(
+        &self,
+        icon: &'static str,
+        label: SharedString,
+        tone: &'static str,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .id(label.clone())
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|style| style.bg(rgb(theme.surface2)))
+            .cursor_pointer()
+            .child(crate::ui::assets::fluent_icon(icon, tone, 18.))
+            .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(theme, label.clone())).into())
+            .on_click(on_click)
+    }
+
+    fn composer_format_action(
+        &self,
+        icon: &'static str,
+        label: SharedString,
+        tone: &'static str,
+        pressed: gpui::Rgba,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .id(label.clone())
+            .size(px(40.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::ui::navigation::basic_tool_button_background(theme))
+            .active(move |style| style.bg(pressed))
+            .child(crate::ui::assets::fluent_icon(icon, tone, 15.))
+            .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(theme, label.clone())).into())
+            .on_click(on_click)
+    }
+
+    fn render_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        conversation_width: f32,
+        calls_reservation: f32,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let icon_tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+            "brand"
+        } else if theme.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        let selected = self
+            .selected_chat_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|chat| chat.chat_id == id))
+            .cloned()
+            .or_else(|| {
+                let (chat_id, title) = (
+                    self.selected_chat_id.as_ref()?,
+                    self.selected_chat_title_override.as_ref()?,
+                );
+                Some(ConversationViewModel {
+                    chat_id: chat_id.clone(),
+                    title: title.clone(),
+                    initials: title.chars().take(2).collect::<String>().to_uppercase(),
+                    tint: 0x7772b4,
+                    ..ConversationViewModel::default()
+                })
+            });
+        let Some(chat) = selected else {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .h_full()
+                .bg(rgb(theme.color_rgb("surface1")))
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(tr(
+                            locale,
+                            "chat-list.selectConversation",
+                            "Selecione uma conversa",
+                        )),
+                )
+                .child(
+                    div()
+                        .mt(px(7.))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(tr(
+                            locale,
+                            "chat-list.selectConversationDescription",
+                            "Suas conversas e mensagens aparecerão aqui.",
+                        )),
+                )
+                .into_any_element();
+        };
+        let chat_title = chat.title.clone();
+        let title: SharedString = chat_title.clone().into();
+        let mut title_font = window.text_style().font();
+        title_font.weight = gpui::FontWeight::SEMIBOLD;
+        let title_width = window
+            .text_system()
+            .layout_line(
+                title.clone(),
+                px(16.),
+                &[gpui::TextRun {
+                    len: title.len(),
+                    font: title_font,
+                    color: rgb(theme.text).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width
+            .ceil()
+            .clamp(px(36.), px(320.));
+        let header_initials: String = chat_title
+            .split_whitespace()
+            .take(2)
+            .filter_map(|part| part.chars().next())
+            .flat_map(char::to_uppercase)
+            .collect();
+        let window_width = window.bounds().size.width;
+        let group_conversation = chat.group;
+        let sender_photos = self.message_sender_photo_sources(&chat);
+        let tabs = [
+            ("chat", tr(locale, "chat-list.chat", "Chat")),
+            ("shared", tr(locale, "chat-list.shared", "Compartilhado")),
+            ("apps", tr(locale, "chat-list.apps", "Apps")),
+        ];
+        let tab_strip = div()
+            .flex()
+            .items_center()
+            .h(px(chat_layout::HEADER_HEIGHT))
+            .flex_none()
+            .gap(px(2.))
+            .children(tabs.into_iter().map(|(key, label)| {
+                let active = self.selected_tab == key;
+                div()
+                    .id(SharedString::from(format!("conversation-tab-{key}")))
+                    .h_full()
+                    .px(px(10.))
+                    .flex()
+                    .flex_none()
+                    .relative()
+                    .items_center()
+                    .text_color(rgb(if active { theme.text } else { theme.muted }))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .child(label)
+                    .when(active, |tab| {
+                        tab.child(
+                            div().absolute().left_0().right_0().bottom_0().h(px(3.))
+                                .rounded(px(1.5)).bg(rgb(theme.brand)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_tab = key.into();
+                        this.emit(ChatAction::OpenConversationTab { tab: key.into() });
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                div()
+                    .id("conversation-tab-add-site")
+                    .size(px(32.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .cursor_pointer()
+                    // The SVG is the same Fluent glyph as U+E00D in the Qt font.
+                    .child(crate::ui::assets::tinted_fluent_icon("AddRegular", theme.muted, 17.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            StyledToolTip::new(
+                                theme,
+                                tr(locale, "chat-tabs.addTab", "Adicionar uma guia"),
+                            )
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selected_tab = "apps".into();
+                        this.add_chat_site_open = true;
+                        cx.notify();
+                    })),
+            );
+        let calendar_button = self.conversation_icon_action(
+            "CalendarMonthRegular",
+            tr(locale, "meeting.openCalendar", "Abrir calendário"),
+            icon_tone,
+            cx.listener(|this, _, _, cx| {
+                this.emit(ChatAction::OpenCalendar);
+                cx.notify();
+            }),
+        );
+        let search_button = self.conversation_icon_action(
+            "SearchRegular",
+            tr(
+                locale,
+                "chat-list.searchThisConversation",
+                "Buscar nesta conversa",
+            ),
+            icon_tone,
+            cx.listener(|this, _, window, cx| this.open_conversation_search(window, cx)),
+        );
+        let members_button = self.conversation_icon_action(
+            "PersonAddRegular",
+            tr(locale, "chat-list.participants", "Participantes"),
+            icon_tone,
+            cx.listener(|this, _, _, cx| {
+                this.members_open = true;
+                this.emit(ChatAction::OpenMembers {
+                    chat_id: this.selected_chat_id().into(),
+                });
+                cx.notify();
+            }),
+        );
+        let calls_button = self.conversation_icon_action(
+            if self.calls_open {
+                "PanelRightContractRegular"
+            } else {
+                "PanelRightExpandRegular"
+            },
+            if self.calls_open {
+                tr(locale, "chat-screen-labels.collapseCallPanel", "Fechar painel de chamadas")
+            } else {
+                tr(locale, "chat-screen-labels.expandCallPanel", "Abrir painel de chamadas")
+            },
+            icon_tone,
+            cx.listener(|this, _, _, cx| this.toggle_calls(cx)),
+        );
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(chat_layout::HEADER_HEIGHT))
+            .flex_none()
+            .pl(px(12.))
+            .pr(px(16.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .size(px(chat_layout::AVATAR_SIZE))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(chat.tint))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xffffff))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(14.))
+                    .child(header_initials),
+            )
+            .child(
+                div()
+                    .w(title_width)
+                    .min_w(px(36.))
+                    .truncate()
+                    .text_size(px(16.))
+                    .line_height(px(20.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .when(group_conversation, |header| {
+                header.child(
+                    div().id("conversation-rename").size(px(24.)).flex_none().rounded(px(6.))
+                        .flex().items_center().justify_center().cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.surface2)))
+                        // EditRegular is U+E837 in the Qt Fluent font.
+                        .child(crate::ui::assets::tinted_fluent_icon("EditRegular", theme.muted, 13.))
+                        .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(
+                            theme, tr(locale, "chat-list.renameGroup", "Renomear grupo"),
+                        )).into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.rename_chat_name = chat_title.clone();
+                            this.rename_chat_open = true;
+                            this.rename_chat_focus_pending = true;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(tab_strip)
+            .child(div().flex_1().min_w(px(0.)))
+            .child(
+                div().flex().flex_none().items_center().gap(px(2.))
+                    .when(window_width >= px(700.), |row| row.child(calendar_button))
+                    .when(window_width >= px(580.), |row| row.child(members_button))
+                    .when(window_width >= px(430.), |row| row.child(search_button))
+                    .when(window_width >= px(760.), |row| row.child(calls_button))
+                    .child(self.conversation_icon_action(
+                "MoreHorizontalRegular",
+                tr(
+                    locale,
+                    "chat-screen-labels.conversationActions",
+                    "Ações da conversa",
+                ),
+                icon_tone,
+                cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                    this.context_menu_open = true;
+                    this.context_menu_chat_id = this.selected_chat_id.clone();
+                    this.context_menu_from_header = true;
+                    let position = event.position();
+                    this.context_menu_position = (position.x / px(1.), position.y / px(1.));
+                    cx.notify();
+                }),
+            )));
+        let body = if self.selected_tab == "chat" {
+            self.render_messages(window, cx, &sender_photos, conversation_width, calls_reservation)
+                .into_any_element()
+        } else if self.selected_tab == "shared" {
+            div()
+                .id("shared-files-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(8.))
+                .p(px(20.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(tr(
+                            locale,
+                            "shared-files.label",
+                            "Arquivos compartilhados nesta conversa",
+                        )),
+                )
+                .children(self.shared_files.iter().map(|(name, category, size)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(11.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            div()
+                                .text_color(rgb(theme.brand_bright))
+                                .child(if category == "Imagem" { "▧" } else { "▤" }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .child(div().text_size(px(11.)).child(name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(format!("{} · {}", category, size)),
+                                ),
+                        )
+                        .child(self.header_action(
+                            "↓",
+                            tr(locale, "message-actions.download", "Baixar"),
+                            cx.listener({
+                                let name = name.clone();
+                                move |this, _, _, _| {
+                                    this.emit(ChatAction::OpenSharedFile { name: name.clone() })
+                                }
+                            }),
+                        ))
+                }))
+                .into_any_element()
+        } else {
+            let site_name_input = self.ensure_chat_site_name_input(cx);
+            let site_url_input = self.ensure_chat_site_url_input(cx);
+            let can_add_site = !self.site_name.trim().is_empty()
+                && (self.site_url.trim().starts_with("https://")
+                    || self.site_url.trim().starts_with("http://"));
+            let site_name_input_view = site_name_input.clone();
+            let site_url_input_view = site_url_input.clone();
+            let app_cards = self.chat_website_tabs.iter().enumerate().map(|(index, tab)| {
+                let app_name = tab.app_name.clone();
+                let pending_remove = self.pending_remove_site.as_deref() == Some(&app_name);
+                div()
+                    .id(SharedString::from(format!("chat-website-tab-{index}")))
+                    .h(px(66.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.surface))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .child(crate::ui::assets::fluent_icon("WindowHeaderHorizontalRegular", "brand", 20.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(app_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(tab.app_type.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-website-open-{index}")))
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(theme.muted))
+                            .hover(|style| style.bg(rgb(theme.surface2)))
+                            .cursor_pointer()
+                            .child(crate::ui::assets::fluent_icon(
+                                "OpenRegular",
+                                icon_tone,
+                                15.,
+                            ))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    StyledToolTip::new(
+                                        theme,
+                                        tr(locale, "channel-tabs.open", "Abrir site"),
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.conversation_issue = tr(
+                                    this.locale,
+                                    "channel-tabs.externalDisabled",
+                                    "A abertura de sites externos está desativada nesta demonstração local.",
+                                ).to_string();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-website-remove-{index}")))
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(if pending_remove { theme.brand_bright } else { theme.muted }))
+                            .hover(|style| style.bg(rgb(theme.surface2)))
+                            .cursor_pointer()
+                            .child(crate::ui::assets::fluent_icon(
+                                if pending_remove { "CheckmarkRegular" } else { "DeleteRegular" },
+                                if pending_remove { "brand" } else { icon_tone },
+                                15.,
+                            ))
+                            .tooltip(move |_, cx| {
+                                let tooltip_text = if pending_remove {
+                                    tr(locale, "chat-tabs.confirmTitle", "Confirmar desafixação")
+                                } else {
+                                    tr(locale, "chat-tabs.unpinTitle", "Remover guia da conversa")
+                                };
+                                cx.new(|_| StyledToolTip::new(theme, tooltip_text)).into()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.pending_remove_site.as_deref() == Some(&app_name) {
+                                    this.chat_website_tabs.remove(index);
+                                    this.pending_remove_site = None;
+                                } else {
+                                    this.pending_remove_site = Some(app_name.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }).collect::<Vec<_>>();
+            let mut cards = div().grid().grid_cols(2).gap(px(9.));
+            for card in app_cards {
+                cards = cards.child(card);
+            }
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .p(px(20.))
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(tr(locale, "chat-tabs.section", "Apps e guias da conversa")),
+                        )
+                        .child(
+                            div()
+                                .id("chat-apps-add-site")
+                                .size(px(30.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|style| style.bg(rgb(theme.surface2)))
+                                .cursor_pointer()
+                                .child(crate::ui::assets::fluent_icon("AddRegular", icon_tone, 16.))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        StyledToolTip::new(
+                                            theme,
+                                            tr(locale, "chat-tabs.addSite", "Adicionar site"),
+                                        )
+                                    })
+                                    .into()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_chat_site_open = !this.add_chat_site_open;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(self.pending_remove_site.clone(), |element, name| {
+                    element.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.warning))
+                            .child(
+                                tr(
+                                    locale,
+                                    "chat-tabs.confirmUnpinFor",
+                                    "Confirme a desafixação de {name}",
+                                )
+                                .replace("{name}", &name),
+                            ),
+                    )
+                })
+                .when(!self.conversation_issue.is_empty(), |element| {
+                    element.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(self.conversation_issue.clone()),
+                    )
+                })
+                .when(self.add_chat_site_open, |element| {
+                    element.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .h(px(90.))
+                            .p(px(10.))
+                            .rounded(px(7.))
+                            .bg(rgb(theme.surface))
+                            .border_1()
+                            .border_color(rgb(theme.line))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(site_name_input_view.clone())
+                                    .child(site_url_input_view.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .id("chat-apps-confirm-add")
+                                            .h(px(30.))
+                                            .px(px(8.))
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme.brand))
+                                            .text_color(rgb(0xffffff))
+                                            .text_size(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(can_add_site, |el| el.cursor_pointer())
+                                            .when(!can_add_site, |el| el.opacity(0.55))
+                                            .child(tr(locale, "chat-tabs.addTab", "Adicionar guia"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let app_name = this.site_name.trim().to_owned();
+                                                let site_url = this.site_url.trim().to_owned();
+                                                if app_name.is_empty()
+                                                    || !(site_url.starts_with("https://")
+                                                        || site_url.starts_with("http://"))
+                                                {
+                                                    return;
+                                                }
+                                                this.chat_website_tabs.push(ChatWebsiteTab {
+                                                    app_name,
+                                                    site_url,
+                                                    app_type: "Website".into(),
+                                                });
+                                                this.site_name.clear();
+                                                this.site_url.clear();
+                                                if let Some(input) = this.site_name_input.clone() {
+                                                    input.update(cx, |field, field_cx| {
+                                                        field.set_text("", field_cx)
+                                                    });
+                                                }
+                                                if let Some(input) = this.site_url_input.clone() {
+                                                    input.update(cx, |field, field_cx| {
+                                                        field.set_text("", field_cx)
+                                                    });
+                                                }
+                                                this.add_chat_site_open = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("chat-apps-cancel-add")
+                                            .h(px(30.))
+                                            .px(px(8.))
+                                            .rounded(px(5.))
+                                            .text_size(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme.surface2)))
+                                            .child(tr(locale, "chat-members.cancel", "Cancelar"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.add_chat_site_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
+                .when(self.chat_website_tabs.is_empty(), |element| {
+                    element.child(
+                        div()
+                            .p(px(14.))
+                            .rounded(px(7.))
+                            .mt(px(25.))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .text_center()
+                            .child(tr(
+                                locale,
+                                "chat-tabs.emptyTitle",
+                                "Nenhum app ou guia foi encontrado",
+                            )),
+                    )
+                })
+                .child(cards)
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .bg(rgb(theme.color_rgb("surface1")))
+            .child(header)
+            .child(div().h(px(1.)).flex_none().bg(rgb(theme.line)))
+            .child(body)
+            .into_any_element()
+    }
+    fn render_message_reactions(
+        &self,
+        message_index: usize,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+            "brand"
+        } else if theme.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        let hovered = self.message_hovered_index == Some(message_index);
+        let reactions = ["👍", "❤️", "😂", "😮"];
+        let mut toolbar = div()
+            .id(SharedString::from(format!(
+                "message-reactions-{message_index}"
+            )))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .p(px(5.))
+            .rounded(px(8.))
+            .bg(theme.color("chatMenuBackground"))
+            .border_1()
+            .border_color(rgb(theme.line));
+        for reaction in reactions {
+            let emoji = reaction.to_owned();
+            let target = message_id.to_owned();
+            toolbar = toolbar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "message-{message_index}-react-{}",
+                        reaction
+                    )))
+                    .size(px(28.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.color("surface3")))
+                    .child(reaction)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_message_reaction(message_index, &target, &emoji, cx);
+                    })),
+            );
+        }
+        toolbar = toolbar.child(
+            div()
+                .id(SharedString::from(format!(
+                    "message-{message_index}-add-reaction"
+                )))
+                .size(px(28.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.color("surface3")))
+                .child(crate::ui::assets::fluent_icon("EmojiAddRegular", tone, 16.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reaction_picker_message_index =
+                        if this.reaction_picker_message_index == Some(message_index) {
+                            None
+                        } else {
+                            Some(message_index)
+                        };
+                    cx.notify();
+                })),
+        );
+        toolbar = toolbar.child(
+            div()
+                .id(SharedString::from(format!(
+                    "message-{message_index}-more-actions"
+                )))
+                .size(px(28.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(16.))
+                .text_color(rgb(theme.muted))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.color("surface3")))
+                .child(crate::ui::assets::fluent_icon("MoreHorizontalRegular", tone, 14.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_message_actions(message_index, cx);
+                })),
+        );
+        if self.reaction_picker_message_index == Some(message_index) {
+            let picker = ["😀", "😂", "😍", "👍", "❤️", "🎉", "🙏", "🤔"];
+            toolbar = toolbar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "message-{message_index}-reaction-picker"
+                    )))
+                    .absolute()
+                    .mt(px(31.))
+                    .flex()
+                    .flex_wrap()
+                    .w(px(174.))
+                    .gap(px(3.))
+                    .p(px(7.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .shadow_lg()
+                    .children(
+                        picker
+                            .into_iter()
+                            .enumerate()
+                            .map(|(emoji_index, reaction)| {
+                                let emoji = reaction.to_owned();
+                                let target = message_id.to_owned();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "message-{message_index}-picker-{emoji_index}"
+                                    )))
+                                    .size(px(34.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .text_size(px(18.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme.surface2)))
+                                    .child(reaction)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_message_reaction(
+                                            message_index,
+                                            &target,
+                                            &emoji,
+                                            cx,
+                                        );
+                                        this.reaction_picker_message_index = None;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            );
+        }
+        let toolbar = toolbar.absolute().top(px(-37.)).right(px(-5.));
+        if hovered {
+            toolbar
+                .with_animation(
+                    ("message-reaction-toolbar", message_index),
+                    Animation::new(Duration::from_millis(100)),
+                    |element, progress| element.opacity(progress),
+                )
+                .into_any_element()
+        } else {
+            toolbar.hidden().into_any_element()
+        }
+    }
+    fn render_message_actions_menu(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let Some((_, message)) = self.message_for_action() else {
+            self.message_actions_open = false;
+            return div().into_any_element();
+        };
+        let key = message_projection_key(&message);
+        let chat_id = self.selected_chat_id().to_owned();
+        let is_pinned = self
+            .pinned_message_keys
+            .get(&chat_id)
+            .is_some_and(|pins| pins.contains(&key));
+        let is_saved = self.is_message_saved(&message);
+        let rows = [
+            (
+                "quote",
+                tr(locale, "message-actions.reply", "Responder com citação"),
+                true,
+            ),
+            (
+                "forward",
+                tr(locale, "message-actions.forward", "Encaminhar"),
+                true,
+            ),
+            (
+                "copy-link",
+                tr(locale, "message-actions.copyLink", "Copiar link"),
+                true,
+            ),
+            (
+                "pin",
+                tr(
+                    locale,
+                    if is_pinned {
+                        "message-actions.unpin"
+                    } else {
+                        "message-actions.pin"
+                    },
+                    if is_pinned { "Desafixar" } else { "Fixar" },
+                ),
+                true,
+            ),
+            (
+                "save",
+                tr(
+                    locale,
+                    if is_saved {
+                        "message-actions.unsave"
+                    } else {
+                        "message-actions.save"
+                    },
+                    if is_saved {
+                        "Remover das salvas"
+                    } else {
+                        "Salvar mensagem"
+                    },
+                ),
+                true,
+            ),
+            (
+                "unread",
+                tr(locale, "message-actions.markUnread", "Marcar como não lida"),
+                true,
+            ),
+            (
+                "important",
+                tr(
+                    locale,
+                    if message.important {
+                        "message-actions.unimportant"
+                    } else {
+                        "message-actions.important"
+                    },
+                    if message.important {
+                        "Remover importância"
+                    } else {
+                        "Marcar como importante"
+                    },
+                ),
+                true,
+            ),
+            (
+                "edit",
+                tr(locale, "message-actions.edit", "Editar mensagem"),
+                message.mine,
+            ),
+            (
+                "delete",
+                tr(locale, "message-actions.delete", "Excluir mensagem"),
+                message.mine,
+            ),
+        ];
+        let items = rows.into_iter().map(|(action, label, enabled)| {
+            div()
+                .id(SharedString::from(format!("message-action-{action}")))
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(4.))
+                .text_size(px(10.))
+                .text_color(rgb(if enabled { theme.text } else { theme.muted2 }))
+                .when(enabled, |element| {
+                    element
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.surface2)))
+                })
+                .child(label)
+                .when(enabled, |element| {
+                    element.on_click(cx.listener(move |this, _, window, cx| match action {
+                        "quote" => this.reply_with_quote(window, cx),
+                        "forward" => this.open_forward_dialog(cx),
+                        "copy-link" => {
+                            this.notice = Some(
+                                tr(
+                                    this.locale,
+                                    "message-actions.copyLinkLocal",
+                                    "Link local da mensagem copiado para demonstração.",
+                                )
+                                .to_string(),
+                            );
+                            this.message_actions_open = false;
+                            cx.notify();
+                        }
+                        "pin" => this.toggle_message_pin(cx),
+                        "save" => this.toggle_message_saved(cx),
+                        "unread" => this.mark_selected_unread(cx),
+                        "important" => this.toggle_message_important(cx),
+                        "edit" => this.open_edit_message(cx),
+                        "delete" => this.open_delete_message(cx),
+                        _ => {}
+                    }))
+                })
+        });
+        div()
+            .id("message-actions-menu")
+            .absolute()
+            .bottom(px(96.))
+            .right(px(340.))
+            .w(px(228.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow_lg()
+            .children(items)
+            .into_any_element()
+    }
+
+    fn render_pinned_messages_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let chat_id = self.selected_chat_id().to_owned();
+        let pins = self
+            .pinned_message_keys
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        let pinned_rows = pins
+            .iter()
+            .map(|key| {
+                let target_chat_id = chat_id.clone();
+                let found = self
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .find(|(_, message)| message_projection_key(message) == *key)
+                    .map(|(index, message)| (index, message.clone()));
+                let row_key = key.clone();
+                let body = found.as_ref().map_or_else(
+                    || {
+                        tr(
+                            locale,
+                            "message-dialog.messageUnavailable",
+                            "Mensagem não disponível neste momento.",
+                        )
+                    },
+                    |(_, message)| SharedString::from(message.body.clone()),
+                );
+                let author = found.as_ref().map_or_else(
+                    || {
+                        tr(
+                            locale,
+                            "chat-screen.pinnedNotFound",
+                            "A mensagem fixada não está disponível.",
+                        )
+                    },
+                    |(_, message)| SharedString::from(message.author.clone()),
+                );
+                let open_key = row_key.clone();
+                div()
+                    .id(SharedString::from(format!("pinned-message-{key}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .min_h(px(56.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.surface2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(div().text_size(px(9.)).child(author))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme.muted))
+                                    .overflow_hidden()
+                                    .child(body),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pinned-message-open-{key}")))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(10.))
+                            .cursor_pointer()
+                            .child("↗")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some((index, _)) =
+                                    this.messages.iter().enumerate().find(|(_, message)| {
+                                        message_projection_key(message) == open_key
+                                    })
+                                {
+                                    this.message_scroll_handle.scroll_to_item(index);
+                                }
+                                this.pinned_messages_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pinned-message-remove-{key}")))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(pins) =
+                                    this.pinned_message_keys.get_mut(&target_chat_id)
+                                {
+                                    pins.remove(&row_key);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let empty = pins.is_empty();
+        div()
+            .id("pinned-messages-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(400.))
+                    .max_h(px(360.))
+                    .gap(px(8.))
+                    .p(px(14.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(tr(
+                                        locale,
+                                        "message-dialog.pinnedTitle",
+                                        "Mensagens fixadas",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("pinned-messages-close")
+                                    .px(px(6.))
+                                    .cursor_pointer()
+                                    .child("×")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pinned_messages_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme.muted))
+                            .child(format!(
+                                "{} · {}",
+                                tr(
+                                    locale,
+                                    "message-dialog.pinnedActions",
+                                    "Ações de mensagens fixadas"
+                                ),
+                                self.selected_chat_title()
+                            )),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(theme.line)))
+                    .child(
+                        div()
+                            .id("pinned-message-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .overflow_y_scroll()
+                            .children(pinned_rows)
+                            .when(empty, |element| {
+                                element.child(
+                                    div()
+                                        .h(px(100.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(tr(
+                                            locale,
+                                            "message-dialog.noPins",
+                                            "Esta conversa não tem mensagens fixadas.",
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_saved_messages_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let rows = self
+            .saved_messages
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, saved)| {
+                div()
+                    .id(SharedString::from(format!("saved-message-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(9.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface2))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!("{} · {}", saved.author, saved.chat_title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(8.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(saved.time.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(saved.body.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(5.))
+                            .child(dialog_button(
+                                SharedString::from(format!("saved-message-open-{index}")),
+                                tr(locale, "calls.openConversation", "Abrir conversa"),
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_saved_message(saved.clone(), cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                SharedString::from(format!("saved-message-remove-{index}")),
+                                tr(locale, "message-dialog.removeSaved", "Remover das salvas"),
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    if index < this.saved_messages.len() {
+                                        this.saved_messages.remove(index);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            });
+        let empty = self.saved_messages.is_empty();
+        div()
+            .id("saved-messages-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(490.))
+                    .max_h(px(480.))
+                    .gap(px(9.))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(overlay_title(
+                        "saved-messages-title",
+                        tr(locale, "message-dialog.savedTitle", "Mensagens salvas"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.saved_messages_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(
+                                locale,
+                                "demo.savedMessagesDescription",
+                                "Mensagens de exemplo salvas localmente nesta demonstração.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("saved-message-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .overflow_y_scroll()
+                            .children(rows)
+                            .when(empty, |element| {
+                                element.child(
+                                    div()
+                                        .h(px(100.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(tr(
+                                            locale,
+                                            "message-dialog.noneSaved",
+                                            "Nenhuma mensagem salva",
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_mentions_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let mentions = self.mention_items.clone();
+        let rows = mentions.into_iter().enumerate().map(|(index, mention)| {
+            div()
+                .id(SharedString::from(format!("mention-item-{index}")))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(9.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(if mention.read {
+                    theme.surface2
+                } else {
+                    theme.surface
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(mention.author.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme.surface))
+                                        .text_size(px(8.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(mention_kind_label(locale, &mention.kind)),
+                                )
+                                .when(!mention.read, |element| {
+                                    element.child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(rgb(theme.brand_bright)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(8.))
+                                .text_color(rgb(theme.muted))
+                                .child(mention.time.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(8.))
+                        .text_color(rgb(theme.muted))
+                        .child(mention.chat_title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.muted))
+                        .child(mention.body.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(5.))
+                        .when(!mention.read, |element| {
+                            element.child(dialog_button(
+                                SharedString::from(format!("mention-mark-read-{index}")),
+                                tr(locale, "chat-context.markRead", "Marcar como lida"),
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(item) = this.mention_items.get_mut(index) {
+                                        item.read = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(dialog_button(
+                            SharedString::from(format!("mention-open-chat-{index}")),
+                            tr(locale, "calls.openConversation", "Abrir conversa"),
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_mention_conversation(&mention.chat_title, cx);
+                            }),
+                        )),
+                )
+        });
+        let empty = self.mention_items.is_empty();
+        let unread_count = self
+            .mention_items
+            .iter()
+            .filter(|mention| !mention.read)
+            .count();
+        div()
+            .id("mentions-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(490.))
+                    .max_h(px(480.))
+                    .gap(px(9.))
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(overlay_title(
+                        "mentions-title",
+                        tr(locale, "message-dialog.mentionsTitle", "Menções"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.mentions_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(10.)).text_color(rgb(theme.muted)).child(
+                                format!(
+                                    "{unread_count} {}",
+                                    tr(locale, "message-dialog.mentionsTitle", "Menções")
+                                ),
+                            ))
+                            .child(dialog_button(
+                                "mention-mark-all-read",
+                                tr(
+                                    locale,
+                                    "message-dialog.markAllRead",
+                                    "Marcar todas como lidas",
+                                ),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    for mention in &mut this.mention_items {
+                                        mention.read = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(
+                                locale,
+                                "demo.mentionsDescription",
+                                "Menções de exemplo disponíveis nesta demonstração local.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("mention-item-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .overflow_y_scroll()
+                            .children(rows)
+                            .when(empty, |element| {
+                                element.child(
+                                    div()
+                                        .h(px(100.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(tr(
+                                            locale,
+                                            "message-dialog.noMentions",
+                                            "Nenhuma menção encontrada",
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_forward_message_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let target_id = self.forward_target_chat_id.clone();
+        let rows = self
+            .conversations
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, chat)| {
+                let selected = target_id.as_deref() == Some(chat.chat_id.as_str());
+                let chat_id = chat.chat_id.clone();
+                div()
+                    .id(SharedString::from(format!("forward-target-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .px(px(9.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(if selected {
+                        theme.color_rgb("brandWash")
+                    } else {
+                        theme.surface2
+                    }))
+                    .cursor_pointer()
+                    .child(if selected { "●" } else { "○" })
+                    .child(div().flex_1().text_size(px(10.)).child(chat.title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.forward_target_chat_id = Some(chat_id.clone());
+                        cx.notify();
+                    }))
+            });
+        let message_body = self
+            .forward_message
+            .as_ref()
+            .map(|message| message.body.clone())
+            .unwrap_or_else(|| {
+                tr(
+                    locale,
+                    "message-dialog.messageUnavailable",
+                    "Mensagem indisponível",
+                )
+                .to_string()
+            });
+        div()
+            .id("forward-message-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(370.))
+                    .max_h(px(430.))
+                    .gap(px(10.))
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(overlay_title(
+                        "forward-message-title",
+                        tr(
+                            locale,
+                            "message-actions.forwardTitle",
+                            "Encaminhar mensagem",
+                        ),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.forward_message = None;
+                            this.forward_target_chat_id = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .max_h(px(90.))
+                            .overflow_hidden()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.text))
+                            .child(message_body),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(
+                                locale,
+                                "message-dialog.openConversation",
+                                "Enviar para uma conversa",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("forward-target-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .max_h(px(190.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(dialog_button(
+                                "forward-cancel",
+                                tr(locale, "common.cancel", "Cancelar"),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.forward_message = None;
+                                    this.forward_target_chat_id = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "forward-confirm",
+                                tr(locale, "message-actions.forward", "Encaminhar"),
+                                theme,
+                                cx.listener(|this, _, _, cx| this.forward_message_to_target(cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_edit_message_dialog(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        if self.edit_message_focus.is_none() {
+            self.edit_message_focus = Some(cx.focus_handle());
+        }
+        let focus = self
+            .edit_message_focus
+            .clone()
+            .expect("edit message focus initialized");
+        let text = if self.edit_message_draft.is_empty() {
+            tr(locale, "message-dialog.editMessage", "Editar mensagem")
+        } else {
+            SharedString::from(self.edit_message_draft.clone())
+        };
+        div()
+            .id("edit-message-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(430.))
+                    .gap(px(9.))
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(overlay_title(
+                        "edit-message-title",
+                        tr(locale, "message-dialog.editMessage", "Editar mensagem"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.edit_message_key = None;
+                            this.edit_message_draft.clear();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(
+                                locale,
+                                "demo.editMessageDescription",
+                                "Edite o conteúdo desta mensagem nesta demonstração local.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("edit-message-input")
+                            .track_focus(&focus)
+                            .w_full()
+                            .h(px(110.))
+                            .p(px(8.))
+                            .border_1()
+                            .border_color(rgb(theme.line))
+                            .rounded(px(5.))
+                            .bg(rgb(theme.background))
+                            .text_size(px(11.))
+                            .text_color(rgb(if self.edit_message_draft.is_empty() {
+                                theme.muted
+                            } else {
+                                theme.text
+                            }))
+                            .child(text)
+                            .on_mouse_down(MouseButton::Left, {
+                                let focus = focus.clone();
+                                move |_, window, cx| window.focus(&focus, cx)
+                            })
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                this.edit_message_key_down(event, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(dialog_button(
+                                "edit-message-cancel",
+                                tr(locale, "common.cancel", "Cancelar"),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_message_key = None;
+                                    this.edit_message_draft.clear();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "edit-message-save",
+                                tr(locale, "common.save", "Salvar"),
+                                theme,
+                                cx.listener(|this, _, _, cx| this.save_edit_message(cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_delete_message_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        div()
+            .id("delete-message-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(350.))
+                    .gap(px(10.))
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .child(overlay_title(
+                        "delete-message-title",
+                        tr(locale, "message-dialog.deleteMessage", "Excluir mensagem?"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.delete_message_key = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(
+                                locale,
+                                "demo.deleteMessageDescription",
+                                "A mensagem será removida apenas desta demonstração local.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(dialog_button(
+                                "delete-message-no",
+                                tr(locale, "common.no", "Não"),
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.delete_message_key = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "delete-message-yes",
+                                tr(locale, "common.yes", "Sim"),
+                                theme,
+                                cx.listener(|this, _, _, cx| this.delete_message(cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_attachment_menu(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        div()
+            .id("chat-attachment-menu")
+            .absolute()
+            .right(px(16.))
+            .bottom(px(74.))
+            .w(px(230.))
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface2))
+            .shadow_lg()
+            .child(self.header_action(
+                "📎",
+                tr(locale, "message-composer.selectFile", "Selecionar arquivo"),
+                cx.listener(|this, _, _, cx| {
+                    this.attachment_menu_open = false;
+                    this.emit(ChatAction::AttachFile {
+                        kind: ChatAttachmentKind::File,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(self.header_action(
+                "▧",
+                tr(locale, "message-composer.selectImage", "Selecionar imagem"),
+                cx.listener(|this, _, _, cx| {
+                    this.attachment_menu_open = false;
+                    this.emit(ChatAction::AttachFile {
+                        kind: ChatAttachmentKind::Image,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(self.header_action(
+                "</>",
+                tr(locale, "message-composer.addCode", "Adicionar código"),
+                cx.listener(|this, _, _, cx| {
+                    this.insert_composer_text("\n```\n// bloco de código\n```\n", cx);
+                    this.attachment_menu_open = false;
+                }),
+            ))
+            .child(self.header_action(
+                "!",
+                tr(
+                    locale,
+                    "message-composer.important",
+                    "Marcar como importante",
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.important_draft = !this.important_draft;
+                    this.attachment_menu_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(self.header_action(
+                "⌖",
+                tr(
+                    locale,
+                    "message-composer.shareLocation",
+                    "Compartilhar localização",
+                ),
+                cx.listener(|this, _, _, cx| {
+                    this.insert_composer_text(" Localização compartilhada", cx);
+                    this.notice = Some("Localização simulada inserida na mensagem.".into());
+                    this.attachment_menu_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(self.header_action(
+                "▦",
+                tr(locale, "schedule-meeting.schedule", "Agendar reunião"),
+                cx.listener(|this, _, _, cx| {
+                    this.emit(ChatAction::ScheduleMeeting);
+                    this.attachment_menu_open = false;
+                    cx.notify();
+                }),
+            ))
+            .into_any_element()
+    }
+    fn render_messages(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        sender_photos: &HashMap<String, gpui::ImageSource>,
+        conversation_width: f32,
+        calls_reservation: f32,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let selected_chat_id = self.selected_chat_id().to_owned();
+        let message_list_width = (conversation_width - calls_reservation).max(0.);
+        let rail_inset = chat_layout::rail_inset(message_list_width);
+        self.apply_pending_mention_choice();
+        let composer_inset = chat_layout::rail_inset(conversation_width);
+        let composer_left = composer_inset
+            + if conversation_width >= 384. {
+                chat_layout::AVATAR_SIZE + chat_layout::AVATAR_GUTTER
+            } else {
+                0.
+            };
+        let composer_width = (conversation_width - composer_left - composer_inset).max(0.);
+        // Five buttons plus their spacing, the divider and the row insets.
+        let composer_input_width = (composer_width - (5. * 32. + 5. + 5. * 2. + 7. + 2.))
+            .max(0.);
+        let text_system = window.text_system();
+        let font = window.text_style().font();
+        let font_id = text_system.resolve_font(&font);
+        let font_size = px(14.);
+        let line_height =
+            (text_system.ascent(font_id, font_size) + text_system.descent(font_id, font_size))
+                .ceil();
+        let line_height_points = line_height / px(1.);
+        let content_height = if self.draft.is_empty() {
+            line_height_points
+        } else {
+            let text: SharedString = self.draft.clone().into();
+            let run = gpui::TextRun {
+                len: text.len(),
+                font,
+                color: rgb(theme.text).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            text_system
+                .shape_text(
+                    text,
+                    font_size,
+                    &[run],
+                    Some(px((composer_input_width - 20.).max(1.))),
+                    None,
+                )
+                .ok()
+                .map_or(line_height_points, |lines| {
+                    lines.iter().map(|line| line.size(line_height).height / px(1.)).sum()
+                })
+        };
+        let composer_height = if self.formatting_open {
+            132.
+        } else {
+            (content_height + 21.).clamp(38., 162.)
+        };
+        let composer_input_height = composer_height - if self.formatting_open { 34. } else { 2. };
+        if self.composer_input.is_none() {
+            let weak_self = cx.entity().downgrade();
+            let change_weak = weak_self.clone();
+            let key_weak = weak_self.clone();
+            let submit_weak = weak_self;
+            let initial = self.draft.clone();
+            self.composer_input = Some(cx.new(|field_cx| {
+                TeamTextArea::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "message-composer.placeholder",
+                    "Digite uma mensagem",
+                    initial,
+                    composer_input_width,
+                    composer_input_height,
+                    theme.color("composerBg"),
+                    theme.line,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            let _ = view.update(app, |this, cx| {
+                                this.on_composer_draft_changed(text, cx);
+                            });
+                        }
+                    },
+                )
+                .with_id("chat-message-composer-input")
+                .without_frame()
+                .with_key_handler(move |event, app| {
+                    key_weak.upgrade().is_some_and(|view| {
+                        view.update(app, |this, cx| this.handle_composer_key(event, cx))
+                    })
+                })
+                .with_submit_handler(move |app| {
+                    if let Some(view) = submit_weak.upgrade() {
+                        let _ = view.update(app, |this, cx| this.send_draft(cx));
+                    }
+                })
+            }));
+            if let Some(input) = &self.composer_input {
+                let focus = input.read(cx).focus_handle(cx);
+                cx.on_focus_in(&focus, window, |_, _, cx| cx.notify()).detach();
+                cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify()).detach();
+            }
+        }
+        let composer_input = self
+            .composer_input
+            .as_ref()
+            .expect("composer input initialized")
+            .clone();
+        let draft = self.draft.clone();
+        let placeholder = tr(
+            locale,
+            "chat-screen.composerPlaceholder",
+            "Digite uma mensagem",
+        )
+        .to_string();
+        composer_input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.configure_metrics(14., line_height_points, 10., 8., field_cx);
+            field.configure_size(composer_input_width, composer_input_height, field_cx);
+            field.configure_placeholder(placeholder, field_cx);
+            field.set_text(draft, field_cx);
+        });
+        if let Some(selection) = self.pending_composer_selection.take() {
+            composer_input.update(cx, |field, field_cx| {
+                field.select_range(selection.start, selection.end, field_cx);
+            });
+        }
+        let selection = composer_input.read(cx).selected_range();
+        let composer_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
+        self.refresh_composer_mentions(selection);
+        let bubble_max_width = ((message_list_width - rail_inset * 2.).max(0.) * 0.783).min(800.);
+        let group_chat = self.conversations.iter().any(|chat| chat.chat_id == selected_chat_id && chat.group);
+        let photos = sender_photos.clone();
+        let weak = cx.entity().downgrade();
+        let list_state = self.message_scroll_handle.list.clone();
+        let scroll_view = weak.clone();
+        list_state.set_scroll_handler(move |_, _, app| {
+            // GPUI runs this callback while it holds the ListState borrow.
+            // Page requests read the scroll position after the event settles.
+            let scroll_view = scroll_view.clone();
+            app.defer(move |app| {
+                let _ = scroll_view.update(app, |this, cx| {
+                    this.older_page_armed = true;
+                    this.newer_page_armed = true;
+                    this.request_message_pages_if_needed();
+                    cx.notify();
+                });
+            });
+        });
+        let list = div()
+            .id("chat-message-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(rail_inset))
+            .pt(px(8.))
+            .pb(px(12.))
+            .child(
+                gpui::list(list_state, move |index, window, app| {
+                    weak.update(app, |this, cx| {
+                        this.render_timeline_row(index, group_chat, bubble_max_width, &photos, window, cx)
+                    }).unwrap_or_else(|_| div().into_any_element())
+                })
+                .size_full(),
+            );
+        let list = if self.calls_panel_visible && calls_reservation > 0. {
+            let closing = self.calls_panel_closing;
+            list.with_animation(
+                ("calls-content-reservation", self.calls_panel_generation),
+                Animation::new(Duration::from_millis(300))
+                    .with_easing(cubic_bezier_easing(0.42, 0., 0.58, 1.)),
+                move |element, progress| {
+                    let fraction = if closing { 1. - progress } else { progress };
+                    element.mr(px(calls_reservation * fraction))
+                },
+            ).into_any_element()
+        } else {
+            list.into_any_element()
+        };
+        let chat_id = self.selected_chat_id().to_owned();
+        let pinned_keys = self
+            .pinned_message_keys
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        let pinned_primary = self
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, message)| pinned_keys.contains(&message_projection_key(message)))
+            .map(|(index, message)| (index, message.author.clone(), message.body.clone()));
+        let pinned_banner = if !pinned_keys.is_empty() && !self.messages.is_empty() {
+            let (message_index, author, body) = pinned_primary
+                .clone()
+                .map(|(index, author, body)| (Some(index), author, body))
+                .unwrap_or((None, String::new(), String::new()));
+            Some(
+                div()
+                    .id("chat-pinned-message-banner")
+                    .flex()
+                    .items_center()
+                    .h(px(40.))
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .bg(theme.color("chatPinnedBackground"))
+                    .text_color(theme.color("chatPinnedText"))
+                    .child(crate::ui::assets::fluent_icon("PinRegular", "muted", 14.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(author),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .child(if body.is_empty() {
+                                tr(
+                                    locale,
+                                    "chat-screen.pinnedUnavailable",
+                                    "Mensagem indisponível",
+                                )
+                            } else {
+                                body.into()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("chat-open-pinned-messages")
+                            .size(px(32.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(theme.muted))
+                            .hover(|style| style.bg(rgb(theme.surface)))
+                            .child("⋯")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pinned_messages_open = true;
+                                cx.notify();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(index) = message_index {
+                            this.message_scroll_handle.scroll_to_item(index);
+                        }
+                        cx.notify();
+                    })),
+            )
+        } else {
+            None
+        };
+        let notice = self.notice.clone();
+        let can_send = !self.draft.trim().is_empty() || self.attachment.is_some();
+        let composer_icon_tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+            "brand"
+        } else if theme.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        let format_button_pressed =
+            crate::ui::navigation::basic_tool_button_pressed(theme, window.appearance());
+        let composer_panel = div()
+            .flex()
+            .flex_col()
+            .relative()
+            .h(px(composer_height + if self.attachment.is_some() { 30. } else { 0. }))
+            .rounded(px(chat_layout::COMPOSER_RADIUS))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(theme.color("composerBg"))
+            .when(self.formatting_open, |element| {
+                element.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(32.))
+                        .flex_none()
+                        .px(px(5.))
+                        .child(self.composer_format_action(
+                            "TextBoldRegular",
+                            tr(locale, "message-composer.bold", "Negrito"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.wrap_composer_selection("**", "**", cx)
+                            }),
+                        ))
+                        .child(self.composer_format_action(
+                            "TextItalicRegular",
+                            tr(locale, "message-composer.italic", "Itálico"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.wrap_composer_selection("_", "_", cx)
+                            }),
+                        ))
+                        .child(self.composer_format_action(
+                            "TextUnderlineRegular",
+                            tr(locale, "message-composer.underline", "Sublinhado"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.wrap_composer_selection("<u>", "</u>", cx)
+                            }),
+                        ))
+                        .child(self.composer_format_action(
+                            "TextStrikethroughRegular",
+                            tr(locale, "message-composer.strike", "Tachado"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.wrap_composer_selection("~~", "~~", cx)
+                            }),
+                        ))
+                        .child(self.composer_format_action(
+                            "TextBulletListRegular",
+                            tr(locale, "message-composer.bulleted", "Lista com marcadores"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.insert_composer_text("\n• ", cx);
+                            }),
+                        ))
+                        .child(div().flex_1())
+                        .child(self.composer_format_action(
+                            "DeleteRegular",
+                            tr(locale, "message-composer.clearDraft", "Limpar rascunho"),
+                            composer_icon_tone,
+                            format_button_pressed,
+                            cx.listener(|this, _, _, cx| {
+                                this.draft.clear();
+                                this.attachment = None;
+                                this.important_draft = false;
+                                this.outgoing_mentions.clear();
+                                this.mention_query = None;
+                                this.mention_candidates.clear();
+                                this.active_mention_index = 0;
+                                this.pending_composer_selection = Some(0..0);
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            .when_some(self.attachment.as_ref(), |el, attachment| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .mx(px(9.))
+                        .mt(px(3.))
+                        .mb(px(3.))
+                        .h(px(24.))
+                        .flex_none()
+                        .px(px(7.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.surface2))
+                        .text_size(px(9.))
+                        .child(crate::ui::assets::fluent_icon(
+                            "AttachRegular",
+                            "muted",
+                            13.,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(attachment.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("remove-chat-attachment")
+                                .cursor_pointer()
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attachment = None;
+                                    this.mention_query = None;
+                                    this.mention_candidates.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_h(px(36.))
+                    .pr(px(5.))
+                    .child(div().flex_1().min_w(px(0.)).child(composer_input.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .ml(px(2.))
+                            .gap(px(2.))
+                            .child(self.header_icon_action(
+                                "TextEditStyleRegular",
+                                tr(
+                                    locale,
+                                    if self.formatting_open {
+                                        "message-composer.hideFormatting"
+                                    } else {
+                                        "message-composer.showFormatting"
+                                    },
+                                    if self.formatting_open {
+                                        "Ocultar formatação"
+                                    } else {
+                                        "Mostrar formatação"
+                                    },
+                                ),
+                                if self.formatting_open {
+                                    "brand"
+                                } else {
+                                    composer_icon_tone
+                                },
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.formatting_open = !this.formatting_open;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.header_icon_action(
+                                "EmojiRegular",
+                                tr(locale, "message-composer.emoji", "Emoji"),
+                                composer_icon_tone,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.composer_emoji_open = !this.composer_emoji_open;
+                                    this.attachment_menu_open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.header_icon_action(
+                                "AttachRegular",
+                                tr(locale, "message-composer.addFile", "Anexar arquivo"),
+                                composer_icon_tone,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.attachment_menu_open = !this.attachment_menu_open;
+                                    this.composer_emoji_open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.header_icon_action(
+                                "AddRegular",
+                                tr(locale, "message-composer.moreOptions", "Mais opções"),
+                                composer_icon_tone,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.attachment_menu_open = !this.attachment_menu_open;
+                                    this.composer_emoji_open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().w(px(1.)).h(px(20.)).mx(px(2.)).bg(rgb(theme.line)))
+                            .child(self.header_icon_action(
+                                "SendRegular",
+                                tr(locale, "message-composer.send", "Enviar mensagem"),
+                                if can_send {
+                                    "brand"
+                                } else {
+                                    composer_icon_tone
+                                },
+                                can_send,
+                                cx.listener(|this, _, _, cx| this.send_draft(cx)),
+                            )),
+                    ),
+            )
+            .when(composer_focused, |panel| {
+                panel.child(
+                    div().absolute().left(px(5.)).right(px(5.)).bottom(px(-1.))
+                        .h(px(1.)).rounded(px(1.)).bg(rgb(theme.brand_bright)),
+                )
+            });
+        let mention_rows = self
+            .mention_candidates
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let query = self.mention_query.clone();
+                let input = composer_input.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "composer-mention-candidate-{index}"
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(38.))
+                    .px(px(9.))
+                    .rounded(px(5.))
+                    .bg(rgb(if index == self.active_mention_index {
+                        theme.surface2
+                    } else {
+                        theme.surface
+                    }))
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(rgb(theme.brand))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme.text))
+                            .child(candidate.initials.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.text))
+                            .child(candidate.display_name.clone()),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        this.active_mention_index = index;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(query) = query.clone() {
+                            this.pending_mention_choice = Some((query, candidate.clone()));
+                            this.mention_query = None;
+                            this.mention_candidates.clear();
+                            this.active_mention_index = 0;
+                            input.update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        }
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let mention_popup_height = self.mention_candidates.len().min(8) as f32 * 38. + 8.;
+        let composer = div()
+            .relative()
+            .flex_none()
+            .ml(px(composer_left))
+            .mr(px(composer_inset))
+            .mb(px(chat_layout::COMPOSER_BOTTOM_MARGIN))
+            .child(composer_panel)
+            .when(!mention_rows.is_empty(), |element| {
+                element.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(-mention_popup_height - 7.))
+                        .w(px((composer_width - 16.).clamp(190., 300.)))
+                        .max_h(px(312.))
+                        .p(px(4.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .bg(theme.color("surface1"))
+                        .children(mention_rows),
+                )
+            })
+            .when(self.composer_emoji_open, |element| {
+                element.child(
+                    div()
+                        .absolute()
+                        .right(px(42.))
+                        .top(px(-118.))
+                        .w(px(250.))
+                        .h(px(110.))
+                        .grid()
+                        .grid_cols(4)
+                        .gap(px(3.))
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .bg(rgb(theme.surface))
+                        .children(
+                            ["😀", "😂", "😍", "👍", "❤️", "🎉", "🙏", "🤔"].map(|emoji| {
+                                div()
+                                    .id(SharedString::from(format!("composer-emoji-{emoji}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(20.))
+                                    .cursor_pointer()
+                                    .child(emoji)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.insert_composer_text(emoji, cx);
+                                    }))
+                            }),
+                        ),
+                )
+            });
+        let conversation_issue = self.conversation_issue.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .when_some(pinned_banner, |element, banner| element.child(banner))
+            .child(div().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
+            .child(list)
+            .when(notice.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .mx(px(18.))
+                        .mb(px(7.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme.surface2))
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.muted))
+                        .child(notice.clone().unwrap_or_default())
+                        .child(
+                            div()
+                                .id("dismiss-chat-notice")
+                                .text_size(px(14.))
+                                .cursor_pointer()
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(!conversation_issue.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .mx(px(18.))
+                        .mb(px(7.))
+                        .h(px(29.))
+                        .px(px(9.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.surface2))
+                        .text_size(px(9.))
+                        .text_color(rgb(theme.muted))
+                        .child(div().flex_1().truncate().child(conversation_issue))
+                        .child(
+                            div()
+                                .id("dismiss-conversation-issue")
+                                .px(px(4.))
+                                .text_size(px(14.))
+                                .cursor_pointer()
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.conversation_issue.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(composer)
+    }
+    fn render_context_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let l = self.locale;
+        let target_id = self.context_menu_chat_id.clone().unwrap_or_default();
+        let target = self
+            .conversations
+            .iter()
+            .find(|chat| chat.chat_id == target_id);
+        let target_title = target.map(|chat| chat.title.clone()).unwrap_or_default();
+        let unread = target.is_some_and(|chat| !chat.unread.is_empty());
+        let muted = target.is_some_and(|chat| chat.muted);
+        let (anchor_x, anchor_y) = self.context_menu_position;
+        let viewport = window.bounds().size;
+        let x = anchor_x.clamp(8., (viewport.width / px(1.) - 302.).max(8.));
+        let expected_height = if self.context_menu_from_header {
+            300.
+        } else {
+            410.
+        };
+        let y = anchor_y.clamp(8., (viewport.height / px(1.) - expected_height).max(8.));
+        let rows = if self.context_menu_from_header {
+            vec![
+                (
+                    "open-window",
+                    "↗",
+                    tr(l, "chat-context.openWindow", "Abrir em uma nova janela"),
+                    false,
+                ),
+                (
+                    "members",
+                    "♙",
+                    tr(l, "chat-list.participants", "Participantes"),
+                    false,
+                ),
+                (
+                    "search",
+                    "⌕",
+                    tr(l, "chat-list.searchConversation", "Buscar nesta conversa"),
+                    false,
+                ),
+                ("apps", "▦", tr(l, "chat-list.apps", "Apps"), false),
+                (
+                    "calendar",
+                    "▦",
+                    tr(l, "meeting.openCalendar", "Abrir calendário"),
+                    false,
+                ),
+                (
+                    "calls",
+                    "☎",
+                    tr(
+                        l,
+                        if self.calls_open {
+                            "chat-screen-labels.collapseCallPanel"
+                        } else {
+                            "chat-screen-labels.expandCallPanel"
+                        },
+                        if self.calls_open {
+                            "Fechar painel de chamadas"
+                        } else {
+                            "Abrir painel de chamadas"
+                        },
+                    ),
+                    false,
+                ),
+                (
+                    "pinned",
+                    "⌖",
+                    tr(l, "message-dialog.pinnedTitle", "Mensagens fixadas"),
+                    false,
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "open-window",
+                    "↗",
+                    tr(l, "chat-context.openWindow", "Abrir em uma nova janela"),
+                    false,
+                ),
+                (
+                    if unread { "read" } else { "unread" },
+                    "✉",
+                    tr(
+                        l,
+                        if unread {
+                            "chat-context.markRead"
+                        } else {
+                            "chat-context.markUnread"
+                        },
+                        if unread {
+                            "Marcar como lida"
+                        } else {
+                            "Marcar como não lida"
+                        },
+                    ),
+                    false,
+                ),
+                (
+                    "mute",
+                    if muted { "◉" } else { "◌" },
+                    tr(
+                        l,
+                        if muted {
+                            "chat-context.unmute"
+                        } else {
+                            "chat-context.mute"
+                        },
+                        if muted {
+                            "Desativar mudo"
+                        } else {
+                            "Ativar mudo"
+                        },
+                    ),
+                    false,
+                ),
+                (
+                    "move",
+                    "☆",
+                    tr(l, "chat-context.moveToSection", "Mover para a seção"),
+                    false,
+                ),
+                (
+                    "apps",
+                    "▦",
+                    tr(l, "chat-context.manageApps", "Gerenciar aplicativos"),
+                    false,
+                ),
+                (
+                    "workflows",
+                    "↝",
+                    tr(l, "chat-context.workflows", "Definir fluxos de trabalho"),
+                    false,
+                ),
+                (
+                    "copy-link",
+                    "↗",
+                    tr(l, "chat-context.copyLink", "Copiar link"),
+                    false,
+                ),
+                (
+                    "remove",
+                    "⌫",
+                    tr(
+                        l,
+                        "chat-context.removeHistory",
+                        "Remover histórico de chats",
+                    ),
+                    true,
+                ),
+                ("hide", "◉", tr(l, "chat-context.hide", "Ocultar"), false),
+            ]
+        };
+        let items = rows.into_iter().map(|(id, icon, label, danger)| {
+            div()
+                .id(SharedString::from(format!("conversation-menu-{id}")))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(9.))
+                .py(px(8.))
+                .rounded(px(4.))
+                .hover(|s| s.bg(rgb(t.surface)))
+                .text_size(px(11.))
+                .text_color(rgb(if danger { t.danger } else { t.text }))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .text_color(rgb(if danger { t.danger } else { t.muted }))
+                        .child(icon),
+                )
+                .child(div().flex_1().child(label))
+                .on_click(cx.listener(move |this, _, window, cx| match id {
+                    "open-window" => {
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            let title = this
+                                .conversations
+                                .iter()
+                                .find(|chat| chat.chat_id == chat_id)
+                                .map(|chat| chat.title.clone())
+                                .unwrap_or_default();
+                            this.emit(ChatAction::OpenDetachedChat { chat_id, title });
+                        }
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "search" => {
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            if let Some(index) = this
+                                .conversations
+                                .iter()
+                                .position(|chat| chat.chat_id == chat_id)
+                            {
+                                if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                                    this.choose_chat(index, cx);
+                                }
+                            }
+                        }
+                        this.open_conversation_search(window, cx);
+                        this.context_menu_open = false;
+                    }
+                    "members" => {
+                        this.members_open = true;
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            this.emit(ChatAction::OpenMembers { chat_id });
+                        }
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "calendar" => {
+                        this.emit(ChatAction::OpenCalendar);
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "calls" => {
+                        this.toggle_calls(cx);
+                        this.context_menu_open = false;
+                    }
+                    "pinned" => {
+                        this.pinned_messages_open = true;
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "read" => this.update_context_unread(false, cx),
+                    "unread" => this.update_context_unread(true, cx),
+                    "mute" => this.toggle_context_mute(cx),
+                    "move" => {
+                        this.move_section_open = true;
+                        this.move_section_target_id = this
+                            .sections
+                            .first()
+                            .map(|section| section.section_id.clone());
+                        this.move_section_new_section_open = false;
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "apps" => {
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            if let Some(index) = this
+                                .conversations
+                                .iter()
+                                .position(|chat| chat.chat_id == chat_id)
+                            {
+                                if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                                    this.choose_chat(index, cx);
+                                }
+                            }
+                        }
+                        this.selected_tab = "apps".into();
+                        this.emit(ChatAction::OpenConversationTab { tab: "apps".into() });
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "workflows" => {
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            this.emit(ChatAction::OpenWorkflows { chat_id });
+                        }
+                        this.notice = Some(
+                            tr(
+                                this.locale,
+                                "chat-context.workflows",
+                                "Definir fluxos de trabalho",
+                            )
+                            .to_string(),
+                        );
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "copy-link" => {
+                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                            this.emit(ChatAction::CopyChatLink { chat_id });
+                        }
+                        this.notice = Some(
+                            tr(this.locale, "chat-context.copyLink", "Copiar link").to_string(),
+                        );
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    "remove" => {
+                        this.remove_history_chat_id = this.context_menu_chat_id.clone();
+                        this.remove_history_confirm_open = true;
+                        this.context_menu_open = false;
+                        cx.notify();
+                    }
+                    _ => this.hide_context_chat(cx),
+                }))
+        });
+        let title = div()
+            .px(px(8.))
+            .py(px(6.))
+            .text_size(px(10.))
+            .text_color(rgb(t.muted))
+            .child(if self.context_menu_from_header {
+                tr(
+                    l,
+                    "chat-screen-labels.conversationActions",
+                    "Ações da conversa",
+                )
+            } else {
+                let chat_title = if target_title.is_empty() {
+                    self.selected_chat_title().to_owned()
+                } else {
+                    target_title
+                };
+                tr(l, "chat-context.actionsFor", "Ações para {name}")
+                    .to_string()
+                    .replace("{name}", &chat_title)
+                    .into()
+            });
+        let menu = div()
+            .id("chat-context-menu")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(286.))
+            .p(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface2))
+            .shadow_lg()
+            .child(title)
+            .child(div().mx(px(8.)).h(px(1.)).bg(rgb(t.line)))
+            .children(items);
+        div()
+            .id("chat-context-menu-overlay")
+            .absolute()
+            .inset_0()
+            .child(menu)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.context_menu_open = false;
+                cx.notify();
+            }))
+    }
+
+    fn render_remove_history_confirmation(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let chat_title = self
+            .remove_history_chat_id
+            .as_deref()
+            .and_then(|id| self.conversations.iter().find(|chat| chat.chat_id == id))
+            .map(|chat| chat.title.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let question = format!(
+            "{}",
+            tr(
+                locale,
+                "chat-context.removeHistoryConfirm",
+                "Remover o histórico de “{name}” deste chat?"
+            )
+            .to_string()
+            .replace("{name}", &chat_title)
+        );
+        div()
+            .id("remove-chat-history-confirmation")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(390.))
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(tr(
+                                locale,
+                                "chat-context.removeHistory",
+                                "Remover histórico de chats",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child(question),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("cancel-remove-chat-history")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(5.))
+                                    .text_size(px(10.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme.surface2)))
+                                    .child(tr(locale, "common.cancel", "Cancelar"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.remove_history_confirm_open = false;
+                                        this.remove_history_chat_id = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-remove-chat-history")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme.danger))
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(10.))
+                                    .cursor_pointer()
+                                    .child(tr(locale, "common.yes", "Sim"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_remove_history(cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_move_section_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        if self.move_section_new_section_open {
+            let input = div()
+                .id("move-chat-new-section-input")
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .bg(rgb(theme.background))
+                .text_size(px(12.))
+                .text_color(rgb(if self.move_section_new_name.is_empty() {
+                    theme.muted
+                } else {
+                    theme.text
+                }))
+                .flex()
+                .items_center()
+                .child(if self.move_section_new_name.is_empty() {
+                    tr(locale, "chat-context.newSection", "Nova seção")
+                } else {
+                    self.move_section_new_name.clone().into()
+                })
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "backspace" {
+                        this.move_section_new_name.pop();
+                    } else if event.keystroke.key == "escape" {
+                        this.move_section_new_section_open = false;
+                        this.move_section_new_name.clear();
+                    } else if let Some(ch) = &event.keystroke.key_char {
+                        if this.move_section_new_name.chars().count() < 50 {
+                            this.move_section_new_name.push_str(ch);
+                        }
+                    }
+                    cx.notify();
+                }));
+            let panel = div()
+                .flex()
+                .flex_col()
+                .w(px(340.))
+                .gap(px(10.))
+                .p(px(18.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.surface))
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(tr(locale, "chat-context.newSection", "Nova seção")),
+                )
+                .child(input)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("cancel-move-new-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(10.))
+                                .hover(|style| style.bg(rgb(theme.surface2)))
+                                .cursor_pointer()
+                                .child(tr(locale, "common.cancel", "Cancelar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.move_section_new_section_open = false;
+                                    this.move_section_new_name.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("save-move-chat-new-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(10.))
+                                .text_color(rgb(0xffffff))
+                                .bg(rgb(theme.brand))
+                                .cursor_pointer()
+                                .child(tr(locale, "common.save", "Salvar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let name = this.move_section_new_name.trim().to_owned();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    this.emit(ChatAction::CreateSection { title: name });
+                                    this.move_section_new_name.clear();
+                                    this.move_section_new_section_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            return section_manager_overlay(theme, panel.into_any_element());
+        }
+        let mut panel = div()
+            .id("move-chat-section-dialog")
+            .flex()
+            .flex_col()
+            .w(px(360.))
+            .gap(px(8.))
+            .p(px(18.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow_lg()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(tr(
+                        locale,
+                        "chat-context.moveToSection",
+                        "Mover para a seção",
+                    )),
+            );
+        for section in self.sections.clone() {
+            let section_id = section.section_id.clone();
+            let selected = self.move_section_target_id.as_deref() == Some(&section.section_id);
+            let title = match section.kind.as_str() {
+                "favorites" => tr(locale, "chat-sections.favorites", "Favoritos"),
+                "conversations" => tr(locale, "chat-sections.conversations", "Conversas"),
+                _ => section.title.clone().into(),
+            };
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "move-chat-to-{}",
+                        section.section_id
+                    )))
+                    .w_full()
+                    .px(px(9.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(if selected { "◉" } else { "○" })
+                    .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.move_section_target_id = Some(section_id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("new-chat-section-from-move-dialog")
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .text_size(px(10.))
+                        .hover(|style| style.bg(rgb(theme.surface2)))
+                        .cursor_pointer()
+                        .child(tr(locale, "chat-context.newSection", "Nova seção"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.move_section_new_section_open = true;
+                            this.move_section_new_name.clear();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("cancel-move-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(10.))
+                                .cursor_pointer()
+                                .child(tr(locale, "common.cancel", "Cancelar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.move_section_open = false;
+                                    this.move_section_target_id = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("confirm-move-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(10.))
+                                .text_color(rgb(0xffffff))
+                                .bg(rgb(theme.brand))
+                                .when(self.move_section_target_id.is_none(), |el| el.opacity(0.55))
+                                .when(self.move_section_target_id.is_some(), |el| {
+                                    el.cursor_pointer()
+                                })
+                                .child(tr(locale, "common.save", "Salvar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(selected_id) = this.move_section_target_id.clone()
+                                    else {
+                                        return;
+                                    };
+                                    let Some(section) = this
+                                        .sections
+                                        .iter()
+                                        .find(|section| section.section_id == selected_id)
+                                    else {
+                                        return;
+                                    };
+                                    let backend_section_id = (section.kind != "conversations")
+                                        .then(|| selected_id.clone());
+                                    if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                        if let Some(chat) = this
+                                            .conversations
+                                            .iter_mut()
+                                            .find(|chat| chat.chat_id == chat_id)
+                                        {
+                                            chat.section_id = selected_id.clone();
+                                        }
+                                        this.section_overrides
+                                            .insert(chat_id.clone(), selected_id.clone());
+                                        this.emit(ChatAction::MoveToSection {
+                                            chat_id,
+                                            section_id: backend_section_id,
+                                        });
+                                    }
+                                    this.move_section_open = false;
+                                    this.move_section_target_id = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+        section_manager_overlay(theme, panel.into_any_element())
+    }
+
+    fn ensure_chat_site_name_input(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.site_name_input.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let initial_text = self.site_name.clone();
+            let change_weak = cx.entity().downgrade();
+            self.site_name_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "chat-tabs.tabName",
+                    "Nome da guia",
+                    initial_text,
+                    None,
+                    32.,
+                    rgb(theme.surface2),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.site_name = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("chat-website-name")
+            }));
+        }
+        let input = self
+            .site_name_input
+            .clone()
+            .expect("chat site name input initialized");
+        let text = self.site_name.clone();
+        let theme = self.theme;
+        let locale = self.locale;
+        input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.surface2), theme.line, field_cx);
+            field.configure(
+                true,
+                None,
+                Some(tr(locale, "chat-tabs.tabName", "Nome da guia").to_string()),
+                field_cx,
+            );
+            if field.text != text {
+                field.set_text(text, field_cx);
+            }
+        });
+        input
+    }
+
+    fn ensure_chat_site_url_input(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.site_url_input.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let initial_text = self.site_url.clone();
+            let change_weak = cx.entity().downgrade();
+            self.site_url_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "chat-tabs.url",
+                    "https://example.com",
+                    initial_text,
+                    None,
+                    32.,
+                    rgb(theme.surface2),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.site_url = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("chat-website-url")
+            }));
+        }
+        let input = self
+            .site_url_input
+            .clone()
+            .expect("chat site URL input initialized");
+        let text = self.site_url.clone();
+        let theme = self.theme;
+        let locale = self.locale;
+        input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.surface2), theme.line, field_cx);
+            field.configure(
+                true,
+                None,
+                Some("https://example.com".to_string()),
+                field_cx,
+            );
+            if field.text != text {
+                field.set_text(text, field_cx);
+            }
+        });
+        input
+    }
+
+    fn ensure_new_chat_input(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.new_chat_input.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let initial_text = self.new_chat_name.clone();
+            let change_weak = cx.entity().downgrade();
+            let submit_weak = change_weak.clone();
+            let cancel_weak = change_weak.clone();
+            self.new_chat_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "chat-list.groupName",
+                    "Nome do grupo",
+                    initial_text,
+                    None,
+                    34.,
+                    rgb(theme.background),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.new_chat_name = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("new-chat-name")
+                .with_submit_handler(move |app| {
+                    if let Some(view) = submit_weak.upgrade() {
+                        view.update(app, |this, cx| this.create_local_chat(cx));
+                    }
+                })
+                .with_cancel_handler(move |app| {
+                    if let Some(view) = cancel_weak.upgrade() {
+                        view.update(app, |this, cx| {
+                            this.new_chat_open = false;
+                            cx.notify();
+                        });
+                    }
+                })
+            }));
+        }
+        let input = self
+            .new_chat_input
+            .clone()
+            .expect("new-chat input initialized");
+        let text = self.new_chat_name.clone();
+        let theme = self.theme;
+        let locale = self.locale;
+        input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.background), theme.line, field_cx);
+            field.configure(true, None, None, field_cx);
+            if field.text != text {
+                field.set_text(text, field_cx);
+            }
+        });
+        input
+    }
+
+    fn ensure_rename_chat_input(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.rename_chat_input.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let initial_text = self.rename_chat_name.clone();
+            let change_weak = cx.entity().downgrade();
+            let submit_weak = change_weak.clone();
+            let cancel_weak = change_weak.clone();
+            self.rename_chat_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "chat-list.groupName",
+                    "Nome do grupo",
+                    initial_text,
+                    None,
+                    34.,
+                    rgb(theme.background),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = change_weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.rename_chat_name = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("rename-chat-name")
+                .with_submit_handler(move |app| {
+                    if let Some(view) = submit_weak.upgrade() {
+                        view.update(app, |this, cx| this.apply_local_chat_rename(cx));
+                    }
+                })
+                .with_cancel_handler(move |app| {
+                    if let Some(view) = cancel_weak.upgrade() {
+                        view.update(app, |this, cx| {
+                            this.rename_chat_open = false;
+                            cx.notify();
+                        });
+                    }
+                })
+            }));
+        }
+        let input = self
+            .rename_chat_input
+            .clone()
+            .expect("rename-chat input initialized");
+        let text = self.rename_chat_name.clone();
+        let theme = self.theme;
+        let locale = self.locale;
+        input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.background), theme.line, field_cx);
+            field.configure(true, None, None, field_cx);
+            if field.text != text {
+                field.set_text(text, field_cx);
+            }
+        });
+        input
+    }
+
+    fn render_new_chat_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.new_chat_open {
+            return div().into_any_element();
+        }
+        let theme = self.theme;
+        let locale = self.locale;
+        let input = self.ensure_new_chat_input(cx);
+        if self.new_chat_focus_pending {
+            input.update(cx, |field, cx| window.focus(&field.focus_handle(), cx));
+            self.new_chat_focus_pending = false;
+        }
+        let panel = div()
+            .flex()
+            .flex_col()
+            .w(px(390.))
+            .p(px(18.))
+            .gap(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow_lg()
+            .child(overlay_title(
+                "close-new-chat",
+                tr(locale, "chat-list.newMessage", "Nova mensagem"),
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.new_chat_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme.muted))
+                    .child(tr(locale, "chat-list.groupName", "Nome do grupo")),
+            )
+            .child(input.into_any_element())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(dialog_button(
+                        "cancel-new-chat",
+                        tr(locale, "common.cancel", "Cancelar"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.new_chat_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(dialog_button(
+                        "create-new-chat",
+                        tr(locale, "common.ok", "OK"),
+                        theme,
+                        cx.listener(|this, _, _, cx| this.create_local_chat(cx)),
+                    )),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_rename_chat_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.rename_chat_open {
+            return div().into_any_element();
+        }
+        let theme = self.theme;
+        let locale = self.locale;
+        let input = self.ensure_rename_chat_input(cx);
+        if self.rename_chat_focus_pending {
+            input.update(cx, |field, cx| window.focus(&field.focus_handle(), cx));
+            self.rename_chat_focus_pending = false;
+        }
+        let panel = div()
+            .flex()
+            .flex_col()
+            .w(px(390.))
+            .p(px(18.))
+            .gap(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow_lg()
+            .child(overlay_title(
+                "close-rename-chat",
+                tr(locale, "chat-list.renameGroup", "Renomear grupo"),
+                theme,
+                cx.listener(|this, _, _, cx| {
+                    this.rename_chat_open = false;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme.muted))
+                    .child(tr(locale, "chat-list.groupName", "Nome do grupo")),
+            )
+            .child(input.into_any_element())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(dialog_button(
+                        "cancel-rename-chat",
+                        tr(locale, "common.cancel", "Cancelar"),
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.rename_chat_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(dialog_button(
+                        "save-rename-chat",
+                        tr(locale, "common.save", "Salvar"),
+                        theme,
+                        cx.listener(|this, _, _, cx| this.apply_local_chat_rename(cx)),
+                    )),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000088))
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_conversation_search(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let search_focus = self
+            .conversation_search_focus
+            .clone()
+            .expect("conversation search focus initialized");
+        let sender_focus = self
+            .conversation_sender_focus
+            .clone()
+            .expect("conversation sender focus initialized");
+        let query = self.conversation_search_text.trim().to_lowercase();
+        let sender = self.conversation_search_sender.trim().to_lowercase();
+        let date_after = self.conversation_search_after.clone();
+        let date_before = self.conversation_search_before.clone();
+        let generation = self.conversation_search_generation;
+        let results: Vec<(usize, ChatMessage)> = self
+            .conversation_search_history(self.selected_chat_id())
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, message)| {
+                if query.len() < 2 {
+                    return false;
+                }
+                let query_match = message.body.to_lowercase().contains(&query)
+                    || message.author.to_lowercase().contains(&query);
+                let sender_match =
+                    sender.is_empty() || message.author.to_lowercase().contains(&sender);
+                let attachment_match =
+                    !self.conversation_search_attachments || message.has_attachment;
+                let mention_match = !self.conversation_search_mentions
+                    || message.content_json.to_lowercase().contains("mention");
+                let message_date = message.date.as_str();
+                let date_match = (date_after.is_empty() || message_date >= date_after.as_str())
+                    && (date_before.is_empty() || message_date <= date_before.as_str());
+                query_match && sender_match && attachment_match && mention_match && date_match
+            })
+            .collect();
+        let mut result_rows: Vec<gpui::AnyElement> = Vec::new();
+        let search_chat_id = self.selected_chat_id().to_owned();
+        for (index, message) in results.iter() {
+            let result_index = *index;
+            let result_chat_id = search_chat_id.clone();
+            result_rows.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "conversation-search-result-{index}"
+                    )))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .p(px(8.))
+                    .rounded(px(5.))
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(message.author.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(message.time.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(message.body.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_conversation_search(cx);
+                        this.selected_tab = "chat".into();
+                        this.pending_search_message = Some((result_chat_id.clone(), result_index));
+                        this.apply_pending_search_message();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(tr(
+                        locale,
+                        "search.conversation.aria",
+                        "Pesquisar nesta conversa",
+                    )),
+            )
+            .child(
+                div()
+                    .id("close-conversation-search")
+                    .text_size(px(17.))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_conversation_search(cx);
+                    })),
+            );
+        let query_field = div()
+            .id("conversation-search-query")
+            .track_focus(&search_focus)
+            .h(px(36.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .bg(rgb(theme.background))
+            .text_size(px(11.))
+            .text_color(rgb(if self.conversation_search_text.is_empty() {
+                theme.muted
+            } else {
+                theme.text
+            }))
+            .child(if self.conversation_search_text.is_empty() {
+                tr(
+                    locale,
+                    "search.conversation.placeholder",
+                    "Insira uma palavra-chave de pesquisa…",
+                )
+            } else {
+                self.conversation_search_text.clone().into()
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(focus) = &this.conversation_search_focus {
+                        window.focus(focus, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.on_conversation_search_key_down(event, false, window, cx)
+            }));
+        let filters = [
+            (
+                "attachments",
+                tr(locale, "search.conversation.attachments", "Arquivos"),
+                self.conversation_search_attachments,
+            ),
+            (
+                "mentions",
+                tr(locale, "chat-list.mentions", "Menções"),
+                self.conversation_search_mentions,
+            ),
+        ];
+        let filter_buttons = filters
+            .into_iter()
+            .map(|(id, label, active)| {
+                div()
+                    .id(SharedString::from(format!(
+                        "conversation-search-filter-{id}"
+                    )))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(12.))
+                    .bg(rgb(if active { theme.brand } else { theme.surface2 }))
+                    .text_color(rgb(if active { 0xffffff } else { theme.muted }))
+                    .text_size(px(9.))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if id == "attachments" {
+                            this.conversation_search_attachments =
+                                !this.conversation_search_attachments;
+                        } else {
+                            this.conversation_search_mentions = !this.conversation_search_mentions;
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let sender_field = div()
+            .id("conversation-search-sender")
+            .track_focus(&sender_focus)
+            .h(px(30.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded(px(14.))
+            .bg(rgb(theme.surface2))
+            .text_size(px(9.))
+            .text_color(rgb(if self.conversation_search_sender.is_empty() {
+                theme.muted
+            } else {
+                theme.text
+            }))
+            .child(if self.conversation_search_sender.is_empty() {
+                tr(locale, "search.global.sender", "Remetente")
+            } else {
+                self.conversation_search_sender.clone().into()
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(focus) = &this.conversation_sender_focus {
+                        window.focus(focus, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.on_conversation_search_key_down(event, true, window, cx)
+            }));
+        let date_button = div()
+            .id("conversation-search-date-toggle")
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .text_color(rgb(
+                if self.conversation_search_after.is_empty()
+                    && self.conversation_search_before.is_empty()
+                {
+                    theme.muted
+                } else {
+                    theme.brand_bright
+                },
+            ))
+            .cursor_pointer()
+            .child(crate::ui::assets::fluent_icon(
+                "CalendarMonthRegular",
+                "muted",
+                15.,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_date_open = !this.search_date_open;
+                cx.notify();
+            }));
+        let date_popup = if self.search_date_open {
+            let (after_input, before_input) = self.ensure_search_date_inputs(cx);
+            div()
+                .id("conversation-search-date-popup")
+                .absolute()
+                .top(px(108.))
+                .right(px(14.))
+                .w(px(238.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.surface))
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(tr(locale, "search.conversation.date", "Data")),
+                )
+                .child(after_input.into_any_element())
+                .child(before_input.into_any_element())
+                .child(div().flex().justify_end().child(dialog_button(
+                    "clear-conversation-search-dates",
+                    tr(locale, "search.flyout.clear", "Limpar"),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.conversation_search_after.clear();
+                        this.conversation_search_before.clear();
+                        cx.notify();
+                    }),
+                )))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let search_status = if self.conversation_search_text.trim().len() < 2 {
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme.muted))
+                .child(tr(
+                    locale,
+                    "search.conversation.prompt",
+                    "Digite pelo menos 2 caracteres para pesquisar mensagens neste chat.",
+                ))
+        } else if result_rows.is_empty() {
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme.muted))
+                .child(tr(
+                    locale,
+                    "search.conversation.noResults",
+                    "Nenhuma mensagem encontrada para esta pesquisa.",
+                ))
+        } else {
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme.muted))
+                .child(format!(
+                    "{} {}",
+                    result_rows.len(),
+                    tr(locale, "search.conversation.results", "resultados")
+                ))
+        };
+        div()
+            .id("conversation-search-drawer")
+            .absolute()
+            .top(px(45.))
+            .bottom(px(0.))
+            .right(px(10.))
+            .w(px(370.))
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .p(px(14.))
+            .border_l_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow_lg()
+            .child(header)
+            .child(query_field)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .children(filter_buttons)
+                    .child(date_button),
+            )
+            .child(sender_field)
+            .child(search_status)
+            .child(
+                div()
+                    .id("conversation-search-results")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(3.))
+                    .overflow_y_scroll()
+                    .children(result_rows),
+            )
+            .child(date_popup)
+            .with_animation(
+                ("conversation-search-drawer-enter", generation),
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(|progress| 1.0 - (1.0 - progress).powi(3)),
+                |drawer, progress| drawer.right(px(-370. + 380. * progress)),
+            )
+    }
+
+    fn ensure_search_date_inputs(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TeamTextField>, Entity<TeamTextField>) {
+        let theme = self.theme;
+        let locale = self.locale;
+        if self.search_date_after_input.is_none() {
+            let initial = self.conversation_search_after.clone();
+            let weak = cx.entity().downgrade();
+            self.search_date_after_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "search.conversation.from",
+                    "De · AAAA-MM-DD",
+                    initial,
+                    None,
+                    30.,
+                    rgb(theme.background),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.conversation_search_after = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("conversation-search-date-from")
+                .with_digit_mask("9999-99-99")
+                .with_font_size(10.)
+            }));
+        }
+        if self.search_date_before_input.is_none() {
+            let initial = self.conversation_search_before.clone();
+            let weak = cx.entity().downgrade();
+            self.search_date_before_input = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "search.conversation.to",
+                    "Até · AAAA-MM-DD",
+                    initial,
+                    None,
+                    30.,
+                    rgb(theme.background),
+                    theme.line,
+                    true,
+                    move |text, app| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(app, |this, cx| {
+                                this.conversation_search_before = text;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("conversation-search-date-to")
+                .with_digit_mask("9999-99-99")
+                .with_font_size(10.)
+            }));
+        }
+        let after = self
+            .search_date_after_input
+            .clone()
+            .expect("date-from input initialized");
+        let before = self
+            .search_date_before_input
+            .clone()
+            .expect("date-to input initialized");
+        let after_text = self.conversation_search_after.clone();
+        let before_text = self.conversation_search_before.clone();
+        after.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.background), theme.line, field_cx);
+            if field.text != after_text {
+                field.set_text(after_text, field_cx);
+            }
+        });
+        before.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_colors(rgb(theme.background), theme.line, field_cx);
+            if field.text != before_text {
+                field.set_text(before_text, field_cx);
+            }
+        });
+        (after, before)
+    }
+    fn render_section_manager(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let l = self.locale;
+        if let Some(delete_id) = self.section_manager_delete_id.clone() {
+            let section_name = self
+                .sections
+                .iter()
+                .find(|section| section.section_id == delete_id)
+                .map(|section| section.title.clone())
+                .unwrap_or_default();
+            let description = tr(
+                l,
+                "chat-sections.sectionDeleteExplanation",
+                "As conversas de “{name}” voltam para Conversas. O histórico será mantido.",
+            )
+            .to_string()
+            .replace("{name}", &section_name);
+            let panel = div()
+                .flex()
+                .flex_col()
+                .w(px(360.))
+                .p(px(18.))
+                .gap(px(12.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(tr(l, "chat-sections.deleteSection", "Excluir seção")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(t.muted))
+                        .child(description),
+                )
+                .child(if self.section_manager_issue.is_some() {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.danger))
+                        .child(self.section_manager_issue.clone().unwrap_or_default())
+                } else {
+                    div()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("cancel-delete-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .hover(|style| style.bg(rgb(t.surface2)))
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .cursor_pointer()
+                                .child(tr(l, "chat-sections.cancel", "Cancelar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.section_manager_delete_id = None;
+                                    this.section_manager_issue = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("confirm-delete-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(rgb(0xffffff))
+                                .bg(rgb(t.danger))
+                                .when(self.section_manager_saving, |el| el.opacity(0.55))
+                                .when(!self.section_manager_saving, |el| el.cursor_pointer())
+                                .child(tr(l, "chat-sections.deleteSection", "Excluir seção"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.section_manager_saving {
+                                        return;
+                                    }
+                                    this.emit(ChatAction::DeleteSection {
+                                        section_id: delete_id.clone(),
+                                    });
+                                    this.section_manager_delete_id = None;
+                                    this.section_manager_open = false;
+                                    this.section_manager_target_id = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            return section_manager_overlay(t, panel.into_any_element()).into_any_element();
+        }
+
+        if let Some(rename_id) = self.section_manager_rename_id.clone() {
+            let section_name = self
+                .sections
+                .iter()
+                .find(|section| section.section_id == rename_id)
+                .map(|section| section.title.clone())
+                .unwrap_or_default();
+            let input = div()
+                .id("rename-chat-section-input")
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .bg(rgb(t.background))
+                .text_size(px(12.))
+                .text_color(rgb(if self.section_manager_rename_name.is_empty() {
+                    t.muted
+                } else {
+                    t.text
+                }))
+                .flex()
+                .items_center()
+                .child(if self.section_manager_rename_name.is_empty() {
+                    section_name
+                } else {
+                    self.section_manager_rename_name.clone()
+                })
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "backspace" => {
+                            this.section_manager_rename_name.pop();
+                        }
+                        "escape" => {
+                            this.section_manager_rename_id = None;
+                            this.section_manager_rename_name.clear();
+                        }
+                        "enter" | "return" => {
+                            let name = this.section_manager_rename_name.trim().to_owned();
+                            if !name.is_empty() && !this.section_manager_saving {
+                                if let Some(section_id) = this.section_manager_rename_id.clone() {
+                                    this.emit(ChatAction::RenameSection { section_id, name });
+                                }
+                                this.section_manager_rename_id = None;
+                                this.section_manager_rename_name.clear();
+                                this.section_manager_open = false;
+                            }
+                        }
+                        _ => {
+                            if let Some(ch) = &event.keystroke.key_char {
+                                if this.section_manager_rename_name.chars().count() < 50 {
+                                    this.section_manager_rename_name.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }));
+            let panel = div()
+                .flex()
+                .flex_col()
+                .w(px(340.))
+                .p(px(18.))
+                .gap(px(10.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(tr(l, "chat-sections.renameSection", "Renomear seção")),
+                )
+                .child(div().text_size(px(11.)).child(tr(
+                    l,
+                    "chat-sections.sectionName",
+                    "Nome da seção",
+                )))
+                .child(input)
+                .child(if let Some(issue) = self.section_manager_issue.clone() {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.danger))
+                        .child(issue)
+                } else {
+                    div()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("cancel-rename-chat-section")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .hover(|style| style.bg(rgb(t.surface2)))
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .cursor_pointer()
+                                .child(tr(l, "chat-sections.cancel", "Cancelar"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.section_manager_rename_id = None;
+                                    this.section_manager_rename_name.clear();
+                                    this.section_manager_issue = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("save-chat-section-name")
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .text_color(rgb(0xffffff))
+                                .bg(rgb(t.brand))
+                                .when(self.section_manager_saving, |el| el.opacity(0.55))
+                                .when(!self.section_manager_saving, |el| el.cursor_pointer())
+                                .child(tr(l, "chat-sections.saveName", "Salvar nome"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let name = this.section_manager_rename_name.trim().to_owned();
+                                    if name.is_empty() || this.section_manager_saving {
+                                        return;
+                                    }
+                                    this.emit(ChatAction::RenameSection {
+                                        section_id: rename_id.clone(),
+                                        name,
+                                    });
+                                    this.section_manager_rename_id = None;
+                                    this.section_manager_rename_name.clear();
+                                    this.section_manager_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            return section_manager_overlay(t, panel.into_any_element()).into_any_element();
+        }
+
+        let target = self.section_manager_target_id.as_deref();
+        let selected_section = target.and_then(|id| {
+            self.sections
+                .iter()
+                .enumerate()
+                .find(|(_, section)| section.section_id == id)
+        });
+        let is_specific = selected_section.is_some();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if let Some((section_index, section)) = selected_section {
+            let section_id = section.section_id.clone();
+            let section_kind = section.kind.clone();
+            let current_title = section.title.clone();
+            rows.push(
+                div()
+                    .pb(px(5.))
+                    .text_size(px(11.))
+                    .text_color(rgb(t.muted))
+                    .child(current_title)
+                    .into_any_element(),
+            );
+            if let Some(issue) = self.section_manager_issue.clone() {
+                rows.push(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.danger))
+                        .child(issue)
+                        .into_any_element(),
+                );
+            }
+            let move_up_enabled = section_index > 0 && !self.section_manager_saving;
+            let previous_id = section_index
+                .checked_sub(1)
+                .and_then(|index| self.sections.get(index))
+                .map(|section| section.section_id.clone());
+            let up_section_id = section_id.clone();
+            rows.push(
+                div()
+                    .id("chat-section-move-up")
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(rgb(if move_up_enabled { t.text } else { t.muted }))
+                    .when(move_up_enabled, |el| {
+                        el.cursor_pointer().hover(|style| style.bg(rgb(t.surface2)))
+                    })
+                    .child("↑")
+                    .child(tr(l, "chat-sections.moveUp", "Mover para cima"))
+                    .when(move_up_enabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(target_id) = previous_id.clone() {
+                                this.move_section_order(up_section_id.clone(), target_id, cx);
+                            }
+                        }))
+                    })
+                    .into_any_element(),
+            );
+            let next_id = self
+                .sections
+                .get(section_index + 1)
+                .map(|section| section.section_id.clone());
+            let move_down_enabled = next_id.is_some() && !self.section_manager_saving;
+            let down_section_id = section_id.clone();
+            rows.push(
+                div()
+                    .id("chat-section-move-down")
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(rgb(if move_down_enabled { t.text } else { t.muted }))
+                    .when(move_down_enabled, |el| {
+                        el.cursor_pointer().hover(|style| style.bg(rgb(t.surface2)))
+                    })
+                    .child("↓")
+                    .child(tr(l, "chat-sections.moveDown", "Mover para baixo"))
+                    .when(move_down_enabled, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(target_id) = next_id.clone() {
+                                this.move_section_order(down_section_id.clone(), target_id, cx);
+                            }
+                        }))
+                    })
+                    .into_any_element(),
+            );
+            rows.push(
+                div()
+                    .my(px(4.))
+                    .h(px(1.))
+                    .bg(rgb(t.line))
+                    .into_any_element(),
+            );
+            if section_kind == "custom" {
+                let rename_id = section_id.clone();
+                rows.push(
+                    div()
+                        .id("chat-section-rename")
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(5.))
+                        .hover(|style| style.bg(rgb(t.surface2)))
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .child(tr(l, "chat-sections.rename", "Renomear"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.section_manager_rename_id = Some(rename_id.clone());
+                            this.section_manager_rename_name = this
+                                .sections
+                                .iter()
+                                .find(|section| section.section_id == rename_id)
+                                .map(|section| section.title.clone())
+                                .unwrap_or_default();
+                            this.section_manager_issue = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+                let delete_id = section_id.clone();
+                rows.push(
+                    div()
+                        .id("chat-section-delete")
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(5.))
+                        .hover(|style| style.bg(rgb(t.surface2)))
+                        .text_size(px(11.))
+                        .text_color(rgb(t.danger))
+                        .cursor_pointer()
+                        .child(tr(l, "chat-sections.deleteSection", "Excluir seção"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.section_manager_delete_id = Some(delete_id.clone());
+                            this.section_manager_issue = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            for section in self.sections.clone() {
+                let section_id = section.section_id.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .p(px(8.))
+                        .rounded(px(5.))
+                        .bg(rgb(t.surface2))
+                        .text_size(px(11.))
+                        .child(section.title)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "organize-chat-section-{section_id}"
+                                )))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .hover(|style| style.bg(rgb(t.brand)))
+                                .cursor_pointer()
+                                .child("⋯")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.section_manager_target_id = Some(section_id.clone());
+                                    this.section_manager_issue = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let title = if is_specific {
+            tr(l, "chat-sections.organizeSectionDialog", "Organizar seção")
+        } else {
+            tr(l, "chat-sections.manageTitle", "Gerenciar seções")
+        };
+        let description = if is_specific {
+            None
+        } else {
+            Some(tr(
+                l,
+                "chat-sections.manageDescription",
+                "Organize seus chats em seções personalizadas.",
+            ))
+        };
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .w(px(if is_specific { 320. } else { 420. }))
+            .p(px(if is_specific { 14. } else { 20. }))
+            .gap(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.surface))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("close-chat-section-manager")
+                            .size(px(26.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(t.muted))
+                            .hover(|style| style.bg(rgb(t.surface2)))
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.section_manager_open = false;
+                                this.section_manager_target_id = None;
+                                this.section_manager_rename_id = None;
+                                this.section_manager_issue = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let Some(description) = description {
+            panel = panel.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(t.muted))
+                    .child(description),
+            );
+        }
+        panel = panel.child(div().flex().flex_col().gap(px(4.)).children(rows));
+        if is_specific {
+            panel = panel.child(
+                div().flex().justify_end().child(
+                    div()
+                        .id("close-chat-section-organizer")
+                        .w(px(70.))
+                        .px(px(8.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.muted))
+                        .hover(|style| style.bg(rgb(t.surface2)))
+                        .cursor_pointer()
+                        .child(tr(l, "chat-sections.close", "Fechar"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.section_manager_open = false;
+                            this.section_manager_target_id = None;
+                            this.section_manager_issue = None;
+                            cx.notify();
+                        })),
+                ),
+            );
+        } else {
+            let new_name = self.section_manager_new_name.clone();
+            let input = div()
+                .id("section-manager-input")
+                .flex_1()
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .bg(rgb(t.surface2))
+                .text_size(px(11.))
+                .text_color(rgb(if new_name.is_empty() { t.muted } else { t.text }))
+                .flex()
+                .items_center()
+                .child(if new_name.is_empty() {
+                    tr(l, "chat-sections.addPlaceholder", "Nome da nova seção")
+                } else {
+                    new_name.into()
+                })
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "backspace" {
+                        this.section_manager_new_name.pop();
+                    } else if event.keystroke.key == "escape" {
+                        this.section_manager_new_name.clear();
+                    } else if event.keystroke.key == "enter" || event.keystroke.key == "return" {
+                        let name = this.section_manager_new_name.trim().to_owned();
+                        if !name.is_empty() && !this.section_manager_saving {
+                            this.emit(ChatAction::CreateSection { title: name });
+                            this.section_manager_new_name.clear();
+                            this.section_manager_open = false;
+                        }
+                    } else if let Some(ch) = &event.keystroke.key_char {
+                        if this.section_manager_new_name.chars().count() < 50 {
+                            this.section_manager_new_name.push_str(ch);
+                        }
+                    }
+                    cx.notify();
+                }));
+            panel = panel.child(
+                div().flex().gap(px(8.)).child(input).child(
+                    div()
+                        .id("section-manager-add")
+                        .px(px(11.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .bg(rgb(t.brand))
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(10.))
+                        .when(self.section_manager_saving, |el| el.opacity(0.55))
+                        .when(!self.section_manager_saving, |el| el.cursor_pointer())
+                        .child(tr(l, "chat-sections.add", "Adicionar"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let name = this.section_manager_new_name.trim().to_owned();
+                            if !name.is_empty() && !this.section_manager_saving {
+                                this.emit(ChatAction::CreateSection { title: name });
+                                this.section_manager_new_name.clear();
+                                this.section_manager_open = false;
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+            if let Some(issue) = self.section_manager_issue.clone() {
+                panel = panel.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(t.danger))
+                        .child(issue),
+                );
+            }
+            panel = panel.child(
+                div().flex().justify_end().child(
+                    div()
+                        .id("close-section-manager")
+                        .px(px(14.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .bg(rgb(t.surface2))
+                        .text_size(px(10.))
+                        .cursor_pointer()
+                        .child(tr(l, "chat-sections.close", "Fechar"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.section_manager_open = false;
+                            this.section_manager_target_id = None;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn move_section_order(
+        &mut self,
+        section_id: String,
+        target_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_index) = self
+            .sections
+            .iter()
+            .position(|section| section.section_id == section_id)
+        else {
+            return;
+        };
+        let Some(target_index) = self
+            .sections
+            .iter()
+            .position(|section| section.section_id == target_id)
+        else {
+            return;
+        };
+        if source_index == target_index || self.section_manager_saving {
+            return;
+        }
+        self.sections.swap(source_index, target_index);
+        self.emit(ChatAction::MoveSection {
+            section_id,
+            target_id,
+        });
+        cx.notify();
+    }
+}
+
+fn section_manager_overlay(_theme: Theme, panel: gpui::AnyElement) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .child(panel)
+}

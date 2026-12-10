@@ -1,0 +1,9 @@
+[application]
+name = "SuperiorTeamsGpui"
+
+[bundle]
+identifier = "com.example.SuperiorTeamsGpui"
+publisher = "Superior Teams"
+
+[bundle.macos]
+info_plist_path = "Info.plist"

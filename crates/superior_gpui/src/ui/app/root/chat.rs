@@ -1,0 +1,599 @@
+use super::*;
+
+impl AppRoot {
+    pub(super) fn handle_user_profile_dialog(
+        &mut self,
+        intent: UserProfileDialogIntent,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            UserProfileDialogIntent::RetryRequested => {
+                if !self.active_chat_profile_id.is_empty() {
+                    Pin::new(&mut self.backend)
+                        .load_chat_user_profile(self.active_chat_profile_id.clone());
+                }
+            }
+            UserProfileDialogIntent::ConversationRequested { chat_title } => {
+                self.open_conversation_title(&chat_title, cx);
+            }
+        }
+    }
+
+    pub(super) fn handle_chat(&mut self, action: ChatAction, cx: &mut Context<Self>) {
+        match action {
+            ChatAction::OpenChat { chat_id, .. } => {
+                if self.backend.rust().auth_state == AUTHENTICATED && !chat_id.starts_with("local:")
+                {
+                    Pin::new(&mut self.backend).select_chat(chat_id)
+                }
+            }
+            ChatAction::StartCall { chat_id, video: _ } => {
+                let title = project_conversations(&self.backend_snapshot().conversations_json)
+                    .into_iter()
+                    .find(|conversation| conversation.chat_id == chat_id)
+                    .map(|conversation| conversation.title)
+                    .unwrap_or_else(|| "Reunião instantânea".into());
+                self.begin_instant_meeting(title, cx);
+            }
+            ChatAction::JoinMeeting { title } => {
+                self.begin_instant_meeting(title, cx);
+            }
+            ChatAction::OpenCalendar => {
+                self.page = NavigationTarget::Calendar;
+                self.request_calendar_range(0, cx);
+            }
+            ChatAction::ScheduleMeeting => {
+                self.page = NavigationTarget::Calendar;
+                self.request_calendar_range(0, cx);
+                self.schedule_dialog.update(cx, |view, cx| {
+                    view.open_for_new();
+                    cx.notify();
+                });
+            }
+            ChatAction::SendMessage {
+                chat_id,
+                client_message_id,
+                body,
+                mentions,
+                important,
+                attachment,
+            } => {
+                if attachment.is_some() && !mentions.is_empty() {
+                    self.chat.update(cx, |view, cx| {
+                        view.set_message_issue(
+                            Some("Envie menções e arquivos em mensagens separadas.".into()),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                let mentions_json =
+                    serde_json::to_string(&mentions).unwrap_or_else(|_| "[]".into());
+                if let Some(attachment) = attachment {
+                    let file_url = url::Url::parse(&attachment.path)
+                        .ok()
+                        .filter(|url| url.scheme() == "file")
+                        .or_else(|| url::Url::from_file_path(&attachment.path).ok());
+                    let Some(file_url) = file_url else {
+                        self.chat.update(cx, |view, cx| {
+                            view.set_message_issue(
+                                Some("Não foi possível acessar o arquivo selecionado.".into()),
+                                cx,
+                            );
+                        });
+                        return;
+                    };
+                    let file_url = file_url.to_string();
+                    match attachment.kind {
+                        ChatAttachmentKind::Image => Pin::new(&mut self.backend)
+                            .send_image_message(
+                                chat_id,
+                                body,
+                                file_url,
+                                important,
+                                client_message_id,
+                            ),
+                        ChatAttachmentKind::File => Pin::new(&mut self.backend).send_file_message(
+                            chat_id,
+                            body,
+                            file_url,
+                            important,
+                            client_message_id,
+                        ),
+                    }
+                } else {
+                    Pin::new(&mut self.backend).send_message(
+                        chat_id,
+                        body,
+                        mentions_json,
+                        important,
+                        client_message_id,
+                    );
+                }
+            }
+            ChatAction::LoadOlderMessages {
+                chat_id,
+                before_created_at,
+                before_message_id,
+            } => Pin::new(&mut self.backend).load_older_messages(
+                chat_id,
+                before_created_at,
+                before_message_id,
+            ),
+            ChatAction::LoadNewerMessages {
+                chat_id,
+                after_created_at,
+                after_message_id,
+            } => Pin::new(&mut self.backend).load_newer_messages(
+                chat_id,
+                after_created_at,
+                after_message_id,
+            ),
+            ChatAction::LoadUnreadStates { chat_ids } => {
+                let chat_ids_json =
+                    serde_json::to_string(&chat_ids).unwrap_or_else(|_| "[]".into());
+                Pin::new(&mut self.backend).load_chat_unread_states(chat_ids_json);
+            }
+            ChatAction::LoadMore => Pin::new(&mut self.backend).load_more_chats(),
+            ChatAction::ChatListWidthChanged(width) => self.sync_chat_list_width(width, cx),
+            ChatAction::OpenMembers { chat_id } => {
+                self.pending_members_chat_id = chat_id.clone();
+                Pin::new(&mut self.backend).load_chat_members(chat_id)
+            }
+            ChatAction::RequestGroupAvatarMembers { chat_id } => {
+                Pin::new(&mut self.backend).load_chat_avatar_members(chat_id)
+            }
+            ChatAction::CreateSection { title } => {
+                let payload = serde_json::json!({"kind":"create","name":title}).to_string();
+                Pin::new(&mut self.backend).change_chat_sections(payload);
+            }
+            ChatAction::MoveToSection {
+                chat_id,
+                section_id,
+            } => {
+                let payload =
+                    serde_json::json!({"kind":"moveChat","chatId":chat_id,"sectionId":section_id})
+                        .to_string();
+                Pin::new(&mut self.backend).change_chat_sections(payload);
+            }
+            ChatAction::MoveSection {
+                section_id,
+                target_id,
+            } => {
+                let payload = serde_json::json!({
+                    "kind": "moveSection",
+                    "sectionId": section_id,
+                    "targetId": target_id,
+                })
+                .to_string();
+                Pin::new(&mut self.backend).change_chat_sections(payload);
+            }
+            ChatAction::RenameSection { section_id, name } => {
+                let payload = serde_json::json!({
+                    "kind": "rename",
+                    "sectionId": section_id,
+                    "name": name,
+                })
+                .to_string();
+                Pin::new(&mut self.backend).change_chat_sections(payload);
+            }
+            ChatAction::DeleteSection { section_id } => {
+                let payload = serde_json::json!({
+                    "kind": "delete",
+                    "sectionId": section_id,
+                })
+                .to_string();
+                Pin::new(&mut self.backend).change_chat_sections(payload);
+            }
+            ChatAction::SearchConversation { .. } => {}
+            ChatAction::OpenProfile {
+                user_id,
+                display_name,
+            } => {
+                self.active_chat_profile_id = user_id.clone();
+                if self.backend.rust().auth_state == AUTHENTICATED {
+                    self.profile_dialog.update(cx, |view, cx| {
+                        view.visible = true;
+                        view.display_name = display_name.clone();
+                        view.initials = initials(&display_name);
+                        view.chat_title = display_name.clone();
+                        view.photo = None;
+                        view.presence.clear();
+                        view.dialog_presence_text.clear();
+                        view.email.clear();
+                        view.department.clear();
+                        view.job_title.clear();
+                        view.loading = true;
+                        view.issue = None;
+                        cx.notify();
+                    });
+                    Pin::new(&mut self.backend).load_chat_user_profile(user_id);
+                } else {
+                    self.profile_dialog.update(cx, |view, cx| {
+                        view.visible = true;
+                        view.display_name = display_name.clone();
+                        view.initials = initials(&display_name);
+                        view.chat_title = display_name.clone();
+                        view.photo = None;
+                        view.presence.clear();
+                        view.dialog_presence_text.clear();
+                        view.job_title.clear();
+                        view.department.clear();
+                        view.email.clear();
+                        view.loading = false;
+                        view.issue = None;
+                        cx.notify();
+                    });
+                }
+            }
+            ChatAction::OpenExternalUrl { url } => {
+                let safe = url::Url::parse(&url).is_ok_and(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+                });
+                if safe {
+                    cx.open_url(&url);
+                } else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "message-content.openLinkFailed",
+                            "Não foi possível abrir este link.",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            ChatAction::OpenSharedFile { .. } => {}
+            ChatAction::OpenAttachmentPreview { request } => {
+                self.message_attachment_preview_dialog
+                    .update(cx, |dialog, cx| dialog.open(request, cx));
+            }
+            ChatAction::LoadMessageImage { request, retry } => {
+                if retry {
+                    Pin::new(&mut self.backend).retry_message_image(
+                        request.chat_id,
+                        request.message_id,
+                        request.source_kind,
+                        request.source_value,
+                    );
+                } else {
+                    Pin::new(&mut self.backend).load_message_image(
+                        request.chat_id,
+                        request.message_id,
+                        request.source_kind,
+                        request.source_value,
+                    );
+                }
+            }
+            ChatAction::OpenConversationTab { .. } => {}
+            ChatAction::OpenDetachedChat { chat_id, title } => {
+                self.open_detached_chat(chat_id, title, cx);
+            }
+            ChatAction::OpenWorkflows { .. } => {
+                let message = tr(
+                    self.locale,
+                    "chat-context.workflows",
+                    "Definir fluxos de trabalho",
+                );
+                self.open_service_info(message.to_string(), cx);
+            }
+            ChatAction::CopyChatLink { .. } => {
+                let message = tr(self.locale, "chat-context.copyLink", "Copiar link").to_string();
+                self.chat
+                    .update(cx, |view, cx| view.set_notice(message, cx));
+            }
+            ChatAction::AttachFile { kind } => {
+                let (prompt, kind) = match kind {
+                    ChatAttachmentKind::Image => {
+                        ("Selecionar imagem para enviar", ChatAttachmentKind::Image)
+                    }
+                    ChatAttachmentKind::File => {
+                        ("Selecionar arquivo para enviar", ChatAttachmentKind::File)
+                    }
+                };
+                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(prompt.into()),
+                });
+                let root = cx.weak_entity();
+                cx.spawn(
+                    async move |_: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        let selection = receiver.await;
+                        let selected_path = selection
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                            .and_then(|paths| paths.into_iter().next());
+                        let _ = root.update(&mut *cx, move |root, cx| {
+                            let Some(path) = selected_path else { return };
+                            if kind == ChatAttachmentKind::Image
+                                && !path
+                                    .extension()
+                                    .and_then(|extension| extension.to_str())
+                                    .is_some_and(|extension| {
+                                        matches!(
+                                            extension.to_ascii_lowercase().as_str(),
+                                            "png" | "jpg" | "jpeg" | "gif" | "webp"
+                                        )
+                                    })
+                            {
+                                root.chat.update(cx, |view, cx| {
+                                    view.set_message_issue(
+                                        Some(
+                                            "Selecione um arquivo de imagem PNG, JPG, GIF ou WebP."
+                                                .into(),
+                                        ),
+                                        cx,
+                                    );
+                                });
+                                return;
+                            }
+                            let Some(file_url) = url::Url::from_file_path(&path).ok() else {
+                                return;
+                            };
+                            let name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("arquivo")
+                                .to_owned();
+                            let attachment = ChatAttachment {
+                                name,
+                                path: file_url.to_string(),
+                                kind,
+                            };
+                            root.chat.update(cx, |view, cx| {
+                                view.set_attachment_data(Some(attachment), cx)
+                            });
+                        });
+                    },
+                )
+                .detach();
+            }
+            ChatAction::AddReaction { .. }
+            | ChatAction::MarkRead { .. }
+            | ChatAction::MarkUnread { .. }
+            | ChatAction::MuteChat { .. }
+            | ChatAction::RemoveHistory { .. }
+            | ChatAction::HideChat { .. } => {}
+        }
+    }
+
+    pub(super) fn open_conversation_title(
+        &mut self,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let state = self.backend_snapshot();
+        let merged = merge_chat_catalog_json(
+            &state.conversations_json,
+            &self.chat_catalog_extra,
+            &self.chat_sync_row_updates,
+            &self.chat_unread_updates,
+        );
+        let selected = project_conversations(&merged)
+            .into_iter()
+            .find(|row| row.title == title)
+            .map(|row| row.chat_id);
+        let Some(chat_id) = selected else {
+            return None;
+        };
+        if state.auth_state != AUTHENTICATED || chat_id.starts_with("local:") {
+            return None;
+        }
+        self.page = NavigationTarget::Chat;
+        self.search_results_visible = false;
+        self.rail.update(cx, |view, cx| {
+            view.set_page(NavigationTarget::Chat, cx);
+        });
+        if state.selected_chat_id != chat_id {
+            self.chat.update(cx, |view, cx| {
+                view.mark_opened_chat_read(&chat_id);
+                cx.notify();
+            });
+            Pin::new(&mut self.backend).select_chat(chat_id.clone());
+        }
+        Some(chat_id)
+    }
+
+    pub(super) fn open_message_result(
+        &mut self,
+        chat_title: &str,
+        message_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat_id) = self.open_conversation_title(chat_title, cx) {
+            self.chat.update(cx, |view, cx| {
+                view.set_pending_message_index(chat_id, message_index, cx);
+            });
+        }
+    }
+
+    pub(super) fn open_detached_chat(
+        &mut self,
+        chat_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.rust().auth_state == AUTHENTICATED {
+            self.open_service_info(
+                "A janela de conversa destacada ainda não está ligada à sessão autenticada.",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(window) = self.detached_chat_windows.get(&chat_id).copied() {
+            if window
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.detached_chat_windows.remove(&chat_id);
+        }
+
+        let state = self.backend_snapshot();
+        let message_media_json = state.message_media_json.clone();
+        let conversation = project_conversations(&state.conversations_json)
+            .into_iter()
+            .find(|conversation| conversation.chat_id == chat_id || conversation.title == title);
+        let Some(conversation) = conversation else {
+            return;
+        };
+        let chat_id = conversation.chat_id;
+        let title = conversation.title;
+        let initials = conversation.initials;
+        let tint = conversation.tint;
+        let group = conversation.group;
+        let chat_history = self.chat.read_with(cx, |view, _| {
+            view.conversation_search_history(&chat_id).to_vec()
+        });
+        let messages = self
+            .detached_chat_messages
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                if state.selected_chat_id == chat_id {
+                    project_messages(&state.messages_json)
+                } else if !chat_history.is_empty() {
+                    chat_history
+                } else {
+                    Vec::new()
+                }
+            });
+        let theme = self.theme;
+        let locale = self.locale;
+        let intent_sender = self.intent_sender.clone();
+        let detached_chat_id = chat_id.clone();
+        let chat_id_for_view = chat_id.clone();
+        let title_for_view = title.clone();
+        let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(840.), px(680.)), cx));
+        let mut policy = WindowChromePolicy::current();
+        policy.window_title = "Superior Teams — Conversa";
+        let mut options = WindowOptions {
+            window_bounds: Some(bounds),
+            window_min_size: Some(size(px(500.), px(360.))),
+            ..Default::default()
+        };
+        policy.configure_window_options(&mut options);
+        self.open_tracked_window(
+            WindowOpenKey::DetachedChat(detached_chat_id.clone()),
+            options,
+            move |window, cx| {
+                let intent_sender = intent_sender.clone();
+                let chat_id_for_intent = chat_id.clone();
+                let preview_sender = intent_sender.clone();
+                let preview_chat_id = chat_id_for_intent.clone();
+                let preview_dialog = cx.new(|_| {
+                    let mut dialog = MessageAttachmentPreviewDialog::new(theme, locale);
+                    dialog.set_intent_handler(move |intent| match intent {
+                        MessageAttachmentPreviewDialogIntent::Download { name, path } => {
+                            let _ = preview_sender.send(AppIntent::DetachedChat {
+                                chat_id: preview_chat_id.clone(),
+                                intent: ChatConversationWindowIntent::AttachmentDownload {
+                                    name,
+                                    path,
+                                },
+                            });
+                        }
+                    });
+                    dialog
+                });
+                let view = cx.new(|view_cx| {
+                    let mut view = ChatConversationWindow::new(
+                        theme,
+                        locale,
+                        chat_id_for_view,
+                        title_for_view.clone(),
+                    );
+                    view.set_preview_dialog(preview_dialog);
+                    view.set_message_media_json(message_media_json, view_cx);
+                    view.set_chat_identity(title_for_view, initials, tint, group);
+                    view.set_initial_content(messages, Vec::new(), Vec::new());
+                    view.set_action_handler(move |intent| {
+                        let _ = intent_sender.send(AppIntent::DetachedChat {
+                            chat_id: chat_id_for_intent.clone(),
+                            intent,
+                        });
+                    });
+                    view
+                });
+                let closed_view = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = closed_view.update(cx, |view, _| view.notify_closed());
+                    true
+                });
+                view
+            },
+            move |root, handle, cx| {
+                if let Some(handle) = handle {
+                    root.detached_chat_windows.insert(detached_chat_id, handle);
+                } else {
+                    root.open_service_info(
+                        tr(
+                            locale,
+                            "chat-screen.chatWindowFailed",
+                            "Não foi possível abrir outra janela de conversa.",
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn handle_detached_chat(
+        &mut self,
+        chat_id: String,
+        intent: ChatConversationWindowIntent,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            ChatConversationWindowIntent::MessagesChanged {
+                snapshot,
+                added_message,
+                ..
+            } => {
+                self.detached_chat_messages
+                    .insert(chat_id.clone(), snapshot.clone());
+                self.chat.update(cx, |view, cx| {
+                    view.accept_detached_messages(&chat_id, snapshot.clone(), &added_message, cx);
+                });
+                if let Some(window) = self.detached_chat_windows.get(&chat_id).copied() {
+                    let _ = window.update(cx, move |view, _, cx| {
+                        view.set_messages(snapshot);
+                        cx.notify();
+                    });
+                }
+            }
+            ChatConversationWindowIntent::ClosedForChat { .. } => {
+                self.detached_chat_windows.remove(&chat_id);
+            }
+            ChatConversationWindowIntent::OpenExternalUrl { url } => {
+                self.handle_chat(ChatAction::OpenExternalUrl { url }, cx);
+            }
+            ChatConversationWindowIntent::OpenAttachmentPreview { request } => {
+                self.message_attachment_preview_dialog
+                    .update(cx, |dialog, cx| dialog.open(request, cx));
+            }
+            ChatConversationWindowIntent::LoadMessageImage { request, retry } => {
+                self.handle_chat(ChatAction::LoadMessageImage { request, retry }, cx);
+            }
+            ChatConversationWindowIntent::AttachmentDownload { .. } => {}
+            ChatConversationWindowIntent::OpenProfile {
+                user_id,
+                display_name,
+            } => self.handle_chat(
+                ChatAction::OpenProfile {
+                    user_id,
+                    display_name,
+                },
+                cx,
+            ),
+        }
+    }
+}

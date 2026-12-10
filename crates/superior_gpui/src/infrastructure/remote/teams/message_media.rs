@@ -1,0 +1,583 @@
+use super::*;
+
+impl StartupData {
+    /// Fetches a protected image referenced by a real Graph chat message.
+    /// Tokens remain in Rust; only the validated image bytes and MIME type
+    /// cross the local cache boundary.
+    pub async fn fetch_message_image(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        source_kind: &str,
+        source_value: &str,
+    ) -> Result<(Vec<u8>, &'static str), AppError> {
+        let _permit = MESSAGE_IMAGE_DOWNLOADS.acquire().await.map_err(|_| {
+            AppError::new(
+                "chat_image_unavailable",
+                "O carregador de imagens do chat foi encerrado.",
+            )
+        })?;
+        let source = resolve_message_image_url(chat_id, message_id, source_kind, source_value)?;
+        let primary = match self.request_message_image(&source.url, source.auth).await {
+            Ok(response) => read_message_image_response(response).await,
+            Err(error) => Err(error),
+        };
+        match primary {
+            Ok(image) => Ok(image),
+            Err(primary_error) => {
+                let Some(graph_fallback) = source.graph_fallback else {
+                    return Err(primary_error);
+                };
+                let response = self
+                    .request_message_image(&graph_fallback, MessageImageAuth::Graph)
+                    .await?;
+                read_message_image_response(response).await
+            }
+        }
+    }
+
+    pub(super) async fn request_message_image(
+        &self,
+        url: &Url,
+        auth: MessageImageAuth,
+    ) -> Result<reqwest::Response, AppError> {
+        let request = |client: &reqwest::Client| {
+            client
+                .get(url.clone())
+                .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
+        };
+        match auth {
+            MessageImageAuth::Graph => {
+                let mut token = self
+                    .auth
+                    .access_token("https://graph.microsoft.com", "Chat.Read")
+                    .await
+                    .map_err(auth_app_error)?;
+                let mut response = request(&self.media_http)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .map_err(message_image_network_error)?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    token = self
+                        .auth
+                        .refresh_access_token("https://graph.microsoft.com", "Chat.Read")
+                        .await
+                        .map_err(auth_app_error)?;
+                    response = request(&self.media_http)
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .map_err(message_image_network_error)?;
+                }
+                Ok(response)
+            }
+            MessageImageAuth::Teams => {
+                let mut token = self.teams_media_token(false).await?;
+                let mut response = self.request_teams_media_image(url, &token).await?;
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    token = self.teams_media_token(true).await?;
+                    response = self.request_teams_media_image(url, &token).await?;
+                }
+                Ok(response)
+            }
+            MessageImageAuth::PublicTeamsCdn => request(&self.media_http)
+                .send()
+                .await
+                .map_err(message_image_network_error),
+        }
+    }
+
+    pub(super) async fn teams_media_token(&self, force_refresh: bool) -> Result<String, AppError> {
+        let mut cached = self.media_token_cache.token.lock().await;
+        if !force_refresh
+            && let Some(token) = cached
+                .as_ref()
+                .filter(|token| token.expires_at > Instant::now())
+        {
+            return Ok(token.value.clone());
+        }
+        let aad_token = if force_refresh {
+            self.auth
+                .refresh_access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
+                .await
+        } else {
+            self.auth
+                .access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
+                .await
+        }
+        .map_err(auth_app_error)?;
+        let response = self
+            .media_http
+            .post(TEAMS_MEDIA_AUTHZ_URL)
+            .bearer_auth(aad_token)
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "chat_image_unavailable",
+                    "Não foi possível autorizar o carregamento da imagem Teams.",
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(AppError::new(
+                "chat_image_unavailable",
+                format!(
+                    "A autorização de imagens Teams respondeu HTTP {}.",
+                    response.status().as_u16()
+                ),
+            ));
+        }
+        let value: Value = response.json().await.map_err(|_| {
+            AppError::new(
+                "chat_image_invalid",
+                "A resposta de autorização de imagens Teams é inválida.",
+            )
+        })?;
+        let token = value
+            .pointer("/tokens/skypeToken")
+            .and_then(Value::as_str)
+            .filter(|token| {
+                !token.is_empty() && token.len() <= 8192 && !token.contains(['\r', '\n'])
+            })
+            .ok_or_else(|| {
+                AppError::new(
+                    "chat_image_invalid",
+                    "A Microsoft não retornou autorização para imagens Teams.",
+                )
+            })?
+            .to_owned();
+        let lifetime = value
+            .pointer("/tokens/expiresIn")
+            .and_then(Value::as_u64)
+            .unwrap_or(300)
+            .saturating_sub(30)
+            .max(30);
+        *cached = Some(CachedTeamsMediaToken {
+            value: token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(lifetime),
+        });
+        Ok(token)
+    }
+
+    pub(super) async fn request_teams_media_image(
+        &self,
+        url: &Url,
+        token: &str,
+    ) -> Result<reqwest::Response, AppError> {
+        self.media_http
+            .get(url.clone())
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("skype_token {token}"),
+            )
+            .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
+            .send()
+            .await
+            .map_err(message_image_network_error)
+    }
+
+    /// Stores an image in an account-isolated local cache and returns its
+    /// file URL for Qt Quick's asynchronous image loader.
+
+    /// Stores an image in an account-isolated local cache and returns its
+    /// file URL for Qt Quick's asynchronous image loader.
+    pub async fn cached_message_image_url(
+        &self,
+        account_id: &str,
+        chat_id: &str,
+        message_id: &str,
+        source_kind: &str,
+        source_value: &str,
+    ) -> Result<String, AppError> {
+        let cache_file =
+            message_image_cache_path(account_id, chat_id, message_id, source_kind, source_value)?;
+        for extension in ["png", "jpg", "gif", "webp"] {
+            let candidate = cache_file.with_extension(extension);
+            if candidate.is_file()
+                && std::fs::metadata(&candidate)
+                    .is_ok_and(|metadata| metadata.len() > 0 && metadata.len() <= 8 * 1024 * 1024)
+            {
+                return Url::from_file_path(candidate)
+                    .map(|url| url.to_string())
+                    .map_err(|_| {
+                        AppError::new("chat_image_cache", "O caminho da imagem local é inválido.")
+                    });
+            }
+        }
+
+        let (bytes, mime) = self
+            .fetch_message_image(chat_id, message_id, source_kind, source_value)
+            .await?;
+        if let Some(parent) = cache_file.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| {
+                AppError::new(
+                    "chat_image_cache",
+                    "Não foi possível preparar o cache de imagens.",
+                )
+            })?;
+        }
+        let extension = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => {
+                return Err(AppError::new(
+                    "chat_image_invalid",
+                    "O formato de imagem não é suportado.",
+                ));
+            }
+        };
+        let target = cache_file.with_extension(extension);
+        let temporary = target.with_extension(format!("{extension}.tmp"));
+        std::fs::write(&temporary, bytes).map_err(|_| {
+            AppError::new(
+                "chat_image_cache",
+                "Não foi possível salvar a imagem local.",
+            )
+        })?;
+        std::fs::rename(&temporary, &target).map_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+            AppError::new(
+                "chat_image_cache",
+                "Não foi possível concluir o cache da imagem.",
+            )
+        })?;
+        if let Some(parent) = target.parent() {
+            prune_message_image_cache(parent, &target);
+        }
+        Url::from_file_path(target)
+            .map(|url| url.to_string())
+            .map_err(|_| AppError::new("chat_image_cache", "O caminho da imagem local é inválido."))
+    }
+}
+
+pub(super) fn message_image_cache_path(
+    account_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    source_kind: &str,
+    source_value: &str,
+) -> Result<PathBuf, AppError> {
+    if account_id.is_empty() || account_id.len() > 512 {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "A conta da imagem não é válida.",
+        ));
+    }
+    let directories = crate::infrastructure::local::app_dirs()
+        .ok_or_else(|| AppError::new("chat_image_cache", "O cache local não está disponível."))?;
+    let account_hash = sha256_hex(account_id.as_bytes());
+    let key =
+        serde_json::to_vec(&[chat_id, message_id, source_kind, source_value]).map_err(|_| {
+            AppError::new(
+                "chat_image_cache",
+                "Não foi possível identificar a imagem local.",
+            )
+        })?;
+    let image_hash = sha256_hex(&key);
+    Ok(directories
+        .cache_dir()
+        .join("message-media")
+        .join(account_hash)
+        .join(format!("{image_hash}.cache")))
+}
+
+pub(super) fn prune_message_image_cache(directory: &std::path::Path, keep: &std::path::Path) {
+    const CACHE_LIMIT: u64 = 128 * 1024 * 1024;
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut files = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let extension = path.extension()?.to_str()?;
+            if !matches!(extension, "png" | "jpg" | "gif" | "webp") || path == keep {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            Some((
+                path,
+                metadata.len(),
+                metadata
+                    .modified()
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let keep_size = std::fs::metadata(keep)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let mut total = files.iter().map(|(_, bytes, _)| *bytes).sum::<u64>() + keep_size;
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, bytes, _) in files {
+        if total <= CACHE_LIMIT {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(bytes);
+        }
+    }
+}
+
+pub(super) fn sha256_hex(value: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub(super) fn detected_message_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub(super) fn resolve_message_image_url(
+    chat_id: &str,
+    message_id: &str,
+    source_kind: &str,
+    source_value: &str,
+) -> Result<ResolvedMessageImageUrl, AppError> {
+    if chat_id.trim().is_empty()
+        || message_id.trim().is_empty()
+        || chat_id.len() > 512
+        || message_id.len() > 512
+        || source_value.is_empty()
+        || source_value.len() > 4096
+        || [chat_id, message_id, source_value]
+            .iter()
+            .any(|value| value.chars().any(char::is_control))
+    {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "A referência da imagem da conversa é inválida.",
+        ));
+    }
+
+    let (raw_url, auth) = match source_kind {
+        "hosted" => {
+            let graph_url = format!(
+                "{GRAPH_ROOT}/chats/{}/messages/{}/hostedContents/{}/$value",
+                urlencoding_segment(chat_id),
+                urlencoding_segment(message_id),
+                urlencoding_segment(source_value),
+            );
+            if let Some(media_url) = hosted_content_image_url(&graph_url) {
+                (media_url, MessageImageAuth::Teams)
+            } else {
+                (graph_url, MessageImageAuth::Graph)
+            }
+        }
+        "teams" => {
+            if let Some((source_chat, source_message, _)) =
+                graph_hosted_image_reference(source_value)
+            {
+                if source_chat != chat_id || source_message != message_id {
+                    return Err(AppError::new(
+                        "chat_image_invalid",
+                        "A imagem hospedada aponta para outra conversa ou mensagem.",
+                    ));
+                }
+                if let Some(media_url) = hosted_content_image_url(source_value) {
+                    (media_url, MessageImageAuth::Teams)
+                } else {
+                    (source_value.to_owned(), MessageImageAuth::Graph)
+                }
+            } else if is_teams_cdn_image_url(source_value) {
+                (source_value.to_owned(), MessageImageAuth::PublicTeamsCdn)
+            } else {
+                (
+                    validated_teams_message_image_url(source_value)?.to_string(),
+                    MessageImageAuth::Teams,
+                )
+            }
+        }
+        _ => {
+            return Err(AppError::new(
+                "chat_image_invalid",
+                "A origem da imagem não pode ser carregada com autenticação.",
+            ));
+        }
+    };
+    let graph_fallback = if auth == MessageImageAuth::Teams
+        && matches!(source_kind, "hosted" | "teams")
+    {
+        let graph_url = match source_kind {
+            "hosted" => Some(format!(
+                "{GRAPH_ROOT}/chats/{}/messages/{}/hostedContents/{}/$value",
+                urlencoding_segment(chat_id),
+                urlencoding_segment(message_id),
+                urlencoding_segment(source_value),
+            )),
+            "teams" => graph_hosted_image_reference(source_value).map(|_| source_value.to_owned()),
+            _ => None,
+        };
+        graph_url.and_then(|value| Url::parse(&value).ok())
+    } else {
+        None
+    };
+    let url = Url::parse(&raw_url).map_err(|_| {
+        AppError::new(
+            "chat_image_invalid",
+            "O endereço da imagem da conversa é inválido.",
+        )
+    })?;
+    Ok(ResolvedMessageImageUrl {
+        url,
+        auth,
+        graph_fallback,
+    })
+}
+
+pub(super) fn hosted_content_image_url(graph_url: &str) -> Option<String> {
+    const HOSTED_CONTENTS_SEGMENT: &str = "/hostedContents/";
+    const HOSTED_URL_KEY: &str = ",url=";
+    let encoded = graph_url
+        .split(HOSTED_CONTENTS_SEGMENT)
+        .nth(1)?
+        .split('/')
+        .next()?;
+    let bytes = BASE64
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+        .ok()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    let (_, media_url) = decoded.split_once(HOSTED_URL_KEY)?;
+    validated_teams_message_image_url(media_url)
+        .ok()
+        .map(|url| url.to_string())
+}
+
+pub(super) fn validated_teams_message_image_url(raw_url: &str) -> Result<Url, AppError> {
+    let url = Url::parse(raw_url).map_err(|_| {
+        AppError::new(
+            "chat_image_invalid",
+            "O endereço da imagem do Teams é inválido.",
+        )
+    })?;
+    let host = url.host_str().unwrap_or_default();
+    let segments: Vec<_> = url.path_segments().into_iter().flatten().collect();
+    let ams_url = host.ends_with(".asm.skype.com")
+        && segments.len() >= 5
+        && segments[0] == "v1"
+        && segments[1] == "objects"
+        && !segments[2].is_empty()
+        && segments[3] == "views"
+        && !segments[4].is_empty();
+    let urlp_image = host.ends_with(".asyncgw.teams.microsoft.com")
+        && segments == ["urlp", "v1", "url", "image", "Thumbnail"];
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !(ams_url || urlp_image || is_custom_emoji_image_url(raw_url))
+    {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "O endereço da imagem não pertence ao armazenamento de mídia do Teams.",
+        ));
+    }
+    Ok(url)
+}
+
+pub(super) fn message_image_network_error(_: reqwest::Error) -> AppError {
+    AppError::new(
+        "chat_image_unavailable",
+        "Não foi possível carregar a imagem da conversa.",
+    )
+}
+
+pub(super) async fn read_message_image_response(
+    mut response: reqwest::Response,
+) -> Result<(Vec<u8>, &'static str), AppError> {
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(AppError::new(
+            if status.as_u16() == 401 {
+                "auth_required"
+            } else if status.as_u16() == 403 {
+                "graph_forbidden"
+            } else {
+                "chat_image_unavailable"
+            },
+            format!("O serviço de imagens respondeu HTTP {}.", status.as_u16()),
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MESSAGE_IMAGE_MAX_BYTES as u64)
+    {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "A imagem da conversa excede o limite de 8 MB.",
+        ));
+    }
+    let declared_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        declared_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/octet-stream"
+    ) {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "O serviço de imagens retornou um formato não suportado.",
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        AppError::new(
+            "chat_image_unavailable",
+            "A resposta da imagem não pôde ser lida.",
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MESSAGE_IMAGE_MAX_BYTES {
+            return Err(AppError::new(
+                "chat_image_invalid",
+                "A imagem da conversa excede o limite de 8 MB.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "A imagem da conversa está vazia.",
+        ));
+    }
+    let mime = detected_message_image_type(&bytes).ok_or_else(|| {
+        AppError::new(
+            "chat_image_invalid",
+            "O Teams retornou um formato de imagem não suportado.",
+        )
+    })?;
+    if !declared_type.is_empty()
+        && declared_type != "application/octet-stream"
+        && declared_type != mime
+    {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "O tipo de conteúdo da imagem não corresponde aos seus dados.",
+        ));
+    }
+    Ok((bytes, mime))
+}

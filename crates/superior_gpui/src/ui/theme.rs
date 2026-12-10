@@ -1,0 +1,295 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeVariant {
+    Dark,
+    Light,
+    Classic,
+    HighContrast,
+    System,
+}
+
+/// Layout values shared by the conversation header, history and composer.
+/// The rail follows the responsive thresholds in Qt's Theme.qml.
+pub(crate) mod chat_layout {
+    pub const HEADER_HEIGHT: f32 = 60.;
+    pub const AVATAR_SIZE: f32 = 30.;
+    pub const AVATAR_GUTTER: f32 = 9.;
+    pub const INLINE_LINK_COLOR: u32 = 0x9b96ff;
+    pub const INLINE_MENTION_COLOR: u32 = 0xb4adff;
+    pub const GIF_PLAYBACK_CONTROL_BACKGROUND: u32 = 0x242428cc;
+    pub const COMPOSER_RADIUS: f32 = 6.;
+    pub const COMPOSER_BOTTOM_MARGIN: f32 = 12.;
+
+    pub fn rail_inset(available_width: f32) -> f32 {
+        let rail_width = available_width.min(1056.);
+        let padding = if rail_width >= 672. {
+            36.
+        } else if rail_width >= 384. {
+            32.
+        } else {
+            20.
+        };
+        (available_width - rail_width) / 2. + padding
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub variant: ThemeVariant,
+    pub is_dark: bool,
+    pub background: u32,
+    pub surface: u32,
+    pub surface2: u32,
+    pub line: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub muted2: u32,
+    pub brand: u32,
+    pub brand_bright: u32,
+    pub danger: u32,
+    pub success: u32,
+    pub warning: u32,
+    transitioned_colors: Option<[u32; 6]>,
+}
+
+const TRANSITIONED_THEME_TOKENS: [&str; 6] = [
+    "appBg",
+    "chatList",
+    "surface2",
+    "appText",
+    "muted",
+    "messageOutgoing",
+];
+
+impl Theme {
+    pub const fn dark() -> Self {
+        Self::from_variant(ThemeVariant::Dark)
+    }
+
+    pub const fn from_variant(variant: ThemeVariant) -> Self {
+        // `System` is initialized dark for compatibility with callers that do
+        // not have a window yet. Shells should use `from_variant_for_appearance`
+        // once GPUI exposes the window's current appearance.
+        Self::from_variant_with_dark(variant, !matches!(variant, ThemeVariant::Light))
+    }
+
+    /// Build the selected theme using the appearance reported by GPUI. This
+    /// preserves `System` as the selected option while resolving its colors to
+    /// the current operating-system light or dark appearance.
+    pub fn from_variant_for_appearance(
+        variant: ThemeVariant,
+        appearance: gpui::WindowAppearance,
+    ) -> Self {
+        let is_dark = match variant {
+            ThemeVariant::System => matches!(
+                appearance,
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+            ThemeVariant::Dark | ThemeVariant::Classic | ThemeVariant::HighContrast => true,
+            ThemeVariant::Light => false,
+        };
+        Self::from_variant_with_dark(variant, is_dark)
+    }
+
+    const fn from_variant_with_dark(variant: ThemeVariant, is_dark: bool) -> Self {
+        let high_contrast = matches!(variant, ThemeVariant::HighContrast);
+        let classic = matches!(variant, ThemeVariant::Classic);
+
+        let background = if high_contrast {
+            if is_dark { 0x000000 } else { 0xffffff }
+        } else if classic {
+            if is_dark { 0x1b1b1b } else { 0xf3f3f3 }
+        } else if is_dark {
+            0x131317
+        } else {
+            0xebebeb
+        };
+        let surface = if high_contrast {
+            background
+        } else if classic {
+            if is_dark { 0x303030 } else { 0xe8e8e8 }
+        } else if is_dark {
+            0x2c2b2e
+        } else {
+            0xf5f5f5
+        };
+        let surface2 = if high_contrast {
+            background
+        } else if classic {
+            if is_dark { 0x292929 } else { 0xededed }
+        } else if is_dark {
+            0x29292e
+        } else {
+            0xf0f0fa
+        };
+        let line = if high_contrast {
+            if is_dark { 0xffffff } else { 0x000000 }
+        } else if is_dark {
+            0x383842
+        } else {
+            0xd5d3d4
+        };
+        let text = if high_contrast {
+            if is_dark { 0xffffff } else { 0x000000 }
+        } else if is_dark {
+            0xe4e1e7
+        } else {
+            0x1f1f1f
+        };
+        let muted = if high_contrast {
+            text
+        } else if is_dark {
+            0xa4a2ae
+        } else {
+            0x5c5b66
+        };
+        let muted2 = if high_contrast { text } else { 0x777784 };
+        let brand = if high_contrast {
+            if is_dark { 0xffff00 } else { 0x0000aa }
+        } else {
+            0x5b5fc7
+        };
+        let brand_bright = if high_contrast {
+            brand
+        } else if is_dark {
+            0xaeb0ff
+        } else {
+            0x4246ad
+        };
+        let danger = if high_contrast {
+            text
+        } else if is_dark {
+            0xf26b78
+        } else {
+            0xba1a1a
+        };
+        let warning = if high_contrast {
+            text
+        } else if is_dark {
+            0xf3b24d
+        } else {
+            0x996500
+        };
+        let success = if high_contrast {
+            text
+        } else if is_dark {
+            0x6bbf86
+        } else {
+            0x237a3b
+        };
+
+        Self {
+            variant,
+            is_dark,
+            background,
+            surface,
+            surface2,
+            line,
+            text,
+            muted,
+            muted2,
+            brand,
+            brand_bright,
+            danger,
+            success,
+            warning,
+            transitioned_colors: None,
+        }
+    }
+
+    /// Preserve the selected variant while linearly blending the six colors
+    /// animated by Qt's AppWindow. All other tokens come from `target`.
+    pub fn interpolate_app_window_colors(from: Self, target: Self, progress: f32) -> Self {
+        let progress = progress.clamp(0.0, 1.0);
+        let colors = std::array::from_fn(|index| {
+            let token = TRANSITIONED_THEME_TOKENS[index];
+            interpolate_rgba(from.token_rgba(token), target.token_rgba(token), progress)
+        });
+
+        let mut theme = target;
+        theme.transitioned_colors = Some(colors);
+        theme.background = packed_rgb(colors[0]);
+        theme.surface2 = packed_rgb(colors[2]);
+        theme.text = packed_rgb(colors[3]);
+        theme.muted = packed_rgb(colors[4]);
+        theme
+    }
+
+    fn catalog_variant_name(&self) -> &'static str {
+        match self.variant {
+            ThemeVariant::Dark => "dark",
+            ThemeVariant::System if self.is_dark => "dark",
+            ThemeVariant::System => "light",
+            ThemeVariant::Light => "light",
+            ThemeVariant::Classic if self.is_dark => "classic_dark",
+            ThemeVariant::Classic => "classic_light",
+            ThemeVariant::HighContrast if self.is_dark => "high_contrast_dark",
+            ThemeVariant::HighContrast => "high_contrast_light",
+        }
+    }
+
+    fn token_rgba(&self, name: &str) -> u32 {
+        if let (Some(index), Some(colors)) = (
+            TRANSITIONED_THEME_TOKENS
+                .iter()
+                .position(|token| *token == name),
+            self.transitioned_colors,
+        ) {
+            return colors[index];
+        }
+
+        let values = color_catalog()
+            .get(self.catalog_variant_name())
+            .and_then(|tokens| tokens.get(name))
+            .and_then(serde_json::Value::as_array);
+        let Some(values) = values else {
+            return (self.text << 8) | 0xff;
+        };
+        let channel = |index| {
+            values
+                .get(index)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(255)
+                .min(255) as u32
+        };
+        let alpha = values
+            .get(3)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.5) as u32;
+        (channel(0) << 24) | (channel(1) << 16) | (channel(2) << 8) | alpha
+    }
+
+    /// Return any named color token copied from `qml/Theme.qml`, including
+    /// alpha values used by overlays, shadows, and subtle status backgrounds.
+    pub fn color(&self, name: &str) -> gpui::Rgba {
+        gpui::rgba(self.token_rgba(name))
+    }
+
+    pub fn color_rgb(&self, name: &str) -> u32 {
+        packed_rgb(self.token_rgba(name))
+    }
+}
+
+fn packed_rgb(rgba: u32) -> u32 {
+    (rgba >> 8) & 0x00ff_ffff
+}
+
+fn interpolate_rgba(from: u32, to: u32, progress: f32) -> u32 {
+    let channel = |shift| {
+        let from = ((from >> shift) & 0xffu32) as f32;
+        let to = ((to >> shift) & 0xffu32) as f32;
+        (from + ((to - from) * progress)).round() as u32
+    };
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn color_catalog() -> &'static serde_json::Value {
+    use std::sync::OnceLock;
+
+    static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../../assets/theme-colors.json"))
+            .expect("the converted Qt theme tokens must be valid JSON")
+    })
+}

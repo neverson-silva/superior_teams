@@ -1,0 +1,384 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use super::{
+    AudioMode, CameraPreviewState, MediaDevice, MeetingEffectsAction, MeetingEffectsPanel,
+    MeetingLive, MeetingLiveAction, MeetingNetworkStats, MeetingParticipant, MeetingPrejoin,
+    MeetingPrejoinAction,
+};
+use crate::ui::i18n::Locale;
+use crate::ui::theme::Theme;
+use gpui::{Animation, AnimationExt, Context, Entity, Render, Window, div, prelude::*};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MeetingScreen {
+    Prejoin,
+    Live,
+}
+
+#[derive(Clone)]
+pub enum MeetingViewAction {
+    Prejoin(MeetingPrejoinAction),
+    Live(MeetingLiveAction),
+}
+
+pub struct MeetingView {
+    pub screen: MeetingScreen,
+    prejoin: Entity<MeetingPrejoin>,
+    live: Entity<MeetingLive>,
+    effects_panel: Entity<MeetingEffectsPanel>,
+    shared_background: Rc<RefCell<String>>,
+    screen_state: Rc<Cell<MeetingScreen>>,
+    live_entry_generation: u64,
+    action_handler: Option<Rc<dyn Fn(MeetingViewAction)>>,
+}
+
+impl MeetingView {
+    pub fn new(theme: Theme, locale: Locale, cx: &mut Context<Self>) -> Self {
+        Self::build(theme, locale, None, cx)
+    }
+
+    pub fn with_action_handler(
+        theme: Theme,
+        locale: Locale,
+        cx: &mut Context<Self>,
+        handler: impl Fn(MeetingViewAction) + 'static,
+    ) -> Self {
+        Self::build(theme, locale, Some(Rc::new(handler)), cx)
+    }
+
+    fn build(
+        theme: Theme,
+        locale: Locale,
+        handler: Option<Rc<dyn Fn(MeetingViewAction)>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let prejoin_handler = handler.clone();
+        let prejoin = cx.new(|_| {
+            let mut view = MeetingPrejoin::new(theme, locale);
+            if let Some(handler) = prejoin_handler {
+                view.set_action_handler(move |action| handler(MeetingViewAction::Prejoin(action)));
+            }
+            view
+        });
+        let live_handler = handler.clone();
+        let live = cx.new(|_| {
+            let mut view = MeetingLive::new(theme, locale);
+            if let Some(handler) = live_handler {
+                view.set_action_handler(move |action| handler(MeetingViewAction::Live(action)));
+            }
+            view
+        });
+        let effects_panel = cx.new(|_| MeetingEffectsPanel::new(theme, locale));
+        prejoin.update(cx, {
+            let effects_panel = effects_panel.clone();
+            move |view, _| view.set_effects_panel(effects_panel)
+        });
+        live.update(cx, {
+            let effects_panel = effects_panel.clone();
+            move |view, _| view.set_effects_panel(effects_panel)
+        });
+
+        let mut view = Self {
+            screen: MeetingScreen::Prejoin,
+            prejoin,
+            live,
+            effects_panel,
+            shared_background: Rc::new(RefCell::new("none".into())),
+            screen_state: Rc::new(Cell::new(MeetingScreen::Prejoin)),
+            live_entry_generation: 0,
+            action_handler: handler,
+        };
+        view.wire_effects_panel_handler(cx);
+        view
+    }
+
+    pub fn show_live(&mut self, cx: &mut Context<Self>) {
+        self.screen = MeetingScreen::Live;
+        self.screen_state.set(MeetingScreen::Live);
+        self.live_entry_generation = self.live_entry_generation.wrapping_add(1);
+        self.reset_effects(cx);
+        let camera_on = self.prejoin.read_with(cx, |view, _| view.camera_on);
+        self.prejoin.update(cx, |view, cx| {
+            view.visible = false;
+            cx.notify();
+        });
+        self.live.update(cx, |view, cx| {
+            view.begin_window_entry(camera_on);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn reset_effects(&self, cx: &mut Context<Self>) {
+        *self.shared_background.borrow_mut() = "none".into();
+        self.prejoin.update(cx, |view, cx| {
+            view.background_choice = "none".into();
+            cx.notify();
+        });
+        self.live.update(cx, |view, cx| {
+            view.background_choice = "none".into();
+            cx.notify();
+        });
+        self.effects_panel.update(cx, |panel, cx| {
+            panel.visible = false;
+            panel.selected_background = "none".into();
+            panel.expanded = false;
+            panel.auto_framing = false;
+            panel.adjust_brightness = false;
+            panel.soft_focus = false;
+            panel.soft_focus_strength = 35;
+            panel.last_action = None;
+            cx.notify();
+        });
+    }
+
+    pub fn show_prejoin(&mut self, cx: &mut Context<Self>) {
+        self.screen = MeetingScreen::Prejoin;
+        self.screen_state.set(MeetingScreen::Prejoin);
+        self.live.update(cx, |view, cx| {
+            view.visible = false;
+            cx.notify();
+        });
+        self.prejoin.update(cx, |view, cx| {
+            view.visible = true;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn prejoin(&self) -> Entity<MeetingPrejoin> {
+        self.prejoin.clone()
+    }
+    pub fn live(&self) -> Entity<MeetingLive> {
+        self.live.clone()
+    }
+    pub fn effects_panel(&self) -> Entity<MeetingEffectsPanel> {
+        self.effects_panel.clone()
+    }
+
+    fn wire_effects_panel_handler(&mut self, cx: &mut Context<Self>) {
+        let prejoin = self.prejoin.downgrade();
+        let live = self.live.downgrade();
+        let shared_background = self.shared_background.clone();
+        let screen_state = self.screen_state.clone();
+        let action_handler = self.action_handler.clone();
+        self.effects_panel.update(cx, move |panel, _| {
+            panel.set_context_action_handler(move |action, cx| {
+                let selected_background = match action {
+                    MeetingEffectsAction::SelectBackground(choice) => Some(choice),
+                    MeetingEffectsAction::LoadCustomBackground => Some("custom".to_owned()),
+                    _ => None,
+                };
+                let Some(selected_background) = selected_background else {
+                    return;
+                };
+
+                *shared_background.borrow_mut() = selected_background.clone();
+                let prejoin_background = selected_background.clone();
+                let _ = prejoin.update(cx, move |view, cx| {
+                    view.background_choice = prejoin_background;
+                    cx.notify();
+                });
+                let live_background = selected_background.clone();
+                let _ = live.update(cx, move |view, cx| {
+                    view.background_choice = live_background;
+                    cx.notify();
+                });
+
+                if let Some(handler) = &action_handler {
+                    let action = match screen_state.get() {
+                        MeetingScreen::Prejoin => MeetingViewAction::Prejoin(
+                            MeetingPrejoinAction::SelectBackground(selected_background),
+                        ),
+                        MeetingScreen::Live => MeetingViewAction::Live(
+                            MeetingLiveAction::SetBackground(selected_background),
+                        ),
+                    };
+                    handler(action);
+                }
+            });
+        });
+    }
+
+    pub fn set_action_handler(
+        &mut self,
+        cx: &mut Context<Self>,
+        handler: impl Fn(MeetingViewAction) + 'static,
+    ) {
+        let handler = Rc::new(handler);
+        let prejoin_handler = handler.clone();
+        self.prejoin.update(cx, move |view, _| {
+            view.set_action_handler(move |action| {
+                prejoin_handler(MeetingViewAction::Prejoin(action))
+            })
+        });
+        let live_handler = handler.clone();
+        self.live.update(cx, move |view, _| {
+            view.set_action_handler(move |action| live_handler(MeetingViewAction::Live(action)))
+        });
+        self.action_handler = Some(handler);
+        self.wire_effects_panel_handler(cx);
+        cx.notify();
+    }
+
+    pub fn set_prejoin_data(
+        &self,
+        cx: &mut Context<Self>,
+        title: impl Into<String>,
+        join_url: impl Into<String>,
+    ) {
+        let title = title.into();
+        let join_url = join_url.into();
+        let live_title = title.clone();
+        self.prejoin.update(cx, move |view, cx| {
+            view.meeting_title = title;
+            view.join_url = join_url;
+            cx.notify();
+        });
+        self.live.update(cx, move |view, cx| {
+            view.meeting_title = live_title;
+            cx.notify();
+        });
+    }
+
+    pub fn set_prejoin_devices(
+        &self,
+        cx: &mut Context<Self>,
+        cameras: Vec<MediaDevice>,
+        microphones: Vec<MediaDevice>,
+        speakers: Vec<MediaDevice>,
+    ) {
+        self.prejoin.update(cx, move |view, cx| {
+            view.set_devices(cameras, microphones, speakers);
+            cx.notify();
+        });
+    }
+
+    pub fn set_prejoin_preferences(
+        &self,
+        cx: &mut Context<Self>,
+        camera_on: bool,
+        microphone_on: bool,
+        audio_mode: AudioMode,
+        background: impl Into<String>,
+    ) {
+        let background = background.into();
+        self.set_background_choice(cx, background.clone());
+        self.prejoin.update(cx, move |view, cx| {
+            view.set_preferences(camera_on, microphone_on, audio_mode, background);
+            cx.notify();
+        });
+    }
+
+    pub fn set_background_choice(&self, cx: &mut Context<Self>, background: impl Into<String>) {
+        let background = background.into();
+        *self.shared_background.borrow_mut() = background.clone();
+        let prejoin_background = background.clone();
+        self.prejoin.update(cx, move |view, cx| {
+            view.background_choice = prejoin_background;
+            cx.notify();
+        });
+        let live_background = background.clone();
+        self.live.update(cx, move |view, cx| {
+            view.background_choice = live_background;
+            cx.notify();
+        });
+        self.effects_panel.update(cx, move |panel, cx| {
+            panel.selected_background = background;
+            cx.notify();
+        });
+    }
+
+    pub fn set_prejoin_camera_status(
+        &self,
+        cx: &mut Context<Self>,
+        state: CameraPreviewState,
+        issue: impl Into<String>,
+    ) {
+        let issue = issue.into();
+        self.prejoin.update(cx, move |view, cx| {
+            view.set_camera_status(state, issue);
+            cx.notify();
+        });
+    }
+
+    pub fn set_prejoin_join_status(
+        &self,
+        cx: &mut Context<Self>,
+        preparing: bool,
+        issue: impl Into<String>,
+    ) {
+        let issue = issue.into();
+        self.prejoin.update(cx, move |view, cx| {
+            view.set_join_status(preparing, issue);
+            cx.notify();
+        });
+    }
+
+    pub fn set_live_state(
+        &self,
+        cx: &mut Context<Self>,
+        call_state: impl Into<String>,
+        issue: impl Into<String>,
+        participants: Vec<MeetingParticipant>,
+        microphone_on: bool,
+        camera_on: bool,
+        screen_share_active: bool,
+    ) {
+        let call_state = call_state.into();
+        let issue = issue.into();
+        self.live.update(cx, move |view, cx| {
+            view.set_call_state(call_state, issue);
+            view.set_participants(participants);
+            view.set_media_state(microphone_on, camera_on, screen_share_active);
+            cx.notify();
+        });
+    }
+
+    pub fn set_live_network_stats(
+        &self,
+        cx: &mut Context<Self>,
+        stats: Option<MeetingNetworkStats>,
+    ) {
+        self.live.update(cx, move |view, cx| {
+            view.set_network_stats(stats);
+            cx.notify();
+        });
+    }
+
+    pub fn set_live_elapsed_seconds(&self, cx: &mut Context<Self>, seconds: u64) {
+        self.live.update(cx, move |view, cx| {
+            view.set_elapsed_seconds(seconds);
+            cx.notify();
+        });
+    }
+}
+
+impl Render for MeetingView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let screen = match self.screen {
+            MeetingScreen::Prejoin => self.prejoin.clone().into_any_element(),
+            MeetingScreen::Live => div()
+                .size_full()
+                .child(self.live.clone())
+                .with_animation(
+                    ("meeting-live-enter", self.live_entry_generation),
+                    Animation::new(Duration::from_millis(180))
+                        .with_easing(|delta| 1.0 - (1.0 - delta).powi(3)),
+                    |element, delta| element.opacity(delta),
+                )
+                .into_any_element(),
+        };
+        div()
+            .relative()
+            .w_full()
+            .h_full()
+            .child(screen)
+            .child(self.effects_panel.clone().into_any_element())
+            .into_any_element()
+    }
+}
