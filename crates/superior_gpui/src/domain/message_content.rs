@@ -14,6 +14,10 @@ pub struct MessageContent {
     /// This is optional so existing `content_json` rows remain compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_event: Option<Value>,
+    /// ChatSvc can omit the Graph attachment for bot and announcement cards.
+    /// Keep those messages eligible for recovery on later refreshes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub card_attachment_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,6 +58,11 @@ pub enum MessageBlock {
         language: String,
         code: String,
     },
+    Card {
+        title: String,
+        blocks: Vec<MessageBlock>,
+        actions: Vec<CardLink>,
+    },
     Image {
         source: ImageSource,
         alt: String,
@@ -69,12 +78,32 @@ pub enum MessageBlock {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardLink {
+    pub label: String,
+    pub url: String,
+}
+
+pub(crate) fn is_teams_card_attachment(attachment: &Value) -> bool {
+    let kind = attachment
+        .get("contentType")
+        .or_else(|| attachment.get("contenttype"))
+        .or_else(|| attachment.get("mimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    kind.starts_with("application/vnd.microsoft.card.")
+        || kind.starts_with("application/vnd.microsoft.teams.card.")
+        || kind == "application/vnd.microsoft.teams.messaging-announcementbanner"
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageListItem {
     pub value: Option<i32>,
     pub blocks: Vec<MessageBlock>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ImageSource {
     Hosted { id: String },
@@ -130,12 +159,49 @@ pub const MAX_MESSAGE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_MESSAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
 impl MessageContent {
+    /// ChatSvc can flatten announcement cards into an adjacent duplicate of
+    /// their text while omitting the attachment that carries the card layout.
+    /// This identifies that shape so the remote adapter can recover the
+    /// structured attachment through Graph before treating the page as fresh.
+    pub fn needs_card_attachment_recovery(&self, body: &str) -> bool {
+        if self.attachments.iter().any(is_teams_card_attachment)
+            || self
+                .leaf_blocks()
+                .any(|block| matches!(block, MessageBlock::Card { .. }))
+        {
+            return false;
+        }
+        if self.card_attachment_pending {
+            return true;
+        }
+        let flattened = body
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<Vec<_>>();
+        if flattened.len() < 8 || flattened.len() % 2 != 0 {
+            return false;
+        }
+        let midpoint = flattened.len() / 2;
+        flattened[..midpoint] == flattened[midpoint..]
+    }
+
     pub fn media_blocks(&self) -> impl Iterator<Item = &MessageBlock> {
-        self.leaf_blocks().flat_map(|block| match block {
-            MessageBlock::Image { .. } => std::slice::from_ref(block).iter(),
-            MessageBlock::Quote { media, .. } => media.iter(),
-            _ => [].iter(),
-        })
+        let mut sources = std::collections::HashSet::new();
+        self.leaf_blocks()
+            .flat_map(|block| match block {
+                MessageBlock::Image { .. } => std::slice::from_ref(block).iter(),
+                MessageBlock::Quote { media, .. } => media.iter(),
+                MessageBlock::Card { blocks, .. } => blocks.iter(),
+                _ => [].iter(),
+            })
+            .filter(move |block| match block {
+                MessageBlock::Image {
+                    source,
+                    inline_emoji,
+                    ..
+                } => *inline_emoji || sources.insert(source),
+                _ => false,
+            })
     }
 
     pub fn leaf_blocks(&self) -> impl Iterator<Item = &MessageBlock> {
@@ -213,6 +279,7 @@ impl MessageContent {
                 | MessageBlock::Link { .. }
                 | MessageBlock::Quote { .. }
                 | MessageBlock::List { .. }
+                | MessageBlock::Card { .. }
                 | MessageBlock::Image { .. } => {}
             }
         }
@@ -273,7 +340,7 @@ impl MessageContent {
                 MessageBlock::Image {
                     inline_emoji: false,
                     ..
-                }
+                } | MessageBlock::Card { .. }
             )
         }) || self.attachments.iter().any(|attachment| {
             attachment.as_object().is_some_and(|attachment| {
@@ -307,9 +374,9 @@ impl MessageContent {
     fn attachment_preview_counts(&self) -> AttachmentPreviewCounts {
         let mut counts = AttachmentPreviewCounts::default();
         for attachment in &self.attachments {
-            let Some(attachment) = attachment.as_object() else {
+            if !attachment.is_object() {
                 continue;
-            };
+            }
             let content_type = attachment
                 .get("contentType")
                 .or_else(|| attachment.get("contenttype"))
@@ -330,7 +397,7 @@ impl MessageContent {
 
             if content_type == "forwardedmessagereference" || content_type == "messagereference" {
                 continue;
-            } else if content_type.starts_with("application/vnd.microsoft.card.") {
+            } else if is_teams_card_attachment(attachment) {
                 counts.cards += 1;
             } else if content_type.starts_with("video/")
                 || matches!(extension, "mp4" | "mov" | "webm" | "m4v" | "avi")

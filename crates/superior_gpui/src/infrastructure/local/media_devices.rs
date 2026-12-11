@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use native_media_effects::{NativeMediaEffects, VideoControlPort, VideoEffectsProcessor};
 use superiorteams_media_engine::{
@@ -12,6 +12,21 @@ use superiorteams_media_engine::{
         },
     },
 };
+
+fn spawn_video_processor_init(
+    fx: &Arc<NativeMediaEffects>,
+) -> mpsc::Receiver<VideoEffectsProcessor> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let fx_bg = Arc::clone(fx);
+    let _ = std::thread::Builder::new()
+        .name("superior-effects-init".into())
+        .spawn(move || {
+            if let Ok(proc) = fx_bg.create_video_pipeline() {
+                let _ = tx.send(proc);
+            }
+        });
+    rx
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct MediaDeviceInfo {
@@ -65,6 +80,7 @@ pub(crate) struct CameraPreviewCapture {
     session: Box<dyn VideoCaptureSession>,
     effects: Option<Arc<NativeMediaEffects>>,
     video_processor: Option<VideoEffectsProcessor>,
+    pending_processor: Option<mpsc::Receiver<VideoEffectsProcessor>>,
     frame_sequence: u64,
 }
 
@@ -73,6 +89,14 @@ impl CameraPreviewCapture {
         camera_id: Option<&str>,
         effects: Option<Arc<NativeMediaEffects>>,
     ) -> Result<Self, String> {
+        // Initialize the effects GPU/segmentation pipeline only when an effect is
+        // actually active so opening a plain camera preview allocates zero extra
+        // wgpu devices, GPU buffers, or ONNX sessions.
+        let pending_processor = effects
+            .as_ref()
+            .filter(|fx| !fx.video().config().is_bypass())
+            .map(spawn_video_processor_init);
+
         let engine = NativeMediaEngine::for_host();
         let source = camera_id
             .filter(|id| !id.is_empty())
@@ -86,16 +110,33 @@ impl CameraPreviewCapture {
                 queue_capacity: 2,
             })
             .map_err(|error| error.to_string())?;
-        let video_processor = effects
-            .as_ref()
-            .and_then(|fx| fx.create_video_pipeline().ok());
         Ok(Self {
             engine,
             session,
             effects,
-            video_processor,
+            video_processor: None,
+            pending_processor,
             frame_sequence: 0,
         })
+    }
+
+    fn poll_pending_processor(&mut self) {
+        if self.video_processor.is_some() {
+            return;
+        }
+        let Some(rx) = self.pending_processor.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(proc) => {
+                self.video_processor = Some(proc);
+                self.pending_processor = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_processor = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     pub(crate) fn next_preview_frame(&mut self) -> Result<Option<VideoPreviewFrame>, String> {
@@ -112,41 +153,44 @@ impl CameraPreviewCapture {
             .copy_for_preview(&frame)
             .map_err(|error| error.to_string())?;
 
+        self.frame_sequence = self.frame_sequence.wrapping_add(1);
+        self.poll_pending_processor();
+
         let should_process = self
             .effects
             .as_ref()
             .is_some_and(|fx| !fx.video().config().is_bypass());
+
         if !should_process {
+            // Release GPU/segmentation state when effects are turned off so idle
+            // calls/prejoin do not retain wgpu buffers or ONNX workspaces.
+            self.video_processor = None;
+            self.pending_processor = None;
             return Ok(Some(preview));
         }
 
+        if self.video_processor.is_none() && self.pending_processor.is_none() {
+            if let Some(fx) = &self.effects {
+                self.pending_processor = Some(spawn_video_processor_init(fx));
+            }
+        }
+
+        if self.video_processor.is_none()
+            && let Some(rx) = self.pending_processor.as_ref()
+        {
+            if let Ok(proc) = rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                self.video_processor = Some(proc);
+                self.pending_processor = None;
+            }
+        }
         let Some(processor) = self.video_processor.as_mut() else {
             return Ok(Some(preview));
         };
 
-        let bgra_bytes = preview_frame_to_bgra(&preview)?;
         let w = preview.width;
         let h = preview.height;
-        self.frame_sequence = self.frame_sequence.wrapping_add(1);
-        let meta = VideoFrameMetadata {
-            sequence: self.frame_sequence,
-            timestamp_ns: frame.metadata().timestamp_ns,
-            clock_domain: TimestampClockDomain::SystemMonotonic,
-            format: VideoFormat {
-                pixel_format: PixelFormat::Bgra8,
-                width: w,
-                height: h,
-                planes: vec![VideoPlaneLayout {
-                    offset: Some(0),
-                    row_stride: (w as usize) * 4,
-                    rows: h as usize,
-                }],
-                colorimetry: Colorimetry::default(),
-                bit_depth: 8,
-            },
-        };
         let cpu_frame =
-            VideoFrame::from_cpu(meta, Arc::<[u8]>::from(bgra_bytes)).map_err(|e| e.to_string())?;
+            build_bgra_video_frame(&preview, self.frame_sequence, frame.metadata().timestamp_ns)?;
 
         match processor.process(cpu_frame) {
             Ok(processed) => {
@@ -174,43 +218,130 @@ impl CameraPreviewCapture {
     }
 }
 
+impl Drop for CameraPreviewCapture {
+    fn drop(&mut self) {
+        self.video_processor = None;
+        self.pending_processor = None;
+    }
+}
+
+fn build_bgra_video_frame(
+    preview: &VideoPreviewFrame,
+    sequence: u64,
+    timestamp_ns: u64,
+) -> Result<VideoFrame, String> {
+    let bgra_bytes = preview_frame_to_bgra(preview)?;
+    let w = preview.width;
+    let h = preview.height;
+    let meta = VideoFrameMetadata {
+        sequence,
+        timestamp_ns,
+        clock_domain: TimestampClockDomain::SystemMonotonic,
+        format: VideoFormat {
+            pixel_format: PixelFormat::Bgra8,
+            width: w,
+            height: h,
+            planes: vec![VideoPlaneLayout {
+                offset: Some(0),
+                row_stride: (w as usize) * 4,
+                rows: h as usize,
+            }],
+            colorimetry: Colorimetry::default(),
+            bit_depth: 8,
+        },
+    };
+    VideoFrame::from_cpu(meta, Arc::<[u8]>::from(bgra_bytes)).map_err(|e| e.to_string())
+}
+
 fn preview_frame_to_bgra(preview: &VideoPreviewFrame) -> Result<Vec<u8>, String> {
     match preview.format {
         VideoPreviewPixelFormat::Bgra8 => Ok(preview.pixels.clone()),
         VideoPreviewPixelFormat::I420 => {
-            let w = preview.width as usize;
-            let h = preview.height as usize;
-            let y_len = w * h;
-            let uv_w = preview.chroma_width as usize;
-            let uv_h = preview.chroma_height as usize;
-            let u_len = uv_w * uv_h;
-            if preview.pixels.len() < y_len + u_len * 2 {
-                return Err("quadro de preview I420 truncado".to_owned());
-            }
-            let y_plane = &preview.pixels[..y_len];
-            let u_plane = &preview.pixels[y_len..y_len + u_len];
-            let v_plane = &preview.pixels[y_len + u_len..y_len + u_len * 2];
-            let mut bgra = vec![0u8; y_len * 4];
-            for row in 0..h {
-                for col in 0..w {
-                    let y = y_plane[row * w + col] as f32 - 16.0;
-                    let u = u_plane[(row / 2) * uv_w + (col / 2)] as f32 - 128.0;
-                    let v = v_plane[(row / 2) * uv_w + (col / 2)] as f32 - 128.0;
-                    let r = (1.164_f32 * y + 1.596_f32 * v).round().clamp(0.0, 255.0) as u8;
-                    let g = (1.164_f32 * y - 0.392_f32 * u - 0.813_f32 * v)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    let b = (1.164_f32 * y + 2.017_f32 * u).round().clamp(0.0, 255.0) as u8;
-                    let off = (row * w + col) * 4;
-                    bgra[off] = b;
-                    bgra[off + 1] = g;
-                    bgra[off + 2] = r;
-                    bgra[off + 3] = 255;
-                }
-            }
-            Ok(bgra)
+            i420_to_bgra_fast(preview).ok_or_else(|| "quadro de preview I420 truncado".to_owned())
         }
     }
+}
+
+/// Fast integer 2x2-block I420 -> BGRA converter (computes chroma UV once per
+/// 4 pixels instead of once per pixel, dramatically faster in both dev and release).
+pub(crate) fn i420_to_bgra_fast(preview: &VideoPreviewFrame) -> Option<Vec<u8>> {
+    let w = usize::try_from(preview.width).ok()?;
+    let h = usize::try_from(preview.height).ok()?;
+    let y_len = w.checked_mul(h)?;
+    let uv_w = usize::try_from(preview.chroma_width).ok()?;
+    let uv_h = usize::try_from(preview.chroma_height).ok()?;
+    let u_len = uv_w.checked_mul(uv_h)?;
+    if preview.pixels.len() < y_len.checked_add(u_len.checked_mul(2)?)? {
+        return None;
+    }
+    let y_plane = &preview.pixels[..y_len];
+    let u_plane = &preview.pixels[y_len..y_len + u_len];
+    let v_plane = &preview.pixels[y_len + u_len..y_len + u_len * 2];
+    let mut bgra = vec![0u8; y_len.checked_mul(4)?];
+
+    #[inline(always)]
+    fn write_px(dst: &mut [u8], y_byte: u8, r_uv: i32, g_uv: i32, b_uv: i32) {
+        let c = 298 * (i32::from(y_byte) - 16).max(0) + 128;
+        dst[0] = ((c + b_uv) >> 8).clamp(0, 255) as u8;
+        dst[1] = ((c + g_uv) >> 8).clamp(0, 255) as u8;
+        dst[2] = ((c + r_uv) >> 8).clamp(0, 255) as u8;
+        dst[3] = 255;
+    }
+
+    let row_bytes = w * 4;
+    let even_h = h & !1;
+    let even_w = w & !1;
+    for row_pair in 0..(even_h / 2) {
+        let y0 = row_pair * 2;
+        let y_row0 = &y_plane[y0 * w..(y0 + 1) * w];
+        let y_row1 = &y_plane[(y0 + 1) * w..(y0 + 2) * w];
+        let u_row = &u_plane[row_pair * uv_w..(row_pair + 1) * uv_w];
+        let v_row = &v_plane[row_pair * uv_w..(row_pair + 1) * uv_w];
+        let (dst0, dst1) = bgra[y0 * row_bytes..(y0 + 2) * row_bytes].split_at_mut(row_bytes);
+
+        for col_pair in 0..(even_w / 2) {
+            let u = i32::from(u_row[col_pair]) - 128;
+            let v = i32::from(v_row[col_pair]) - 128;
+            let r_uv = 409 * v;
+            let g_uv = -100 * u - 208 * v;
+            let b_uv = 516 * u;
+            let x = col_pair * 2;
+            let px = x * 4;
+            write_px(&mut dst0[px..px + 4], y_row0[x], r_uv, g_uv, b_uv);
+            write_px(&mut dst0[px + 4..px + 8], y_row0[x + 1], r_uv, g_uv, b_uv);
+            write_px(&mut dst1[px..px + 4], y_row1[x], r_uv, g_uv, b_uv);
+            write_px(&mut dst1[px + 4..px + 8], y_row1[x + 1], r_uv, g_uv, b_uv);
+        }
+        if even_w < w {
+            let col_pair = even_w / 2;
+            let u = i32::from(u_row[col_pair]) - 128;
+            let v = i32::from(v_row[col_pair]) - 128;
+            let r_uv = 409 * v;
+            let g_uv = -100 * u - 208 * v;
+            let b_uv = 516 * u;
+            let px = even_w * 4;
+            write_px(&mut dst0[px..px + 4], y_row0[even_w], r_uv, g_uv, b_uv);
+            write_px(&mut dst1[px..px + 4], y_row1[even_w], r_uv, g_uv, b_uv);
+        }
+    }
+    if even_h < h {
+        let y_row = &y_plane[even_h * w..(even_h + 1) * w];
+        let u_row = &u_plane[(even_h / 2) * uv_w..((even_h / 2) + 1) * uv_w];
+        let v_row = &v_plane[(even_h / 2) * uv_w..((even_h / 2) + 1) * uv_w];
+        let dst = &mut bgra[even_h * row_bytes..(even_h + 1) * row_bytes];
+        for col in 0..w {
+            let u = i32::from(u_row[col / 2]) - 128;
+            let v = i32::from(v_row[col / 2]) - 128;
+            write_px(
+                &mut dst[col * 4..col * 4 + 4],
+                y_row[col],
+                409 * v,
+                -100 * u - 208 * v,
+                516 * u,
+            );
+        }
+    }
+    Some(bgra)
 }
 
 pub(crate) fn check_audio_devices(

@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use gpui::{AnyElement, IntoElement, img, prelude::*, px};
@@ -76,7 +76,33 @@ pub fn app_rail_image(name: &'static str, size: f32, color: u32) -> AnyElement {
             .expect("bundled rail icon must be encodable as PNG");
         gpui::Image::from_bytes(gpui::ImageFormat::Png, encoded.into_inner())
     });
-    img(image).size(px(size)).into_any_element()
+    img(image).flex_none().size(px(size)).into_any_element()
+}
+
+const MAX_TINTED_IMAGES: usize = 64;
+
+#[derive(Default)]
+struct TintedImageCache {
+    entries: HashMap<(&'static str, u32), Arc<gpui::Image>>,
+    order: VecDeque<(&'static str, u32)>,
+}
+
+static EVICTED_TINTED_IMAGES: OnceLock<Mutex<Vec<Arc<gpui::Image>>>> = OnceLock::new();
+
+pub(in crate::ui) fn drain_evicted_tinted_images(cx: &mut gpui::App) {
+    let Some(slot) = EVICTED_TINTED_IMAGES.get() else {
+        return;
+    };
+    let evicted = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    for image in evicted {
+        image.remove_asset(cx);
+    }
 }
 
 fn cached_rail_icon(
@@ -84,16 +110,30 @@ fn cached_rail_icon(
     color: u32,
     image: impl FnOnce() -> gpui::Image,
 ) -> Arc<gpui::Image> {
-    static TINTED_IMAGES: OnceLock<Mutex<HashMap<(&'static str, u32), Arc<gpui::Image>>>> =
-        OnceLock::new();
+    static TINTED_IMAGES: OnceLock<Mutex<TintedImageCache>> = OnceLock::new();
     let key = (name, color & 0x00ff_ffff);
-    TINTED_IMAGES
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    let mut cache = TINTED_IMAGES
+        .get_or_init(|| Mutex::new(TintedImageCache::default()))
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(key)
-        .or_insert_with(|| Arc::new(image()))
-        .clone()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = cache.entries.get(&key) {
+        return existing.clone();
+    }
+    let created = Arc::new(image());
+    while cache.entries.len() >= MAX_TINTED_IMAGES {
+        let Some(oldest) = cache.order.pop_front() else {
+            break;
+        };
+        if let Some(evicted) = cache.entries.remove(&oldest) {
+            let slot = EVICTED_TINTED_IMAGES.get_or_init(|| Mutex::new(Vec::new()));
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(evicted);
+        }
+    }
+    cache.entries.insert(key, created.clone());
+    cache.order.push_back(key);
+    created
 }
 
 pub fn image(relative: &str, size: f32) -> AnyElement {
@@ -108,15 +148,35 @@ pub(super) fn rail_tool_icon(name: &'static str, color: u32) -> AnyElement {
 pub(super) fn tinted_fluent_icon(name: &'static str, color: u32, size: f32) -> AnyElement {
     let image = cached_rail_icon(name, color, || {
         let source = match name {
+            "Alert24Regular" => include_str!("../../assets/fluent/Alert24Regular-muted.svg"),
+            "Alert24Filled" => include_str!("../../assets/fluent/Alert24Filled-muted.svg"),
+            "Chat24Regular" => include_str!("../../assets/fluent/Chat24Regular-muted.svg"),
+            "Chat24Filled" => include_str!("../../assets/fluent/Chat24Filled-muted.svg"),
+            "PeopleTeam24Regular" => {
+                include_str!("../../assets/fluent/PeopleTeam24Regular-muted.svg")
+            }
+            "PeopleTeam24Filled" => {
+                include_str!("../../assets/fluent/PeopleTeam24Filled-muted.svg")
+            }
+            "CalendarMonth24Regular" => {
+                include_str!("../../assets/fluent/CalendarMonth24Regular-muted.svg")
+            }
+            "CalendarMonth24Filled" => {
+                include_str!("../../assets/fluent/CalendarMonth24Filled-muted.svg")
+            }
+            "Call24Regular" => include_str!("../../assets/fluent/Call24Regular-muted.svg"),
             "Apps24Regular" => include_str!("../../assets/fluent/Apps24Regular-muted.svg"),
             "Settings24Regular" => include_str!("../../assets/fluent/Settings24Regular-muted.svg"),
             "Settings24Filled" => include_str!("../../assets/fluent/Settings24Filled-muted.svg"),
             "AddRegular" => include_str!("../../assets/fluent/AddRegular-muted.svg"),
             "EditRegular" => include_str!("../../assets/fluent/EditRegular-muted.svg"),
+            "CalendarMonthRegular" => {
+                include_str!("../../assets/fluent/CalendarMonthRegular-muted.svg")
+            }
             _ => unreachable!("tinted icon must have a bundled Fluent asset"),
         };
         let svg = source.replace("#bdbdbd", &format!("#{color:06x}"));
         gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.into_bytes())
     });
-    img(image).size(px(size)).into_any_element()
+    img(image).flex_none().size(px(size)).into_any_element()
 }

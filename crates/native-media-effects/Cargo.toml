@@ -8,14 +8,15 @@ description = "Hexagonal, hardware-accelerated real-time audio and video effects
 
 [features]
 default = []
-# Optional ONNX Runtime background matte (downloads C++ ORT binaries if enabled)
-bgmatte = ["dep:bgmatte"]
 
 [dependencies]
 superiorteams-media-core = { path = "../native-media-engine/crates/media-core" }
 
 # Audio DSP (pure Rust WebRTC APM: AEC3, NS, AGC2, HPF, SIMD)
 sonora = "0.3.0"
+
+# Neural person segmentation (pure Rust ONNX across macOS, Windows, and Linux)
+tract-onnx = "0.23"
 
 # Video CPU SIMD processing & image decoding
 fast_image_resize = "6.2.0"
@@ -28,9 +29,6 @@ bytemuck = { version = "1", features = ["derive"] }
 # Telemetry
 tracing = "0.1"
 
-# Optional ONNX Runtime background matte
-bgmatte = { version = "0.1.0", optional = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", features = ["NSData", "NSError", "NSString", "NSArray"] }
@@ -40,3 +38,38 @@ objc2-vision = { version = "0.3.2", features = ["VNRequest", "VNGeneratePersonSe
 
 [dev-dependencies]
 superiorteams-media-engine = { path = "../native-media-engine/crates/media-engine" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Align heavy media/ML/GPU opt-levels with superior_gpui so both share
+# identical compiled artifacts inside the shared crates/target directory.
+[profile.dev.package.tract-onnx]
+opt-level = 3
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-hir]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.naga]
+opt-level = 2
+
+[profile.dev.package.wgpu-core]
+opt-level = 2

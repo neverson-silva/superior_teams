@@ -27,6 +27,8 @@ pub struct ChatUserProfile {
     pub user_principal_name: Option<String>,
     pub job_title: Option<String>,
     pub department: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -176,7 +176,6 @@ pub(super) fn render_row_with_avatar_data(
     presence: &str,
     selected: bool,
     group: bool,
-    has_custom_avatar: bool,
     muted: bool,
     meeting: bool,
     active_meeting: bool,
@@ -200,7 +199,6 @@ pub(super) fn render_row_with_avatar_data(
         presence,
         selected,
         group,
-        has_custom_avatar,
         muted,
         meeting,
         active_meeting,
@@ -231,7 +229,6 @@ pub(super) fn render_row_with_profile_hover(
     presence: &str,
     selected: bool,
     group: bool,
-    has_custom_avatar: bool,
     muted: bool,
     meeting: bool,
     active_meeting: bool,
@@ -245,7 +242,7 @@ pub(super) fn render_row_with_profile_hover(
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let title = localize_preview(title, locale);
-    let typing_preview = localize_typing_preview(typing_preview, locale);
+    let typing_preview = typing_preview.trim();
     // Keep the chat's own image visible when it is muted. The mute state is
     // shown beside the title so it remains clear without hiding group photos.
     let avatar = if meeting {
@@ -257,19 +254,17 @@ pub(super) fn render_row_with_profile_hover(
             .flex()
             .items_center()
             .justify_center()
-            .child(crate::ui::assets::fluent_icon(
+            .child(crate::ui::assets::tinted_fluent_icon(
                 "CalendarMonthRegular",
-                "light",
+                0xffffff,
                 16.,
             ))
             .into_any_element()
     } else if group {
-        match project_group_avatar(has_custom_avatar, custom_avatar, !members.is_empty()) {
+        match project_group_avatar(custom_avatar, !members.is_empty()) {
             GroupAvatarProjection::CustomPhoto(source) => {
                 photo_avatar(source, initials, tint, true)
             }
-            // Qt hides the mosaic when a group declares a custom avatar,
-            // including while its image source is still loading.
             GroupAvatarProjection::MemberMosaic => render_member_mosaic(
                 theme,
                 members,
@@ -280,14 +275,17 @@ pub(super) fn render_row_with_profile_hover(
             GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
         }
     } else {
+        let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
+        let source = configured_photo.or(profile_photo).unwrap_or_default();
         div()
             .relative()
             .size(px(AVATAR_SIZE))
-            .child(photo_avatar(
-                profile_photo.unwrap_or_default(),
+            .child(photo_avatar_shape(
+                source,
                 initials,
                 tint,
                 false,
+                configured_photo.is_none(),
             ))
             .child(
                 div()
@@ -343,14 +341,13 @@ pub(super) fn render_conversation_avatar(
     initials: &str,
     tint: u32,
     group: bool,
-    has_custom_avatar: bool,
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
     custom_avatar: Option<&str>,
     chat_id: &str,
 ) -> AnyElement {
     if group {
-        match project_group_avatar(has_custom_avatar, custom_avatar, !members.is_empty()) {
+        match project_group_avatar(custom_avatar, !members.is_empty()) {
             GroupAvatarProjection::CustomPhoto(source) => {
                 photo_avatar(source, initials, tint, true)
             }
@@ -360,7 +357,14 @@ pub(super) fn render_conversation_avatar(
             GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
         }
     } else {
-        photo_avatar(profile_photo.unwrap_or_default(), initials, tint, false)
+        let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
+        photo_avatar_shape(
+            configured_photo.or(profile_photo).unwrap_or_default(),
+            initials,
+            tint,
+            false,
+            configured_photo.is_none(),
+        )
     }
 }
 
@@ -372,14 +376,11 @@ enum GroupAvatarProjection<'a> {
 }
 
 fn project_group_avatar(
-    has_custom_avatar: bool,
     custom_avatar: Option<&str>,
     has_members: bool,
 ) -> GroupAvatarProjection<'_> {
     if let Some(source) = custom_avatar.filter(|source| !source.is_empty()) {
         GroupAvatarProjection::CustomPhoto(source)
-    } else if has_custom_avatar {
-        GroupAvatarProjection::Fallback
     } else if has_members {
         GroupAvatarProjection::MemberMosaic
     } else {
@@ -494,16 +495,19 @@ fn build_row(
                 )),
         );
     let preview_line = if typing {
-        // Qt `ChatListItem.qml:296-332`: typing replaces the preview with its
-        // own color, Medium weight and the three pulsing dots.
+        // Qt `ChatListItem.qml:296-332` & original Tauri `ChatScreen.tsx:4909`:
+        // typing replaces the preview in-place without changing row height or
+        // shifting layout, with Medium weight, theme typing color, and pulsing dots.
         Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(5.))
                 .h(px(17.))
+                .min_w(px(0.))
                 .child(
                     div()
+                        .flex_1()
                         .min_w(px(0.))
                         .truncate()
                         .text_size(px(13.))
@@ -708,6 +712,73 @@ mod preview_i18n_tests {
             "Enviou 2 imagens"
         );
     }
+
+    #[test]
+    fn typing_format_rules_direct_and_group_all_counts() {
+        // Direct chat: 0 -> empty, 1 -> singular
+        assert_eq!(format_typing_indicator_text(Locale::PtBr, false, &[]), "");
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, false, &["Ana"]),
+            "Ana está digitando..."
+        );
+
+        // Group chat: 0 -> empty, 1 -> singular, 2 -> "e", 3+ -> "Várias pessoas"
+        assert_eq!(format_typing_indicator_text(Locale::PtBr, true, &[]), "");
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, true, &["Ana"]),
+            "Ana está digitando..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, true, &["Ana", "Bruno"]),
+            "Ana e Bruno estão digitando..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, true, &["Ana", "Bruno", "Carla"]),
+            "Várias pessoas estão digitando..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, true, &["Ana", "Bruno", "Carla", "Diego"]),
+            "Várias pessoas estão digitando..."
+        );
+
+        // Full names must collapse to first name only
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, false, &["Jonathan Camargo Fonseca"]),
+            "Jonathan está digitando..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(
+                Locale::PtBr,
+                true,
+                &["Jonathan Camargo Fonseca", "Rafael Ozelin"]
+            ),
+            "Jonathan e Rafael estão digitando..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, false, &["Fonseca, Jonathan Camargo"]),
+            "Jonathan está digitando..."
+        );
+
+        // Fallback when display name is empty
+        assert_eq!(
+            format_typing_indicator_text(Locale::PtBr, false, &[""]),
+            "Alguém está digitando..."
+        );
+
+        // Multi-locale check
+        assert_eq!(
+            format_typing_indicator_text(Locale::EnUs, true, &["Ana"]),
+            "Ana is typing..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::EnUs, true, &["Ana", "Bruno"]),
+            "Ana and Bruno are typing..."
+        );
+        assert_eq!(
+            format_typing_indicator_text(Locale::EnUs, true, &["Ana", "Bruno", "Carla"]),
+            "Several people are typing..."
+        );
+    }
 }
 
 fn localize_plural(value: &str, count: i64) -> String {
@@ -736,25 +807,124 @@ fn localize_plural(value: &str, count: i64) -> String {
     result
 }
 
-fn localize_typing_preview(value: &str, locale: Locale) -> String {
-    if value.is_empty() {
+/// Extracts only the first name from a participant's display name for compact
+/// typing indicators (`"Jonathan Camargo Fonseca"` -> `"Jonathan"`,
+/// `"Fonseca, Jonathan"` -> `"Jonathan"`).
+fn first_name_for_typing(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    if let Some((_, after_comma)) = trimmed.split_once(',') {
+        let candidate = after_comma.trim();
+        if let Some(first) = candidate.split_whitespace().next() {
+            return first;
+        }
+    }
+    trimmed.split_whitespace().next().unwrap_or(trimmed)
+}
+
+/// Formats the localized typing indicator label for both direct and group
+/// conversations using ONLY the participant's first name:
+///
+/// - Direct chat (0): `""`
+/// - Direct chat (1+): `"{first_name} está digitando..."`
+/// - Group chat (0): `""`
+/// - Group chat (1): `"{first_name} está digitando..."`
+/// - Group chat (2): `"{first_name1} e {first_name2} estão digitando..."`
+/// - Group chat (3+): `"Várias pessoas estão digitando..."`
+pub(crate) fn format_typing_indicator_text(
+    locale: Locale,
+    is_group: bool,
+    names: &[&str],
+) -> String {
+    if names.is_empty() {
         return String::new();
     }
-    let localized_names = localize_preview(value, locale).replace(
-        "⟪i18n:chat-screen.unknownPerson⟫",
-        &tr(locale, "chat-screen.unknownPerson", "Someone").to_string(),
-    );
-    tr(
-        locale,
-        "chat-screen.typingPreviewNames",
-        "{names} estão digitando…",
-    )
-    .to_string()
-    .replace("{names}", &localized_names)
-    .replace('…', "")
-    .replace("...", "")
-    .trim()
-    .to_owned()
+    let unknown = tr(locale, "chat-screen.unknownPerson", "Alguém").to_string();
+    let resolve = |raw: &str| -> String {
+        let localized = localize_preview(raw.trim(), locale);
+        let first = first_name_for_typing(&localized);
+        if first.is_empty() {
+            unknown.clone()
+        } else {
+            first.to_owned()
+        }
+    };
+    if !is_group || names.len() == 1 {
+        let first = resolve(names[0]);
+        tr(
+            locale,
+            "chat-screen.typingOne",
+            "{name} está digitando...",
+        )
+        .to_string()
+        .replace("{name}", &first)
+    } else if names.len() == 2 {
+        let first = resolve(names[0]);
+        let second = resolve(names[1]);
+        tr(
+            locale,
+            "chat-screen.typingTwo",
+            "{name1} e {name2} estão digitando...",
+        )
+        .to_string()
+        .replace("{name1}", &first)
+        .replace("{name2}", &second)
+    } else {
+        tr(
+            locale,
+            "chat-screen.typingMany",
+            "Várias pessoas estão digitando...",
+        )
+        .to_string()
+    }
+}
+
+/// Renders the compact conversation-header typing status badge matching
+/// original Tauri `ChatScreen.tsx:4380-4383` (pulsing green dot + truncated text).
+pub(crate) fn render_header_typing_badge(
+    theme: Theme,
+    stable_id: &str,
+    typing_text: &str,
+) -> AnyElement {
+    let good = rgb(theme.color_rgb("good"));
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .max_w(px(260.))
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "chat-header-typing-dot-{stable_id}"
+                )))
+                .flex_none()
+                .size(px(6.))
+                .rounded_full()
+                .bg(good)
+                .with_animation(
+                    SharedString::from(format!("chat-header-typing-pulse-{stable_id}")),
+                    Animation::new(Duration::from_millis(1200)).repeat(),
+                    move |dot, progress| {
+                        let wave = (progress * std::f32::consts::TAU).sin();
+                        let alpha = 0.35 + 0.65 * ((wave + 1.0) * 0.5);
+                        dot.opacity(alpha)
+                    },
+                ),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(good)
+                .child(typing_text.to_owned()),
+        )
+        .into_any_element()
 }
 
 fn draft_preview(value: &str, locale: Locale) -> String {
@@ -1009,12 +1179,23 @@ fn render_avatar_face(
 /// Circular photo over the tinted initials. `source` may be empty, in which
 /// case only the initials are painted (Qt `ChatListItem.qml:125-238`).
 fn photo_avatar(source: &str, initials: &str, tint: u32, group: bool) -> AnyElement {
+    photo_avatar_shape(source, initials, tint, group, true)
+}
+
+fn photo_avatar_shape(
+    source: &str,
+    initials: &str,
+    tint: u32,
+    group: bool,
+    circle: bool,
+) -> AnyElement {
     let initials_size = if group { 11. } else { 12. };
     div()
         .relative()
         .flex_none()
         .size(px(AVATAR_SIZE))
-        .rounded_full()
+        .when(circle, |avatar| avatar.rounded_full())
+        .when(!circle, |avatar| avatar.rounded(px(8.)))
         .bg(rgb(tint))
         .flex()
         .items_center()
@@ -1029,7 +1210,8 @@ fn photo_avatar(source: &str, initials: &str, tint: u32, group: bool) -> AnyElem
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .rounded_full()
+                    .when(circle, |photo| photo.rounded_full())
+                    .when(!circle, |photo| photo.rounded(px(8.)))
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(|| div().into_any_element()),
             )
@@ -1064,8 +1246,8 @@ pub(in crate::ui) fn avatar_image_source(source: &str) -> Option<ImageSource> {
 }
 
 // The cache stores compressed bytes. GPUI manages the asynchronous pixel decode.
-const AVATAR_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
-const AVATAR_IMAGE_CACHE_ENTRIES: usize = 1_200;
+const AVATAR_IMAGE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const AVATAR_IMAGE_CACHE_ENTRIES: usize = 512;
 
 #[derive(Default)]
 struct AvatarImageCache {
@@ -1075,10 +1257,41 @@ struct AvatarImageCache {
 }
 
 static AVATAR_IMAGES: OnceLock<Mutex<AvatarImageCache>> = OnceLock::new();
+static EVICTED_AVATAR_IMAGES: OnceLock<Mutex<Vec<Arc<gpui::Image>>>> = OnceLock::new();
+
+fn queue_evicted_avatar_image(image: Arc<gpui::Image>) {
+    let slot = EVICTED_AVATAR_IMAGES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.push(image);
+}
+
+pub(in crate::ui) fn drain_evicted_avatar_images(cx: &mut gpui::App) {
+    let Some(slot) = EVICTED_AVATAR_IMAGES.get() else {
+        return;
+    };
+    let evicted = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    for image in evicted {
+        image.remove_asset(cx);
+    }
+}
 
 pub(in crate::ui) fn clear_avatar_images() {
     if let Some(cache) = AVATAR_IMAGES.get() {
-        *cache.lock().unwrap_or_else(PoisonError::into_inner) = AvatarImageCache::default();
+        let cleared = {
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for (_, maybe_image) in cleared.images {
+            if let Some(image) = maybe_image {
+                queue_evicted_avatar_image(image);
+            }
+        }
     }
 }
 
@@ -1102,6 +1315,7 @@ fn decoded_data_image(source: &str) -> Option<Arc<gpui::Image>> {
             };
             if let Some(Some(image)) = cache.images.remove(&oldest) {
                 cache.bytes -= image.bytes.len();
+                queue_evicted_avatar_image(image);
             }
         }
         cache.images.insert(key, decoded.clone());
@@ -1154,17 +1368,17 @@ mod avatar_projection_tests {
     use super::*;
 
     #[test]
-    fn pending_custom_group_avatar_uses_stable_fallback_instead_of_member_mosaic() {
+    fn custom_group_photo_takes_precedence_over_member_mosaic() {
         assert_eq!(
-            project_group_avatar(true, None, true),
-            GroupAvatarProjection::Fallback
+            project_group_avatar(Some("cached-photo"), true),
+            GroupAvatarProjection::CustomPhoto("cached-photo")
         );
     }
 
     #[test]
     fn group_without_custom_avatar_can_use_member_mosaic() {
         assert_eq!(
-            project_group_avatar(false, None, true),
+            project_group_avatar(None, true),
             GroupAvatarProjection::MemberMosaic
         );
     }

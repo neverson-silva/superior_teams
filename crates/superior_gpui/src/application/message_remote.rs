@@ -62,6 +62,10 @@ pub trait MessageRemote: Clone + Send + Sync + 'static {
         unavailable("list_chats")
     }
 
+    fn startup_chat_page(&self, current_user_id: String) -> RemoteFuture<'_, RemoteChatPage> {
+        self.list_chats(current_user_id, None)
+    }
+
     fn chat_unread_states(
         &self,
         current_user_id: String,

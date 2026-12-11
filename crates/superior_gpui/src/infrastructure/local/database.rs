@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -100,6 +100,7 @@ fn conversation_from_row(row: &Row) -> Result<Conversation, DatabaseError> {
         catalog_order: row.get(10)?,
         is_active_meeting: Some(row.get::<_, i64>(11)? != 0),
         muted: row.get::<_, i64>(12)? != 0,
+        provider_hidden: None,
         activity_moves_chat: None,
     })
 }
@@ -663,6 +664,8 @@ fn has_sidebar_preview_content(preview: &str) -> bool {
 fn map_message(row: &Row) -> Result<Message, DatabaseError> {
     let reactions_json: String = row.get(8)?;
     let content_json: String = row.get(9)?;
+    let mut content = serde_json::from_str(&content_json).unwrap_or_default();
+    crate::infrastructure::remote::message_content::recover_card_blocks(&mut content);
     Ok(Message {
         id: row.get(0)?,
         chat_id: row.get(1)?,
@@ -674,7 +677,7 @@ fn map_message(row: &Row) -> Result<Message, DatabaseError> {
         delivery_state: row.get(7)?,
         read_receipt_state: None,
         reactions: serde_json::from_str(&reactions_json).unwrap_or_default(),
-        content: serde_json::from_str(&content_json).unwrap_or_default(),
+        content,
         modified_at: row.get(10)?,
         is_important: row.get(11)?,
         is_urgent: row.get(12)?,
@@ -832,6 +835,7 @@ mod qt_migration_tests {
                 has_custom_avatar: false,
                 avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
+                provider_hidden: None,
                 activity_moves_chat: None,
             }])
             .await
@@ -895,6 +899,7 @@ mod qt_migration_tests {
                 has_custom_avatar: false,
                 avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
+                provider_hidden: None,
                 activity_moves_chat: None,
             })
             .collect::<Vec<_>>();
@@ -953,6 +958,7 @@ mod qt_migration_tests {
             has_custom_avatar: false,
             avatar_photo_metadata_known: false,
             avatar_photo_ref: None,
+            provider_hidden: None,
             activity_moves_chat: None,
         };
         database
@@ -1041,7 +1047,7 @@ mod qt_migration_tests {
             })
             .await
             .expect("read migrated schema version");
-        assert_eq!(schema_version, 3);
+        assert_eq!(schema_version, 4);
         migrated
             .set_conversation_muted("chat-after-migration".into(), true)
             .await
@@ -1135,6 +1141,7 @@ mod qt_migration_tests {
                 has_custom_avatar: false,
                 avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
+                provider_hidden: None,
                 activity_moves_chat: None,
             }])
             .await
@@ -1180,6 +1187,7 @@ mod qt_migration_tests {
                 has_custom_avatar: false,
                 avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
+                provider_hidden: None,
                 activity_moves_chat: None,
             }])
             .await
@@ -1229,6 +1237,231 @@ mod qt_migration_tests {
                 .items
                 .is_empty()
         );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn unread_non_muted_chat_count_excludes_muted_hidden_channels_and_activity_feed() {
+        let path = std::env::temp_dir().join(format!(
+            "superior-unread-badge-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let database = Database::open(&path).await.expect("open Turso database");
+        database
+            .save_current_user_id("account-1".into())
+            .await
+            .expect("save identity");
+
+        let mk_chat = |id: &str, chat_type: &str, unread: bool| Conversation {
+            id: id.into(),
+            title: id.into(),
+            preview: "msg".into(),
+            last_message_at: Some("2026-12-11T10:00:00Z".into()),
+            effective_activity_at: Some("2026-12-11T10:00:00Z".into()),
+            catalog_order: Some(0),
+            chat_type: chat_type.into(),
+            is_unread: Some(unread),
+            is_active_meeting: None,
+            muted: false,
+            avatar_members: vec![],
+            has_custom_avatar: false,
+            avatar_photo_metadata_known: false,
+            avatar_photo_ref: None,
+            provider_hidden: None,
+            activity_moves_chat: None,
+        };
+
+        database
+            .save_conversations(vec![
+                mk_chat("19:chat-unread", "oneOnOne", true),
+                mk_chat("19:chat-muted", "group", true),
+                mk_chat("19:chat-read", "oneOnOne", false),
+                mk_chat("19:chat-channel", "channel", true),
+                mk_chat("19:chat-hidden", "group", true),
+                mk_chat("48:notifications", "oneOnOne", true),
+            ])
+            .await
+            .expect("save conversations");
+        database
+            .set_conversation_muted("19:chat-muted".into(), true)
+            .await
+            .expect("mute chat");
+        database
+            .set_conversation_hidden("19:chat-hidden".into(), true)
+            .await
+            .expect("hide chat");
+
+        assert_eq!(
+            database
+                .unread_non_muted_chat_count()
+                .await
+                .expect("count unread chats"),
+            1
+        );
+
+        database
+            .mark_conversation_read("19:chat-unread".into())
+            .await
+            .expect("mark read");
+        assert_eq!(
+            database
+                .unread_non_muted_chat_count()
+                .await
+                .expect("count unread chats after mark read"),
+            0
+        );
+
+        database
+            .mark_conversation_unread("19:chat-unread".into())
+            .await
+            .expect("mark unread");
+        assert_eq!(
+            database
+                .unread_non_muted_chat_count()
+                .await
+                .expect("count unread chats after mark unread"),
+            1
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn activity_feed_snapshot_persists_and_clears_on_sign_out() {
+        use crate::application::activity_badge::{
+            ActivityBadgeItem, ActivityFeedSnapshot, ActivityHorizons,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "superior-activity-cache-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let database = Database::open(&path).await.expect("open Turso database");
+
+        let mut snapshot = ActivityFeedSnapshot::default();
+        snapshot.replace_from_remote(
+            vec![ActivityBadgeItem {
+                message_id: "act-1".into(),
+                timestamp_ms: 2000,
+                version_ms: 2000,
+                read_flag: false,
+            }],
+            ActivityHorizons {
+                seen_ms: 1000,
+                bookmark_ms: 1000,
+            },
+        );
+        database
+            .save_activity_feed_snapshot(snapshot.clone())
+            .await
+            .expect("save activity snapshot");
+
+        let loaded = database
+            .cached_activity_feed_snapshot()
+            .await
+            .expect("load activity snapshot");
+        assert_eq!(loaded, snapshot);
+        assert_eq!(loaded.bell_count(), 1);
+
+        database
+            .clear_account_data()
+            .await
+            .expect("clear account data");
+        let cleared = database
+            .cached_activity_feed_snapshot()
+            .await
+            .expect("load cleared activity snapshot");
+        assert!(cleared.items.is_empty());
+        assert_eq!(cleared.bell_count(), 0);
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn profile_photos_persist_on_disk_migrate_legacy_rows_and_clear_on_sign_out() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use image::{ImageBuffer, ImageFormat, Rgba};
+
+        let path = std::env::temp_dir().join(format!(
+            "superior-avatar-disk-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let account_id = format!("disk-acct-{}", uuid::Uuid::new_v4());
+        let database = Database::open(&path).await.expect("open Turso database");
+        database
+            .save_current_user_id(account_id.clone())
+            .await
+            .expect("save identity");
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(256, 256, Rgba([10, 100, 200, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+
+        database
+            .save_account_profile_photos(
+                account_id.clone(),
+                HashMap::from([("peer-disk".into(), Some(data_url.clone()))]),
+            )
+            .await
+            .expect("save disk avatar");
+
+        let stored = database
+            .cached_profile_photos(vec!["peer-disk".into()])
+            .await
+            .expect("read cached avatar");
+        let file_url = stored
+            .get("peer-disk")
+            .and_then(Option::as_deref)
+            .expect("cached file url");
+        assert!(file_url.starts_with("file://"));
+        let disk_path = url::Url::parse(file_url)
+            .expect("parse file url")
+            .to_file_path()
+            .expect("to file path");
+        assert!(disk_path.is_file());
+
+        // Legacy data_url already sitting in SQLite is lazily migrated on read.
+        database
+            .run({
+                let legacy = data_url;
+                move |connection| {
+                    connection.execute(
+                        "INSERT OR REPLACE INTO profile_photos(user_id,data_url,updated_at) VALUES('peer-legacy',?1,unixepoch())",
+                        [legacy],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("insert legacy row");
+        let migrated = database
+            .cached_profile_photos(vec!["peer-legacy".into()])
+            .await
+            .expect("migrate legacy row");
+        let migrated_url = migrated
+            .get("peer-legacy")
+            .and_then(Option::as_deref)
+            .expect("migrated url");
+        assert!(migrated_url.starts_with("file://"));
+        let migrated_path = url::Url::parse(migrated_url)
+            .expect("parse migrated url")
+            .to_file_path()
+            .expect("to migrated path");
+        assert!(migrated_path.is_file());
+
+        database
+            .clear_account_data()
+            .await
+            .expect("clear account data");
+        assert!(!disk_path.exists());
+        assert!(!migrated_path.exists());
 
         drop(database);
         let _ = std::fs::remove_file(path);

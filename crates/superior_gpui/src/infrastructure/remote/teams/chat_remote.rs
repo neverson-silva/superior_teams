@@ -1,4 +1,84 @@
 use super::*;
+use crate::domain::message_content::is_teams_card_attachment;
+use crate::infrastructure::remote::message_content::recover_card_blocks;
+
+fn restore_missing_card_attachments(current: &mut Message, graph: Message) {
+    if current.delivery_state != "sent"
+        || graph.delivery_state != "sent"
+        || !same_provider_message(current, &graph)
+        || current
+            .content
+            .attachments
+            .iter()
+            .any(is_teams_card_attachment)
+    {
+        return;
+    }
+    // ChatSvc's epoch-millisecond IDs are not Graph message IDs. Match the
+    // same cross-provider message by sender, arrival time, and body instead.
+    current.content.attachments.extend(
+        graph
+            .content
+            .attachments
+            .into_iter()
+            .filter(is_teams_card_attachment),
+    );
+    recover_card_blocks(&mut current.content);
+}
+
+fn same_provider_message(current: &Message, graph: &Message) -> bool {
+    if current.id == graph.id {
+        return true;
+    }
+    if let (Some(left), Some(right)) = (
+        current.sender_id.as_deref(),
+        graph.sender_id.as_deref(),
+    ) && !same_user(left, right)
+    {
+        return false;
+    }
+    let (Some(current_time), Some(graph_time)) = (
+        chrono::DateTime::parse_from_rfc3339(&current.created_at).ok(),
+        chrono::DateTime::parse_from_rfc3339(&graph.created_at).ok(),
+    ) else {
+        return false;
+    };
+    if (current_time.timestamp_millis() - graph_time.timestamp_millis()).abs() > 2_000 {
+        return false;
+    }
+    let current_text = recovery_text(&current.body);
+    let graph_text = recovery_text(&graph.body);
+    current_text.is_empty()
+        || graph_text.is_empty()
+        || current_text.contains(&graph_text)
+        || graph_text.contains(&current_text)
+}
+
+fn recovery_text(body: &str) -> String {
+    let flattened = plain_text_with_inline_emoji(body)
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<Vec<_>>();
+    if flattened.len() >= 8
+        && flattened.len() % 2 == 0
+        && flattened[..flattened.len() / 2] == flattened[flattened.len() / 2..]
+    {
+        flattened[..flattened.len() / 2]
+            .iter()
+            .copied()
+            .collect()
+    } else {
+        flattened.into_iter().collect()
+    }
+}
+
+fn needs_card_recovery(message: &Message) -> bool {
+    message.delivery_state == "sent"
+        && message
+            .content
+            .needs_card_attachment_recovery(&message.body)
+}
 
 impl MessageRemote for StartupData {
     fn current_user(&self) -> RemoteFuture<'_, RemoteUser> {
@@ -19,7 +99,7 @@ impl MessageRemote for StartupData {
                 .is_none_or(|link| link.starts_with(CHAT_LIST_CURSOR_PREFIX))
             {
                 match self
-                    .list_chat_service_page(&current_user_id, next_link.as_deref())
+                    .list_chat_service_page(&current_user_id, next_link.as_deref(), true)
                     .await
                 {
                     Ok(page) if !page.conversations.is_empty() || page.next_link.is_some() => {
@@ -65,6 +145,25 @@ impl MessageRemote for StartupData {
                 next_link,
                 display_user_id: None,
             })
+        })
+    }
+
+    fn startup_chat_page(&self, current_user_id: String) -> RemoteFuture<'_, RemoteChatPage> {
+        Box::pin(async move {
+            match self
+                .list_chat_service_page(&current_user_id, None, false)
+                .await
+            {
+                Ok(page) if !page.conversations.is_empty() || page.next_link.is_some() => Ok(page),
+                Ok(page) => resolve_empty_chat_service_page(
+                    page,
+                    self.list_graph_chats_page(&current_user_id).await,
+                ),
+                Err(error) => match self.list_graph_chats_page(&current_user_id).await {
+                    Ok(page) if !page.conversations.is_empty() => Ok(page),
+                    _ => Err(error),
+                },
+            }
         })
     }
 
@@ -291,9 +390,12 @@ impl MessageRemote for StartupData {
                     "topic": body["title"],
                     "createdat": body["createdAt"],
                     "picture": picture,
+                    "hidden": body.pointer("/threadProperties/hidden"),
                 },
+                "properties": body["properties"],
                 "members": body["members"],
                 "lastMessage": body["lastMessage"],
+                "lastMessageTimeUtc": body["lastMessageTimeUtc"],
             });
             let mut conversation = map_chat_service_conversation(&record, &current_user_id, 0)
                 .ok_or_else(|| {
@@ -398,10 +500,22 @@ impl MessageRemote for StartupData {
                 .iter()
                 .filter_map(|member| {
                     let id = member["id"].as_str()?;
-                    let user_id = id.strip_prefix("8:orgid:")?;
+                    let user_id = if id
+                        .get(..8)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
+                    {
+                        id[8..].to_ascii_lowercase()
+                    } else if id
+                        .get(..3)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"))
+                    {
+                        id.to_ascii_lowercase()
+                    } else {
+                        return None;
+                    };
                     Some(ChatMember {
                         id: Some(id.to_owned()),
-                        user_id: Some(user_id.to_ascii_lowercase()),
+                        user_id: Some(user_id),
                         display_name: member["displayName"].as_str().map(str::to_owned),
                         email: None,
                         roles: member["role"]
@@ -470,42 +584,64 @@ impl MessageRemote for StartupData {
         current_user_id: String,
     ) -> RemoteFuture<'_, RemoteMessagePage> {
         Box::pin(async move {
-            match self
+            let mut page = match self
                 .chat_service_messages_page(&chat_id, &current_user_id, None, CHAT_PAGE_SIZE)
                 .await
             {
-                Ok(chat_service_page)
-                    if chat_service_page.messages.len() >= CHAT_PAGE_SIZE
-                        || chat_service_page.next_link.is_some() =>
-                {
-                    Ok(chat_service_page)
-                }
-                Ok(mut chat_service_page) => {
-                    match self.graph_messages_page(&chat_id, &current_user_id).await {
-                        Ok(graph_page) if !graph_page.messages.is_empty() => {
-                            let mut seen = chat_service_page
-                                .messages
-                                .iter()
-                                .map(|message| message.id.clone())
-                                .collect::<std::collections::HashSet<_>>();
-                            chat_service_page.messages.extend(
-                                graph_page
-                                    .messages
-                                    .into_iter()
-                                    .filter(|message| seen.insert(message.id.clone())),
-                            );
-                            chat_service_page.next_link =
-                                graph_page.next_link.or(chat_service_page.next_link);
-                        }
-                        _ => {}
-                    }
-                    Ok(chat_service_page)
-                }
+                Ok(page) => page,
                 Err(chat_service_error) => self
                     .graph_messages_page(&chat_id, &current_user_id)
                     .await
-                    .or(Err(chat_service_error)),
+                    .or(Err(chat_service_error))?,
+            };
+            let fill_sparse_page = page.messages.len() < CHAT_PAGE_SIZE && page.next_link.is_none();
+            let recover_cards = page.messages.iter().any(needs_card_recovery);
+            if !fill_sparse_page && !recover_cards {
+                return Ok(page);
             }
+            let graph_page = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.graph_messages_page(&chat_id, &current_user_id),
+            )
+            .await;
+            if let Ok(Ok(graph_page)) = graph_page {
+                let mut matched = std::collections::HashSet::new();
+                for message in graph_page.messages {
+                    let exact = page
+                        .messages
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, current)| {
+                            current.id == message.id && !matched.contains(&current.id)
+                        })
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>();
+                    let candidates = if exact.is_empty() {
+                        page.messages
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, current)| {
+                                !matched.contains(&current.id)
+                                    && same_provider_message(current, &message)
+                            })
+                            .map(|(index, _)| index)
+                            .collect::<Vec<_>>()
+                    } else {
+                        exact
+                    };
+                    if candidates.len() == 1 {
+                        let index = candidates[0];
+                        restore_missing_card_attachments(&mut page.messages[index], message);
+                        matched.insert(page.messages[index].id.clone());
+                    } else if fill_sparse_page && candidates.is_empty() {
+                        page.messages.push(message);
+                    }
+                }
+                if fill_sparse_page {
+                    page.next_link = graph_page.next_link.or(page.next_link);
+                }
+            }
+            Ok(page)
         })
     }
 
@@ -518,7 +654,12 @@ impl MessageRemote for StartupData {
         Box::pin(async move {
             if let Some(cursor) = next_link.strip_prefix(CHAT_MESSAGE_CURSOR_PREFIX) {
                 return self
-                    .chat_service_messages_page(&chat_id, &current_user_id, Some(cursor), CHAT_PAGE_SIZE)
+                    .chat_service_messages_page(
+                        &chat_id,
+                        &current_user_id,
+                        Some(cursor),
+                        CHAT_PAGE_SIZE,
+                    )
                     .await;
             }
             let route = format!("/chats/{}/messages", urlencoding_segment(&chat_id));

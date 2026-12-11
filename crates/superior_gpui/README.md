@@ -6,23 +6,25 @@ Use Rust estável 1.100 ou mais recente (`rustup update stable`). O
 [GPUI 0.3.0](https://github.com/zed-industries/gpui/releases/tag/v0.3.0)
 usa APIs da biblioteca padrão estabilizadas no Rust 1.100.
 
-Execute o launcher pela raiz do repositório. Por padrão, ele inicia o watcher
-do GPUI com hot patch:
+Execute o launcher pela raiz do repositório. Por padrão, ele entra em
+`crates/superior_gpui`, exporta `CARGO_TARGET_DIR` para `crates/target` e
+executa `SUPERIOR_TROUTER_TRACE=1 cargo run --bin superior-teams-gpui` para
+reaproveitar os artefatos já compilados:
 
 ```sh
 ./crates/superior_gpui/dev
 ```
 
-Também pode ser chamado como `./dev` de dentro deste crate. Para rodar sem
-watcher, use `--no-watch` (ou `cargo run` diretamente):
+Também pode ser chamado como `./dev` de dentro deste crate. Para desativar
+`SUPERIOR_TROUTER_TRACE`, use `--no-trace` (ou `SUPERIOR_TROUTER_TRACE=0`):
 
 ```sh
-./crates/superior_gpui/dev --no-watch
+./crates/superior_gpui/dev --no-trace
 ```
 
 ## Hot reload
 
-Com o [dx 0.7.10](https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10) no `PATH`, o modo padrão equivale a `--watch`. Essa flag e `--hot-reload` também podem ser passadas explicitamente:
+Com o [dx 0.7.10](https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10) no `PATH`, passe `--watch` ou `--hot-reload` para iniciar o watcher do GPUI com hot patch (usando o mesmo `CARGO_TARGET_DIR`):
 
 ```sh
 ./crates/superior_gpui/dev --watch

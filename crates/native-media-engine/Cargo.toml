@@ -19,3 +19,11 @@ crossbeam-queue = "0.3.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Trim DWARF debug info so dev/test builds stay compact and link quickly while
+# preserving file:line backtraces on workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+

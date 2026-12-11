@@ -96,6 +96,7 @@ pub(super) struct GraphPreview {
 #[serde(rename_all = "camelCase")]
 pub(super) struct GraphViewpoint {
     pub(super) last_message_read_date_time: Option<String>,
+    pub(super) is_hidden: Option<bool>,
 }
 
 #[derive(Deserialize)]

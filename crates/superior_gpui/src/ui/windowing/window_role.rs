@@ -63,6 +63,13 @@ impl WindowRole {
                 modality: WindowModality::ApplicationModal,
                 topmost: false,
             },
+            // A macOS preview is an independent window. Minimizing it must
+            // leave the main window usable and let the user restore it there.
+            Self::MeetingPrejoin if cfg!(target_os = "macos") => WindowRelationship {
+                transient_owner: None,
+                modality: WindowModality::Modeless,
+                topmost: false,
+            },
             Self::MeetingPrejoin => WindowRelationship {
                 transient_owner: Some(Self::Main),
                 modality: WindowModality::ApplicationModal,

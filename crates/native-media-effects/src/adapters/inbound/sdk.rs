@@ -1,4 +1,4 @@
-//! High-level ergonomic SDK for Superior Teams and Rust applications.
+//! High-level ergonomic SDK for Rust applications.
 
 use std::sync::Arc;
 
@@ -124,8 +124,13 @@ impl NativeMediaEffects {
     /// `VideoProcessor` trait.
     pub fn create_video_pipeline(&self) -> Result<VideoEffectsProcessor, EffectsError> {
         let caps = self.coordinator.capabilities();
-        let segmenter = bootstrap::build_segmenter(&caps);
-        let compositor = bootstrap::build_compositor(&caps);
+        let preference = self.coordinator.preference();
+        let quality = self.coordinator.quality_profile();
+        let fallback_enabled = self.coordinator.fallback_enabled();
+        let segmenter =
+            bootstrap::build_segmenter_with_policy(&caps, preference, quality, fallback_enabled)?;
+        let compositor =
+            bootstrap::build_compositor_with_policy(&caps, preference, fallback_enabled)?;
         let orchestrator = VideoPipelineOrchestrator::new(
             segmenter,
             compositor,

@@ -129,6 +129,7 @@ impl MeetingView {
         let camera_on = self.prejoin.read_with(cx, |view, _| view.camera_on);
         self.prejoin.update(cx, |view, cx| {
             view.visible = false;
+            view.camera_preview_image = None;
             cx.notify();
         });
         self.live.update(cx, |view, cx| {
@@ -225,7 +226,7 @@ impl MeetingView {
         let screen_state = self.screen_state.clone();
         let action_handler = self.action_handler.clone();
         self.effects_panel.update(cx, move |panel, _| {
-            panel.set_context_action_handler(move |action, cx| match action {
+            panel.set_context_action_handler(move |action, panel, cx| match action {
                 MeetingEffectsAction::SelectBackground(selected_background) => {
                     *shared_background.borrow_mut() = selected_background.clone();
                     let prejoin_background = selected_background.clone();
@@ -275,14 +276,13 @@ impl MeetingView {
                 MeetingEffectsAction::ToggleAdjustment(adjustment) => {
                     let (name, enabled) = match adjustment {
                         super::CameraAdjustment::AutoFraming => {
-                            ("auto_framing".to_owned(), cx.entity().read(cx).auto_framing)
+                            ("auto_framing".to_owned(), panel.auto_framing)
                         }
-                        super::CameraAdjustment::AdjustBrightness => (
-                            "brightness".to_owned(),
-                            cx.entity().read(cx).adjust_brightness,
-                        ),
+                        super::CameraAdjustment::AdjustBrightness => {
+                            ("brightness".to_owned(), panel.adjust_brightness)
+                        }
                         super::CameraAdjustment::SoftFocus => {
-                            ("soft_focus".to_owned(), cx.entity().read(cx).soft_focus)
+                            ("soft_focus".to_owned(), panel.soft_focus)
                         }
                     };
                     if let Some(handler) = &action_handler {
@@ -301,6 +301,21 @@ impl MeetingView {
                             }
                         };
                         handler(action);
+                        if adjustment == super::CameraAdjustment::SoftFocus && enabled {
+                            let strength_action = match screen_state.get() {
+                                MeetingScreen::Prejoin => MeetingViewAction::Prejoin(
+                                    MeetingPrejoinAction::SetSoftFocusStrength(
+                                        panel.soft_focus_strength,
+                                    ),
+                                ),
+                                MeetingScreen::Live => MeetingViewAction::Live(
+                                    MeetingLiveAction::SetSoftFocusStrength(
+                                        panel.soft_focus_strength,
+                                    ),
+                                ),
+                            };
+                            handler(strength_action);
+                        }
                     }
                 }
                 MeetingEffectsAction::SetSoftFocusStrength(strength) => {

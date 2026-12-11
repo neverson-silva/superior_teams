@@ -49,6 +49,38 @@ impl<R: MessageRemote> MessageEngine<R> {
             .map(|(_, changed)| changed)
     }
 
+    /// Upserts a complete message decoded inline from a Trouter push frame
+    /// directly into Turso and refreshes the cached latest page with ZERO
+    /// extra HTTP requests.
+    pub async fn apply_inline_message(&self, mut message: Message) -> Result<MessagePage, AppError> {
+        let chat_id = message.chat_id.clone();
+        let current_user_id = self.display_user().await.unwrap_or_default();
+        if !current_user_id.is_empty() && message.delivery_state != "system" {
+            message.is_mine = message
+                .sender_id
+                .as_deref()
+                .is_some_and(|sender| same_user(sender, &current_user_id));
+        }
+        let preview = message_preview(&message);
+        let activity_at = message.created_at.clone();
+        self.database.save_graph_messages(vec![message]).await?;
+        if !preview.is_empty()
+            && let Some(mut chat) = self.database.conversation_by_id(chat_id.clone()).await?
+        {
+            let should_advance = chat
+                .last_message_at
+                .as_deref()
+                .is_none_or(|prev| activity_at.as_str() >= prev);
+            if should_advance {
+                chat.preview = preview;
+                chat.last_message_at = Some(activity_at.clone());
+                chat.effective_activity_at = Some(activity_at);
+                let _ = self.database.save_conversations(vec![chat]).await;
+            }
+        }
+        self.local_latest_page(chat_id).await
+    }
+
     pub(super) async fn sync_chat_with_policy(
         &self,
         chat_id: String,
@@ -174,6 +206,13 @@ impl<R: MessageRemote> MessageEngine<R> {
                 .await?;
             classify_messages(&mut latest, &current_user_id);
             self.cache_messages(&latest.items);
+            changed |= self
+                .reconcile_direct_chat_identity(
+                    &chat_id,
+                    &current_user_id,
+                    &latest.items,
+                )
+                .await?;
             if let Some(message) = latest.items.last() {
                 let preview = message_preview(message);
                 if !preview.trim().is_empty() {
@@ -192,6 +231,76 @@ impl<R: MessageRemote> MessageEngine<R> {
         result
     }
 
+    async fn reconcile_direct_chat_identity(
+        &self,
+        chat_id: &str,
+        current_user_id: &str,
+        messages: &[Message],
+    ) -> Result<bool, AppError> {
+        let Some(mut conversation) = self.database.conversation_by_id(chat_id.to_owned()).await?
+        else {
+            return Ok(false);
+        };
+        if conversation.chat_type != "oneOnOne" {
+            return Ok(false);
+        }
+        let Some(message) = messages
+            .iter()
+            .filter(|message| {
+                !message.is_mine
+                    && !message
+                        .sender_id
+                        .as_deref()
+                        .is_some_and(|sender| same_user(sender, current_user_id))
+                    && !message.sender_name.trim().is_empty()
+                    && !message.sender_name.eq_ignore_ascii_case("Microsoft Teams")
+            })
+            .max_by(|left, right| left.created_at.cmp(&right.created_at))
+        else {
+            return Ok(false);
+        };
+
+        let placeholder_title = conversation.title.trim().eq_ignore_ascii_case("Chat individual")
+            || conversation.title.contains("⟪i18n:chat-list.directChat⟫");
+        let mut changed = false;
+        if placeholder_title {
+            conversation.title.clone_from(&message.sender_name);
+            changed = true;
+        }
+        if let Some(sender_id) = message
+            .sender_id
+            .as_deref()
+            .filter(|sender| !same_user(sender, current_user_id))
+        {
+            if let Some(peer) = conversation.avatar_members.first_mut() {
+                if same_user(&peer.user_id, sender_id) {
+                    if peer.display_name.as_deref() != Some(message.sender_name.as_str()) {
+                        peer.display_name = Some(message.sender_name.clone());
+                        changed = true;
+                    }
+                } else if peer.display_name.as_deref().is_none_or(str::is_empty)
+                    || placeholder_title
+                {
+                    peer.user_id = sender_id.to_owned();
+                    peer.display_name = Some(message.sender_name.clone());
+                    changed = true;
+                }
+            } else {
+                conversation
+                    .avatar_members
+                    .push(crate::domain::message::ConversationParticipant {
+                        user_id: sender_id.to_owned(),
+                        display_name: Some(message.sender_name.clone()),
+                    });
+                changed = true;
+            }
+        }
+        if changed {
+            self.database.save_conversations(vec![conversation]).await?;
+        }
+        Ok(changed)
+    }
+
     pub(super) async fn fresh_local_page_without_generic_member_events(
         &self,
         chat_id: String,
@@ -205,6 +314,13 @@ impl<R: MessageRemote> MessageEngine<R> {
         }
         let page = self.local_latest_page(chat_id).await?;
         if page.items.iter().any(has_generic_member_event_target) {
+            return Ok(None);
+        }
+        if page.items.iter().any(|message| {
+            message
+                .content
+                .needs_card_attachment_recovery(&message.body)
+        }) {
             return Ok(None);
         }
         Ok(Some(page))

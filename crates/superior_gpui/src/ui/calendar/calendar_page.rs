@@ -202,6 +202,7 @@ pub struct CalendarPage {
     timeline_initialized: bool,
     mini_month_offset: i32,
     pub categories: Vec<String>,
+    pub live_meeting_threads: std::collections::HashSet<String>,
     pub last_intent: Option<CalendarIntent>,
     action_handler: Option<Rc<dyn Fn(CalendarIntent)>>,
 }
@@ -250,6 +251,7 @@ impl CalendarPage {
                 "Azul".into(),
                 "Roxo".into(),
             ],
+            live_meeting_threads: std::collections::HashSet::new(),
             last_intent: None,
             action_handler: None,
         }
@@ -1068,6 +1070,21 @@ impl CalendarPage {
             })
     }
 
+    pub fn set_live_meeting_threads(
+        &mut self,
+        threads: std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_meeting_threads != threads {
+            self.live_meeting_threads = threads;
+            cx.notify();
+        }
+    }
+
+    fn is_event_live(&self, event: &CalendarEvent) -> bool {
+        !event.chat_target.is_empty() && self.live_meeting_threads.contains(&event.chat_target)
+    }
+
     fn event_chip(
         &self,
         event: &CalendarEvent,
@@ -1116,6 +1133,9 @@ impl CalendarPage {
             event.start_time.clone()
         };
         let title_line = display_title.clone();
+        let is_live = self.is_event_live(event);
+        let live_join_id = event.event_id.clone();
+        let live_join_url = event.join_url.clone();
         let detail_line = if repeated {
             format!("{event_time} · Série")
         } else {
@@ -1247,14 +1267,81 @@ impl CalendarPage {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        calendar_event_title_view(title_line, t, 12., event.cancelled)
-                            .font_weight(gpui::FontWeight::BOLD),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                                    calendar_event_title_view(title_line, t, 12., event.cancelled)
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .whitespace_nowrap()
+                                        .text_ellipsis(),
+                                ),
+                            )
+                            .when(is_live, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x13a10e))
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child("AO VIVO"),
+                                )
+                            }),
                     )
                     .child(if content_height >= 36. {
                         div()
-                            .text_size(px(10.))
-                            .text_color(rgb(t.muted))
-                            .child(detail_line)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.muted))
+                                    .child(detail_line),
+                            )
+                            .when(is_live && !live_join_url.is_empty(), |row| {
+                                let join_id = live_join_id.clone();
+                                let join_url = live_join_url.clone();
+                                row.child(
+                                    div()
+                                        .id(format!("calendar-live-join-{join_id}"))
+                                        .flex_none()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(t.brand))
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.emit(
+                                                    CalendarIntent::JoinEvent {
+                                                        event_id: join_id.clone(),
+                                                        join_url: join_url.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Ingressar"),
+                                )
+                            })
                     } else {
                         div()
                     })
@@ -2839,6 +2926,9 @@ impl CalendarPage {
         let context_id = id.clone();
         let context_title = title.clone();
         let selected = self.sidebar_selected(&id, &title, date);
+        let is_live = self.is_event_live(event);
+        let live_join_id = id.clone();
+        let live_join_url = event.join_url.clone();
         let time = format!(
             "{} – {}{}",
             event.start_time,
@@ -2912,13 +3002,66 @@ impl CalendarPage {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(t.text))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(localize_calendar_event_title(&event.title, self.locale)),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(t.text))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(localize_calendar_event_title(&event.title, self.locale)),
+                            )
+                            .when(is_live, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x13a10e))
+                                        .text_size(px(9.))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child("AO VIVO"),
+                                )
+                            })
+                            .when(is_live && !live_join_url.is_empty(), |row| {
+                                let join_id = live_join_id.clone();
+                                let join_url = live_join_url.clone();
+                                row.child(
+                                    div()
+                                        .id(format!("calendar-sidebar-live-join-{join_id}"))
+                                        .flex_none()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(t.brand))
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.emit(
+                                                    CalendarIntent::JoinEvent {
+                                                        event_id: join_id.clone(),
+                                                        join_url: join_url.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child("Ingressar"),
+                                )
+                            }),
                     )
                     .child(
                         div()

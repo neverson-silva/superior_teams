@@ -22,15 +22,19 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite::Message,
 };
 
-use crate::{auth::AuthService, errors::AppError};
+use crate::{
+    auth::AuthService,
+    errors::AppError,
+    infrastructure::remote::{
+        teams::{AuthzRegionCache, incoming_call::build_acceptance_acknowledgement},
+        teams_realtime::{RealtimeHubHandle, TrouterCallbackReply},
+    },
+};
 
 const REGISTRAR: &str = "https://teams.cloud.microsoft/registrar/prod/V2/registrations";
-const AUTHZ: &str = "https://teams.cloud.microsoft/api/authsvc/v1.0/authz";
 const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
 const IC3_RESOURCE: &str = "https://ic3.teams.office.com";
 const IC3_SCOPE: &str = "Teams.AccessAsUser.All";
-const SPACES_RESOURCE: &str = "https://api.spaces.skype.com";
-const SPACES_SCOPE: &str = "authorization.readwrite";
 const DEFAULT_HOST: &str = "go-eu.trouter.teams.microsoft.com";
 const UI_VERSION: &str = "1415/26091712213";
 const CLIENT_VERSION: &str = "2026.36.01.1";
@@ -53,12 +57,17 @@ pub struct MeetingCallback {
 }
 
 /// One authenticated Teams endpoint that routes callback requests to the call.
+///
+/// Prefers multiplexing `callAgent/{call_id}/` callbacks over the persistent
+/// [`RealtimeHubHandle`] (zero extra WebSocket) and falls back cleanly to a
+/// dedicated Trouter socket only when the hub is not connected.
 pub struct MeetingRealtime {
     pub endpoint_id: String,
     pub surl: String,
     pub callbacks: mpsc::Receiver<MeetingCallback>,
     stop: Option<oneshot::Sender<()>>,
     driver: Option<tokio::task::JoinHandle<()>>,
+    multiplexed_cleanup: Option<(RealtimeHubHandle, String)>,
 }
 
 struct Connection {
@@ -73,11 +82,97 @@ struct Connection {
 }
 
 impl MeetingRealtime {
+    /// Multiplexes `route_prefix` (`callAgent/{call_id}/`) on the persistent
+    /// `TeamsRealtimeHub` whenever connected; falls back to a dedicated socket
+    /// only if the hub is offline.
+    pub async fn open_multiplexed_or_dedicated(
+        auth: AuthService,
+        authz_cache: AuthzRegionCache,
+        hub: Option<RealtimeHubHandle>,
+        route_prefix: String,
+    ) -> Result<Self, AppError> {
+        if let Some(hub) = hub
+            && let Some((endpoint_id, surl)) = hub.active_endpoint().await
+            && !endpoint_id.is_empty()
+            && !surl.is_empty()
+        {
+            return Ok(Self::from_multiplexed_hub(
+                hub,
+                endpoint_id,
+                surl,
+                route_prefix,
+            ));
+        }
+        Self::open_dedicated(auth, authz_cache).await
+    }
+
+    pub fn from_multiplexed_hub(
+        hub: RealtimeHubHandle,
+        endpoint_id: String,
+        surl: String,
+        route_prefix: String,
+    ) -> Self {
+        let (hub_tx, mut hub_rx) = mpsc::channel(64);
+        let (callback_tx, callbacks) = mpsc::channel(64);
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        hub.register_call_route(route_prefix.clone(), hub_tx);
+        let driver = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    maybe_cb = hub_rx.recv() => {
+                        let Some(cb) = maybe_cb else { break };
+                        if let Some(reply_tx) = cb.reply {
+                            let reply = if cb.path.ends_with("/call/acceptance/")
+                                || cb.path.ends_with("/call/acceptance")
+                            {
+                                TrouterCallbackReply {
+                                    status: 200,
+                                    body: build_acceptance_acknowledgement(&cb.path, &cb.surl)
+                                        .to_string(),
+                                    extra_headers: std::collections::HashMap::new(),
+                                }
+                            } else {
+                                TrouterCallbackReply::default()
+                            };
+                            let _ = reply_tx.send(reply);
+                        }
+                        if callback_tx
+                            .send(MeetingCallback {
+                                path: cb.path,
+                                body: cb.body,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint_id,
+            surl,
+            callbacks,
+            stop: Some(stop_tx),
+            driver: Some(driver),
+            multiplexed_cleanup: Some((hub, route_prefix)),
+        }
+    }
+
     pub async fn open(auth: AuthService) -> Result<Self, AppError> {
+        Self::open_dedicated(auth, AuthzRegionCache::new()).await
+    }
+
+    async fn open_dedicated(
+        auth: AuthService,
+        authz_cache: AuthzRegionCache,
+    ) -> Result<Self, AppError> {
         let (callback_tx, callbacks) = mpsc::channel(64);
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let driver = tokio::spawn(run(auth, callback_tx, endpoint_tx, stop_rx));
+        let driver = tokio::spawn(run(auth, authz_cache, callback_tx, endpoint_tx, stop_rx));
         let (endpoint_id, surl) = timeout(SIGNALING_TIMEOUT, endpoint_rx)
             .await
             .map_err(|_| {
@@ -99,10 +194,14 @@ impl MeetingRealtime {
             callbacks,
             stop: Some(stop_tx),
             driver: Some(driver),
+            multiplexed_cleanup: None,
         })
     }
 
     pub async fn close(mut self) {
+        if let Some((hub, prefix)) = self.multiplexed_cleanup.take() {
+            hub.unregister_call_route(prefix);
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -114,6 +213,9 @@ impl MeetingRealtime {
 
 impl Drop for MeetingRealtime {
     fn drop(&mut self) {
+        if let Some((hub, prefix)) = self.multiplexed_cleanup.take() {
+            hub.unregister_call_route(prefix);
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -122,16 +224,14 @@ impl Drop for MeetingRealtime {
 
 async fn run(
     auth: AuthService,
+    authz_cache: AuthzRegionCache,
     callbacks: mpsc::Sender<MeetingCallback>,
     endpoint: oneshot::Sender<Result<(String, String), String>>,
     mut stop: oneshot::Receiver<()>,
 ) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = crate::infrastructure::remote::shared_http_client();
     let mut endpoint = Some(endpoint);
-    let connection = connect(&auth, &client).await;
+    let connection = connect(&auth, &authz_cache).await;
     let mut connection = match connection {
         Ok(connection) => connection,
         Err(error) => {
@@ -186,13 +286,20 @@ async fn run(
     }
 }
 
-async fn connect(auth: &AuthService, client: &reqwest::Client) -> Result<Connection, String> {
+async fn connect(
+    auth: &AuthService,
+    authz_cache: &AuthzRegionCache,
+) -> Result<Connection, String> {
     let token = auth
         .access_token(IC3_RESOURCE, IC3_SCOPE)
         .await
         .map_err(|error| format!("token IC3: {}", short(&error.message)))?;
-    let host = resolve_host(auth, client)
+    let host = authz_cache
+        .get(auth)
         .await
+        .ok()
+        .and_then(|snap| snap.calling_trouter_host)
+        .filter(|h| is_trouter_host(h))
         .unwrap_or_else(|| DEFAULT_HOST.to_owned());
     let endpoint_id = uuid::Uuid::new_v4().to_string();
     let url = socket_url(&host, &endpoint_id);
@@ -210,31 +317,6 @@ async fn connect(auth: &AuthService, client: &reqwest::Client) -> Result<Connect
         last_frame: Instant::now(),
         ack_id: 0,
     })
-}
-
-async fn resolve_host(auth: &AuthService, client: &reqwest::Client) -> Option<String> {
-    let token = auth
-        .access_token(SPACES_RESOURCE, SPACES_SCOPE)
-        .await
-        .ok()?;
-    let response = client
-        .post(AUTHZ)
-        .bearer_auth(token)
-        .header("Origin", TEAMS_ORIGIN)
-        .header("X-MS-Migration", "True")
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let body: Value = response.json().await.ok()?;
-    let url = body
-        .pointer("/regionGtms/calling_trouterUrl")
-        .and_then(Value::as_str)?;
-    let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?;
-    is_trouter_host(host).then(|| host.to_owned())
 }
 
 async fn open_socket(
@@ -550,4 +632,60 @@ fn now_ms() -> i64 {
 
 fn short(value: &str) -> String {
     value.chars().take(120).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::remote::teams_realtime::{
+        RealtimeCommand, TrouterCallCallback, command_channel,
+    };
+
+    #[tokio::test]
+    async fn multiplexed_meeting_realtime_routes_callbacks_acknowledges_acceptance_and_unregisters() {
+        let (hub, mut cmd_rx) = command_channel();
+        let mut realtime = MeetingRealtime::from_multiplexed_hub(
+            hub,
+            "ep-shared".into(),
+            "https://trouter.example/v4/f/surl".into(),
+            "callAgent/call-42/".into(),
+        );
+
+        let sender = match cmd_rx.recv().await {
+            Some(RealtimeCommand::RegisterCallRoute { prefix, sender }) => {
+                assert_eq!(prefix, "callAgent/call-42/");
+                sender
+            }
+            other => panic!("expected RegisterCallRoute, got {other:?}"),
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        sender
+            .send(TrouterCallCallback {
+                id: 77,
+                path: "callAgent/call-42/t1/call/acceptance/".into(),
+                surl: "https://trouter.example/v4/f/surl".into(),
+                headers: json!({}),
+                body: json!({"callAcceptance": {"ok": true}}),
+                reply: Some(reply_tx),
+            })
+            .await
+            .unwrap();
+
+        let reply = reply_rx.await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.contains("callAcceptanceAcknowledgement"));
+
+        let delivered = realtime.callbacks.recv().await.expect("delivered callback");
+        assert_eq!(delivered.path, "callAgent/call-42/t1/call/acceptance/");
+        assert_eq!(delivered.body["callAcceptance"]["ok"], Value::Bool(true));
+
+        realtime.close().await;
+        match cmd_rx.recv().await {
+            Some(RealtimeCommand::UnregisterCallRoute { prefix }) => {
+                assert_eq!(prefix, "callAgent/call-42/");
+            }
+            other => panic!("expected UnregisterCallRoute on close, got {other:?}"),
+        }
+    }
 }

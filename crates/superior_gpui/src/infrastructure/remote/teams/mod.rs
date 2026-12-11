@@ -53,7 +53,7 @@ const CHAT_SERVICE_ROOT: &str =
 const CHAT_SERVICE_ORIGIN: &str = "https://teams.cloud.microsoft";
 const CHAT_SERVICE_RESOURCE: &str = "https://ic3.teams.office.com";
 const CHAT_SERVICE_SCOPE: &str = "Teams.AccessAsUser.All";
-const CHAT_SERVICE_PROFILE_URL: &str = "https://teams.cloud.microsoft/api/mt/emea/beta/users/fetchShortProfile?isMailAddress=false&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true";
+const CHAT_SERVICE_PROFILE_URL: &str = "https://teams.cloud.microsoft/api/mt/emea/beta/users/fetchShortProfile?isMailAddress=false&enableGuest=true&includeIBBarredUsers=true&skypeTeamsInfo=true&includeBots=true";
 const CHAT_SECTIONS_RESOURCE: &str = "https://chatsvcagg.teams.microsoft.com";
 const CHAT_SECTIONS_SCOPE: &str = "user_impersonation";
 const CHAT_SECTIONS_URL: &str = "https://teams.cloud.microsoft/api/csa/emea/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true&supportsSliceItems=true";
@@ -66,12 +66,11 @@ const CHAT_SERVICE_MAX_RETRY: std::time::Duration = std::time::Duration::from_se
 const PROFILE_PHOTO_SCOPE: &str = "User.ReadBasic.All";
 const PROFILE_PHOTO_LIMIT: usize = 1_400_000;
 const MAX_UNREAD_CHAT_PAGES: usize = 10;
-const MEET_NOW_AUTHZ_URL: &str = "https://teams.microsoft.com/api/authsvc/v1.0/authz";
 const MEET_NOW_PATH: &str = "beta/me/calendarEvents/privateMeeting/schedulingService/create";
 const MEET_NOW_CLIENT_VERSION: &str = "1415/26091712213";
 const MEET_NOW_DEFAULT_MIDDLE_TIER: &str = "https://teams.cloud.microsoft/api/mt/emea";
-const SPACES_AUTHZ_SCOPE: &str = "authorization.readwrite";
 const TEAMS_MEDIA_AUTHZ_URL: &str = "https://teams.microsoft.com/api/authsvc/v1.0/authz";
+const TEAMS_MEDIA_AUTHZ_SCOPE: &str = "authorization.readwrite";
 const MESSAGE_IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CHAT_FILE_CHUNK_BYTES: usize = 327_680 * 4;
 const MAX_CHAT_FILE_BYTES: u64 = 250 * 1024 * 1024;
@@ -103,12 +102,14 @@ pub struct StartupData {
     http: reqwest::Client,
     media_http: reqwest::Client,
     media_token_cache: TeamsMediaTokenCache,
+    authz_cache: AuthzRegionCache,
 }
 
 pub struct StartupBootstrap {
     pub database: Database,
     pub profile: CurrentUserProfile,
     pub conversations: Vec<Conversation>,
+    pub hidden_chat_ids: HashSet<String>,
     pub chat_sections: Vec<ChatSection>,
     pub local_snapshot_ready: bool,
     pub selected_chat_id: Option<String>,
@@ -122,6 +123,8 @@ pub struct StartupBootstrap {
     pub presence_updates_json: String,
     pub initial_presence_refresh_ids: Vec<String>,
     pub current_user_photo: String,
+    pub chat_unread_count: usize,
+    pub activity_feed_snapshot: crate::application::activity_badge::ActivityFeedSnapshot,
 }
 
 use self::calendar_mapping::*;
@@ -130,11 +133,18 @@ use avatars::graph_current_user_photo_url;
 use catalog_mapping::*;
 use file_upload::*;
 
+pub use authz_cache::{AuthzRegionCache, AuthzSnapshot};
 pub use avatars::{
     chat_avatar_ids, chat_avatar_ids_all, chat_avatar_ids_with_current_user,
     chat_custom_avatars_json, chat_presence_ids, chat_presence_ids_with_current_user,
-    chat_profiles_for_members_json, chat_profiles_json, chat_profiles_json_with_current_user,
-    conversations_json, is_meeting_conversation, presence_updates_json, profile_photo_key,
+    chat_profile_photo_updates_json, chat_profiles_for_members_json, chat_profiles_json,
+    chat_profiles_json_with_current_user, conversations_json, is_meeting_conversation,
+    presence_updates_json, profile_photo_key,
+};
+pub use calendar_delta::{CalendarDeltaBatch, CalendarPushSource, TrouterCalendarPushSource};
+pub use incoming_call::{
+    ActiveRingEvent, AttachedCallLinks, EVT_GROUP_VIDEO_CALL, EVT_TEAMS_CALL,
+    IncomingCallNotification, RingEndReason, RingStateMachine,
 };
 #[cfg(test)]
 use chat_sections::plan_chat_section_change;
@@ -150,8 +160,11 @@ pub use serialization::messages_json;
 #[path = "../../../../tests/unit/startup_data.rs"]
 mod tests;
 
+pub mod activity_feed;
+pub mod authz_cache;
 mod avatars;
 mod calendar;
+pub mod calendar_delta;
 mod calendar_mapping;
 mod catalog;
 mod catalog_mapping;
@@ -162,8 +175,19 @@ mod chat_service;
 mod chat_service_messages;
 mod file_upload;
 mod graph_catalog;
+pub mod incoming_call;
 mod meeting;
 mod message_media;
 mod messages;
 mod models;
 mod serialization;
+
+/// Maps an inline ChatSvc/Trouter `resource` JSON object directly into a domain
+/// [`Message`] without performing an additional HTTP fetch.
+pub fn parse_inline_trouter_message(
+    chat_id: &str,
+    current_user_id: &str,
+    resource: &Value,
+) -> Option<Message> {
+    catalog_mapping::map_chat_service_message(chat_id, current_user_id, resource)
+}

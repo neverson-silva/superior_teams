@@ -4,7 +4,7 @@ use superiorteams_media_core::audio::AudioBlock;
 use superiorteams_media_core::frame::VideoFrame;
 
 use crate::domain::audio::AudioEffectsConfig;
-use crate::domain::compute::{CapabilityReport, HardwareBackend};
+use crate::domain::compute::{CapabilityReport, HardwareBackend, QualityProfile};
 use crate::domain::errors::EffectsError;
 use crate::domain::video::VideoEffectsConfig;
 
@@ -48,9 +48,10 @@ impl SegmentationMask {
     }
 }
 
-/// Outbound port for person segmentation (Apple Vision, Core ML, ONNX Runtime, CPU).
+/// Outbound port for person segmentation (cross-platform `tract-onnx`, Apple Vision, CPU).
 pub trait PersonSegmentationPort: Send {
     fn backend(&self) -> HardwareBackend;
+    fn set_quality(&mut self, _quality: QualityProfile) {}
     fn segment(&mut self, frame: &VideoFrame) -> Result<SegmentationMask, EffectsError>;
     fn reset(&mut self);
 }

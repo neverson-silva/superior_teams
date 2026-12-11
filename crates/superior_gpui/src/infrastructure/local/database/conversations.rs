@@ -1,6 +1,67 @@
 use super::*;
 
+const ACTIVITY_FEED_SNAPSHOT_KEY: &str = "activity_feed_snapshot_v1";
+
 impl Database {
+    pub async fn unread_non_muted_chat_count(&self) -> Result<usize, AppError> {
+        self.run_named("unread_non_muted_chat_count", |connection| {
+            let count = connection.query_row(
+                "SELECT COUNT(*)
+                 FROM conversations c
+                 WHERE c.id <> '48:notifications'
+                   AND c.is_hidden=0
+                   AND c.is_hidden_by_provider=0
+                   AND c.chat_type NOT IN ('channel','pending')
+                   AND COALESCE(c.is_unread,0) != 0
+                   AND COALESCE(
+                         (SELECT preference.is_muted
+                          FROM conversation_preferences preference
+                          WHERE preference.chat_id=c.id),
+                         0
+                       ) = 0",
+                (),
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+
+    pub async fn cached_activity_feed_snapshot(
+        &self,
+    ) -> Result<crate::application::activity_badge::ActivityFeedSnapshot, AppError> {
+        self.run_named("cached_activity_feed_snapshot", |connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key=?1",
+                    [ACTIVITY_FEED_SNAPSHOT_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .and_then(|value| serde_json::from_str(&value).ok())
+                .unwrap_or_default())
+        })
+        .await
+    }
+
+    pub async fn save_activity_feed_snapshot(
+        &self,
+        snapshot: crate::application::activity_badge::ActivityFeedSnapshot,
+    ) -> Result<(), AppError> {
+        let encoded = serde_json::to_string(&snapshot)
+            .map_err(|error| AppError::new("activity_cache_encode", error.to_string()))?;
+        self.run_named("save_activity_feed_snapshot", move |connection| {
+            connection.execute(
+                "INSERT INTO app_metadata(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [ACTIVITY_FEED_SNAPSHOT_KEY, encoded.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_conversation_muted(
         &self,
         chat_id: String,
@@ -28,7 +89,7 @@ impl Database {
         self.run(|connection| {
             let count = connection.query_row(
                 "SELECT COUNT(*) FROM conversations
-                 WHERE is_hidden=0 AND chat_type NOT IN ('channel','pending')",
+                 WHERE is_hidden=0 AND is_hidden_by_provider=0 AND chat_type NOT IN ('channel','pending')",
                 (),
                 |row| row.get::<_, i64>(0),
             )?;
@@ -44,8 +105,8 @@ impl Database {
         self.run(|connection| {
             connection.query_row(
                 "SELECT COUNT(*),
-                        SUM(CASE WHEN is_hidden=0 AND chat_type NOT IN ('channel','pending') THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN is_hidden!=0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN is_hidden=0 AND is_hidden_by_provider=0 AND chat_type NOT IN ('channel','pending') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN is_hidden!=0 OR is_hidden_by_provider!=0 THEN 1 ELSE 0 END),
                         SUM(CASE WHEN lower(trim(chat_type))='meeting' AND lower(substr(id,1,11))='19:meeting_' THEN 1 ELSE 0 END),
                         SUM(CASE WHEN lower(trim(chat_type))='meeting' AND lower(substr(id,1,11))!='19:meeting_' THEN 1 ELSE 0 END)
                  FROM conversations",
@@ -74,7 +135,7 @@ impl Database {
             let limit = limit.clamp(1, 100) as i64;
             let offset = offset.min(i64::MAX as usize) as i64;
             let sql = conversation_select_sql(
-                "WHERE c.is_hidden=0 AND c.chat_type NOT IN ('channel','pending')
+                "WHERE c.is_hidden=0 AND c.is_hidden_by_provider=0 AND c.chat_type NOT IN ('channel','pending')
                  ORDER BY (c.sidebar_activity_at IS NULL),c.sidebar_activity_at DESC,
                           (c.catalog_order IS NULL),c.catalog_order,c.id
                  LIMIT ?1 OFFSET ?2",
@@ -107,7 +168,7 @@ impl Database {
             let limit = limit.clamp(1, 100) as i64;
             let offset = offset.min(i64::MAX as usize) as i64;
             let sql = conversation_select_sql(
-                "WHERE c.is_hidden=0 AND c.chat_type='meeting'
+                "WHERE c.is_hidden=0 AND c.is_hidden_by_provider=0 AND c.chat_type='meeting'
                  ORDER BY (c.sidebar_activity_at IS NULL),c.sidebar_activity_at DESC,
                           (c.catalog_order IS NULL),c.catalog_order,c.id
                  LIMIT ?1 OFFSET ?2",
@@ -131,6 +192,21 @@ impl Database {
         .await
     }
 
+    pub async fn list_reconciled_conversations(&self) -> Result<Vec<Conversation>, AppError> {
+        self.run_named("list_reconciled_conversations", |connection| {
+            // The first catalog page moves older ranks above this threshold.
+            let sql = conversation_select_sql(
+                "WHERE c.is_hidden=0 AND c.is_hidden_by_provider=0
+                   AND c.chat_type NOT IN ('channel','pending') AND c.catalog_order < 1000000
+                 ORDER BY c.sidebar_activity_at DESC,c.catalog_order,c.id",
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map((), conversation_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     /// Returns only the next small reconciliation batch. The background
     /// sweep rotates by id, so it does not need to materialize every chat id
     /// just to choose a handful of rows.
@@ -141,7 +217,7 @@ impl Database {
         limit: usize,
     ) -> Result<(Vec<String>, bool), AppError> {
         self.run(move |connection| {
-            const CHAT_FILTER: &str = "is_hidden=0 AND chat_type NOT IN ('channel','pending') AND id != '48:notes'";
+            const CHAT_FILTER: &str = "is_hidden=0 AND is_hidden_by_provider=0 AND chat_type NOT IN ('channel','pending') AND id != '48:notes'";
             let limit = limit.clamp(1, 32);
             let mut ids = Vec::with_capacity(limit + 1);
             if let Some(priority) = priority_id.as_deref().filter(|id| !id.is_empty()) {
@@ -335,7 +411,7 @@ impl Database {
         self.run(move |connection| {
             connection
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND is_hidden=1)",
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND (is_hidden=1 OR is_hidden_by_provider=1))",
                     [chat_id],
                     |row| row.get::<_, bool>(0),
                 )
@@ -350,36 +426,67 @@ impl Database {
         hidden: bool,
     ) -> Result<(), AppError> {
         self.run(move |connection| {
-            connection.execute(
-                "UPDATE conversations SET is_hidden=?2 WHERE id=?1 AND chat_type NOT IN ('channel','pending')",
-                params![chat_id, i64::from(hidden)],
-            )?;
+            if hidden {
+                connection.execute(
+                    "INSERT INTO conversations(id,title,chat_type,is_hidden)
+                     VALUES(?1,'Conversa em sincronização','pending',1)
+                     ON CONFLICT(id) DO UPDATE SET is_hidden=1 WHERE chat_type!='channel'",
+                    [chat_id],
+                )?;
+            } else {
+                connection.execute("UPDATE conversations SET is_hidden=0 WHERE id=?1", [chat_id])?;
+            }
             Ok(())
         })
         .await
     }
 
-    pub async fn clear_account_data(&self) -> Result<(), AppError> {
-        self.run(|connection| {
-            let transaction = connection.transaction()?;
-            transaction.execute("DELETE FROM conversations", ())?;
-            transaction.execute("DELETE FROM conversation_preferences", ())?;
-            transaction.execute("DELETE FROM media_resources", ())?;
-            transaction.execute("DELETE FROM media_blobs", ())?;
-            transaction.execute("DELETE FROM calendar_search_entries", ())?;
-            transaction.execute("DELETE FROM calendar_range_cache", ())?;
-            transaction.execute("DELETE FROM global_search_history", ())?;
-            transaction.execute("DELETE FROM notification_receipts", ())?;
-            transaction.execute(
-                "DELETE FROM app_metadata WHERE key IN ('current_user_id','last_selected_chat_id','chat_sections_snapshot','current_user_profile','media_scan_v1','media_scan_v2','media_scan_v4','media_reply_scan_v3','media_epoch','locally_cleared_chat_histories','profile_photo_splash_hydration_account')",
-                (),
+    pub async fn hidden_chat_ids(&self) -> Result<HashSet<String>, AppError> {
+        self.run_named("hidden_chat_ids", |connection| {
+            let mut statement = connection.prepare(
+                "SELECT id FROM conversations WHERE is_hidden=1 OR is_hidden_by_provider=1",
             )?;
-            transaction.execute("DELETE FROM profile_photos", ())?;
-            transaction.execute("DELETE FROM presence_snapshots", ())?;
-            transaction.commit()?;
-            Ok(())
+            let rows = statement.query_map((), |row| row.get(0))?;
+            Ok(rows.collect::<Result<HashSet<_>, _>>()?)
         })
         .await
+    }
+
+    pub async fn clear_account_data(&self) -> Result<(), AppError> {
+        let account_id = self
+            .run_named("clear_account_data", |connection| {
+                let transaction = connection.transaction()?;
+                let account_id: Option<String> = transaction
+                    .query_row(
+                        "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                        (),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                transaction.execute("DELETE FROM conversations", ())?;
+                transaction.execute("DELETE FROM conversation_preferences", ())?;
+                transaction.execute("DELETE FROM media_resources", ())?;
+                transaction.execute("DELETE FROM media_blobs", ())?;
+                transaction.execute("DELETE FROM calendar_search_entries", ())?;
+                transaction.execute("DELETE FROM calendar_range_cache", ())?;
+                transaction.execute("DELETE FROM calendar_delta_events", ())?;
+                transaction.execute("DELETE FROM calendar_delta_state", ())?;
+                transaction.execute("DELETE FROM global_search_history", ())?;
+                transaction.execute("DELETE FROM notification_receipts", ())?;
+                transaction.execute(
+                    "DELETE FROM app_metadata WHERE key IN ('current_user_id','last_selected_chat_id','chat_sections_snapshot','current_user_profile','media_scan_v1','media_scan_v2','media_scan_v4','media_reply_scan_v3','media_epoch','locally_cleared_chat_histories','profile_photo_splash_hydration_account','activity_feed_snapshot_v1')",
+                    (),
+                )?;
+                transaction.execute("DELETE FROM profile_photos", ())?;
+                transaction.execute("DELETE FROM presence_snapshots", ())?;
+                transaction.commit()?;
+                Ok(account_id)
+            })
+            .await?;
+        if let Some(id) = account_id {
+            crate::infrastructure::local::avatar_cache::clear_account_disk_caches(&id);
+        }
+        Ok(())
     }
 
     pub async fn remove_conversation(&self, chat_id: String) -> Result<(), AppError> {
@@ -548,23 +655,24 @@ impl Database {
             .effective_activity_at
             .as_deref()
             .and_then(sidebar_activity_timestamp);
-        if let Some(photo_ref) = conversation.avatar_photo_ref.as_deref() {
+        if conversation.avatar_photo_metadata_known || conversation.avatar_photo_ref.is_some() {
             transaction.execute(
                 "DELETE FROM profile_photos WHERE user_id=?1 AND EXISTS(
                 SELECT 1 FROM conversations
-                WHERE id=?2 AND avatar_photo_ref IS NOT NULL AND avatar_photo_ref != ?3
+                WHERE id=?2 AND avatar_photo_ref IS NOT NULL AND avatar_photo_ref IS NOT ?3
             )",
                 params![
                     format!("chat-avatar:{}", conversation.id.to_ascii_lowercase()),
                     conversation.id,
-                    photo_ref,
+                    conversation.avatar_photo_ref.as_deref(),
                 ],
             )?;
         }
         transaction.execute(
-        "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at,avatar_photo_metadata_known)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+        "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at,avatar_photo_metadata_known,is_hidden_by_provider)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,COALESCE(?16,0))
          ON CONFLICT(id) DO UPDATE SET
+         is_hidden_by_provider=COALESCE(?16,conversations.is_hidden_by_provider),
          title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
              THEN conversations.title ELSE excluded.title END,
          search_title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
@@ -587,8 +695,10 @@ impl Database {
                  AND conversations.is_unread_override=excluded.is_unread
              THEN NULL ELSE conversations.is_unread_override END,
          avatar_members_json=CASE WHEN excluded.avatar_members_json='[]' THEN conversations.avatar_members_json ELSE excluded.avatar_members_json END,
-         has_custom_avatar=CASE WHEN excluded.has_custom_avatar=1 THEN 1 ELSE conversations.has_custom_avatar END,
-         avatar_photo_ref=COALESCE(excluded.avatar_photo_ref,conversations.avatar_photo_ref),
+         has_custom_avatar=CASE WHEN excluded.avatar_photo_metadata_known=1 THEN excluded.has_custom_avatar
+             WHEN excluded.has_custom_avatar=1 THEN 1 ELSE conversations.has_custom_avatar END,
+         avatar_photo_ref=CASE WHEN excluded.avatar_photo_metadata_known=1 THEN excluded.avatar_photo_ref
+             ELSE COALESCE(excluded.avatar_photo_ref,conversations.avatar_photo_ref) END,
          avatar_photo_metadata_known=CASE WHEN excluded.avatar_photo_metadata_known=1 THEN 1 ELSE conversations.avatar_photo_metadata_known END,
          catalog_order=COALESCE(excluded.catalog_order,conversations.catalog_order),
          sidebar_activity_at=CASE
@@ -610,6 +720,7 @@ impl Database {
             sidebar_activity_at,
             i64::from(conversation.avatar_photo_metadata_known),
             i64::from(has_newer_activity),
+            conversation.provider_hidden.map(i64::from),
         ],
     )?;
         Ok(cleared_changed)
@@ -670,7 +781,7 @@ impl Database {
             let mut conversations = Vec::with_capacity(ids.len());
             for id in ids {
                 let sql = conversation_select_sql(
-                    "WHERE c.id=?1 AND c.is_hidden=0 AND c.chat_type NOT IN ('channel','pending')",
+                    "WHERE c.id=?1 AND c.is_hidden=0 AND c.is_hidden_by_provider=0 AND c.chat_type NOT IN ('channel','pending')",
                 );
                 let conversation = connection
                     .query_row(&sql, [id.as_str()], conversation_from_row)

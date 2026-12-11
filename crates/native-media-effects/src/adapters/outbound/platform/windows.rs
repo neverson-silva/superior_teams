@@ -54,9 +54,6 @@ pub fn collect_backends(
         }
         if probe.directml_present {
             detected.push(HardwareBackend::DirectMl);
-            if cfg!(feature = "bgmatte") {
-                eligible.push(HardwareBackend::DirectMl);
-            }
         }
         if probe.openvino_present {
             detected.push(HardwareBackend::OpenVinoNpu);

@@ -34,67 +34,6 @@ fn non_empty_str(value: &str) -> Option<String> {
 }
 
 impl AppRoot {
-    pub(super) fn start_visible_chat_sync_timer(&mut self, cx: &mut Context<Self>) {
-        if self.chat_sync_timer_started {
-            return;
-        }
-        self.chat_sync_timer_started = true;
-        cx.spawn(
-            async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(10))
-                    .await;
-                if root
-                    .update(cx, |root, cx| {
-                        root.sync_visible_chat_now();
-                        root.refresh_calendar_if_due(cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            },
-        )
-        .detach();
-    }
-
-    pub(super) fn sync_visible_chat_now(&mut self) {
-        if !self.main_window_active
-            || self.screen != WindowScreen::Main
-            || self.page != NavigationTarget::Chat
-        {
-            return;
-        }
-        let (auth_state, selected_chat_id) = {
-            let backend = self.backend.rust();
-            (backend.auth_state, backend.selected_chat_id.clone())
-        };
-        if auth_state != AUTHENTICATED || selected_chat_id.is_empty() {
-            return;
-        }
-        Pin::new(&mut self.backend).sync_visible_chat(selected_chat_id);
-    }
-
-    pub(super) fn refresh_calendar_if_due(&mut self, cx: &mut Context<Self>) {
-        let auth_state = self.backend.rust().auth_state;
-        let calendar_visible = self.screen == WindowScreen::Main
-            && self.page == NavigationTarget::Calendar
-            && auth_state == AUTHENTICATED;
-        if !calendar_visible {
-            self.calendar_refresh_started_at = None;
-            return;
-        }
-        let now = std::time::Instant::now();
-        let Some(started_at) = self.calendar_refresh_started_at else {
-            self.calendar_refresh_started_at = Some(now);
-            return;
-        };
-        if now.duration_since(started_at) >= std::time::Duration::from_secs(300) {
-            self.request_calendar_range(0, cx);
-            self.calendar_refresh_started_at = Some(now);
-        }
-    }
-
     pub(super) fn backend_snapshot(&self) -> BackendSnapshot {
         let rust = self.backend.rust();
         BackendSnapshot {
@@ -107,6 +46,7 @@ impl AppRoot {
             startup_stage: rust.startup_stage,
             startup_error: Arc::clone(&rust.startup_error),
             conversations_json: Arc::clone(&rust.conversations_json),
+            hidden_chat_ids: Arc::clone(&rust.hidden_chat_ids),
             next_conversations_json: Arc::clone(&rust.next_conversations_json),
             chat_sync_updates_json: Arc::clone(&rust.chat_sync_updates_json),
             chat_unread_states_json: Arc::clone(&rust.chat_unread_states_json),
@@ -167,6 +107,69 @@ impl AppRoot {
             meeting_result_json: Arc::clone(&rust.meeting_result_json),
             meeting_issue: Arc::clone(&rust.meeting_issue),
             meeting_busy: rust.meeting_busy,
+            incoming_call_json: Arc::clone(&rust.incoming_call_json),
+            live_meetings_json: Arc::clone(&rust.live_meetings_json),
+            calendar_reminder_json: Arc::clone(&rust.calendar_reminder_json),
+            calendar_invalidation_revision: rust.calendar_invalidation_revision,
+            typing_snapshot: Arc::clone(&rust.typing_snapshot),
+            typing_revision: rust.typing_revision,
+            chat_unread_count: rust.chat_unread_count,
+            activity_unread_count: rust.activity_unread_count,
+            rail_badges_revision: rust.rail_badges_revision,
+        }
+    }
+
+    pub(super) fn compute_effective_chat_unread(
+        &self,
+        backend_chat_unread: usize,
+        hidden_chat_ids: &HashSet<String>,
+        cx: &gpui::App,
+    ) -> usize {
+        let mut count = backend_chat_unread as isize;
+        let read_overrides = self.chat.read(cx).read_overrides();
+        for (chat_id, override_unread) in read_overrides {
+            if chat_id == crate::application::activity_badge::ACTIVITY_FEED_CONVERSATION_ID
+                || hidden_chat_ids.contains(chat_id)
+            {
+                continue;
+            }
+            if let Some(chat) = self.chat_catalog.find(chat_id)
+                && !chat.muted
+            {
+                let was_unread = !chat.unread.is_empty();
+                let now_unread = !override_unread.is_empty();
+                if was_unread && !now_unread {
+                    count -= 1;
+                } else if !was_unread && now_unread {
+                    count += 1;
+                }
+            }
+        }
+        count.max(0) as usize
+    }
+
+    pub(super) fn sync_local_rail_badges(&mut self, cx: &mut Context<Self>) {
+        let (auth_state, chat_unread, activity_unread, hidden_ids) = {
+            let rust = self.backend.rust();
+            (
+                rust.auth_state,
+                rust.chat_unread_count,
+                rust.activity_unread_count,
+                Arc::clone(&rust.hidden_chat_ids),
+            )
+        };
+        let next_counts = if auth_state == AUTHENTICATED {
+            (
+                self.compute_effective_chat_unread(chat_unread, &hidden_ids, cx),
+                activity_unread,
+            )
+        } else {
+            (0, 0)
+        };
+        if next_counts != self.last_rail_unread_counts {
+            self.last_rail_unread_counts = next_counts;
+            self.rail
+                .update(cx, |view, cx| view.set_unread_counts(next_counts.0, next_counts.1, cx));
         }
     }
 
@@ -185,6 +188,14 @@ impl AppRoot {
             if state.auth_state != AUTHENTICATED {
                 self.message_attachment_preview_dialog
                     .update(cx, |view, cx| view.dismiss(cx));
+                if self.meeting_prejoin_window.is_some()
+                    || self.is_opening_window(WindowRole::MeetingPrejoin)
+                {
+                    self.handle_meeting(
+                        MeetingViewAction::Prejoin(MeetingPrejoinAction::Cancel),
+                        cx,
+                    );
+                }
             }
         }
         if self.splash_closing && (state.auth_state != AUTHENTICATED || !state.startup_ready) {
@@ -201,18 +212,27 @@ impl AppRoot {
         let auth_url_changed = arc_str_changed(&state.auth_url, &self.last_auth_url);
         let theme = self.theme;
         let locale = self.locale;
-        self.auth.update(cx, |view, cx| {
-            view.auth_error_code = state.auth_error_code;
-            view.set_startup_state(
-                state.busy,
-                state.auth_error_code,
-                non_empty_str(&state.startup_error),
-                cx,
-            );
-            if auth_url_changed {
-                view.set_auth_url(non_empty_str(&state.auth_url), cx);
-            }
-        });
+        let auth_ui_key = (
+            state.auth_error_code,
+            state.busy,
+            Arc::clone(&state.startup_error),
+            Arc::clone(&state.auth_url),
+        );
+        if self.last_auth_ui_key.as_ref() != Some(&auth_ui_key) {
+            self.last_auth_ui_key = Some(auth_ui_key);
+            self.auth.update(cx, |view, cx| {
+                view.auth_error_code = state.auth_error_code;
+                view.set_startup_state(
+                    state.busy,
+                    state.auth_error_code,
+                    non_empty_str(&state.startup_error),
+                    cx,
+                );
+                if auth_url_changed {
+                    view.set_auth_url(non_empty_str(&state.auth_url), cx);
+                }
+            });
+        }
         if auth_url_changed {
             sync_arc_str(&mut self.last_auth_url, &state.auth_url);
         }
@@ -266,50 +286,105 @@ impl AppRoot {
             _ => {}
         }
 
+        if arc_str_changed(&state.calendar_reminder_json, &self.last_calendar_reminder_json) {
+            sync_arc_str(
+                &mut self.last_calendar_reminder_json,
+                &state.calendar_reminder_json,
+            );
+            if let Ok(value) = serde_json::from_str::<Value>(&state.calendar_reminder_json) {
+                let title = string(&value, "title");
+                if !title.is_empty() {
+                    self.service_notice = Some(format!("Lembrete de reunião: {title}"));
+                }
+            }
+        }
+        if state.calendar_invalidation_revision != self.last_calendar_invalidation_revision {
+            self.last_calendar_invalidation_revision = state.calendar_invalidation_revision;
+        }
+        if arc_str_changed(&state.incoming_call_json, &self.last_incoming_call_json) {
+            sync_arc_str(&mut self.last_incoming_call_json, &state.incoming_call_json);
+            self.active_incoming_call = if state.incoming_call_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(&state.incoming_call_json)
+                    .ok()
+                    .map(|value| crate::ui::meeting::IncomingCallToastData {
+                        call_id: string(&value, "callId"),
+                        caller_name: string(&value, "callerName"),
+                        subject: string(&value, "subject"),
+                        is_group_or_meeting: value
+                            .get("isGroupOrMeeting")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        has_video_offer: value
+                            .get("hasVideoOffer")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        thread_id: value
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned),
+                    })
+            };
+        }
+        if arc_str_changed(&state.live_meetings_json, &self.last_live_meetings_json) {
+            sync_arc_str(&mut self.last_live_meetings_json, &state.live_meetings_json);
+            self.active_live_meetings = serde_json::from_str::<
+                Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>,
+            >(&state.live_meetings_json)
+            .unwrap_or_default();
+            let live_threads: HashSet<String> = self
+                .active_live_meetings
+                .iter()
+                .map(|m| m.thread_id.clone())
+                .collect();
+            let live_for_chat = self.active_live_meetings.clone();
+            self.calendar
+                .update(cx, |view, cx| view.set_live_meeting_threads(live_threads, cx));
+            self.chat
+                .update(cx, |view, cx| view.set_live_meetings(live_for_chat, cx));
+        }
+
         if arc_str_changed(&state.meeting_result_json, &self.last_meeting_result_json)
             || arc_str_changed(&state.meeting_issue, &self.last_meeting_issue)
         {
             if !state.meeting_result_json.is_empty() {
                 let result: Value =
                     serde_json::from_str(&state.meeting_result_json).unwrap_or(Value::Null);
-                self.meeting_join_url = string(&result, "joinUrl");
-                self.meeting_data_json = result
-                    .get("meetingData")
-                    .map(Value::to_string)
-                    .unwrap_or_else(|| "{}".into());
-                let title = string(&result, "title");
                 match self.pending_meeting_action.take() {
                     Some(PendingMeetingAction::ShareLink) => {
-                        let url = self.meeting_join_url.clone();
+                        let url = string(&result, "joinUrl");
                         self.quick_meeting_dialog.update(cx, |view, cx| {
                             view.set_share_result(url, String::new());
                             cx.notify();
                         });
                     }
-                    Some(PendingMeetingAction::Prejoin) | None => {
+                    Some(PendingMeetingAction::Prejoin) => {
+                        self.meeting_join_url = string(&result, "joinUrl");
+                        self.meeting_data_json = result
+                            .get("meetingData")
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| "{}".into());
+                        let title = string(&result, "title");
                         let title = if title.is_empty() {
                             "Reunião instantânea".to_owned()
                         } else {
                             title
                         };
+                        if let Some(handle) = self.meeting_prejoin_window {
+                            let window_title = self.meeting_prejoin_title(&title);
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.set_window_title(&window_title);
+                            });
+                        }
                         let url = self.meeting_join_url.clone();
                         self.meeting.update(cx, |view, cx| {
                             view.set_prejoin_data(cx, title, url);
                             view.show_prejoin(cx);
                         });
-                        if self.meeting_prejoin_window.is_some() && self.meeting_camera_enabled {
-                            let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-                            let camera_id = prejoin.read_with(cx, |view, _| {
-                                view.camera_devices
-                                    .get(view.selected_camera)
-                                    .map(|device| device.id.clone())
-                            });
-                            Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
-                        }
-                        if self.meeting_prejoin_window.is_some() {
-                            self.open_meeting_prejoin_window(cx);
-                        }
                     }
+                    None => {}
                 }
             } else if !state.meeting_issue.is_empty() {
                 let issue = state.meeting_issue.as_ref().to_owned();
@@ -320,9 +395,10 @@ impl AppRoot {
                             cx.notify();
                         })
                     }
-                    _ => self.meeting.update(cx, |view, cx| {
+                    Some(PendingMeetingAction::Prejoin) => self.meeting.update(cx, |view, cx| {
                         view.set_prejoin_join_status(cx, false, issue);
                     }),
+                    None => {}
                 };
             }
             sync_arc_str(
@@ -331,25 +407,40 @@ impl AppRoot {
             );
             sync_arc_str(&mut self.last_meeting_issue, &state.meeting_issue);
         }
-        let participants = if &*state.meeting_call_roster_json == "{\"participants\":{}}" {
-            Vec::new()
-        } else {
-            project_meeting_participants(&state.meeting_call_roster_json)
-        };
-        let network = project_meeting_network(&state.meeting_call_network_json);
-        self.meeting.update(cx, |view, cx| {
-            view.set_live_state(
-                cx,
-                state.meeting_call_state.as_ref(),
-                state.meeting_call_issue.as_ref(),
-                participants,
-                state.meeting_microphone_enabled,
-                state.meeting_camera_enabled,
-                state.meeting_screen_share_active,
-            );
-            view.set_live_network_stats(cx, network);
-            view.set_prejoin_join_status(cx, state.meeting_busy, state.meeting_issue.as_ref());
-        });
+        let meeting_live_key = (
+            Arc::clone(&state.meeting_call_state),
+            Arc::clone(&state.meeting_call_issue),
+            Arc::clone(&state.meeting_call_roster_json),
+            Arc::clone(&state.meeting_call_network_json),
+            state.meeting_microphone_enabled,
+            state.meeting_camera_enabled,
+            state.meeting_screen_share_active,
+            state.meeting_busy,
+            Arc::clone(&state.meeting_issue),
+        );
+        if self.last_meeting_live_key.as_ref() != Some(&meeting_live_key) {
+            self.last_meeting_live_key = Some(meeting_live_key);
+            let participants =
+                if &*state.meeting_call_roster_json == "{\"participants\":{}}" {
+                    Vec::new()
+                } else {
+                    project_meeting_participants(&state.meeting_call_roster_json)
+                };
+            let network = project_meeting_network(&state.meeting_call_network_json);
+            self.meeting.update(cx, |view, cx| {
+                view.set_live_state(
+                    cx,
+                    state.meeting_call_state.as_ref(),
+                    state.meeting_call_issue.as_ref(),
+                    participants,
+                    state.meeting_microphone_enabled,
+                    state.meeting_camera_enabled,
+                    state.meeting_screen_share_active,
+                );
+                view.set_live_network_stats(cx, network);
+                view.set_prejoin_join_status(cx, state.meeting_busy, state.meeting_issue.as_ref());
+            });
+        }
         let meeting_video_frame_id = state.meeting_video_frame.as_ref().map(|image| image.id.0);
         if meeting_video_frame_id != self.last_meeting_video_frame_id {
             let frame = state.meeting_video_frame.clone();
@@ -368,36 +459,47 @@ impl AppRoot {
             "error" => CameraPreviewState::Error,
             _ => CameraPreviewState::Off,
         };
+        let prejoin_camera_key = (
+            Arc::clone(&state.meeting_camera_preview_state),
+            Arc::clone(&state.meeting_camera_preview_issue),
+        );
+        let prejoin_camera_status_changed =
+            self.last_prejoin_camera_key.as_ref() != Some(&prejoin_camera_key);
         let camera_preview_image_id = state
             .meeting_camera_preview_image
             .as_ref()
             .map(|image| image.id.0);
         let camera_preview_image_changed =
             camera_preview_image_id != self.last_meeting_camera_preview_image_id;
-        let previous_camera_state = self
-            .meeting
-            .read_with(cx, |view, cx| view.prejoin().read(cx).camera_state);
-        self.meeting.update(cx, |view, cx| {
-            view.set_prejoin_camera_status(
-                cx,
-                camera_preview_state,
-                state.meeting_camera_preview_issue.as_ref(),
-            );
-            if camera_preview_image_changed {
-                let prejoin = view.prejoin();
-                let image = state.meeting_camera_preview_image.clone();
-                prejoin.update(cx, |view, cx| {
-                    view.set_camera_preview_image(image);
-                    cx.notify();
-                });
+        if prejoin_camera_status_changed || camera_preview_image_changed {
+            self.last_prejoin_camera_key = Some(prejoin_camera_key);
+            let previous_camera_state = self
+                .meeting
+                .read_with(cx, |view, cx| view.prejoin().read(cx).camera_state);
+            self.meeting.update(cx, |view, cx| {
+                if prejoin_camera_status_changed {
+                    view.set_prejoin_camera_status(
+                        cx,
+                        camera_preview_state,
+                        state.meeting_camera_preview_issue.as_ref(),
+                    );
+                }
+                if camera_preview_image_changed {
+                    let prejoin = view.prejoin();
+                    let image = state.meeting_camera_preview_image.clone();
+                    prejoin.update(cx, |view, cx| {
+                        view.set_camera_preview_image(image);
+                        cx.notify();
+                    });
+                }
+            });
+            if camera_preview_state == CameraPreviewState::Error
+                && previous_camera_state != CameraPreviewState::Error
+            {
+                self.refresh_prejoin_devices(cx);
             }
-        });
-        if camera_preview_state == CameraPreviewState::Error
-            && previous_camera_state != CameraPreviewState::Error
-        {
-            self.refresh_prejoin_devices(cx);
+            self.last_meeting_camera_preview_image_id = camera_preview_image_id;
         }
-        self.last_meeting_camera_preview_image_id = camera_preview_image_id;
 
         let catalog_changed =
             arc_str_changed(&state.conversations_json, &self.last_conversations_json);
@@ -443,21 +545,19 @@ impl AppRoot {
                 ),
             );
         }
-        // The backend publishes these as replaceable updates. Taking them once
-        // avoids keeping a second serialized cache or copying it on other syncs.
+        // Consume every avatar delta in this UI batch. Several visible rows
+        // can finish loading together and each has a different set of photos.
         let backend = Pin::new(&mut self.backend).rust_mut();
-        let profile_updates = std::mem::take(&mut backend.chat_profiles_json);
+        let profile_updates = std::mem::take(&mut backend.chat_profile_updates);
         let presence_updates = std::mem::take(&mut backend.chat_presence_updates);
-        let custom_avatar_updates = std::mem::take(&mut backend.chat_custom_avatars_json);
-        let roster_update = std::mem::take(&mut backend.chat_avatar_members_json);
-        let avatar_roster: Value = if roster_update.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&roster_update).unwrap_or(Value::Null)
-        };
-        drop(roster_update);
+        let custom_avatar_updates = std::mem::take(&mut backend.chat_custom_avatar_updates);
+        let avatar_rosters = std::mem::take(&mut backend.chat_avatar_roster_updates)
+            .into_iter()
+            .filter_map(|value| serde_json::from_str::<Value>(&value).ok())
+            .filter(|roster| roster.get("chatId").is_some())
+            .collect::<Vec<_>>();
         let chat_avatar_members_changed =
-            avatar_roster.get("chatId").is_some() && state.auth_state == AUTHENTICATED;
+            !avatar_rosters.is_empty() && state.auth_state == AUTHENTICATED;
         let mut refreshed_read_states = HashSet::new();
         let catalog_started = std::time::Instant::now();
         let head_us = catalog_started.duration_since(sync_started).as_micros() as u64;
@@ -477,7 +577,7 @@ impl AppRoot {
                 // avoid holding duplicate summary models after catalog preload.
                 self.chat_catalog.replace_base_preserving_selection(
                     state.conversations_json.as_ref(),
-                    if same_session { &state.selected_chat_id } else { "" },
+                    same_session.then_some(state.selected_chat_id.as_str()),
                 );
             }
             if next_page_changed {
@@ -500,8 +600,11 @@ impl AppRoot {
                 );
             }
         }
+        let mut avatar_catalog_changed = false;
         if chat_avatar_members_changed {
-            self.chat_catalog.apply_avatar_roster(&avatar_roster);
+            for roster in &avatar_rosters {
+                avatar_catalog_changed |= self.chat_catalog.apply_avatar_roster(roster);
+            }
         }
         let catalog_us = catalog_started.elapsed().as_micros() as u64;
         if trace_enabled && sections_changed {
@@ -516,8 +619,10 @@ impl AppRoot {
                 ),
             );
         }
-        let catalog_rows_changed = catalog_rows_changed || catalog_deltas_cleared;
-        let catalog_projection_needed = catalog_rows_changed || sections_changed;
+        let catalog_rows_changed = catalog_rows_changed || catalog_deltas_cleared || avatar_catalog_changed;
+        let hidden_chats_changed = !Arc::ptr_eq(&state.hidden_chat_ids, &self.last_hidden_chat_ids);
+        let catalog_projection_needed =
+            catalog_rows_changed || sections_changed || hidden_chats_changed;
         if catalog_projection_needed {
             if sections_changed {
                 self.projected_sections = project_sections(state.sections_json.as_ref());
@@ -541,18 +646,28 @@ impl AppRoot {
         let section_projection = sections_changed.then(|| self.projected_sections.clone());
         // The backend restores the saved chat by ID. A partial catalog can
         // arrive before that row, so only choose a default for an empty selection.
+        let selected_is_hidden = state.hidden_chat_ids.contains(&state.selected_chat_id);
         let auto_selected_chat_id = if state.auth_state == AUTHENTICATED
-            && state.selected_chat_id.is_empty()
+            && state.startup_ready
+            && (state.selected_chat_id.is_empty() || selected_is_hidden)
             && !self.chat.read(cx).selected_chat_id().starts_with("local:")
         {
-            first_sectioned_chat_id(self.chat_catalog.models(), &self.projected_sections)
+            first_sectioned_chat_id(
+                self.chat_catalog.models(),
+                &self.projected_sections,
+                &state.hidden_chat_ids,
+            )
         } else {
             None
         };
         // Apply the restored selection to this snapshot and preserve its unread state.
         let effective_selected_chat_id = auto_selected_chat_id
             .as_deref()
-            .unwrap_or(&state.selected_chat_id)
+            .unwrap_or(if selected_is_hidden {
+                ""
+            } else {
+                &state.selected_chat_id
+            })
             .to_owned();
         if let Some(chat_id) = auto_selected_chat_id {
             Pin::new(&mut self.backend).restore_chat_selection(chat_id);
@@ -562,7 +677,7 @@ impl AppRoot {
         let media_changed =
             arc_str_changed(&state.message_media_json, &self.last_message_media_json);
         let messages_started = std::time::Instant::now();
-        let messages = if messages_changed || media_changed {
+        let messages = if messages_changed {
             project_messages(&state.messages_json)
         } else {
             Vec::new()
@@ -593,15 +708,15 @@ impl AppRoot {
         let mut current_user_photo_changed = avatar_account_changed;
         let mut profile_entries_evicted = false;
         if avatar_account_ready {
-            if chat_profiles_changed {
-                self.chat_profile_cache.merge(&profile_updates, false);
+            for update in &profile_updates {
+                profile_entries_evicted |= self.chat_profile_cache.merge(update, false);
             }
             for update in &presence_updates {
                 profile_entries_evicted |= self.chat_profile_cache.merge(update, true);
             }
             if chat_custom_avatars_changed || chat_avatar_members_changed {
                 self.chat_profile_cache
-                    .merge_custom_photos(&custom_avatar_updates, &avatar_roster);
+                    .merge_custom_photos(&custom_avatar_updates, &avatar_rosters);
             }
             current_user_photo_changed |= self
                 .chat_profile_cache
@@ -611,7 +726,7 @@ impl AppRoot {
             profile_updates,
             presence_updates,
             custom_avatar_updates,
-            avatar_roster,
+            avatar_rosters,
         ));
         let current_user_photo = self.chat_profile_cache.current_photo().cloned();
         self.last_chat_auth_state = state.auth_state;
@@ -661,6 +776,7 @@ impl AppRoot {
         let avatar_us = avatar_started.elapsed().as_micros() as u64;
         if avatar_account_changed || chat_auth_state_changed {
             crate::ui::chat::clear_avatar_images();
+            crate::ui::chat::drain_evicted_avatar_images(cx);
             self.calendar_event_dialog.update(cx, |view, cx| {
                 view.event.attendee_photos.clear();
                 cx.notify();
@@ -704,9 +820,8 @@ impl AppRoot {
         let message_issue_changed = arc_str_changed(&state.message_issue, &self.last_message_issue)
             || self.last_message_issue_locale != Some(self.locale);
         // A enumeração de imagens protegidas reconstrói um MessageContentView
-        // por mensagem: só faz sentido quando mensagens ou mídia mudaram.
-        let protected_image_requests =
-            if state.auth_state == AUTHENTICATED && (messages_changed || media_changed) {
+        // por mensagem: só faz sentido quando a lista de mensagens muda.
+        let protected_image_requests = if state.auth_state == AUTHENTICATED && messages_changed {
                 messages
                     .iter()
                     .flat_map(|message| {
@@ -730,95 +845,170 @@ impl AppRoot {
         let logical_item_count = self.last_projected_counts.0;
         let chat_current_user_id = current_user_id.clone();
         let chat_current_user_name = current_user_name.clone();
-        let chat_update_started = std::time::Instant::now();
-        self.chat.update(cx, |view, cx| {
-            view.reconcile_chat_read_overrides(
-                state.auth_state != AUTHENTICATED || catalog_changed,
-                &refreshed_read_states,
-            );
-            if catalog_projection_needed {
-                view.set_catalog_projection(catalog_projection, section_projection);
+        let typing_changed = state.typing_revision != self.last_typing_revision
+            || (chat_auth_state_changed && state.auth_state != AUTHENTICATED)
+            || avatar_account_changed;
+        self.last_typing_revision = state.typing_revision;
+        let next_typing_snapshot = typing_changed.then(|| {
+            if state.auth_state == AUTHENTICATED {
+                Arc::clone(&state.typing_snapshot)
+            } else {
+                Arc::new(HashMap::new())
             }
-            view.set_authenticated(state.auth_state == AUTHENTICATED);
-            if media_changed {
-                view.set_message_media_json(state.message_media_json.as_ref().to_owned(), cx);
-            }
-            let selected_chat_id = view.selected_chat_id();
-            if selected_chat_id != effective_selected_chat_id
-                && !selected_chat_id.starts_with("local:")
-            {
-                view.set_selected_chat(non_empty(effective_selected_chat_id.clone()));
-            }
-            if messages_changed {
-                view.merge_backend_messages(
-                    &state.selected_chat_id,
-                    messages,
-                    state.has_more_older_messages,
-                    state.has_more_newer_messages,
-                    cx,
-                );
-            }
-            if older_messages_changed && &*state.older_messages_json != "[]" {
-                view.append_older_messages(
-                    &state.selected_chat_id,
-                    project_messages(&state.older_messages_json),
-                    state.has_more_older_messages,
-                    cx,
-                );
-            }
-            if newer_messages_changed && &*state.newer_messages_json != "[]" {
-                view.append_newer_messages(
-                    &state.selected_chat_id,
-                    project_messages(&state.newer_messages_json),
-                    state.has_more_newer_messages,
-                    cx,
-                );
-            }
-            view.set_message_pagination_state(
-                state.loading_older_messages,
-                state.has_more_older_messages,
-                state.loading_newer_messages,
-                state.has_more_newer_messages,
-                message_issue.is_none(),
-                cx,
-            );
-            if message_issue_changed {
-                view.set_message_issue(message_issue.clone(), cx);
-            }
-            if send_result_changed {
-                if let Ok(result) = serde_json::from_str::<Value>(&state.message_send_result_json) {
-                    let client_message_id = string(&result, "clientMessageId");
-                    if !client_message_id.is_empty() {
-                        let message = result
-                            .get("message")
-                            .filter(|message| !message.is_null())
-                            .and_then(|message| serde_json::to_string(&vec![message.clone()]).ok())
-                            .and_then(|json| project_messages(&json).into_iter().next());
-                        view.reconcile_message_send_result(&client_message_id, message, cx);
-                    }
-                }
-            }
-            view.set_members(members);
-            view.set_show_previews(show_chat_previews);
-            if let Some(avatar_data) = next_avatar_data {
-                view.replace_chat_avatar_data(
-                    avatar_data,
-                    avatar_account_changed || chat_auth_state_changed,
-                    cx,
-                );
-            }
-            if current_user_profile_changed {
-                view.set_current_user_profile(chat_current_user_id, chat_current_user_name, cx);
-            }
-            view.set_section_manager_state(
-                state.chat_sections_saving,
-                non_empty_str(&state.chat_sections_issue),
-            );
-            view.set_loading(state.busy && &*state.conversations_json == "[]");
-            view.set_issue(non_empty_str(&state.startup_error));
-            view.set_chat_catalog_state(state.has_more_chats, state.loading_more_chats, cx);
-            cx.notify();
         });
+        let chat_update_started = std::time::Instant::now();
+        let chat_meta_key = (
+            state.auth_state,
+            effective_selected_chat_id.clone(),
+            state.loading_older_messages,
+            state.has_more_older_messages,
+            state.loading_newer_messages,
+            state.has_more_newer_messages,
+            show_chat_previews,
+            state.chat_sections_saving,
+            Arc::clone(&state.chat_sections_issue),
+            state.busy && &*state.conversations_json == "[]",
+            Arc::clone(&state.startup_error),
+            state.has_more_chats,
+            state.loading_more_chats,
+        );
+        let chat_meta_changed = self.last_chat_meta_key.as_ref() != Some(&chat_meta_key);
+        let chat_dirty = chat_meta_changed
+            || catalog_projection_needed
+            || chat_auth_state_changed
+            || unread_updates_changed
+            || !refreshed_read_states.is_empty()
+            || media_changed
+            || messages_changed
+            || (older_messages_changed && &*state.older_messages_json != "[]")
+            || (newer_messages_changed && &*state.newer_messages_json != "[]")
+            || message_issue_changed
+            || send_result_changed
+            || !members.is_empty()
+            || next_avatar_data.is_some()
+            || current_user_profile_changed;
+        self.last_chat_meta_key = Some(chat_meta_key);
+        if chat_dirty || typing_changed {
+            self.chat.update(cx, |view, cx| {
+                let mut should_notify = chat_dirty;
+                if chat_dirty {
+                    view.reconcile_chat_read_overrides(
+                        state.auth_state != AUTHENTICATED || catalog_changed,
+                        &refreshed_read_states,
+                    );
+                    if catalog_projection_needed {
+                        view.set_catalog_projection(
+                            catalog_projection,
+                            section_projection,
+                            Arc::clone(&state.hidden_chat_ids),
+                        );
+                    }
+                    view.set_authenticated(state.auth_state == AUTHENTICATED);
+                    if media_changed {
+                        view.set_message_media_json(
+                            state.message_media_json.as_ref().to_owned(),
+                            cx,
+                        );
+                    }
+                    let selected_chat_id = view.selected_chat_id();
+                    if selected_chat_id != effective_selected_chat_id
+                        && !selected_chat_id.starts_with("local:")
+                    {
+                        view.set_selected_chat(non_empty(effective_selected_chat_id.clone()));
+                    }
+                    if messages_changed {
+                        view.merge_backend_messages(
+                            &state.selected_chat_id,
+                            messages,
+                            state.has_more_older_messages,
+                            state.has_more_newer_messages,
+                            cx,
+                        );
+                    }
+                    if older_messages_changed && &*state.older_messages_json != "[]" {
+                        view.append_older_messages(
+                            &state.selected_chat_id,
+                            project_messages(&state.older_messages_json),
+                            state.has_more_older_messages,
+                            cx,
+                        );
+                    }
+                    if newer_messages_changed && &*state.newer_messages_json != "[]" {
+                        view.append_newer_messages(
+                            &state.selected_chat_id,
+                            project_messages(&state.newer_messages_json),
+                            state.has_more_newer_messages,
+                            cx,
+                        );
+                    }
+                    view.set_message_pagination_state(
+                        state.loading_older_messages,
+                        state.has_more_older_messages,
+                        state.loading_newer_messages,
+                        state.has_more_newer_messages,
+                        message_issue.is_none(),
+                        cx,
+                    );
+                    if message_issue_changed {
+                        view.set_message_issue(message_issue.clone(), cx);
+                    }
+                    if send_result_changed {
+                        if let Ok(result) =
+                            serde_json::from_str::<Value>(&state.message_send_result_json)
+                        {
+                            let client_message_id = string(&result, "clientMessageId");
+                            if !client_message_id.is_empty() {
+                                let message = result
+                                    .get("message")
+                                    .filter(|message| !message.is_null())
+                                    .and_then(|message| {
+                                        serde_json::to_string(&vec![message.clone()]).ok()
+                                    })
+                                    .and_then(|json| project_messages(&json).into_iter().next());
+                                view.reconcile_message_send_result(
+                                    &client_message_id,
+                                    message,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    view.set_members(members);
+                    view.set_show_previews(show_chat_previews);
+                    if let Some(avatar_data) = next_avatar_data {
+                        view.replace_chat_avatar_data(
+                            avatar_data,
+                            avatar_account_changed || chat_auth_state_changed,
+                            cx,
+                        );
+                    }
+                    if current_user_profile_changed {
+                        view.set_current_user_profile(
+                            chat_current_user_id,
+                            chat_current_user_name,
+                            cx,
+                        );
+                    }
+                    view.set_section_manager_state(
+                        state.chat_sections_saving,
+                        non_empty_str(&state.chat_sections_issue),
+                    );
+                    view.set_loading(state.busy && &*state.conversations_json == "[]");
+                    view.set_issue(non_empty_str(&state.startup_error));
+                    view.set_chat_catalog_state(
+                        state.has_more_chats,
+                        state.loading_more_chats,
+                        cx,
+                    );
+                }
+                if let Some(typing_snapshot) = next_typing_snapshot.as_ref() {
+                    should_notify |= view.set_typing_state(Arc::clone(typing_snapshot), cx);
+                }
+                if should_notify {
+                    cx.notify();
+                }
+            });
+        }
         let chat_update_us = chat_update_started.elapsed().as_micros() as u64;
         let tail_a_started = std::time::Instant::now();
         if trace_enabled && (catalog_projection_needed || messages_changed) {
@@ -846,7 +1036,7 @@ impl AppRoot {
                     view.set_message_media_json(&state.message_media_json, cx);
                 });
         }
-        if state.auth_state == AUTHENTICATED && (messages_changed || media_changed) {
+        if state.auth_state == AUTHENTICATED && messages_changed {
             for request in protected_image_requests {
                 Pin::new(&mut self.backend).load_message_image(
                     request.chat_id,
@@ -866,43 +1056,52 @@ impl AppRoot {
             &state.chat_sections_issue,
         );
         sync_arc_str(&mut self.last_conversations_json, &state.conversations_json);
+        self.last_hidden_chat_ids = Arc::clone(&state.hidden_chat_ids);
         sync_arc_str(&mut self.last_sections_json, &state.sections_json);
-        sync_arc_str(
-            &mut self.last_chat_sync_updates_json,
-            &state.chat_sync_updates_json,
-        );
-        sync_arc_str(
-            &mut self.last_next_conversations_json,
-            &state.next_conversations_json,
-        );
-        sync_arc_str(
-            &mut self.last_chat_unread_states_json,
-            &state.chat_unread_states_json,
-        );
+        let empty_array = crate::app_backend::shared_empty_array_json();
+        {
+            let backend = Pin::new(&mut self.backend).rust_mut();
+            if sync_updates_changed {
+                backend.chat_sync_updates_json = Arc::clone(&empty_array);
+            }
+            if next_page_changed {
+                backend.next_conversations_json = Arc::clone(&empty_array);
+            }
+            if unread_updates_changed {
+                backend.chat_unread_states_json = Arc::clone(&empty_array);
+            }
+            if older_messages_changed {
+                backend.older_messages_json = Arc::clone(&empty_array);
+            }
+            if newer_messages_changed {
+                backend.newer_messages_json = Arc::clone(&empty_array);
+            }
+        }
+        sync_arc_str(&mut self.last_chat_sync_updates_json, &empty_array);
+        sync_arc_str(&mut self.last_next_conversations_json, &empty_array);
+        sync_arc_str(&mut self.last_chat_unread_states_json, &empty_array);
         sync_arc_str(&mut self.last_messages_json, &state.messages_json);
         sync_arc_str(&mut self.last_message_media_json, &state.message_media_json);
         if self.last_messages_selected_chat_id != state.selected_chat_id {
             self.last_messages_selected_chat_id
                 .clone_from(&state.selected_chat_id);
         }
-        sync_arc_str(
-            &mut self.last_older_messages_json,
-            &state.older_messages_json,
-        );
-        sync_arc_str(
-            &mut self.last_newer_messages_json,
-            &state.newer_messages_json,
-        );
+        sync_arc_str(&mut self.last_older_messages_json, &empty_array);
+        sync_arc_str(&mut self.last_newer_messages_json, &empty_array);
         sync_arc_str(&mut self.last_message_issue, &state.message_issue);
         self.last_message_issue_locale = Some(self.locale);
         sync_arc_str(
             &mut self.last_message_send_result_json,
             &state.message_send_result_json,
         );
-        if chrome_changed || media_changed {
+        if chrome_changed || media_changed || typing_changed {
             for (chat_id, entry) in &self.detached_chat_windows {
                 let update_media = media_changed && chat_id == &state.selected_chat_id;
-                if chrome_changed || update_media {
+                let typing_text = typing_changed.then(|| {
+                    let chat_view = self.chat.read(cx);
+                    chat_view.typing_preview_for_chat_id(chat_id)
+                });
+                if chrome_changed || update_media || typing_text.is_some() {
                     let _ = entry.handle.update(cx, |view, _, cx| {
                         if chrome_changed {
                             view.set_theme_locale(self.theme, self.locale, cx);
@@ -913,6 +1112,9 @@ impl AppRoot {
                                 state.message_media_json.as_ref().to_owned(),
                                 cx,
                             );
+                        }
+                        if let Some(typing_text) = typing_text.clone() {
+                            view.set_typing_preview(typing_text, cx);
                         }
                     });
                 }
@@ -947,19 +1149,31 @@ impl AppRoot {
         } else {
             Vec::new()
         };
-        self.calendar.update(cx, |view, cx| {
-            if events_changed {
-                view.set_events(events);
-            }
-            view.set_today(date);
-            view.set_current_time(state.calendar_now.as_ref());
-            view.set_error(format_backend_issue(locale, &state.calendar_issue));
-            view.set_loading(state.calendar_busy);
-            if categories_changed {
-                view.set_categories(categories.clone());
-            }
-            cx.notify();
-        });
+        let calendar_sync_key = (
+            date,
+            Arc::clone(&state.calendar_now),
+            Arc::clone(&state.calendar_issue),
+            state.calendar_busy,
+        );
+        if events_changed
+            || categories_changed
+            || self.last_calendar_sync_key.as_ref() != Some(&calendar_sync_key)
+        {
+            self.last_calendar_sync_key = Some(calendar_sync_key);
+            self.calendar.update(cx, |view, cx| {
+                if events_changed {
+                    view.set_events(events);
+                }
+                view.set_today(date);
+                view.set_current_time(state.calendar_now.as_ref());
+                view.set_error(format_backend_issue(locale, &state.calendar_issue));
+                view.set_loading(state.calendar_busy);
+                if categories_changed {
+                    view.set_categories(categories.clone());
+                }
+                cx.notify();
+            });
+        }
         if categories_changed {
             self.calendar_context_menu.update(cx, |view, cx| {
                 view.set_categories(categories);
@@ -1082,6 +1296,24 @@ impl AppRoot {
                 cx.notify();
             });
         }
+        let next_rail_counts = if state.auth_state == AUTHENTICATED {
+            (
+                self.compute_effective_chat_unread(
+                    state.chat_unread_count,
+                    &state.hidden_chat_ids,
+                    cx,
+                ),
+                state.activity_unread_count,
+            )
+        } else {
+            (0, 0)
+        };
+        if next_rail_counts != self.last_rail_unread_counts {
+            self.last_rail_unread_counts = next_rail_counts;
+            self.rail.update(cx, |view, cx| {
+                view.set_unread_counts(next_rail_counts.0, next_rail_counts.1, cx)
+            });
+        }
         let profile_changed = current_user_profile_changed;
         let photo = current_user_photo.as_deref().unwrap_or("");
         if chrome_changed || current_user_profile_changed || current_user_photo_changed {
@@ -1094,23 +1326,35 @@ impl AppRoot {
                 );
             });
         }
-        self.top_bar.update(cx, |view, cx| {
-            view.theme = theme;
-            view.locale = locale;
-            if profile_changed {
-                view.set_user(current_user_name.clone(), current_user_presence.clone(), cx);
-            }
-            view.set_presence_state(current_user_presence.clone(), cx);
-            let signed_in = state.auth_state == AUTHENTICATED;
-            view.set_presence_visible(
-                signed_in && !string(&current_profile, "id").trim().is_empty(),
-                cx,
-            );
-            if current_user_photo_changed || chat_auth_state_changed {
-                view.set_user_photo(photo, cx);
-            }
-            cx.notify();
-        });
+        let top_bar_key = (
+            theme,
+            locale,
+            current_user_id.clone(),
+            current_user_name.clone(),
+            current_user_presence.clone(),
+            state.auth_state,
+            photo.to_owned(),
+        );
+        if self.last_top_bar_key.as_ref() != Some(&top_bar_key) {
+            self.last_top_bar_key = Some(top_bar_key);
+            self.top_bar.update(cx, |view, cx| {
+                view.theme = theme;
+                view.locale = locale;
+                if profile_changed {
+                    view.set_user(current_user_name.clone(), current_user_presence.clone(), cx);
+                }
+                view.set_presence_state(current_user_presence.clone(), cx);
+                let signed_in = state.auth_state == AUTHENTICATED;
+                view.set_presence_visible(
+                    signed_in && !string(&current_profile, "id").trim().is_empty(),
+                    cx,
+                );
+                if current_user_photo_changed || chat_auth_state_changed {
+                    view.set_user_photo(photo, cx);
+                }
+                cx.notify();
+            });
+        }
         let signed_in = state.auth_state == AUTHENTICATED;
         let account_state: Value =
             serde_json::from_str(&state.account_presence_json).unwrap_or(Value::Null);
@@ -1141,31 +1385,40 @@ impl AppRoot {
             &mut self.last_account_presence_json,
             &state.account_presence_json,
         );
-        self.account_menu.update(cx, |view, cx| {
-            view.set_theme_locale(theme, locale, cx);
-            view.set_presence(&current_user_presence, cx);
-            view.set_busy(state.account_action_busy, cx);
-            view.set_issue(
-                localize_backend_text(locale, &state.account_action_issue).to_string(),
-                cx,
-            );
-            if account_changed {
-                view.set_account(
-                    current_user_name.clone(),
-                    account_email,
-                    if signed_in { photo } else { "" },
-                    account_status_message,
-                    signed_in,
+        let account_presence_changed = current_user_presence != self.last_account_menu_presence;
+        if chrome_changed
+            || account_changed
+            || account_presence_changed
+            || completed_page.is_some()
+        {
+            self.last_account_menu_presence
+                .clone_from(&current_user_presence);
+            self.account_menu.update(cx, |view, cx| {
+                view.set_theme_locale(theme, locale, cx);
+                view.set_presence(&current_user_presence, cx);
+                view.set_busy(state.account_action_busy, cx);
+                view.set_issue(
+                    localize_backend_text(locale, &state.account_action_issue).to_string(),
                     cx,
                 );
-                cx.notify();
-            }
-            match completed_page {
-                Some(AccountMenuPage::StatusMessage) => view.mark_saved(cx),
-                Some(_) => view.close(cx),
-                None => {}
-            }
-        });
+                if account_changed {
+                    view.set_account(
+                        current_user_name.clone(),
+                        account_email,
+                        if signed_in { photo } else { "" },
+                        account_status_message,
+                        signed_in,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                match completed_page {
+                    Some(AccountMenuPage::StatusMessage) => view.mark_saved(cx),
+                    Some(_) => view.close(cx),
+                    None => {}
+                }
+            });
+        }
         if completed_page == Some(AccountMenuPage::WorkLocation) {
             self.account_profile_open = false;
         }
@@ -1251,17 +1504,18 @@ impl AppRoot {
             &mut self.last_chat_profile_issue,
             &state.chat_user_profile_issue,
         );
-        self.auth.update(cx, |view, cx| {
-            view.theme = theme;
-            view.locale = locale;
-            cx.notify();
-        });
-        self.splash.update(cx, |view, cx| {
-            view.theme = theme;
-            view.locale = locale;
-            cx.notify();
-        });
         if chrome_changed {
+            crate::ui::assets::drain_evicted_tinted_images(cx);
+            self.auth.update(cx, |view, cx| {
+                view.theme = theme;
+                view.locale = locale;
+                cx.notify();
+            });
+            self.splash.update(cx, |view, cx| {
+                view.theme = theme;
+                view.locale = locale;
+                cx.notify();
+            });
             self.search.update(cx, |view, cx| {
                 view.theme = theme;
                 view.locale = locale;
@@ -1392,6 +1646,7 @@ impl AppRoot {
                 (send_result_changed, 'r'),
                 (chat_profiles_changed, 'p'),
                 (chat_presence_updates_changed, 'P'),
+                (typing_changed, 'T'),
                 (current_user_photo_changed, 'h'),
                 (media_changed, 'M'),
             ]

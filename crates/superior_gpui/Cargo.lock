@@ -5516,6 +5516,7 @@ dependencies = [
  "sonora",
  "superiorteams-media-core",
  "tracing",
+ "tract-onnx",
  "wgpu",
 ]
 

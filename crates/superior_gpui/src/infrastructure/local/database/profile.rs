@@ -130,6 +130,15 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, Option<String>>, AppError> {
         self.run_named("cached_profile_photos", move |connection| {
             let mut photos = std::collections::HashMap::with_capacity(user_ids.len());
+            let account_id: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut migrated_rows: Vec<(String, String)> = Vec::new();
+            let mut stale_rows: Vec<String> = Vec::new();
             // Um catálogo real tem milhares de participantes. Buscar em
             // lotes com `IN` reduz ~3.000 consultas pontuais a poucas
             // consultas indexadas, mantendo o filtro de validade no SQL.
@@ -153,8 +162,43 @@ impl Database {
                 })?;
                 for row in rows {
                     let (id, data_url) = row?;
-                    photos.insert(id, data_url);
+                    match data_url {
+                        None => {
+                            photos.insert(id, None);
+                        }
+                        Some(stored) => {
+                            match crate::infrastructure::local::avatar_cache::resolve_stored_avatar(
+                                account_id.as_deref(),
+                                &id,
+                                &stored,
+                            ) {
+                                crate::infrastructure::local::avatar_cache::StoredAvatarStatus::Valid(url) => {
+                                    photos.insert(id, Some(url));
+                                }
+                                crate::infrastructure::local::avatar_cache::StoredAvatarStatus::Migrated(file_url) => {
+                                    migrated_rows.push((id.clone(), file_url.clone()));
+                                    photos.insert(id, Some(file_url));
+                                }
+                                crate::infrastructure::local::avatar_cache::StoredAvatarStatus::MissingOnDisk => {
+                                    stale_rows.push(id);
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if !migrated_rows.is_empty() || !stale_rows.is_empty() {
+                let transaction = connection.transaction()?;
+                for (id, file_url) in migrated_rows {
+                    let _ = transaction.execute(
+                        "UPDATE profile_photos SET data_url=?2 WHERE user_id=?1",
+                        params![id, file_url],
+                    );
+                }
+                for id in stale_rows {
+                    let _ = transaction.execute("DELETE FROM profile_photos WHERE user_id=?1", [id]);
+                }
+                let _ = transaction.commit();
             }
             Ok(photos)
         })
@@ -223,25 +267,44 @@ impl Database {
         account_id: Option<String>,
         photos: std::collections::HashMap<String, Option<String>>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("write_profile_photos", move |connection| {
             let transaction = connection.transaction()?;
-            if let Some(account) = account_id {
-                let matches: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND value=?1)",
-                    [account], |row| row.get(0),
-                )?;
-                if !matches { return Ok(()); }
+            let current_account: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key='current_user_id'",
+                    (),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(account) = account_id.as_deref()
+                && current_account.as_deref() != Some(account)
+            {
+                return Ok(());
             }
+            let effective_account = account_id.or(current_account);
             let now = chrono::Utc::now().timestamp();
             for (user_id, data_url) in photos {
+                let normalized_id = user_id.to_ascii_lowercase();
+                let stored_value = match (data_url, effective_account.as_deref()) {
+                    (Some(source), Some(acct)) if source.trim().starts_with("data:") => Some(
+                        crate::infrastructure::local::avatar_cache::persist_avatar_data_url_to_disk(
+                            acct,
+                            &normalized_id,
+                            &source,
+                        )
+                        .unwrap_or(source),
+                    ),
+                    (other, _) => other,
+                };
                 transaction.execute(
                     "INSERT INTO profile_photos(user_id,data_url,updated_at) VALUES(?1,?2,?3)
                      ON CONFLICT(user_id) DO UPDATE SET data_url=excluded.data_url,updated_at=excluded.updated_at",
-                    params![user_id.to_ascii_lowercase(), data_url, now],
+                    params![normalized_id, stored_value, now],
                 )?;
             }
             transaction.commit()?;
             Ok(())
-        }).await
+        })
+        .await
     }
 }

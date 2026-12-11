@@ -1,4 +1,5 @@
-//! Portable CPU fallback person segmenter for headless/CI/no-NPU environments.
+//! Deterministic CPU fallback person segmenter for emergency fallback and
+//! geometric unit tests when neural segmentation is unavailable.
 
 use superiorteams_media_core::frame::VideoFrame;
 
@@ -6,8 +7,8 @@ use crate::application::ports::outbound::{PersonSegmentationPort, SegmentationMa
 use crate::domain::compute::HardwareBackend;
 use crate::domain::errors::EffectsError;
 
-/// Deterministic, portable CPU person segmenter used as a universal fallback
-/// when Apple Vision / Core ML / ONNX Runtime are unavailable.
+/// Deterministic, portable CPU person segmenter used only as an emergency
+/// fallback (if neural segmentation fails) or in synthetic geometry tests.
 pub struct CpuHeuristicSegmenter;
 
 impl PersonSegmentationPort for CpuHeuristicSegmenter {

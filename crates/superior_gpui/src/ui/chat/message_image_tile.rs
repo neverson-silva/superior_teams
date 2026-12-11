@@ -158,14 +158,38 @@ impl MessageImageTile {
         request: Option<ProtectedMessageImageRequest>,
         on_retry: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>) + 'static,
     ) -> AnyElement {
+        self.render_with_protected_retry_in_cache(
+            cx,
+            natural_width,
+            natural_height,
+            failed,
+            request,
+            None,
+            on_retry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_with_protected_retry_in_cache<T: 'static>(
+        &self,
+        cx: &Context<T>,
+        natural_width: u32,
+        natural_height: u32,
+        failed: bool,
+        request: Option<ProtectedMessageImageRequest>,
+        image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+        on_retry: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>) + 'static,
+    ) -> AnyElement {
         let locale = self.locale;
         let theme = self.theme;
         let retry_resource = image_resource(&self.source_url);
+        let retry_cache = image_cache.clone();
         let asset_retry: Rc<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> =
             Rc::new(cx.listener({
                 let retry_resource = retry_resource.clone();
+                let retry_cache = retry_cache.clone();
                 move |_, _, _, cx| {
-                    schedule_image_asset_retry(retry_resource.clone(), cx);
+                    schedule_image_asset_retry(retry_resource.clone(), retry_cache.clone(), cx);
                     cx.stop_propagation();
                 }
             }));
@@ -244,6 +268,7 @@ impl MessageImageTile {
             },
             natural_width,
             natural_height,
+            image_cache: image_cache.clone(),
             fallback,
         }
         .into_any_element();
@@ -253,7 +278,7 @@ impl MessageImageTile {
         let protected_retry: Rc<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)> =
             Rc::new(cx.listener(move |this, _, _, cx| {
                 on_retry(this, request.clone(), cx);
-                schedule_image_asset_retry(retry_resource.clone(), cx);
+                schedule_image_asset_retry(retry_resource.clone(), image_cache.clone(), cx);
                 cx.stop_propagation();
             }));
         div()
@@ -305,13 +330,20 @@ fn image_unavailable_fallback(theme: Theme, text: SharedString) -> AnyElement {
         .into_any_element()
 }
 
-fn schedule_image_asset_retry<T: 'static>(resource: Option<gpui::Resource>, cx: &mut Context<T>) {
+fn schedule_image_asset_retry<T: 'static>(
+    resource: Option<gpui::Resource>,
+    image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+    cx: &mut Context<T>,
+) {
     if let Some(resource) = resource {
         cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(80))
                 .await;
             let _ = view.update(cx, |_, cx| {
+                if let Some(cache) = image_cache {
+                    cache.update(cx, |cache, cx| cache.remove_resource(&resource, None, cx));
+                }
                 cx.remove_asset::<gpui::ImgResourceLoader>(&resource);
                 cx.notify();
             });
@@ -326,6 +358,7 @@ struct CachedMessageImageTile {
     empty_state: EmptyTileState,
     natural_width: u32,
     natural_height: u32,
+    image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
     fallback: Rc<dyn Fn() -> AnyElement>,
 }
 
@@ -334,7 +367,10 @@ impl RenderOnce for CachedMessageImageTile {
         let mut natural_width = self.natural_width;
         let mut natural_height = self.natural_height;
         let image = image_resource(&self.tile.source_url)
-            .and_then(|resource| window.use_asset::<gpui::ImgResourceLoader>(&resource, cx))
+            .and_then(|resource| match &self.image_cache {
+                Some(cache) => cache.update(cx, |cache, cx| cache.load_resource(&resource, window, cx)),
+                None => window.use_asset::<gpui::ImgResourceLoader>(&resource, cx),
+            })
             .and_then(Result::ok)
             .filter(|image| image.frame_count() > 0);
         if let Some(image) = &image {

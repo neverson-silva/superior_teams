@@ -11,13 +11,10 @@ use std::{
 use tokio::runtime::Handle;
 
 use crate::application::{
-    chat_sync_service::{
-        CATALOG_CONTINUE_DELAY, CATALOG_REFRESH_INTERVAL, CHAT_SYNC_CONTINUE_DELAY, SCAN_INTERVAL,
-        sync_sweep,
-    },
+    chat_sync_service::{CATALOG_CONTINUE_DELAY, sync_sweep},
     meeting_call::{MeetingCall, MeetingCallCommand},
     message_engine::MessageEngine,
-    realtime_chat_sync::sync_realtime_chat,
+    realtime_chat_sync::apply_realtime_event_inline,
 };
 use crate::auth::{AuthError, AuthService};
 use crate::{
@@ -41,7 +38,7 @@ static CALENDAR_TIME_ZONES: OnceLock<
 > = OnceLock::new();
 const STARTUP_CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 const STARTUP_CATALOG_MAX_RETRIES: usize = 4;
-const STARTUP_PRESENCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const STARTUP_FIRST_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 const SIGN_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const REALTIME_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
 const VISIBLE_CHAT_SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(75);
@@ -250,15 +247,21 @@ pub struct AppBackendRust {
     pub(crate) startup_stage: i32,
     pub(crate) initialized: bool,
     pub(crate) conversations_json: Arc<str>,
+    pub(crate) hidden_chat_ids: Arc<HashSet<String>>,
     pub(crate) chat_sections_json: Arc<str>,
     pub(crate) chat_sections_saving: bool,
     pub(crate) chat_sections_issue: Arc<str>,
-    pub(crate) chat_custom_avatars_json: String,
-    pub(crate) chat_avatar_members_json: String,
+    pub(crate) chat_custom_avatar_updates: Vec<String>,
+    pub(crate) chat_avatar_roster_updates: Vec<String>,
     pub(crate) chat_sync_updates_json: Arc<str>,
-    pub(crate) chat_profiles_json: String,
+    pub(crate) chat_profile_updates: Vec<String>,
     pub(crate) current_user_photo: Arc<str>,
     pub(crate) chat_presence_updates: Vec<String>,
+    pub(crate) typing_snapshot: Arc<crate::application::typing_manager::TypingStateSnapshot>,
+    pub(crate) typing_revision: u64,
+    pub(crate) chat_unread_count: usize,
+    pub(crate) activity_unread_count: usize,
+    pub(crate) rail_badges_revision: u64,
     pub(crate) account_presence_json: String,
     pub(crate) account_action_issue: Arc<str>,
     pub(crate) account_action_busy: bool,
@@ -328,6 +331,26 @@ pub struct AppBackendRust {
     pub(crate) visible_chat_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) background_chat_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) realtime_stop: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub(crate) realtime_hub:
+        Arc<std::sync::Mutex<Option<crate::infrastructure::remote::teams_realtime::RealtimeHubHandle>>>,
+    pub(crate) authz_cache: crate::infrastructure::remote::teams::AuthzRegionCache,
+    pub(crate) presence_manager:
+        Arc<std::sync::Mutex<crate::application::presence_manager::PresenceManager>>,
+    pub(crate) incoming_call_json: Arc<str>,
+    pub(crate) live_meetings_json: Arc<str>,
+    pub(crate) calendar_reminder_json: Arc<str>,
+    pub(crate) calendar_invalidation_revision: u64,
+    pub(crate) calendar_reminder_notify: Arc<tokio::sync::Notify>,
+    pub(crate) activity_feed_snapshot:
+        Arc<tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>>,
+    pub(crate) active_incoming_ring: Arc<
+        tokio::sync::Mutex<
+            Option<(
+                crate::infrastructure::remote::teams::IncomingCallNotification,
+                Option<crate::infrastructure::remote::teams::AttachedCallLinks>,
+            )>,
+        >,
+    >,
     pub(crate) startup_generation: Arc<AtomicU64>,
     pub(crate) members_generation: Arc<AtomicU64>,
     pub(crate) chat_user_profile_generation: Arc<AtomicU64>,
@@ -357,15 +380,21 @@ impl Default for AppBackendRust {
             startup_stage: 0,
             initialized: false,
             conversations_json: shared_empty_array_json(),
+            hidden_chat_ids: Arc::default(),
             chat_sections_json: shared_empty_array_json(),
             chat_sections_saving: false,
             chat_sections_issue: shared_empty_str(),
-            chat_custom_avatars_json: String::from("{}"),
-            chat_avatar_members_json: String::from("{}"),
+            chat_custom_avatar_updates: Vec::new(),
+            chat_avatar_roster_updates: Vec::new(),
             chat_sync_updates_json: shared_empty_array_json(),
-            chat_profiles_json: String::from("{}"),
+            chat_profile_updates: Vec::new(),
             current_user_photo: shared_empty_str(),
             chat_presence_updates: Vec::new(),
+            typing_snapshot: Arc::new(std::collections::HashMap::new()),
+            typing_revision: 0,
+            chat_unread_count: 0,
+            activity_unread_count: 0,
+            rail_badges_revision: 0,
             account_presence_json: String::from("{}"),
             account_action_issue: shared_empty_str(),
             account_action_busy: false,
@@ -437,6 +466,20 @@ impl Default for AppBackendRust {
             visible_chat_sync_abort: Arc::new(std::sync::Mutex::new(None)),
             background_chat_sync_abort: Arc::new(std::sync::Mutex::new(None)),
             realtime_stop: Arc::new(std::sync::Mutex::new(None)),
+            realtime_hub: Arc::new(std::sync::Mutex::new(None)),
+            authz_cache: crate::infrastructure::remote::teams::AuthzRegionCache::new(),
+            presence_manager: Arc::new(std::sync::Mutex::new(
+                crate::application::presence_manager::PresenceManager::new(),
+            )),
+            incoming_call_json: shared_empty_str(),
+            live_meetings_json: shared_empty_array_json(),
+            calendar_reminder_json: shared_empty_str(),
+            calendar_invalidation_revision: 0,
+            calendar_reminder_notify: Arc::new(tokio::sync::Notify::new()),
+            activity_feed_snapshot: Arc::new(tokio::sync::Mutex::new(
+                crate::application::activity_badge::ActivityFeedSnapshot::default(),
+            )),
+            active_incoming_ring: Arc::new(tokio::sync::Mutex::new(None)),
             startup_generation: Arc::new(AtomicU64::new(0)),
             members_generation: Arc::new(AtomicU64::new(0)),
             chat_user_profile_generation: Arc::new(AtomicU64::new(0)),
@@ -516,7 +559,14 @@ pub mod backend_model {
         }
 
         pub fn set_auth_state(self: Pin<&mut Self>, value: i32) {
-            self.get_mut().rust.auth_state = value;
+            let rust = &mut self.get_mut().rust;
+            rust.auth_state = value;
+            if value != super::AUTHENTICATED {
+                rust.hidden_chat_ids = Arc::default();
+                rust.chat_profile_updates.clear();
+                rust.chat_custom_avatar_updates.clear();
+                rust.chat_avatar_roster_updates.clear();
+            }
         }
 
         pub fn auth_error_code(&self) -> &i32 {
@@ -567,6 +617,13 @@ pub mod backend_model {
             set_shared_str_field(&mut self.get_mut().rust.conversations_json, value);
         }
 
+        pub fn set_hidden_chat_ids(self: Pin<&mut Self>, ids: super::HashSet<String>) {
+            let rust = &mut self.get_mut().rust;
+            if *rust.hidden_chat_ids != ids {
+                rust.hidden_chat_ids = Arc::new(ids);
+            }
+        }
+
         pub fn chat_sections_json(&self) -> &str {
             &self.rust.chat_sections_json
         }
@@ -591,20 +648,12 @@ pub mod backend_model {
             set_shared_str_field(&mut self.get_mut().rust.chat_sections_issue, value);
         }
 
-        pub fn chat_custom_avatars_json(&self) -> &String {
-            &self.rust.chat_custom_avatars_json
+        pub fn queue_chat_custom_avatar_updates(self: Pin<&mut Self>, value: String) {
+            self.get_mut().rust.chat_custom_avatar_updates.push(value);
         }
 
-        pub fn set_chat_custom_avatars_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_custom_avatars_json = value;
-        }
-
-        pub fn chat_avatar_members_json(&self) -> &String {
-            &self.rust.chat_avatar_members_json
-        }
-
-        pub fn set_chat_avatar_members_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_avatar_members_json = value;
+        pub fn queue_chat_avatar_roster_updates(self: Pin<&mut Self>, value: String) {
+            self.get_mut().rust.chat_avatar_roster_updates.push(value);
         }
 
         pub fn chat_sync_updates_json(&self) -> &str {
@@ -615,12 +664,8 @@ pub mod backend_model {
             set_shared_str_field(&mut self.get_mut().rust.chat_sync_updates_json, value);
         }
 
-        pub fn chat_profiles_json(&self) -> &String {
-            &self.rust.chat_profiles_json
-        }
-
-        pub fn set_chat_profiles_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_profiles_json = value;
+        pub fn queue_chat_profile_updates(self: Pin<&mut Self>, value: String) {
+            self.get_mut().rust.chat_profile_updates.push(value);
         }
 
         pub fn current_user_photo(&self) -> &str {
@@ -637,6 +682,54 @@ pub mod backend_model {
 
         pub fn clear_chat_presence_updates(self: Pin<&mut Self>) {
             self.get_mut().rust.chat_presence_updates.clear();
+        }
+
+        pub fn set_typing_snapshot(
+            self: Pin<&mut Self>,
+            snapshot: Arc<crate::application::typing_manager::TypingStateSnapshot>,
+        ) {
+            let rust = &mut self.get_mut().rust;
+            rust.typing_snapshot = snapshot;
+            rust.typing_revision = rust.typing_revision.wrapping_add(1);
+        }
+
+        pub fn clear_typing_snapshot(self: Pin<&mut Self>) {
+            let rust = &mut self.get_mut().rust;
+            if !rust.typing_snapshot.is_empty() {
+                rust.typing_snapshot = Arc::new(std::collections::HashMap::new());
+                rust.typing_revision = rust.typing_revision.wrapping_add(1);
+            }
+        }
+
+        pub fn set_chat_unread_count(self: Pin<&mut Self>, count: usize) {
+            let rust = &mut self.get_mut().rust;
+            if rust.chat_unread_count != count {
+                rust.chat_unread_count = count;
+                rust.rail_badges_revision = rust.rail_badges_revision.wrapping_add(1);
+            }
+        }
+
+        pub fn set_activity_unread_count(self: Pin<&mut Self>, count: usize) {
+            let rust = &mut self.get_mut().rust;
+            if rust.activity_unread_count != count {
+                rust.activity_unread_count = count;
+                rust.rail_badges_revision = rust.rail_badges_revision.wrapping_add(1);
+            }
+        }
+
+        pub fn set_rail_unread_counts(
+            self: Pin<&mut Self>,
+            chat_unread: usize,
+            activity_unread: usize,
+        ) {
+            let rust = &mut self.get_mut().rust;
+            if rust.chat_unread_count != chat_unread
+                || rust.activity_unread_count != activity_unread
+            {
+                rust.chat_unread_count = chat_unread;
+                rust.activity_unread_count = activity_unread;
+                rust.rail_badges_revision = rust.rail_badges_revision.wrapping_add(1);
+            }
         }
 
         pub fn account_presence_json(&self) -> &String {
@@ -1003,6 +1096,40 @@ pub mod backend_model {
             self.get_mut().rust.meeting_camera_preview_image = value;
         }
 
+        pub fn incoming_call_json(&self) -> &str {
+            &self.rust.incoming_call_json
+        }
+
+        pub fn set_incoming_call_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.incoming_call_json, value);
+        }
+
+        pub fn live_meetings_json(&self) -> &str {
+            &self.rust.live_meetings_json
+        }
+
+        pub fn set_live_meetings_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.live_meetings_json, value);
+        }
+
+        pub fn calendar_reminder_json(&self) -> &str {
+            &self.rust.calendar_reminder_json
+        }
+
+        pub fn set_calendar_reminder_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.calendar_reminder_json, value);
+        }
+
+        pub fn calendar_invalidation_revision(&self) -> u64 {
+            self.rust.calendar_invalidation_revision
+        }
+
+        pub fn bump_calendar_invalidation_revision(self: Pin<&mut Self>) {
+            let rust = &mut self.get_mut().rust;
+            rust.calendar_invalidation_revision =
+                rust.calendar_invalidation_revision.wrapping_add(1);
+        }
+
         pub fn startup_error(&self) -> &str {
             &self.rust.startup_error
         }
@@ -1244,78 +1371,230 @@ async fn publish_presence_snapshots(
     }
 }
 
-async fn wait_for_initial_presence(
-    task: tokio::task::JoinHandle<()>,
-    deadline: tokio::time::Instant,
-    generation: u64,
-    operation: &str,
-) {
-    let outcome = match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(())) => "finished",
-        Ok(Err(_)) => "failed",
-        Err(_) => "deadline",
-    };
-    crate::startup_trace::event(
-        "initial_presence_ready",
-        generation,
-        operation,
-        &format!("outcome={outcome}"),
-    );
-}
-
 /// Re-lê do banco as fotos já persistidas e republica perfis + foto do
-/// usuário atual. Cada onda de hidratação chama isto para que as linhas
-/// ganhem as imagens progressivamente, como o flush em lotes do Tauri.
-#[allow(clippy::too_many_arguments)]
-async fn republish_avatar_photos_from_cache(
-    engine: MessageEngine<StartupData>,
-    conversations: Vec<Conversation>,
-    current_user_profile: Option<CurrentUserProfile>,
-    current_photo_user_id: Option<String>,
-    ui_dispatcher: backend_model::UiDispatcher,
-    startup_generation: Arc<AtomicU64>,
-    expected_generation: u64,
-) {
-    let ids = crate::startup_data::chat_avatar_ids_with_current_user(
-        &conversations,
-        current_user_profile
-            .as_ref()
-            .map(|profile| profile.id.as_str()),
-    );
-    let photos = engine.cached_profile_photos(ids).await.unwrap_or_default();
-    let profiles_json = crate::startup_data::chat_profiles_json_with_current_user(
-        &conversations,
-        &photos,
-        current_user_profile.as_ref(),
-    );
-    let normalized_current_user_id = current_photo_user_id.as_deref().map(|id| {
-        id.trim()
-            .strip_prefix("8:orgid:")
-            .unwrap_or(id)
-            .to_ascii_lowercase()
-    });
-    let current_user_photo = normalized_current_user_id
-        .as_ref()
-        .and_then(|id| photos.get(id))
-        .and_then(Option::as_deref)
-        .unwrap_or_default()
-        .to_owned();
-    let _ = ui_dispatcher.queue(move |mut object| {
-        if startup_generation.load(Ordering::Acquire) == expected_generation {
-            object
-                .as_mut()
-                .set_chat_profiles_json(String::from(profiles_json));
-            object
-                .as_mut()
-                .set_current_user_photo(String::from(current_user_photo));
-        }
-    });
-}
-
-struct StartupPresencePlan {
-    local_snapshot_ready: bool,
+struct StartupPlan {
     initial_presence_ids: Vec<String>,
     user_id: String,
+    selected_chat_id: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct RealtimeRuntimeContext {
+    pub(crate) authz_cache: crate::infrastructure::remote::teams::AuthzRegionCache,
+    pub(crate) realtime_hub: Arc<
+        std::sync::Mutex<Option<crate::infrastructure::remote::teams_realtime::RealtimeHubHandle>>,
+    >,
+    pub(crate) presence_manager:
+        Arc<std::sync::Mutex<crate::application::presence_manager::PresenceManager>>,
+    pub(crate) active_incoming_ring: Arc<
+        tokio::sync::Mutex<
+            Option<(
+                crate::infrastructure::remote::teams::IncomingCallNotification,
+                Option<crate::infrastructure::remote::teams::AttachedCallLinks>,
+            )>,
+        >,
+    >,
+    pub(crate) startup_data: StartupData,
+    pub(crate) database: Option<Database>,
+    pub(crate) reminder_notify: Arc<tokio::sync::Notify>,
+    pub(crate) activity_feed_snapshot:
+        Arc<tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>>,
+}
+
+async fn cached_catalog_avatars(
+    engine: &MessageEngine<StartupData>,
+    chats: &[Conversation],
+) -> (String, String) {
+    let mut ids = crate::startup_data::chat_avatar_ids_all(chats);
+    ids.extend(
+        chats
+            .iter()
+            .filter(|chat| chat.has_custom_avatar)
+            .map(|chat| format!("chat-avatar:{}", chat.id.to_ascii_lowercase())),
+    );
+    let photos = engine.cached_profile_photos(ids).await.unwrap_or_default();
+    (
+        crate::startup_data::chat_profiles_json(chats, &photos),
+        crate::startup_data::chat_custom_avatars_json(chats, &photos),
+    )
+}
+
+async fn publish_startup_first_frame(
+    engine: &MessageEngine<StartupData>,
+    startup_data: &StartupData,
+    authz_cache: &crate::infrastructure::remote::teams::AuthzRegionCache,
+    auth: &AuthService,
+    database: Option<&Database>,
+    activity_feed_snapshot: &Arc<
+        tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>,
+    >,
+    dispatcher: &backend_model::UiDispatcher,
+    generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+    saved_chat_id: &str,
+    operation: &str,
+) -> (Option<bool>, Option<String>, bool) {
+    let started = tokio::time::Instant::now();
+    let deadline = started + STARTUP_FIRST_FRAME_BUDGET;
+    let catalog = async {
+        let mut page = tokio::time::timeout_at(deadline, engine.refresh_startup_chats())
+            .await
+            .ok()?
+            .ok()?;
+        if !saved_chat_id.is_empty()
+            && saved_chat_id != "48:notes"
+            && !page.items.iter().any(|chat| chat.id == saved_chat_id)
+            && let Ok(Ok(Some(chat))) = tokio::time::timeout_at(
+                deadline,
+                engine.verify_startup_chat(saved_chat_id.to_owned()),
+            )
+            .await
+        {
+            page.items.push(chat);
+        }
+        Some(page)
+    };
+    let recent_messages = async {
+        if saved_chat_id.is_empty() {
+            return None;
+        }
+        // The first frame needs the newest page only. The visible-chat worker
+        // reconciles older pages once the conversation is on screen.
+        tokio::time::timeout_at(
+            deadline,
+            engine.sync_chat_while(saved_chat_id.to_owned(), || false),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    };
+    let activity_feed = async {
+        let chat_service_url = tokio::time::timeout_at(deadline, authz_cache.get(auth))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|snapshot| snapshot.chat_service_url);
+        tokio::time::timeout_at(
+            deadline,
+            startup_data.sync_activity_feed(chat_service_url.as_deref()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    };
+    let (catalog, recent_messages, activity_snapshot) =
+        tokio::join!(catalog, recent_messages, activity_feed);
+    if generation.load(Ordering::Acquire) != expected_generation {
+        return (None, None, false);
+    }
+
+    let activity_bell_count = if let Some(snapshot) = activity_snapshot {
+        let bell_count = snapshot.bell_count();
+        *activity_feed_snapshot.lock().await = snapshot.clone();
+        if let Some(db) = database {
+            let _ = db.save_activity_feed_snapshot(snapshot).await;
+        }
+        Some(bell_count)
+    } else {
+        None
+    };
+
+    let local_budget = std::time::Duration::from_millis(75);
+    let (hidden_ids, avatars, chat_unread_count) = tokio::join!(
+        tokio::time::timeout(local_budget, engine.hidden_chat_ids()),
+        async {
+            let page = catalog.as_ref()?;
+            tokio::time::timeout(local_budget, cached_catalog_avatars(engine, &page.items))
+                .await
+                .ok()
+        },
+        tokio::time::timeout(local_budget, engine.unread_non_muted_chat_count()),
+    );
+    let chat_unread_count = chat_unread_count.ok().and_then(Result::ok);
+    let hidden_ids = hidden_ids.ok().and_then(Result::ok);
+    let saved_is_hidden = hidden_ids.as_ref().is_some_and(|ids| ids.contains(saved_chat_id));
+    let mut selected_chat_id = saved_chat_id.to_owned();
+    let mut deferred_selection = None;
+    let remote_has_more = catalog.as_ref().map(|page| page.has_more);
+    let page_snapshot = catalog.map(|page| {
+        if saved_is_hidden
+            || (saved_chat_id != "48:notes"
+                && !page.items.iter().any(|chat| chat.id == saved_chat_id))
+        {
+            selected_chat_id = page.items.first().map(|chat| chat.id.clone()).unwrap_or_default();
+            if !saved_chat_id.is_empty() && !saved_is_hidden && page.has_more {
+                deferred_selection = Some(saved_chat_id.to_owned());
+            }
+        }
+        (conversations_json(&page.items), page.has_more)
+    });
+    if saved_is_hidden && page_snapshot.is_none() {
+        selected_chat_id.clear();
+    }
+    let selection_changed = selected_chat_id != saved_chat_id;
+    let synced = recent_messages.is_some() && !selection_changed;
+    let message_snapshot = if selection_changed && !selected_chat_id.is_empty() {
+        tokio::time::timeout_at(deadline, engine.latest_messages(selected_chat_id.clone()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else if selection_changed {
+        None
+    } else {
+        recent_messages
+    }
+    .map(|page| (messages_json(&page.items), page.has_more_older));
+
+    let generation = generation.clone();
+    let operation = operation.to_owned();
+    let _ = dispatcher.queue(move |mut backend| {
+        if generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        if let Some(ids) = hidden_ids {
+            backend.as_mut().set_hidden_chat_ids(ids);
+        }
+        let remote_catalog = page_snapshot.is_some();
+        if let Some((rows, has_more)) = page_snapshot {
+            backend.as_mut().set_conversations_json(rows);
+            backend.as_mut().set_has_more_chats(has_more);
+        }
+        if let Some((profiles, custom)) = avatars {
+            backend.as_mut().queue_chat_profile_updates(profiles);
+            backend.as_mut().queue_chat_custom_avatar_updates(custom);
+        }
+        if selection_changed {
+            backend.as_mut().invalidate_message_pages();
+            backend.as_mut().set_selected_chat_id(selected_chat_id.clone());
+        }
+        if let Some((messages, has_more_older)) = message_snapshot {
+            backend.as_mut().set_messages_json(messages);
+            backend.as_mut().set_has_more_older_messages(has_more_older);
+        } else if selection_changed {
+            backend.as_mut().set_messages_json("[]".into());
+        }
+        if let Some(count) = chat_unread_count {
+            backend.as_mut().set_chat_unread_count(count);
+        }
+        if let Some(bell_count) = activity_bell_count {
+            backend.as_mut().set_activity_unread_count(bell_count);
+        }
+        backend.as_mut().set_startup_stage(3);
+        backend.as_mut().set_startup_ready(true);
+        crate::startup_trace::event(
+            "startup_ready",
+            expected_generation,
+            &operation,
+            &format!(
+                "remote_catalog={remote_catalog} recent_messages_synced={synced} first_frame_gate_ms={}",
+                started.elapsed().as_millis(),
+            ),
+        );
+        if !synced && !selected_chat_id.is_empty() {
+            backend.as_mut().sync_visible_chat(selected_chat_id);
+        }
+    });
+    (remote_has_more, deferred_selection, activity_bell_count.is_some())
 }
 
 async fn refresh_catalog_in_background(
@@ -1331,22 +1610,61 @@ async fn refresh_catalog_in_background(
     selection_generation: Arc<AtomicU64>,
     background_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     realtime_stop: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
-    presence_plan: StartupPresencePlan,
+    realtime_ctx: RealtimeRuntimeContext,
+    startup_plan: StartupPlan,
 ) {
-    let StartupPresencePlan {
-        local_snapshot_ready,
+    let StartupPlan {
         initial_presence_ids,
         user_id: startup_user_id,
-    } = presence_plan;
+        selected_chat_id,
+    } = startup_plan;
     let startup_operation = crate::startup_trace::next_operation("catalog-startup");
+    let startup_selection_generation = selection_generation.load(Ordering::Acquire);
+    let (first_page_has_more, mut deferred_selection, activity_synced_in_first_frame) =
+        publish_startup_first_frame(
+            &engine,
+            &startup_data,
+            &realtime_ctx.authz_cache,
+            &auth,
+            calendar_database.as_ref(),
+            &realtime_ctx.activity_feed_snapshot,
+            &ui_dispatcher,
+            &startup_generation,
+            expected_generation,
+            &selected_chat_id,
+            &startup_operation,
+        )
+        .await;
+    if startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    if !activity_synced_in_first_frame {
+        let activity_auth = auth.clone();
+        let activity_authz = realtime_ctx.authz_cache.clone();
+        let activity_data = startup_data.clone();
+        let activity_db = calendar_database.clone();
+        let activity_state = realtime_ctx.activity_feed_snapshot.clone();
+        let activity_dispatcher = ui_dispatcher.clone();
+        let activity_generation = startup_generation.clone();
+        drop(tokio::spawn(async move {
+            sync_activity_feed_and_publish(
+                &activity_auth,
+                &activity_authz,
+                &activity_data,
+                activity_db.as_ref(),
+                &activity_state,
+                &activity_dispatcher,
+                &activity_generation,
+                expected_generation,
+            )
+            .await;
+        }));
+    }
     let initial_presence_set = initial_presence_ids.iter().cloned().collect::<HashSet<_>>();
     let account_presence_in_initial_batch = initial_presence_set
         .contains(&crate::infrastructure::remote::teams_presence::normalize_id(&startup_user_id));
-    let initial_presence_gate = if initial_presence_ids.is_empty() {
-        None
-    } else {
-        let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
-        let task = start_presence_refresh(
+    if !initial_presence_ids.is_empty() {
+        drop(start_presence_refresh(
             auth.clone(),
             engine.clone(),
             ui_dispatcher.clone(),
@@ -1354,37 +1672,19 @@ async fn refresh_catalog_in_background(
             expected_generation,
             initial_presence_ids,
             account_presence_in_initial_batch.then_some(startup_user_id),
-            crate::startup_trace::next_operation("presence-first-frame"),
-        );
-        let generation = startup_generation.clone();
-        let dispatcher = ui_dispatcher.clone();
-        let operation = startup_operation.clone();
-        Some(tokio::spawn(async move {
-            wait_for_initial_presence(task, deadline, expected_generation, &operation).await;
-            if local_snapshot_ready {
-                let _ = dispatcher.queue(move |mut object| {
-                    if generation.load(Ordering::Acquire) == expected_generation {
-                        object.as_mut().set_startup_ready(true);
-                        crate::startup_trace::event(
-                            "startup_ready",
-                            expected_generation,
-                            &operation,
-                            "source=local_cache_with_presence_barrier",
-                        );
-                    }
-                });
-            }
-        }))
-    };
+            crate::startup_trace::next_operation("presence-startup"),
+        ));
+    }
     // Warm the current calendar grid while the splash is still covering the
     // first account frame. The task publishes the local snapshot immediately,
     // then revalidates it against Graph and persists the refreshed range.
-    let calendar_preload = calendar_database.map(|database| {
+    if let Some(database) = calendar_database {
         let data = startup_data.clone();
         let qt = ui_dispatcher.clone();
         let generation = startup_generation.clone();
         let calendar_generation = calendar_generation.clone();
-        tokio::spawn(async move {
+        let reminder_notify = realtime_ctx.reminder_notify.clone();
+        drop(tokio::spawn(async move {
             preload_startup_calendar(
                 &data,
                 &database,
@@ -1392,10 +1692,11 @@ async fn refresh_catalog_in_background(
                 &generation,
                 expected_generation,
                 &calendar_generation,
+                &reminder_notify,
             )
             .await;
-        })
-    });
+        }));
+    }
 
     let cached_sections = engine.cached_chat_sections().await.ok().flatten();
     if crate::startup_trace::enabled() {
@@ -1425,10 +1726,7 @@ async fn refresh_catalog_in_background(
             }
         });
     }
-    // Fetch the remote folder snapshot while the first catalog request is in
-    // flight. The cache snapshot has already been published and remains the
-    // offline fallback; the remote result will be joined with the catalog
-    // before startup is declared ready.
+    // Refresh remote folder membership alongside the remaining catalog pages.
     let remote_section_data = startup_data.clone();
     let remote_sections_task =
         tokio::spawn(async move { remote_section_data.chat_sections().await });
@@ -1447,15 +1745,17 @@ async fn refresh_catalog_in_background(
             .unwrap_or(id.trim())
             .to_ascii_lowercase()
     });
-    let local_cached_conversations = engine.list_all_cached_chats().await.unwrap_or_default();
+    let local_cached_conversations = engine
+        .list_cached_chats()
+        .await
+        .map(|page| page.items)
+        .unwrap_or_default();
     // A foto do usuário logado tem uma requisição isolada. Ela começa antes
     // da paginação do catálogo e nunca aguarda as fotos dos participantes.
     if let Some(user_id) = current_user_id.clone() {
         let photo_engine = engine.clone();
         let photo_data = startup_data.clone();
         let photo_account = photo_account_id.clone();
-        let photo_profile = current_user_profile.clone();
-        let photo_conversations = local_cached_conversations.clone();
         let photo_dispatcher = ui_dispatcher.clone();
         let photo_generation = startup_generation.clone();
         tokio::spawn(async move {
@@ -1517,22 +1817,27 @@ async fn refresh_catalog_in_background(
                             started.elapsed().as_micros()
                         ),
                     );
+                    let photo_update_id = user_id
+                        .trim()
+                        .strip_prefix("8:orgid:")
+                        .unwrap_or(user_id.trim())
+                        .to_ascii_lowercase();
+                    let profile_update_json = crate::startup_data::chat_profile_photo_updates_json(
+                        &[(photo_update_id, Some(photo.clone()))]
+                            .into_iter()
+                            .collect(),
+                    );
                     let refresh_generation = photo_generation.clone();
                     let _ = photo_dispatcher.queue(move |mut object| {
                         if refresh_generation.load(Ordering::Acquire) == expected_generation {
                             object.as_mut().set_current_user_photo(photo);
+                            if profile_update_json != "{}" {
+                                object
+                                    .as_mut()
+                                    .queue_chat_profile_updates(profile_update_json);
+                            }
                         }
                     });
-                    republish_avatar_photos_from_cache(
-                        photo_engine,
-                        photo_conversations,
-                        photo_profile,
-                        Some(user_id),
-                        photo_dispatcher,
-                        photo_generation,
-                        expected_generation,
-                    )
-                    .await;
                 }
                 Ok(None) => crate::startup_trace::event(
                     "avatar.http",
@@ -1574,176 +1879,137 @@ async fn refresh_catalog_in_background(
             crate::startup_trace::next_operation("presence-local-cache"),
         ));
     }
-    let catalog_refresh_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
+    let realtime_auth = auth.clone();
+    let realtime_engine = engine.clone();
+    let realtime_dispatcher = ui_dispatcher.clone();
+    let realtime_generation = startup_generation.clone();
+    let realtime_selected = selected_chat_id_state.clone();
+    let realtime_selection = selection_generation.clone();
+    let realtime_presence = startup_local_presence_ids.iter().cloned().collect();
+    drop(tokio::spawn(async move {
+        if realtime_generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        if !start_realtime_listener(
+            realtime_auth,
+            realtime_engine,
+            realtime_dispatcher,
+            realtime_generation,
+            expected_generation,
+            realtime_selected,
+            realtime_selection,
+            realtime_presence,
+            realtime_stop,
+            realtime_ctx,
+        )
+        .await
+        {
+            eprintln!("[teams-realtime] startup connection continues in background");
+        }
+    }));
+
+    let catalog_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
     crate::startup_trace::event(
         "remote_sync_started",
         expected_generation,
         &startup_operation,
-        "entity=chat_catalog page=first",
+        "entity=chat_catalog",
     );
-    let (mut conversations, mut has_more, warning) = match retry_startup_catalog_request(
-        || engine.refresh_chats(),
-        catalog_refresh_deadline,
-    )
-    .await
-    {
-        Ok(page) => {
-            let first_page_count = page.items.len();
-            let page_has_more = page.has_more;
-            // Expose this bounded page as soon as it is persisted. The local
-            // snapshot stays in place and the UI's append projection merges
-            // rows by chat ID, so the later catalog pages never replace the
-            // cache or any live row updates.
-            let page_rows = conversations_json(&page.items);
-            let page_generation = startup_generation.clone();
-            let page_dispatcher = ui_dispatcher.clone();
-            let _ = page_dispatcher.queue(move |mut object| {
-                if page_generation.load(Ordering::Acquire) == expected_generation {
-                    object
-                        .as_mut()
-                        .set_next_conversations_json(String::from(page_rows));
-                }
-            });
-            crate::startup_trace::event(
-                "chat_list_delta_published",
-                expected_generation,
-                &crate::startup_trace::next_operation("catalog-page-ui"),
-                &format!("source=startup_catalog_page page=1 delta_count={first_page_count}"),
-            );
-            // `refresh_chats` upserts the remote page into SQLite. The
-            // local cache can contain older but still valid chats outside
-            // that page, so use the persisted catalog projection as the
-            // base snapshot and apply remote pages over it.
-            let cached = engine
-                .list_all_cached_chats()
-                .await
-                .unwrap_or_else(|_| page.items);
-            crate::startup_trace::event(
-                "remote_sync_completed",
-                expected_generation,
-                &startup_operation,
-                &format!(
-                    "entity=chat_catalog page=first count={} has_more={} hydrated_cache_count={}",
-                    first_page_count,
-                    page_has_more,
-                    cached.len()
-                ),
-            );
-            eprintln!(
-                "[chat-catalog] startup first page rows={} cache_rows={} has_more={}",
-                first_page_count,
-                cached.len(),
-                page_has_more
-            );
-            (cached, page_has_more, None)
+    let mut pages_loaded = 0;
+    let mut has_more = true;
+    let mut catalog_issue = None;
+    let mut remote_conversations: Vec<Conversation> = Vec::new();
+    while has_more {
+        if startup_generation.load(Ordering::Acquire) != expected_generation {
+            return;
         }
-        Err(error) => {
-            let cached = engine.list_all_cached_chats().await.unwrap_or_default();
-            crate::startup_trace::event(
-                "remote_sync_completed",
-                expected_generation,
-                &startup_operation,
-                &format!(
-                    "entity=chat_catalog page=first result=error cached_count={}",
-                    cached.len()
-                ),
-            );
-            eprintln!(
-                "[chat-catalog] startup refresh failed code={} cached_rows={}",
-                error.code,
-                cached.len()
-            );
-            (cached, false, Some(error.ui_issue_json()))
-        }
-    };
-    // The local snapshot is already available. Keep reconciling the remote
-    // catalog page by page and append each bounded result, so a slow first
-    // sync does not leave the sidebar stuck on only the rows from old cache.
-    if has_more {
-        let mut conversation_indices = conversations
-            .iter()
-            .enumerate()
-            .map(|(index, chat)| (chat.id.clone(), index))
-            .collect::<HashMap<_, _>>();
-        let mut pages_loaded = 1usize;
-        let catalog_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
-        let catalog_result = async {
-            loop {
-                let page_operation = crate::startup_trace::next_operation("catalog-page");
-                let page =
-                    retry_startup_catalog_request(|| engine.load_more_chats(), catalog_deadline)
-                        .await?;
+        let result = if pages_loaded == 0 {
+            retry_startup_catalog_request(|| engine.refresh_chats(), catalog_deadline).await
+        } else {
+            retry_startup_catalog_request(|| engine.load_more_chats(), catalog_deadline).await
+        };
+        match result {
+            Ok(page) => {
                 pages_loaded += 1;
-                crate::startup_trace::event(
-                    "remote_sync_completed",
-                    expected_generation,
-                    &page_operation,
-                    &format!(
-                        "entity=chat_catalog page={} count={} has_more={}",
-                        pages_loaded,
-                        page.items.len(),
-                        page.has_more
-                    ),
-                );
+                has_more = page.has_more;
                 let page_count = page.items.len();
-                let page_rows = conversations_json(&page.items);
-                let page_generation = startup_generation.clone();
-                let page_dispatcher = ui_dispatcher.clone();
-                let _ = page_dispatcher.queue(move |mut object| {
-                    if page_generation.load(Ordering::Acquire) == expected_generation {
-                        object
-                            .as_mut()
-                            .set_next_conversations_json(String::from(page_rows));
+                let rows = conversations_json(&page.items);
+                let (hidden_ids, (profiles, custom), unread_count) = tokio::join!(
+                    engine.hidden_chat_ids(),
+                    cached_catalog_avatars(&engine, &page.items),
+                    engine.unread_non_muted_chat_count(),
+                );
+                let unread_count = unread_count.ok();
+                let restore = if deferred_selection
+                    .as_ref()
+                    .is_some_and(|saved| page.items.iter().any(|chat| &chat.id == saved))
+                {
+                    deferred_selection.take()
+                } else {
+                    None
+                };
+                remote_conversations.extend(page.items);
+                let generation = startup_generation.clone();
+                let selection = selection_generation.clone();
+                let _ = ui_dispatcher.queue(move |mut backend| {
+                    if generation.load(Ordering::Acquire) != expected_generation {
+                        return;
+                    }
+                    if let Ok(ids) = hidden_ids {
+                        backend.as_mut().set_hidden_chat_ids(ids);
+                    }
+                    if let Some(count) = unread_count {
+                        backend.as_mut().set_chat_unread_count(count);
+                    }
+                    if pages_loaded == 1 {
+                        backend.as_mut().set_conversations_json(rows);
+                    } else {
+                        backend.as_mut().set_next_conversations_json(rows);
+                    }
+                    backend.as_mut().queue_chat_profile_updates(profiles);
+                    backend.as_mut().queue_chat_custom_avatar_updates(custom);
+                    backend.as_mut().set_has_more_chats(has_more);
+                    if let Some(saved) = restore
+                        && selection.load(Ordering::Acquire) == startup_selection_generation
+                    {
+                        backend.as_mut().restore_chat_selection(saved);
                     }
                 });
                 crate::startup_trace::event(
-                    "chat_list_delta_published",
+                    "remote_sync_completed",
                     expected_generation,
-                    &crate::startup_trace::next_operation("catalog-page-ui"),
+                    &startup_operation,
                     &format!(
-                        "source=startup_catalog_page page={pages_loaded} delta_count={page_count}"
+                        "entity=chat_catalog page={pages_loaded} count={page_count} has_more={has_more}",
                     ),
-                );
-                for chat in page.items {
-                    if let Some(&index) = conversation_indices.get(&chat.id) {
-                        conversations[index] = chat;
-                    } else {
-                        conversation_indices.insert(chat.id.clone(), conversations.len());
-                        conversations.push(chat);
-                    }
-                }
-                if !page.has_more {
-                    break Ok::<(), AppError>(());
-                }
-            }
-        }
-        .await;
-        match catalog_result {
-            Ok(()) => {
-                has_more = false;
-                eprintln!(
-                    "[chat-catalog] startup preload complete pages={pages_loaded} rows={}",
-                    conversations.len()
                 );
             }
             Err(error) => {
-                eprintln!(
-                    "[chat-catalog] startup preload stopped code={} rows={} has_more=true",
-                    error.code,
-                    conversations.len()
-                );
+                eprintln!("[chat-catalog] startup refresh stopped code={}", error.code);
+                catalog_issue = Some(error.ui_issue_json());
+                has_more = pages_loaded > 0 || first_page_has_more == Some(true);
+                break;
             }
         }
     }
+    let mut conversations = if pages_loaded > 0 {
+        remote_conversations
+    } else if !local_cached_conversations.is_empty() {
+        local_cached_conversations
+    } else {
+        engine.list_all_cached_chats().await.unwrap_or_default()
+    };
     let selected_chat_id = selected_chat_id_state
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let mut extra_selected_conversations: Vec<Conversation> = Vec::new();
     if !selected_chat_id.is_empty()
         && !conversations.iter().any(|chat| chat.id == selected_chat_id)
-        && let Ok(Some(selected)) = engine.cached_chat(selected_chat_id).await
+        && let Ok(Some(selected)) = engine.cached_chat(selected_chat_id.clone()).await
         && !engine.chat_is_hidden(selected.id.clone()).await.unwrap_or(true)
     {
+        extra_selected_conversations.push(selected.clone());
         conversations.push(selected);
     }
     let avatar_ids = crate::startup_data::chat_avatar_ids_with_current_user(
@@ -1761,12 +2027,8 @@ async fn refresh_catalog_in_background(
         })
         .cloned()
         .collect::<Vec<_>>();
-    // Lookup new catalog rows as soon as their identities are known.
-    let catalog_presence_gate = if additional_presence_ids.is_empty() {
-        None
-    } else {
-        let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
-        let task = start_presence_refresh(
+    if !additional_presence_ids.is_empty() {
+        drop(start_presence_refresh(
             auth.clone(),
             engine.clone(),
             ui_dispatcher.clone(),
@@ -1775,27 +2037,18 @@ async fn refresh_catalog_in_background(
             additional_presence_ids,
             None,
             crate::startup_trace::next_operation("presence-catalog-delta"),
-        );
-        if local_snapshot_ready {
-            None
-        } else {
-            Some((task, deadline))
-        }
-    };
-    // O Tauri resolve qualquer avatar visível direto do banco; o teto de 64
-    // vale apenas para a hidratação remota. Ler todas as fotos já persistidas
-    // faz a primeira renderização da lista trazer as imagens em vez de
-    // iniciais, sem nenhuma dependência de rede.
-    let mut all_avatar_ids = crate::startup_data::chat_avatar_ids_all(&conversations);
+        ));
+    }
+    let mut lookup_avatar_ids = avatar_ids.clone();
     if let Some(current_user_photo_id) = current_user_photo_id
         .as_ref()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-        && !all_avatar_ids.contains(current_user_photo_id)
+        && !lookup_avatar_ids.contains(current_user_photo_id)
     {
-        all_avatar_ids.push(current_user_photo_id.clone());
+        lookup_avatar_ids.push(current_user_photo_id.clone());
     }
     let cached_photos = engine
-        .cached_profile_photos(all_avatar_ids.clone())
+        .cached_profile_photos(lookup_avatar_ids.clone())
         .await
         .unwrap_or_default();
     let chats_with_members = conversations
@@ -1812,7 +2065,7 @@ async fn refresh_catalog_in_background(
         &startup_operation,
         &format!(
             "avatar_ids={} remote_batch={} cached_rows={} chats={} chats_with_members={} chats_custom={}",
-            all_avatar_ids.len(),
+            lookup_avatar_ids.len(),
             avatar_ids.len(),
             cached_photos.len(),
             conversations.len(),
@@ -1834,11 +2087,6 @@ async fn refresh_catalog_in_background(
             )
         })
         .count();
-    let profiles_json = crate::startup_data::chat_profiles_json_with_current_user(
-        &conversations,
-        &cached_photos,
-        current_user_profile.as_ref(),
-    );
     let cached_current_user_photo = current_user_photo_id
         .as_deref()
         .and_then(|id| cached_photos.get(id))
@@ -1871,7 +2119,44 @@ async fn refresh_catalog_in_background(
     } else {
         avatar_ids.clone()
     };
-    let conversations_json = conversations_json(&conversations);
+    let (offline_conversations_json, offline_profiles_json, offline_custom_avatars_json) =
+        if pages_loaded == 0 {
+            let custom_keys = conversations
+                .iter()
+                .filter(|chat| chat.has_custom_avatar && chat.avatar_photo_ref.is_some())
+                .map(|chat| format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
+                .collect::<Vec<_>>();
+            let custom_photos = if custom_keys.is_empty() {
+                HashMap::new()
+            } else {
+                engine
+                    .cached_profile_photos(custom_keys)
+                    .await
+                    .unwrap_or_default()
+            };
+            (
+                Some(conversations_json(&conversations)),
+                Some(crate::startup_data::chat_profiles_json_with_current_user(
+                    &conversations,
+                    &cached_photos,
+                    current_user_profile.as_ref(),
+                )),
+                Some(crate::startup_data::chat_custom_avatars_json(
+                    &conversations,
+                    &custom_photos,
+                )),
+            )
+        } else if !extra_selected_conversations.is_empty() {
+            let (profiles, custom) =
+                cached_catalog_avatars(&engine, &extra_selected_conversations).await;
+            (
+                Some(conversations_json(&extra_selected_conversations)),
+                Some(profiles),
+                Some(custom),
+            )
+        } else {
+            (None, None, None)
+        };
     crate::startup_trace::event(
         "normalization_completed",
         expected_generation,
@@ -1905,14 +2190,14 @@ async fn refresh_catalog_in_background(
         .iter()
         .map(|id| format!("chat-avatar:{}", id.to_ascii_lowercase()))
         .collect::<Vec<_>>();
-    let cached_custom_avatars = engine
-        .cached_profile_photos(custom_avatar_cache_keys.clone())
-        .await
-        .unwrap_or_default();
-    let custom_avatars_json =
-        crate::startup_data::chat_custom_avatars_json(&conversations, &cached_custom_avatars);
-    let conversations_for_photo_refresh = conversations.clone();
-    let current_user_profile_for_photo_refresh = current_user_profile.clone();
+    let cached_custom_avatars = if custom_avatar_cache_keys.is_empty() {
+        HashMap::new()
+    } else {
+        engine
+            .cached_profile_photos(custom_avatar_cache_keys)
+            .await
+            .unwrap_or_default()
+    };
     let current_photo_user_id = current_user_profile
         .as_ref()
         .map(|profile| profile.id.clone())
@@ -1926,12 +2211,15 @@ async fn refresh_catalog_in_background(
     let section_generation = startup_generation.clone();
     let section_engine = engine.clone();
     let section_startup_data = startup_data.clone();
-    let section_base_conversations = conversations.clone();
+    let section_known_ids = conversations
+        .iter()
+        .map(|chat| chat.id.clone())
+        .collect::<HashSet<_>>();
     let section_presence_auth = auth.clone();
     let mut section_covered_presence_ids = startup_local_presence_ids;
     section_covered_presence_ids.extend(presence_ids.iter().cloned());
     section_covered_presence_ids.extend(initial_presence_set);
-    let section_hydration_task = tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let sections = match remote_sections_task.await {
             Ok(Ok(sections)) => sections,
             Ok(Err(error)) => {
@@ -1998,10 +2286,7 @@ async fn refresh_catalog_in_background(
             })
             .flat_map(|section| section.chat_ids.iter().cloned())
             .collect::<Vec<_>>();
-        let known = section_base_conversations
-            .iter()
-            .map(|chat| chat.id.clone())
-            .collect::<HashSet<_>>();
+        let known = section_known_ids.clone();
         let missing = assigned
             .into_iter()
             .filter(|id| !known.contains(id))
@@ -2022,8 +2307,7 @@ async fn refresh_catalog_in_background(
             custom_chat_count,
             favorites_has_self_chat
         );
-        let base_conversation_count = section_base_conversations.len();
-        let mut all = section_base_conversations;
+        let mut extra_chats: Vec<Conversation> = Vec::new();
         for batch in missing.chunks(6) {
             if section_generation.load(Ordering::Acquire) != expected_generation {
                 return;
@@ -2045,25 +2329,38 @@ async fn refresh_catalog_in_background(
                 );
             }
             for chat in result.items {
-                if !all.iter().any(|existing| existing.id == chat.id) {
-                    all.push(chat);
+                if !section_known_ids.contains(&chat.id)
+                    && !extra_chats.iter().any(|existing| existing.id == chat.id)
+                {
+                    extra_chats.push(chat);
                 }
             }
         }
-        let new_presence_ids =
-            crate::startup_data::chat_presence_ids(&all[base_conversation_count..])
-                .into_iter()
-                .filter(|id| !section_covered_presence_ids.contains(id))
-                .collect::<Vec<_>>();
+        let base_conversation_count = section_known_ids.len();
+        if extra_chats.is_empty() {
+            crate::startup_trace::event(
+                "section_conversation_count",
+                expected_generation,
+                &crate::startup_trace::next_operation("section-projection"),
+                &format!(
+                    "base_count={} assigned_missing={} final_count={}",
+                    base_conversation_count,
+                    assigned_missing_count,
+                    base_conversation_count
+                ),
+            );
+            return;
+        }
+        let new_presence_ids = crate::startup_data::chat_presence_ids(&extra_chats)
+            .into_iter()
+            .filter(|id| !section_covered_presence_ids.contains(id))
+            .collect::<Vec<_>>();
         let cached_section_presence = section_engine
             .cached_presence(new_presence_ids.clone())
             .await
             .unwrap_or_default();
-        let section_presence_gate = if new_presence_ids.is_empty() {
-            None
-        } else {
-            let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
-            let task = start_presence_refresh(
+        if !new_presence_ids.is_empty() {
+            drop(start_presence_refresh(
                 section_presence_auth,
                 section_engine.clone(),
                 section_thread.clone(),
@@ -2072,14 +2369,9 @@ async fn refresh_catalog_in_background(
                 new_presence_ids,
                 None,
                 crate::startup_trace::next_operation("presence-section-delta"),
-            );
-            if local_snapshot_ready {
-                None
-            } else {
-                Some((task, deadline))
-            }
-        };
-        let avatar_ids = crate::startup_data::chat_avatar_ids(&all);
+            ));
+        }
+        let avatar_ids = crate::startup_data::chat_avatar_ids(&extra_chats);
         let cached_photos = section_engine
             .cached_profile_photos(avatar_ids.clone())
             .await
@@ -2089,8 +2381,8 @@ async fn refresh_catalog_in_background(
             .filter(|id| !cached_photos.contains_key(*id))
             .cloned()
             .collect::<Vec<_>>();
-        let profiles_json = crate::startup_data::chat_profiles_json(&all, &cached_photos);
-        let custom_keys = all
+        let profiles_json = crate::startup_data::chat_profiles_json(&extra_chats, &cached_photos);
+        let custom_keys = extra_chats
             .iter()
             .filter(|chat| chat.has_custom_avatar)
             .map(|chat| format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
@@ -2099,17 +2391,21 @@ async fn refresh_catalog_in_background(
             .cached_profile_photos(custom_keys.clone())
             .await
             .unwrap_or_default();
-        let missing_custom = all
+        let missing_custom = extra_chats
             .iter()
             .filter(|chat| {
                 chat.has_custom_avatar
-                    && !custom_cache
-                        .contains_key(&format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
+                    && custom_cache
+                        .get(&format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
+                        .and_then(Option::as_ref)
+                        .is_none()
             })
             .cloned()
             .collect::<Vec<_>>();
-        let custom_json = crate::startup_data::chat_custom_avatars_json(&all, &custom_cache);
-        let rows_json = crate::startup_data::conversations_json(&all);
+        let custom_json =
+            crate::startup_data::chat_custom_avatars_json(&extra_chats, &custom_cache);
+        let rows_json = crate::startup_data::conversations_json(&extra_chats);
+        let hidden_chat_ids = section_engine.hidden_chat_ids().await.ok();
         let presence_json = crate::startup_data::presence_updates_json(&cached_section_presence);
         crate::startup_trace::event(
             "section_conversation_count",
@@ -2119,7 +2415,7 @@ async fn refresh_catalog_in_background(
                 "base_count={} assigned_missing={} final_count={}",
                 base_conversation_count,
                 assigned_missing_count,
-                all.len()
+                base_conversation_count + extra_chats.len()
             ),
         );
         crate::startup_trace::row_update(
@@ -2133,16 +2429,19 @@ async fn refresh_catalog_in_background(
         let publish_generation = section_generation.clone();
         let _ = section_thread.queue(move |mut object| {
             if publish_generation.load(Ordering::Acquire) == expected_generation {
+                if let Some(ids) = hidden_chat_ids {
+                    object.as_mut().set_hidden_chat_ids(ids);
+                }
                 object
                     .as_mut()
-                    .set_conversations_json(String::from(rows_json));
+                    .set_next_conversations_json(rows_json);
                 object.as_mut().queue_chat_presence_updates(presence_json);
                 object
                     .as_mut()
-                    .set_chat_profiles_json(String::from(profiles_json));
+                    .queue_chat_profile_updates(String::from(profiles_json));
                 object
                     .as_mut()
-                    .set_chat_custom_avatars_json(String::from(custom_json));
+                    .queue_chat_custom_avatar_updates(String::from(custom_json));
             }
         });
 
@@ -2181,8 +2480,9 @@ async fn refresh_catalog_in_background(
                     .cached_profile_photos(avatar_ids)
                     .await
                     .unwrap_or_default();
-                let profiles_json = crate::startup_data::chat_profiles_json(&all, &photos);
-                let custom_keys = all
+                let profiles_json =
+                    crate::startup_data::chat_profiles_json(&extra_chats, &photos);
+                let custom_keys = extra_chats
                     .iter()
                     .filter(|chat| chat.has_custom_avatar)
                     .map(|chat| format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
@@ -2192,48 +2492,50 @@ async fn refresh_catalog_in_background(
                     .await
                     .unwrap_or_default();
                 let custom_json =
-                    crate::startup_data::chat_custom_avatars_json(&all, &custom_photos);
+                    crate::startup_data::chat_custom_avatars_json(&extra_chats, &custom_photos);
                 let update_generation = photo_generation.clone();
                 let _ = photo_thread.queue(move |mut object| {
                     if update_generation.load(Ordering::Acquire) == expected_generation {
                         object
                             .as_mut()
-                            .set_chat_profiles_json(String::from(profiles_json));
+                            .queue_chat_profile_updates(String::from(profiles_json));
                         object
                             .as_mut()
-                            .set_chat_custom_avatars_json(String::from(custom_json));
+                            .queue_chat_custom_avatar_updates(String::from(custom_json));
                     }
                 });
             });
         }
-        if let Some((task, deadline)) = section_presence_gate {
-            wait_for_initial_presence(task, deadline, expected_generation, "section-presence")
-                .await;
-        }
-    });
+    }));
     let startup_generation_for_catalog = startup_generation.clone();
     let startup_operation_for_catalog = startup_operation.clone();
     let _ = ui_dispatcher.queue(move |mut object| {
         if startup_generation_for_catalog.load(Ordering::Acquire) != expected_generation {
             return;
         }
-        object
-            .as_mut()
-            .set_conversations_json(String::from(conversations_json));
+        if let Some(rows) = offline_conversations_json {
+            if pages_loaded == 0 {
+                object.as_mut().set_conversations_json(rows);
+            } else {
+                object.as_mut().set_next_conversations_json(rows);
+            }
+        }
         object.as_mut().queue_chat_presence_updates(cached_presence_updates);
-        object
-            .as_mut()
-            .set_chat_profiles_json(String::from(profiles_json));
-        object
-            .as_mut()
-            .set_current_user_photo(String::from(cached_current_user_photo));
-        object
-            .as_mut()
-            .set_chat_custom_avatars_json(String::from(custom_avatars_json));
+        if let Some(profiles) = offline_profiles_json {
+            object.as_mut().queue_chat_profile_updates(profiles);
+        }
+        if !cached_current_user_photo.is_empty() {
+            object
+                .as_mut()
+                .set_current_user_photo(String::from(cached_current_user_photo));
+        }
+        if let Some(custom) = offline_custom_avatars_json {
+            object.as_mut().queue_chat_custom_avatar_updates(custom);
+        }
         object.as_mut().set_has_more_chats(has_more);
         object
             .as_mut()
-            .set_startup_error(String::from(warning.unwrap_or_default()));
+            .set_startup_error(catalog_issue.unwrap_or_default());
         object.as_mut().set_startup_stage(3);
         crate::startup_trace::event(
             "state_hydration_completed",
@@ -2299,35 +2601,30 @@ async fn refresh_catalog_in_background(
         }
     }
 
-    let realtime_connected = start_realtime_listener(
-        auth,
-        engine.clone(),
-        ui_dispatcher.clone(),
-        startup_generation.clone(),
-        expected_generation,
-        selected_chat_id_state.clone(),
-        selection_generation.clone(),
-        presence_ids.clone(),
-        realtime_stop,
-    )
-    .await;
-    if !realtime_connected {
-        // Keep the cached chat UI available during an outage. The independent
-        // listener keeps retrying in the background and will publish events
-        // once the transport recovers.
-        eprintln!("[teams-realtime] startup deadline elapsed; continuing with local chat cache");
-    }
-
-    if custom_avatar_ids.iter().any(|id| {
-        !cached_custom_avatars.contains_key(&format!("chat-avatar:{}", id.to_ascii_lowercase()))
-    }) {
+    let missing_custom_conversations = conversations
+        .iter()
+        .filter(|chat| {
+            chat.has_custom_avatar
+                && chat.avatar_photo_ref.is_some()
+                && cached_custom_avatars
+                    .get(&format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
+                    .and_then(Option::as_ref)
+                    .is_none()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !missing_custom_conversations.is_empty() {
         let data = startup_data.clone();
         let engine = engine.clone();
         let qt = ui_dispatcher.clone();
         let generation = startup_generation.clone();
-        let conversations = conversations.clone();
+        let conversations = missing_custom_conversations;
+        let custom_account_id = photo_account_id.clone();
         tokio::spawn(async move {
-            let photos = data.chat_custom_avatar_photos(&conversations).await;
+            let photos = match custom_account_id.as_deref() {
+                Some(acct) => data.chat_custom_avatar_photos_to_disk(acct, &conversations).await,
+                None => data.chat_custom_avatar_photos(&conversations).await,
+            };
             let Ok(photos) = photos else { return };
             if generation.load(Ordering::Acquire) != expected_generation {
                 return;
@@ -2349,17 +2646,14 @@ async fn refresh_catalog_in_background(
                 if generation.load(Ordering::Acquire) == expected_generation {
                     object
                         .as_mut()
-                        .set_chat_custom_avatars_json(String::from(payload));
+                        .queue_chat_custom_avatar_updates(String::from(payload));
                 }
             });
         });
     }
 
-    // Hidratação em ondas: a primeira (usuário atual + 15 primeiras do
-    // catálogo) limita o splash como antes; as demais rodam em background
-    // sem travar o startup, publicando progressivamente. Parciais nunca são
-    // descartadas: cada onda salva o que resolveu, como o flush do Tauri.
-    // A ordem do catálogo prioriza as linhas visíveis na primeira dobra.
+    // A hidratação de avatares começa pelas primeiras linhas do catálogo.
+    // Cada grupo publica o que resolveu sem atrasar a abertura da janela.
     let mut hydrate_set: std::collections::HashSet<String> =
         photo_ids_to_hydrate.into_iter().collect();
     if let Some(current_user_photo_id) = current_user_photo_id.as_deref() {
@@ -2392,7 +2686,16 @@ async fn refresh_catalog_in_background(
         ),
     );
     if !priority_wave.is_empty() {
-        let photo_hydration = startup_data.chat_avatar_photos_for_account(priority_wave, None);
+        let photo_hydration = async {
+            match photo_account_id.as_deref() {
+                Some(acct) => {
+                    startup_data
+                        .chat_avatar_photos_to_disk(acct, priority_wave)
+                        .await
+                }
+                None => startup_data.chat_avatar_photos_for_account(priority_wave, None).await,
+            }
+        };
         match tokio::time::timeout(std::time::Duration::from_secs(8), photo_hydration).await {
             Ok(Ok(fetched)) if !fetched.is_empty() => {
                 let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
@@ -2402,6 +2705,19 @@ async fn refresh_catalog_in_background(
                 );
                 if startup_generation_for_photo_task.load(Ordering::Acquire) == expected_generation
                 {
+                    let updates_json =
+                        crate::startup_data::chat_profile_photo_updates_json(&fetched);
+                    let current_user_photo_update = current_photo_user_id
+                        .as_deref()
+                        .and_then(|id| {
+                            let bare = id
+                                .trim()
+                                .strip_prefix("8:orgid:")
+                                .unwrap_or(id.trim())
+                                .to_ascii_lowercase();
+                            fetched.get(&bare).and_then(Option::as_deref)
+                        })
+                        .map(str::to_owned);
                     if let Some(account_id) = photo_account_id.clone() {
                         match engine_for_photo_refresh
                             .save_account_profile_photos(account_id.clone(), fetched)
@@ -2427,6 +2743,19 @@ async fn refresh_catalog_in_background(
                     } else {
                         eprintln!("[chat-avatar] account identity unavailable for photo cache");
                     }
+                    if updates_json != "{}" || current_user_photo_update.is_some() {
+                        let update_gen = startup_generation_for_photo_task.clone();
+                        let _ = ui_dispatcher_for_photo_refresh.queue(move |mut object| {
+                            if update_gen.load(Ordering::Acquire) == expected_generation {
+                                if updates_json != "{}" {
+                                    object.as_mut().queue_chat_profile_updates(updates_json);
+                                }
+                                if let Some(photo) = current_user_photo_update {
+                                    object.as_mut().set_current_user_photo(photo);
+                                }
+                            }
+                        });
+                    }
                 }
             }
             Ok(Ok(_)) => {}
@@ -2438,22 +2767,10 @@ async fn refresh_catalog_in_background(
             }
             Err(_) => eprintln!("[chat-avatar] startup photo hydration timed out"),
         }
-        republish_avatar_photos_from_cache(
-            engine_for_photo_refresh.clone(),
-            conversations_for_photo_refresh.clone(),
-            current_user_profile_for_photo_refresh.clone(),
-            current_photo_user_id.clone(),
-            ui_dispatcher_for_photo_refresh.clone(),
-            startup_generation_for_photo_task.clone(),
-            expected_generation,
-        )
-        .await;
     }
     if !background_ids.is_empty() {
         let background_engine = engine.clone();
         let background_startup_data = startup_data.clone();
-        let background_conversations = conversations.clone();
-        let background_profile = current_user_profile.clone();
         let background_dispatcher = ui_dispatcher.clone();
         let background_generation = startup_generation.clone();
         let background_photo_account = photo_account_id.clone();
@@ -2462,25 +2779,37 @@ async fn refresh_catalog_in_background(
                 if background_generation.load(Ordering::Acquire) != expected_generation {
                     return;
                 }
-                let fetch =
-                    background_startup_data.chat_avatar_photos_for_account(chunk.to_vec(), None);
-                match tokio::time::timeout(std::time::Duration::from_secs(10), fetch).await {
+                let fetched = match background_photo_account.as_deref() {
+                    Some(acct) => tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        background_startup_data.chat_avatar_photos_to_disk(acct, chunk.to_vec()),
+                    )
+                    .await,
+                    None => tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        background_startup_data.chat_avatar_photos_for_account(chunk.to_vec(), None),
+                    )
+                    .await,
+                };
+                match fetched {
                     Ok(Ok(fetched)) if !fetched.is_empty() => {
                         if let Some(account_id) = background_photo_account.clone() {
                             let _ = background_engine
-                                .save_account_profile_photos(account_id, fetched)
+                                .save_account_profile_photos(account_id, fetched.clone())
                                 .await;
+                        } else {
+                            let _ = background_engine.save_profile_photos(fetched.clone()).await;
                         }
-                        republish_avatar_photos_from_cache(
-                            background_engine.clone(),
-                            background_conversations.clone(),
-                            background_profile.clone(),
-                            None,
-                            background_dispatcher.clone(),
-                            background_generation.clone(),
-                            expected_generation,
-                        )
-                        .await;
+                        let updates_json =
+                            crate::startup_data::chat_profile_photo_updates_json(&fetched);
+                        if updates_json != "{}" {
+                            let generation = background_generation.clone();
+                            let _ = background_dispatcher.queue(move |mut object| {
+                                if generation.load(Ordering::Acquire) == expected_generation {
+                                    object.as_mut().queue_chat_profile_updates(updates_json);
+                                }
+                            });
+                        }
                     }
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
@@ -2494,65 +2823,7 @@ async fn refresh_catalog_in_background(
         });
     }
 
-    // Give the calendar prefetch a short startup window. Existing cached data
-    // is published before the network request; first-run Graph hydration gets
-    // up to 12 seconds to finish before the rest of the app is revealed.
-    if let Some(task) = calendar_preload {
-        if tokio::time::timeout(std::time::Duration::from_secs(12), task)
-            .await
-            .is_err()
-        {
-            eprintln!("[calendar-cache] startup hydration continues in background");
-        }
-    }
 
-    // The remote section snapshot can contain member chats absent from the
-    // first catalog page. Join its bounded metadata/detail hydration before
-    // exposing the first main-window frame so the sidebar never starts with a
-    // partial Favorites or custom-section model. Local cached rows were
-    // already included in the cache-first bootstrap above.
-    match section_hydration_task.await {
-        Ok(()) => crate::startup_trace::event(
-            "section_hydration_ready",
-            expected_generation,
-            &startup_operation,
-            "completed=true",
-        ),
-        Err(error) => {
-            eprintln!("[chat-sections] hydration task failed: {error}");
-            crate::startup_trace::event(
-                "section_hydration_ready",
-                expected_generation,
-                &startup_operation,
-                "completed=false",
-            );
-        }
-    }
-
-    if let Some(task) = initial_presence_gate {
-        let _ = task.await;
-    }
-    if let Some((task, deadline)) = catalog_presence_gate {
-        wait_for_initial_presence(task, deadline, expected_generation, &startup_operation).await;
-    }
-
-    let startup_generation_for_ready = startup_generation.clone();
-    let _ = ui_dispatcher.queue(move |mut object| {
-        if startup_generation_for_ready.load(Ordering::Acquire) == expected_generation {
-            let was_ready = *object.startup_ready();
-            object.as_mut().set_startup_ready(true);
-            crate::startup_trace::event(
-                if was_ready {
-                    "startup_reconciliation_ready"
-                } else {
-                    "startup_ready"
-                },
-                expected_generation,
-                "startup-contract",
-                "",
-            );
-        }
-    });
 }
 
 async fn preload_startup_calendar(
@@ -2562,6 +2833,7 @@ async fn preload_startup_calendar(
     startup_generation: &Arc<AtomicU64>,
     expected_generation: u64,
     calendar_generation: &Arc<AtomicU64>,
+    reminder_notify: &Arc<tokio::sync::Notify>,
 ) {
     use chrono::Datelike;
 
@@ -2634,34 +2906,79 @@ async fn preload_startup_calendar(
         }
     }
 
-    let refreshed = tokio::time::timeout(
-        std::time::Duration::from_secs(135),
-        startup_data.calendar_range(&starts_at, &ends_at),
+    // Seed / sync via Graph `/me/calendarView/delta` so `delta_link` is
+    // persisted immediately at startup (falling back to `calendar_range` only
+    // if the delta endpoint fails).
+    let same_instant = |a: &str, b: &str| {
+        chrono::DateTime::parse_from_rfc3339(a)
+            .ok()
+            .zip(chrono::DateTime::parse_from_rfc3339(b).ok())
+            .is_some_and(|(da, db)| da.timestamp_millis() == db.timestamp_millis())
+    };
+    let saved_delta_link = database
+        .calendar_delta_state()
+        .await
+        .ok()
+        .flatten()
+        .filter(|(s, e, _)| same_instant(s, &starts_at) && same_instant(e, &ends_at))
+        .map(|(_, _, link)| link);
+    let delta_attempt = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        startup_data.sync_calendar_delta(&starts_at, &ends_at, saved_delta_link.as_deref()),
     )
     .await;
-    let range = match refreshed {
-        Ok(Ok(range)) => range,
-        Ok(Err(error)) => {
-            eprintln!(
-                "[calendar-cache] startup range request failed code={} message={} starts_at={} ends_at={}",
-                error.code, error.message, starts_at, ends_at
-            );
-            return;
-        }
-        Err(_) => {
-            eprintln!("[calendar-cache] startup range request timed out");
-            return;
+    let range = match delta_attempt {
+        Ok(Ok(batch)) => match database
+            .apply_calendar_delta(
+                starts_at.clone(),
+                ends_at.clone(),
+                batch.upserts,
+                batch.removed_ids,
+                batch.delta_link,
+            )
+            .await
+        {
+            Ok(range) => {
+                reminder_notify.notify_one();
+                range
+            }
+            Err(error) => {
+                eprintln!("[calendar-delta] startup merge failed code={}", error.code);
+                return;
+            }
+        },
+        _ => {
+            let refreshed = tokio::time::timeout(
+                std::time::Duration::from_secs(135),
+                startup_data.calendar_range(&starts_at, &ends_at),
+            )
+            .await;
+            let range = match refreshed {
+                Ok(Ok(range)) => range,
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "[calendar-cache] startup range request failed code={} message={} starts_at={} ends_at={}",
+                        error.code, error.message, starts_at, ends_at
+                    );
+                    return;
+                }
+                Err(_) => {
+                    eprintln!("[calendar-cache] startup range request timed out");
+                    return;
+                }
+            };
+            if let Err(error) = database
+                .save_calendar_range(starts_at, ends_at, range.clone())
+                .await
+            {
+                eprintln!(
+                    "[calendar-cache] startup persist failed code={}",
+                    error.code
+                );
+            }
+            range
         }
     };
-    if let Err(error) = database
-        .save_calendar_range(starts_at, ends_at, range.clone())
-        .await
-    {
-        eprintln!(
-            "[calendar-cache] startup persist failed code={}",
-            error.code
-        );
-    }
     if startup_generation.load(Ordering::Acquire) != expected_generation {
         return;
     }
@@ -2678,6 +2995,142 @@ async fn preload_startup_calendar(
     });
 }
 
+/// Zero-polling local calendar reminder scheduler powered by
+/// `tokio::time::sleep_until` + `Notify` wakeup whenever the delta store changes.
+fn spawn_calendar_reminder_worker(
+    database: Database,
+    ui_dispatcher: backend_model::UiDispatcher,
+    startup_generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    reminder_notify: Arc<tokio::sync::Notify>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut cursor_ms = chrono::Utc::now().timestamp_millis();
+        loop {
+            if *stop_rx.borrow()
+                || startup_generation.load(Ordering::Acquire) != expected_generation
+            {
+                break;
+            }
+            let now_ms = chrono::Utc::now().timestamp_millis().max(cursor_ms);
+            let next = database.next_upcoming_reminder_ms(now_ms).await.ok().flatten();
+            match next {
+                Some((event, trigger_ms)) => {
+                    let wait_ms = trigger_ms.saturating_sub(now_ms).max(0) as u64;
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {
+                            cursor_ms = trigger_ms.saturating_add(1);
+                            let reminder_payload = serde_json::json!({
+                                "eventId": event.id,
+                                "title": event.title,
+                                "startsAt": event.starts_at,
+                                "joinUrl": event.join_url,
+                                "triggerAtMs": trigger_ms,
+                            })
+                            .to_string();
+                            let generation = startup_generation.clone();
+                            let _ = ui_dispatcher.queue(move |mut object| {
+                                if generation.load(Ordering::Acquire) == expected_generation {
+                                    object.as_mut().set_calendar_reminder_json(reminder_payload);
+                                }
+                            });
+                        }
+                        _ = reminder_notify.notified() => {}
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() { break; }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = reminder_notify.notified() => {}
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() { break; }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn run_calendar_delta_sync(
+    startup_data: &StartupData,
+    database: &Database,
+    ui_dispatcher: &backend_model::UiDispatcher,
+    startup_generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+    reminder_notify: &Arc<tokio::sync::Notify>,
+) {
+    use chrono::Datelike;
+
+    let zone = account_calendar_time_zone(startup_data, database).await;
+    let saved_state = database.calendar_delta_state().await.ok().flatten();
+    let (window_start, window_end, saved_delta_link) = match saved_state {
+        Some((start, end, link)) => (start, end, Some(link)),
+        None => {
+            let now = chrono::Utc::now().with_timezone(&zone);
+            let first_of_month = now.date_naive().with_day(1).unwrap_or(now.date_naive());
+            let start_date = first_of_month - chrono::Duration::days(7);
+            let end_date = first_of_month + chrono::Duration::days(45);
+            let Some(starts_at) = parse_account_time(&format!("{start_date}T00:00:00"), zone)
+                .map(|value| value.to_rfc3339())
+            else {
+                return;
+            };
+            let Some(ends_at) = parse_account_time(&format!("{end_date}T00:00:00"), zone)
+                .map(|value| value.to_rfc3339())
+            else {
+                return;
+            };
+            (starts_at, ends_at, None)
+        }
+    };
+
+    let batch = match startup_data
+        .sync_calendar_delta(&window_start, &window_end, saved_delta_link.as_deref())
+        .await
+    {
+        Ok(batch) => batch,
+        Err(error) => {
+            eprintln!("[calendar-delta] incremental sync failed code={}", error.code);
+            return;
+        }
+    };
+
+    match database
+        .apply_calendar_delta(
+            window_start,
+            window_end,
+            batch.upserts,
+            batch.removed_ids,
+            batch.delta_link,
+        )
+        .await
+    {
+        Ok(range) => {
+            reminder_notify.notify_one();
+            if startup_generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            let json = calendar_events_ui_json(&range, zone);
+            let generation = startup_generation.clone();
+            let _ = ui_dispatcher.queue(move |mut object| {
+                if generation.load(Ordering::Acquire) == expected_generation {
+                    object.as_mut().set_calendar_events_json(String::from(json));
+                    object.as_mut().bump_calendar_invalidation_revision();
+                }
+            });
+        }
+        Err(error) => {
+            eprintln!("[calendar-delta] local merge failed code={}", error.code);
+        }
+    }
+}
+
 async fn start_realtime_listener(
     auth: AuthService,
     engine: MessageEngine<StartupData>,
@@ -2688,6 +3141,7 @@ async fn start_realtime_listener(
     selection_generation: Arc<AtomicU64>,
     presence_user_ids: Vec<String>,
     stop_slot: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    realtime_ctx: RealtimeRuntimeContext,
 ) -> bool {
     if let Some(previous) = stop_slot
         .lock()
@@ -2698,21 +3152,47 @@ async fn start_realtime_listener(
     }
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let transport_stop = stop_rx.clone();
-    let (event_tx, mut event_rx, event_overflowed) =
+    if let Some(database) = realtime_ctx.database.clone() {
+        spawn_calendar_reminder_worker(
+            database,
+            ui_dispatcher.clone(),
+            startup_generation.clone(),
+            expected_generation,
+            realtime_ctx.reminder_notify.clone(),
+            stop_rx.clone(),
+        );
+    }
+    let (event_tx, mut event_rx, event_overflowed, overflow_notify) =
         crate::infrastructure::remote::teams_realtime::RealtimeEventPublisher::channel();
+    let (hub_handle, cmd_rx) = crate::infrastructure::remote::teams_realtime::command_channel();
     let (realtime_ready_tx, realtime_ready_rx) = tokio::sync::oneshot::channel();
     *stop_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stop);
+    *realtime_ctx
+        .realtime_hub
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hub_handle.clone());
+
+    let seeded_presence_ids = {
+        let mut mgr = realtime_ctx
+            .presence_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.watch_users(presence_user_ids);
+        mgr.snapshot()
+    };
 
     let transport_auth = auth.clone();
-    let transport_presence_ids = presence_user_ids.clone();
+    let transport_authz = realtime_ctx.authz_cache.clone();
     tokio::spawn(async move {
         crate::infrastructure::remote::teams_realtime::run(
             transport_auth,
+            transport_authz,
             event_tx,
             transport_stop,
-            transport_presence_ids,
+            cmd_rx,
+            seeded_presence_ids,
         )
         .await;
     });
@@ -2721,20 +3201,93 @@ async fn start_realtime_listener(
         let mut stop_rx = stop_rx;
         let mut realtime_ready_tx = Some(realtime_ready_tx);
         let mut last_synced_chat_id = None;
-        let mut overflow_recovery = tokio::time::interval(std::time::Duration::from_millis(250));
-        overflow_recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        overflow_recovery.tick().await;
-        let typing_state = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<
-            String,
-            std::collections::HashMap<String, (String, u64)>,
-        >::new()));
-        let typing_sequence = Arc::new(AtomicU64::new(0));
+        let mut last_calendar_delta_trigger: Option<std::time::Instant> = None;
+        let http = crate::infrastructure::remote::shared_http_client();
+        let live_meeting_monitor = Arc::new(tokio::sync::Mutex::new(
+            crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
+        ));
+        let live_meeting_in_flight =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::<String>::new()));
+        let ring_state = Arc::new(tokio::sync::Mutex::new(
+            crate::infrastructure::remote::teams::incoming_call::RingStateMachine::new(),
+        ));
+        let typing_manager = Arc::new(std::sync::Mutex::new(
+            crate::application::typing_manager::TypingManager::new(),
+        ));
+        if let Ok(own_user_id) = engine.current_display_user_id().await {
+            let mut mgr = typing_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.set_current_user_id(Some(&own_user_id));
+        }
+        let typing_expiry_notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let expiry_mgr = typing_manager.clone();
+            let expiry_notify = typing_expiry_notify.clone();
+            let expiry_dispatcher = ui_dispatcher.clone();
+            let expiry_generation = startup_generation.clone();
+            let mut expiry_stop = stop_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *expiry_stop.borrow()
+                        || expiry_generation.load(Ordering::Acquire) != expected_generation
+                    {
+                        break;
+                    }
+                    let next_deadline = {
+                        let mgr = expiry_mgr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        mgr.next_expiration()
+                    };
+                    match next_deadline {
+                        None => {
+                            tokio::select! {
+                                changed = expiry_stop.changed() => {
+                                    if changed.is_err() || *expiry_stop.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = expiry_notify.notified() => {}
+                            }
+                        }
+                        Some(deadline) => {
+                            tokio::select! {
+                                changed = expiry_stop.changed() => {
+                                    if changed.is_err() || *expiry_stop.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = expiry_notify.notified() => {}
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                                    let snapshot = {
+                                        let mut mgr = expiry_mgr
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        mgr.expire_due(std::time::Instant::now())
+                                            .then(|| Arc::new(mgr.snapshot()))
+                                    };
+                                    if let Some(snapshot) = snapshot {
+                                        publish_typing_snapshot(
+                                            &expiry_dispatcher,
+                                            &expiry_generation,
+                                            expected_generation,
+                                            snapshot,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() { break; }
                 }
-                _ = overflow_recovery.tick(), if event_overflowed.load(Ordering::Acquire) => {
+                _ = overflow_notify.notified(), if event_overflowed.load(Ordering::Acquire) => {
                     if event_overflowed.swap(false, Ordering::AcqRel) {
                         recover_after_realtime_loss(
                             &engine,
@@ -2745,22 +3298,303 @@ async fn start_realtime_listener(
                             expected_generation,
                             &ui_dispatcher,
                         ).await;
+                        if let Some(database) = realtime_ctx.database.clone() {
+                            let data = realtime_ctx.startup_data.clone();
+                            let dispatcher = ui_dispatcher.clone();
+                            let generation = startup_generation.clone();
+                            let reminder_notify = realtime_ctx.reminder_notify.clone();
+                            tokio::spawn(async move {
+                                run_calendar_delta_sync(
+                                    &data,
+                                    &database,
+                                    &dispatcher,
+                                    &generation,
+                                    expected_generation,
+                                    &reminder_notify,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 }
                 event = event_rx.recv() => {
                     let Some(event) = event else { break; };
                     if startup_generation.load(Ordering::Acquire) != expected_generation { break; }
                     match event {
-                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::Status { state, detail } => {
-                            eprintln!("[teams-realtime] state={state} detail={detail}");
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::Status {
+                            state,
+                            detail,
+                            reconnected,
+                            downtime_ms,
+                        } => {
+                            eprintln!(
+                                "[teams-realtime] state={state} detail={detail} reconnected={reconnected} downtime_ms={downtime_ms}"
+                            );
+                            if state == "disconnected" {
+                                let cleared = {
+                                    let mut mgr = typing_manager
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    mgr.clear_all()
+                                };
+                                if cleared {
+                                    typing_expiry_notify.notify_one();
+                                    publish_typing_snapshot(
+                                        &ui_dispatcher,
+                                        &startup_generation,
+                                        expected_generation,
+                                        Arc::new(std::collections::HashMap::new()),
+                                    );
+                                }
+                            }
                             if state == "connected"
                                 && let Some(ready) = realtime_ready_tx.take()
                             {
                                 let _ = ready.send(());
                             }
+                            if reconnected {
+                                recover_after_realtime_loss(
+                                    &engine,
+                                    &mut last_synced_chat_id,
+                                    &selected_chat_id_state,
+                                    &selection_generation,
+                                    &startup_generation,
+                                    expected_generation,
+                                    &ui_dispatcher,
+                                )
+                                .await;
+                                let activity_auth = auth.clone();
+                                let activity_authz = realtime_ctx.authz_cache.clone();
+                                let activity_data = realtime_ctx.startup_data.clone();
+                                let activity_db = realtime_ctx.database.clone();
+                                let activity_state = realtime_ctx.activity_feed_snapshot.clone();
+                                let activity_dispatcher = ui_dispatcher.clone();
+                                let activity_generation = startup_generation.clone();
+                                tokio::spawn(async move {
+                                    sync_activity_feed_and_publish(
+                                        &activity_auth,
+                                        &activity_authz,
+                                        &activity_data,
+                                        activity_db.as_ref(),
+                                        &activity_state,
+                                        &activity_dispatcher,
+                                        &activity_generation,
+                                        expected_generation,
+                                    )
+                                    .await;
+                                });
+                                if let Some(database) = realtime_ctx.database.clone() {
+                                    let data = realtime_ctx.startup_data.clone();
+                                    let dispatcher = ui_dispatcher.clone();
+                                    let generation = startup_generation.clone();
+                                    let reminder_notify = realtime_ctx.reminder_notify.clone();
+                                    tokio::spawn(async move {
+                                        run_calendar_delta_sync(
+                                            &data,
+                                            &database,
+                                            &dispatcher,
+                                            &generation,
+                                            expected_generation,
+                                            &reminder_notify,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
                         }
-                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::Message { conversation_id, message_id, kind, .. } => {
-                            if !realtime_message_requires_chat_sync(&kind) { continue; }
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::EndpointConnected {
+                            endpoint_id,
+                            ..
+                        } => {
+                            let endpoint_auth = auth.clone();
+                            tokio::spawn(async move {
+                                if let Err(error) =
+                                    crate::infrastructure::remote::teams_presence::register_endpoint(
+                                        &endpoint_auth,
+                                        &endpoint_id,
+                                        "Transport",
+                                    )
+                                    .await
+                                {
+                                    eprintln!("[teams-presence] endpoint registration failed: {error}");
+                                }
+                            });
+                        }
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::Message {
+                            conversation_id,
+                            message_id,
+                            kind,
+                            inline_resource,
+                            ..
+                        } => {
+                            if conversation_id
+                                == crate::application::activity_badge::ACTIVITY_FEED_CONVERSATION_ID
+                            {
+                                let (outcome, snapshot_to_save) = {
+                                    let mut snapshot =
+                                        realtime_ctx.activity_feed_snapshot.lock().await;
+                                    let outcome = snapshot.apply_realtime_event(
+                                        &kind,
+                                        message_id.as_deref(),
+                                        inline_resource.as_ref(),
+                                    );
+                                    let to_save = matches!(
+                                        outcome,
+                                        crate::application::activity_badge::ActivityRealtimeUpdate::Updated { .. }
+                                    )
+                                    .then(|| snapshot.clone());
+                                    (outcome, to_save)
+                                };
+                                match outcome {
+                                    crate::application::activity_badge::ActivityRealtimeUpdate::Updated {
+                                        bell_count,
+                                    } => {
+                                        let generation = startup_generation.clone();
+                                        let _ = ui_dispatcher.queue(move |mut object| {
+                                            if generation.load(Ordering::Acquire)
+                                                == expected_generation
+                                            {
+                                                object
+                                                    .as_mut()
+                                                    .set_activity_unread_count(bell_count);
+                                            }
+                                        });
+                                        if let (Some(database), Some(snapshot)) =
+                                            (realtime_ctx.database.clone(), snapshot_to_save)
+                                        {
+                                            tokio::spawn(async move {
+                                                let _ = database
+                                                    .save_activity_feed_snapshot(snapshot)
+                                                    .await;
+                                            });
+                                        }
+                                    }
+                                    crate::application::activity_badge::ActivityRealtimeUpdate::NeedsRemoteRefresh => {
+                                        let activity_auth = auth.clone();
+                                        let activity_authz = realtime_ctx.authz_cache.clone();
+                                        let activity_data = realtime_ctx.startup_data.clone();
+                                        let activity_db = realtime_ctx.database.clone();
+                                        let activity_state =
+                                            realtime_ctx.activity_feed_snapshot.clone();
+                                        let activity_dispatcher = ui_dispatcher.clone();
+                                        let activity_generation = startup_generation.clone();
+                                        tokio::spawn(async move {
+                                            sync_activity_feed_and_publish(
+                                                &activity_auth,
+                                                &activity_authz,
+                                                &activity_data,
+                                                activity_db.as_ref(),
+                                                &activity_state,
+                                                &activity_dispatcher,
+                                                &activity_generation,
+                                                expected_generation,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            if kind == "new_message"
+                                && let Some(resource) = inline_resource.as_ref()
+                                && let Some(sender_id) = resource
+                                    .get("from")
+                                    .or_else(|| resource.get("fromUserId"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(crate::infrastructure::remote::teams_realtime::typing_sender)
+                            {
+                                let event_ts = crate::infrastructure::remote::teams_realtime::resource_event_timestamp_ms(resource);
+                                let (outcome, snapshot) = {
+                                    let mut mgr = typing_manager
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let outcome = mgr.on_message_received(
+                                        &conversation_id,
+                                        &sender_id,
+                                        event_ts,
+                                        std::time::Instant::now(),
+                                    );
+                                    let snapshot = outcome
+                                        .state_changed
+                                        .then(|| Arc::new(mgr.snapshot()));
+                                    (outcome, snapshot)
+                                };
+                                if outcome.schedule_changed {
+                                    typing_expiry_notify.notify_one();
+                                }
+                                if let Some(snapshot) = snapshot {
+                                    publish_typing_snapshot(
+                                        &ui_dispatcher,
+                                        &startup_generation,
+                                        expected_generation,
+                                        snapshot,
+                                    );
+                                }
+                            }
+                            if !realtime_message_requires_chat_sync(&kind) {
+                                continue;
+                            }
+                            let is_meeting_signal = kind == "call_event"
+                                || (crate::domain::message::is_meeting_chat_id(&conversation_id)
+                                    && matches!(
+                                        kind.as_str(),
+                                        "meeting_member_joined" | "thread_update"
+                                    ));
+                            if is_meeting_signal {
+                                let should_fetch = {
+                                    let mut in_flight = live_meeting_in_flight.lock().await;
+                                    in_flight.insert(conversation_id.clone())
+                                };
+                                if !should_fetch {
+                                    // Coalesce burst call/member events for the same meeting thread.
+                                } else {
+                                    let live_auth = auth.clone();
+                                    let live_http = http.clone();
+                                    let live_authz = realtime_ctx.authz_cache.clone();
+                                    let live_monitor = live_meeting_monitor.clone();
+                                    let live_in_flight = live_meeting_in_flight.clone();
+                                    let live_thread_id = conversation_id.clone();
+                                    let live_dispatcher = ui_dispatcher.clone();
+                                    let live_generation = startup_generation.clone();
+                                    tokio::spawn(async move {
+                                        let mt_region = live_authz
+                                            .get(&live_auth)
+                                            .await
+                                            .ok()
+                                            .map(|snap| snap.mt_region)
+                                            .filter(|r| !r.is_empty())
+                                            .unwrap_or_else(|| "amer".to_owned());
+                                        let fetched = crate::application::live_meeting_monitor::fetch_live_meeting_state(
+                                            &live_auth,
+                                            &live_http,
+                                            &mt_region,
+                                            &live_thread_id,
+                                        )
+                                        .await;
+                                        live_in_flight.lock().await.remove(&live_thread_id);
+                                        if let Ok(state) = fetched {
+                                            let now_ms = chrono::Utc::now().timestamp_millis();
+                                            let active_list = {
+                                                let mut monitor = live_monitor.lock().await;
+                                                let _ = monitor.update(&live_thread_id, state, now_ms);
+                                                monitor.active_meetings(now_ms)
+                                            };
+                                            let payload = serde_json::to_string(&active_list)
+                                                .unwrap_or_else(|_| "[]".into());
+                                            let _ = live_dispatcher.queue(move |mut object| {
+                                                if live_generation.load(Ordering::Acquire)
+                                                    == expected_generation
+                                                {
+                                                    object.as_mut().set_live_meetings_json(payload);
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                            if kind == "call_event" {
+                                continue;
+                            }
                             let selected_chat_at_event = selected_chat_id_state
                                 .read()
                                 .map(|value| value.clone())
@@ -2770,7 +3604,13 @@ async fn start_realtime_listener(
                                 selected_chat_at_event == conversation_id,
                             );
                             let selection_at_event = selection_generation.load(Ordering::Acquire);
-                            let result = sync_realtime_chat(&engine, conversation_id.clone(), &kind).await;
+                            let result = apply_realtime_event_inline(
+                                &engine,
+                                conversation_id.clone(),
+                                &kind,
+                                inline_resource.as_ref(),
+                            )
+                            .await;
                             match result {
                                 Ok(mut sync_result) => {
                                     let selected = selected_chat_at_event == conversation_id;
@@ -2795,13 +3635,21 @@ async fn start_realtime_listener(
                                         }
                                         _ => None,
                                     };
+                                    let hidden_chat_ids = if kind == "thread_update" {
+                                        engine.hidden_chat_ids().await.ok()
+                                    } else {
+                                        None
+                                    };
+                                    let chat_unread_count =
+                                        engine.unread_non_muted_chat_count().await.ok();
                                     let event_message_in_page = sync_result.messages.as_ref().is_some_and(|page| {
                                         page.items.iter().any(|message| {
                                             message_id.as_deref().is_some_and(|id| message.id == id)
                                         })
                                     });
                                     eprintln!(
-                                        "[teams-realtime] reconciled kind={kind} chat={conversation_id} event_in_page={event_message_in_page} page_messages={}",
+                                        "[teams-realtime] reconciled kind={kind} chat={conversation_id} inline={} event_in_page={event_message_in_page} page_messages={}",
+                                        sync_result.applied_inline,
                                         sync_result.messages.as_ref().map(|page| page.items.len()).unwrap_or(0),
                                     );
                                     let messages = sync_result.messages.as_ref().map(|page| (messages_json(&page.items), page.has_more_older));
@@ -2817,6 +3665,12 @@ async fn start_realtime_listener(
                                         .unwrap_or(0);
                                     let _ = ui_dispatcher.queue(move |mut object| {
                                         if generation.load(Ordering::Acquire) != expected_generation { return; }
+                                        if let Some(ids) = hidden_chat_ids {
+                                            object.as_mut().set_hidden_chat_ids(ids);
+                                        }
+                                        if let Some(count) = chat_unread_count {
+                                            object.as_mut().set_chat_unread_count(count);
+                                        }
                                         if let Some(json) = update_json {
                                             object.as_mut().set_chat_sync_updates_json(String::from(json));
                                         }
@@ -2838,18 +3692,174 @@ async fn start_realtime_listener(
                                             eprintln!(
                                                 "[teams-realtime] published chat={event_chat_id} messages={published_message_count} selection_generation={expected_selection}"
                                             );
-                                        } else {
-                                            eprintln!(
-                                                "[teams-realtime] skipped_qml_messages chat={event_chat_id} selected_at_event={selected_chat_at_event} selected_now={current_selected_chat_id} selection_generation={expected_selection} current_generation={}",
-                                                selected_gen.load(Ordering::Acquire),
-                                            );
                                         }
                                     });
-                                    if let Some(message_id) = message_id.as_deref() {
-                                        eprintln!("[teams-realtime] synced kind={kind} chat={conversation_id} message={message_id}");
-                                    }
                                 }
                                 Err(error) => eprintln!("[teams-realtime] conversation sync failed code={}", error.code),
+                            }
+                        }
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::IncomingCallPush {
+                            body,
+                            surl,
+                            received_at,
+                            ..
+                        } => {
+                            let Some(notif) =
+                                crate::infrastructure::remote::teams::incoming_call::decode_incoming_call_push(
+                                    &body,
+                                    received_at,
+                                )
+                            else {
+                                continue;
+                            };
+                            let started = {
+                                let mut sm = ring_state.lock().await;
+                                sm.ingest_push(notif, std::time::Instant::now())
+                            };
+                            let Some(
+                                crate::infrastructure::remote::teams::incoming_call::ActiveRingEvent::Ringing(
+                                    notif,
+                                ),
+                            ) = started
+                            else {
+                                continue;
+                            };
+                            let toast_json = serde_json::json!({
+                                "callId": notif.call_id,
+                                "callerName": notif.caller_name,
+                                "subject": notif.subject,
+                                "isGroupOrMeeting": notif.is_group_or_meeting,
+                                "hasVideoOffer": notif.has_video_offer(),
+                                "threadId": notif.thread_id,
+                            })
+                            .to_string();
+                            *realtime_ctx.active_incoming_ring.lock().await =
+                                Some((notif.clone(), None));
+                            let toast_gen = startup_generation.clone();
+                            let _ = ui_dispatcher.queue(move |mut object| {
+                                if toast_gen.load(Ordering::Acquire) == expected_generation {
+                                    object.as_mut().set_incoming_call_json(toast_json);
+                                }
+                            });
+
+                            let route_prefix = format!("callAgent/{}/", notif.call_id);
+                            let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel(16);
+                            hub_handle.register_call_route(route_prefix.clone(), cb_tx);
+
+                            let ring_auth = auth.clone();
+                            let ring_http = http.clone();
+                            let ring_notif = notif.clone();
+                            let ring_slot = realtime_ctx.active_incoming_ring.clone();
+                            tokio::spawn(async move {
+                                match crate::infrastructure::remote::teams::incoming_call::attach_and_ring(
+                                    &ring_auth,
+                                    &ring_http,
+                                    &surl,
+                                    &ring_notif,
+                                )
+                                .await
+                                {
+                                    Ok(links) => {
+                                        let mut guard = ring_slot.lock().await;
+                                        if let Some((current, current_links)) = guard.as_mut()
+                                            && current.call_id == ring_notif.call_id
+                                        {
+                                            *current_links = Some(links);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[incoming-call] attach_and_ring failed: {error}");
+                                    }
+                                }
+                            });
+
+                            let cb_ring_state = ring_state.clone();
+                            let cb_ring_slot = realtime_ctx.active_incoming_ring.clone();
+                            let cb_hub = hub_handle.clone();
+                            let cb_call_id = notif.call_id.clone();
+                            let cb_route_prefix = route_prefix.clone();
+                            let cb_dispatcher = ui_dispatcher.clone();
+                            let cb_generation = startup_generation.clone();
+                            tokio::spawn(async move {
+                                let timeout_sleep = tokio::time::sleep(
+                                    crate::infrastructure::remote::teams::incoming_call::RING_TIMEOUT,
+                                );
+                                tokio::pin!(timeout_sleep);
+                                loop {
+                                    tokio::select! {
+                                        _ = &mut timeout_sleep => {
+                                            let ended = {
+                                                let mut sm = cb_ring_state.lock().await;
+                                                sm.expire_if_timed_out(std::time::Instant::now())
+                                            };
+                                            if ended.is_some() {
+                                                let mut slot = cb_ring_slot.lock().await;
+                                                if slot.as_ref().is_some_and(|(n, _)| n.call_id == cb_call_id) {
+                                                    *slot = None;
+                                                }
+                                                let generation = cb_generation.clone();
+                                                let _ = cb_dispatcher.queue(move |mut object| {
+                                                    if generation.load(Ordering::Acquire) == expected_generation {
+                                                        object.as_mut().set_incoming_call_json(String::new());
+                                                    }
+                                                });
+                                            }
+                                            break;
+                                        }
+                                        maybe_cb = cb_rx.recv() => {
+                                            let Some(cb) = maybe_cb else { break; };
+                                            if let Some(reply) = cb.reply {
+                                                let _ = reply.send(Default::default());
+                                            }
+                                            if cb.path.contains("/call/end") {
+                                                let reason = crate::infrastructure::remote::teams::incoming_call::parse_call_end_reason(&cb.body);
+                                                let _ = cb_ring_state.lock().await.on_call_end(&cb_call_id, reason);
+                                                let mut slot = cb_ring_slot.lock().await;
+                                                if slot.as_ref().is_some_and(|(n, _)| n.call_id == cb_call_id) {
+                                                    *slot = None;
+                                                }
+                                                let generation = cb_generation.clone();
+                                                let _ = cb_dispatcher.queue(move |mut object| {
+                                                    if generation.load(Ordering::Acquire) == expected_generation {
+                                                        object.as_mut().set_incoming_call_json(String::new());
+                                                    }
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                cb_hub.unregister_call_route(cb_route_prefix);
+                            });
+                        }
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::CalendarInvalidated {
+                            source,
+                            ..
+                        } => {
+                            let now = std::time::Instant::now();
+                            let within_debounce = last_calendar_delta_trigger
+                                .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(2));
+                            if within_debounce {
+                                continue;
+                            }
+                            last_calendar_delta_trigger = Some(now);
+                            eprintln!("[calendar-delta] triggered by push source={source}");
+                            if let Some(database) = realtime_ctx.database.clone() {
+                                let data = realtime_ctx.startup_data.clone();
+                                let dispatcher = ui_dispatcher.clone();
+                                let generation = startup_generation.clone();
+                                let reminder_notify = realtime_ctx.reminder_notify.clone();
+                                tokio::spawn(async move {
+                                    run_calendar_delta_sync(
+                                        &data,
+                                        &database,
+                                        &dispatcher,
+                                        &generation,
+                                        expected_generation,
+                                        &reminder_notify,
+                                    )
+                                    .await;
+                                });
                             }
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::MessageLoss => {
@@ -2862,6 +3872,26 @@ async fn start_realtime_listener(
                                 expected_generation,
                                 &ui_dispatcher,
                             ).await;
+                            let activity_auth = auth.clone();
+                            let activity_authz = realtime_ctx.authz_cache.clone();
+                            let activity_data = realtime_ctx.startup_data.clone();
+                            let activity_db = realtime_ctx.database.clone();
+                            let activity_state = realtime_ctx.activity_feed_snapshot.clone();
+                            let activity_dispatcher = ui_dispatcher.clone();
+                            let activity_generation = startup_generation.clone();
+                            tokio::spawn(async move {
+                                sync_activity_feed_and_publish(
+                                    &activity_auth,
+                                    &activity_authz,
+                                    &activity_data,
+                                    activity_db.as_ref(),
+                                    &activity_state,
+                                    &activity_dispatcher,
+                                    &activity_generation,
+                                    expected_generation,
+                                )
+                                .await;
+                            });
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::Presence {
                             user_id,
@@ -2883,6 +3913,19 @@ async fn start_realtime_listener(
                             if let Err(error) = engine.save_presence(vec![snapshot.clone()]).await {
                                 eprintln!("[teams-presence] cache update failed: {}", error.code);
                             }
+                            let own_user_id = engine
+                                .current_display_user_id()
+                                .await
+                                .unwrap_or_default();
+                            let is_current_user = !own_user_id.is_empty()
+                                && crate::infrastructure::remote::teams_presence::normalize_id(
+                                    &snapshot.user_id,
+                                ) == crate::infrastructure::remote::teams_presence::normalize_id(
+                                    &own_user_id,
+                                );
+                            let own_availability = snapshot.availability.clone();
+                            let own_activity = snapshot.activity.clone();
+                            let own_oof = snapshot.out_of_office;
                             let payload = crate::startup_data::presence_updates_json(&[snapshot]);
                             let generation = startup_generation.clone();
                             let _ = ui_dispatcher.queue(move |mut object| {
@@ -2890,6 +3933,31 @@ async fn start_realtime_listener(
                                     object
                                         .as_mut()
                                         .queue_chat_presence_updates(payload);
+                                    if is_current_user {
+                                        let mut current: serde_json::Value = serde_json::from_str(
+                                            object.account_presence_json(),
+                                        )
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                        if let Some(map) = current.as_object_mut() {
+                                            map.insert(
+                                                "availability".into(),
+                                                serde_json::Value::String(own_availability),
+                                            );
+                                            if let Some(act) = own_activity {
+                                                map.insert(
+                                                    "activity".into(),
+                                                    serde_json::Value::String(act),
+                                                );
+                                            }
+                                            map.insert(
+                                                "outOfOffice".into(),
+                                                serde_json::Value::Bool(own_oof),
+                                            );
+                                        }
+                                        object
+                                            .as_mut()
+                                            .set_account_presence_json(current.to_string());
+                                    }
                                 }
                             });
                         }
@@ -2898,85 +3966,77 @@ async fn start_realtime_listener(
                             user_id,
                             display_name,
                             active,
+                            event_timestamp_ms,
                         } => {
-                            let sequence = typing_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                            let names = {
-                                let mut state = typing_state.lock().await;
-                                let users = state.entry(conversation_id.clone()).or_default();
-                                if active {
-                                    users.insert(
-                                        user_id.clone(),
-                                        (
-                                            if display_name.trim().is_empty() {
-                                                "⟪i18n:chat-screen.unknownPerson⟫".into()
-                                            } else {
-                                                display_name
-                                            },
-                                            sequence,
-                                        ),
-                                    );
-                                } else {
-                                    users.remove(&user_id);
-                                }
-                                let names = users
-                                    .values()
-                                    .map(|(name, _)| name.clone())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                if users.is_empty() {
-                                    state.remove(&conversation_id);
-                                }
-                                names
+                            let needs_own_id = {
+                                let mgr = typing_manager
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                mgr.current_user_id().is_none()
                             };
-                            queue_typing_update(
-                                &ui_dispatcher,
-                                &startup_generation,
-                                expected_generation,
-                                conversation_id.clone(),
-                                names,
-                            );
-                            if active {
-                                let typing_state = typing_state.clone();
-                                let typing_thread = ui_dispatcher.clone();
-                                let typing_generation = startup_generation.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                                    let names = {
-                                        let mut state = typing_state.lock().await;
-                                        let Some(users) = state.get_mut(&conversation_id) else {
-                                            return;
-                                        };
-                                        if users
-                                            .get(&user_id)
-                                            .is_none_or(|(_, current)| *current != sequence)
-                                        {
-                                            return;
-                                        }
-                                        users.remove(&user_id);
-                                        let names = users
-                                            .values()
-                                            .map(|(name, _)| name.clone())
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        if users.is_empty() {
-                                            state.remove(&conversation_id);
-                                        }
-                                        names
-                                    };
-                                    queue_typing_update(
-                                        &typing_thread,
-                                        &typing_generation,
-                                        expected_generation,
+                            if needs_own_id
+                                && let Ok(own_user_id) = engine.current_display_user_id().await
+                            {
+                                let mut mgr = typing_manager
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                mgr.set_current_user_id(Some(&own_user_id));
+                            }
+                            let (outcome, snapshot) = {
+                                let mut mgr = typing_manager
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let outcome = mgr.on_typing(
+                                    crate::application::typing_manager::TypingEvent {
                                         conversation_id,
-                                        names,
-                                    );
-                                });
+                                        participant_id: user_id,
+                                        display_name,
+                                        active,
+                                        event_timestamp_ms,
+                                    },
+                                    std::time::Instant::now(),
+                                );
+                                let snapshot = outcome
+                                    .state_changed
+                                    .then(|| Arc::new(mgr.snapshot()));
+                                (outcome, snapshot)
+                            };
+                            if outcome.schedule_changed {
+                                typing_expiry_notify.notify_one();
+                            }
+                            if let Some(snapshot) = snapshot {
+                                publish_typing_snapshot(
+                                    &ui_dispatcher,
+                                    &startup_generation,
+                                    expected_generation,
+                                    snapshot,
+                                );
                             }
                         }
                     }
                 }
             }
         }
+        let cleared_on_exit = {
+            let mut mgr = typing_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mgr.clear_all()
+        };
+        if cleared_on_exit {
+            typing_expiry_notify.notify_one();
+            publish_typing_snapshot(
+                &ui_dispatcher,
+                &startup_generation,
+                expected_generation,
+                Arc::new(std::collections::HashMap::new()),
+            );
+        }
+        realtime_ctx
+            .realtime_hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     });
 
     tokio::time::timeout(REALTIME_CONNECT_DEADLINE, realtime_ready_rx)
@@ -2985,24 +4045,62 @@ async fn start_realtime_listener(
         .unwrap_or(false)
 }
 
-fn queue_typing_update(
+fn publish_typing_snapshot(
     ui_dispatcher: &backend_model::UiDispatcher,
     startup_generation: &Arc<AtomicU64>,
     expected_generation: u64,
-    conversation_id: String,
-    typing_names: String,
+    snapshot: Arc<crate::application::typing_manager::TypingStateSnapshot>,
 ) {
-    let rows = serde_json::json!([{
-        "chatId": conversation_id,
-        "typingNames": typing_names,
-    }])
-    .to_string();
     let generation = startup_generation.clone();
     let _ = ui_dispatcher.queue(move |mut object| {
         if generation.load(Ordering::Acquire) == expected_generation {
-            object
-                .as_mut()
-                .set_chat_sync_updates_json(String::from(rows));
+            object.as_mut().set_typing_snapshot(snapshot);
+        }
+    });
+}
+
+async fn sync_activity_feed_and_publish(
+    auth: &AuthService,
+    authz_cache: &crate::infrastructure::remote::teams::AuthzRegionCache,
+    startup_data: &StartupData,
+    database: Option<&Database>,
+    activity_feed_snapshot: &Arc<
+        tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>,
+    >,
+    ui_dispatcher: &backend_model::UiDispatcher,
+    startup_generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+) {
+    if startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let chat_service_url = authz_cache
+        .get(auth)
+        .await
+        .ok()
+        .and_then(|snapshot| snapshot.chat_service_url);
+    let snapshot = match startup_data
+        .sync_activity_feed(chat_service_url.as_deref())
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("[activity-feed] sync failed code={}", error.code);
+            return;
+        }
+    };
+    if startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let bell_count = snapshot.bell_count();
+    *activity_feed_snapshot.lock().await = snapshot.clone();
+    if let Some(database) = database {
+        let _ = database.save_activity_feed_snapshot(snapshot).await;
+    }
+    let generation = startup_generation.clone();
+    let _ = ui_dispatcher.queue(move |mut object| {
+        if generation.load(Ordering::Acquire) == expected_generation {
+            object.as_mut().set_activity_unread_count(bell_count);
         }
     });
 }
@@ -3025,7 +4123,13 @@ fn is_confirmed_incoming_message(
 fn realtime_message_requires_chat_sync(kind: &str) -> bool {
     matches!(
         kind,
-        "new_message" | "message_update" | "thread_update" | "pins_changed" | "meeting_member_joined"
+        "new_message"
+            | "message_update"
+            | "thread_update"
+            | "pins_changed"
+            | "meeting_member_joined"
+            | "read_receipt"
+            | "call_event"
     )
 }
 
@@ -3103,23 +4207,31 @@ async fn recover_after_realtime_loss(
             reconciled_rows.len()
         ),
     );
-    if !reconciled_rows.is_empty() {
-        let rows = conversations_json(&reconciled_rows);
+    let hidden_chat_ids = outcome.hidden_chat_ids;
+    let chat_unread_count = engine.unread_non_muted_chat_count().await.ok();
+    if !reconciled_rows.is_empty() || hidden_chat_ids.is_some() || chat_unread_count.is_some() {
+        let rows = (!reconciled_rows.is_empty()).then(|| conversations_json(&reconciled_rows));
         let generation = startup_generation.clone();
         let operation = recovery_operation.clone();
         let _ = ui_dispatcher.queue(move |mut object| {
             if generation.load(Ordering::Acquire) == expected_generation {
-                crate::startup_trace::row_update(
-                    "chat_list_delta_published",
-                    expected_generation,
-                    &operation,
-                    "realtime_loss_recovery",
-                    object.chat_sync_updates_json(),
-                    &rows,
-                );
-                object
-                    .as_mut()
-                    .set_chat_sync_updates_json(String::from(rows));
+                if let Some(ids) = hidden_chat_ids {
+                    object.as_mut().set_hidden_chat_ids(ids);
+                }
+                if let Some(count) = chat_unread_count {
+                    object.as_mut().set_chat_unread_count(count);
+                }
+                if let Some(rows) = rows {
+                    crate::startup_trace::row_update(
+                        "chat_list_delta_published",
+                        expected_generation,
+                        &operation,
+                        "realtime_loss_recovery",
+                        object.chat_sync_updates_json(),
+                        &rows,
+                    );
+                    object.as_mut().set_chat_sync_updates_json(rows);
+                }
             }
         });
     }
@@ -3163,9 +4275,9 @@ async fn recover_after_realtime_loss(
     }
 }
 
-/// Mirrors the Tauri app-wide recovery worker. Trouter remains the preferred
-/// event source once its transport is available; this bounded sweep reconciles
-/// cached chats after startup and reconnects without tying lifecycle to QML.
+/// One-shot startup catalog drain. Completes any remaining initial catalog
+/// pages once after startup and exits permanently — ongoing updates arrive
+/// exclusively via Trouter push (zero polling).
 fn start_background_chat_sync(
     engine: MessageEngine<StartupData>,
     ui_dispatcher: backend_model::UiDispatcher,
@@ -3176,17 +4288,10 @@ fn start_background_chat_sync(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_synced_chat_id = None;
-        let mut next_catalog_refresh = tokio::time::Instant::now() + CATALOG_REFRESH_INTERVAL;
-
-        loop {
+        for _ in 0..20 {
             if startup_generation.load(Ordering::Acquire) != expected_generation {
                 break;
             }
-            if tokio::time::Instant::now() >= next_catalog_refresh {
-                engine.restart_background_chat_catalog().await;
-                next_catalog_refresh = tokio::time::Instant::now() + CATALOG_REFRESH_INTERVAL;
-            }
-
             let priority_chat_id = selected_chat_id_state
                 .read()
                 .map(|selected| selected.clone())
@@ -3203,7 +4308,7 @@ fn start_background_chat_sync(
                 break;
             }
             if let Some(issue) = outcome.issue.as_ref() {
-                eprintln!("[chat-sync] background sweep reported {}", issue.code);
+                eprintln!("[chat-sync] startup drain reported {}", issue.code);
             }
 
             let mut changed_conversations = Vec::new();
@@ -3222,14 +4327,28 @@ fn start_background_chat_sync(
                 }
             }
 
-            if !changed_conversations.is_empty() {
-                let rows = conversations_json(&changed_conversations);
+            let hidden_chat_ids = outcome.hidden_chat_ids;
+            let chat_unread_count = if !changed_conversations.is_empty() || hidden_chat_ids.is_some()
+            {
+                engine.unread_non_muted_chat_count().await.ok()
+            } else {
+                None
+            };
+            if !changed_conversations.is_empty() || hidden_chat_ids.is_some() {
+                let rows = (!changed_conversations.is_empty())
+                    .then(|| conversations_json(&changed_conversations));
                 let generation_for_updates = startup_generation.clone();
                 let _ = ui_dispatcher.queue(move |mut object| {
                     if generation_for_updates.load(Ordering::Acquire) == expected_generation {
-                        object
-                            .as_mut()
-                            .set_chat_sync_updates_json(String::from(rows));
+                        if let Some(ids) = hidden_chat_ids {
+                            object.as_mut().set_hidden_chat_ids(ids);
+                        }
+                        if let Some(count) = chat_unread_count {
+                            object.as_mut().set_chat_unread_count(count);
+                        }
+                        if let Some(rows) = rows {
+                            object.as_mut().set_chat_sync_updates_json(rows);
+                        }
                     }
                 });
             }
@@ -3268,14 +4387,10 @@ fn start_background_chat_sync(
                 }
             }
 
-            let delay = if outcome.catalog_has_more {
-                CATALOG_CONTINUE_DELAY
-            } else if outcome.cached_chats_remain {
-                CHAT_SYNC_CONTINUE_DELAY
-            } else {
-                SCAN_INTERVAL
-            };
-            tokio::time::sleep(delay).await;
+            if !outcome.catalog_has_more {
+                break;
+            }
+            tokio::time::sleep(CATALOG_CONTINUE_DELAY).await;
         }
     })
 }
@@ -3377,6 +4492,10 @@ impl backend_model::AppBackend {
 
     pub fn select_chat(mut self: Pin<&mut Self>, chat_id: String) {
         backend_chats::select_chat(self, chat_id, true);
+    }
+
+    pub(crate) fn hide_chat(self: Pin<&mut Self>, chat_id: String) {
+        backend_chats::hide_chat(self, chat_id);
     }
 
     pub(crate) fn restore_chat_selection(self: Pin<&mut Self>, chat_id: String) {
@@ -3639,6 +4758,146 @@ impl backend_model::AppBackend {
     pub fn reset_meeting_video_effects(self: Pin<&mut Self>) {
         backend_calendar::reset_meeting_video_effects(self);
     }
+
+    /// Reports live window focus/activity (`active` / `inactive`) over the
+    /// persistent Trouter WebSocket (`user.activity`). Zero polling.
+    pub fn set_user_activity(self: Pin<&mut Self>, active: bool) {
+        if let Ok(guard) = self.rust().realtime_hub.lock()
+            && let Some(hub) = guard.as_ref()
+        {
+            hub.set_user_activity(active);
+        }
+    }
+
+    /// Dynamically subscribes newly visible user IDs to UPS push presence
+    /// (`subscriptionsToAdd` / `subscriptionsToRemove`) without reconnecting Trouter.
+    pub fn watch_presence_users(self: Pin<&mut Self>, user_ids: Vec<String>) {
+        let (added, removed) = self
+            .rust()
+            .presence_manager
+            .lock()
+            .map(|mut mgr| mgr.watch_users_bounded(user_ids))
+            .unwrap_or_default();
+        if (!added.is_empty() || !removed.is_empty())
+            && let Ok(guard) = self.rust().realtime_hub.lock()
+            && let Some(hub) = guard.as_ref()
+        {
+            hub.update_presence_subscriptions(added, removed);
+        }
+    }
+
+    /// Accepts the active ringing incoming call via FlightProxy (`POST {links.acceptance}`)
+    /// for both 1:1 direct calls (even without `thread_id`) and group/meeting invitations.
+    pub fn accept_incoming_call(mut self: Pin<&mut Self>, with_video: bool) {
+        self.as_mut().set_incoming_call_json(String::new());
+        let auth = self.rust().auth.clone();
+        let active_ring = self.rust().active_incoming_ring.clone();
+        let hub_slot = self.rust().realtime_hub.clone();
+        let ui_dispatcher = self.ui_dispatcher();
+        if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
+            runtime.spawn(async move {
+                let taken = active_ring.lock().await.take();
+                let Some((notif, existing_links)) = taken else {
+                    return;
+                };
+                let http = crate::infrastructure::remote::shared_http_client();
+                let links = match existing_links {
+                    Some(links) => Some(links),
+                    None => {
+                        let surl = {
+                            let hub = hub_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            match hub {
+                                Some(hub) => hub.active_endpoint().await.map(|(_, surl)| surl),
+                                None => None,
+                            }
+                        };
+                        match surl {
+                            Some(surl) => {
+                                crate::infrastructure::remote::teams::incoming_call::attach_and_ring(
+                                    &auth, &http, &surl, &notif,
+                                )
+                                .await
+                                .ok()
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                if let Some(links) = links {
+                    let modalities: &[&str] = if with_video {
+                        &["Audio", "Video"]
+                    } else {
+                        &["Audio"]
+                    };
+                    match crate::infrastructure::remote::teams::incoming_call::accept_call(
+                        &auth, &http, &links, modalities, None,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            let _ = ui_dispatcher.queue(move |mut object| {
+                                object.as_mut().set_meeting_call_state("connecting".into());
+                                object.as_mut().set_meeting_call_camera_enabled(with_video);
+                                object.as_mut().set_meeting_call_microphone_enabled(true);
+                            });
+                        }
+                        Err(error) => {
+                            eprintln!("[incoming-call] POST acceptance failed: {error}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Declines the active ringing incoming call (SIP 603) and dismisses toast.
+    pub fn decline_incoming_call(mut self: Pin<&mut Self>) {
+        self.as_mut().set_incoming_call_json(String::new());
+        let auth = self.rust().auth.clone();
+        let active_ring = self.rust().active_incoming_ring.clone();
+        let hub_slot = self.rust().realtime_hub.clone();
+        if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
+            runtime.spawn(async move {
+                let taken = active_ring.lock().await.take();
+                if let Some((notif, links)) = taken {
+                    if let Ok(guard) = hub_slot.lock()
+                        && let Some(hub) = guard.as_ref()
+                    {
+                        hub.unregister_call_route(format!("callAgent/{}/", notif.call_id));
+                    }
+                    if let Some(links) = links
+                        && let Ok(token) = auth
+                            .access_token("https://ic3.teams.office.com", "Teams.AccessAsUser.All")
+                            .await
+                    {
+                        let http = crate::infrastructure::remote::shared_http_client();
+                        let _ = crate::infrastructure::remote::teams::incoming_call::decline_call_with_token(
+                            &http, &token, &links,
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Clears the active incoming-call toast after the user accepts it.
+    pub fn clear_incoming_call_toast(mut self: Pin<&mut Self>) {
+        self.as_mut().set_incoming_call_json(String::new());
+    }
+
+    /// Dismisses a live meeting started banner from the UI list.
+    pub fn dismiss_live_meeting_banner(mut self: Pin<&mut Self>, thread_id: String) {
+        let current = self.rust().live_meetings_json.clone();
+        if let Ok(mut items) = serde_json::from_str::<Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>>(&current) {
+            items.retain(|m| m.thread_id != thread_id);
+            let next = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+            self.as_mut().set_live_meetings_json(next);
+        }
+    }
 }
 
 #[path = "app_backend_parts/backend_account.rs"]
@@ -3806,10 +5065,13 @@ mod tests {
             "message_update",
             "thread_update",
             "pins_changed",
+            "meeting_member_joined",
+            "read_receipt",
+            "call_event",
         ] {
             assert!(realtime_message_requires_chat_sync(kind), "{kind}");
         }
-        for kind in ["typing", "thread_activity", "read_receipt", "other"] {
+        for kind in ["typing", "thread_activity", "other"] {
             assert!(!realtime_message_requires_chat_sync(kind), "{kind}");
         }
     }
@@ -3904,6 +5166,7 @@ mod tests {
             has_custom_avatar: false,
             avatar_photo_metadata_known: false,
             avatar_photo_ref: None,
+            provider_hidden: None,
             activity_moves_chat: None,
         };
 

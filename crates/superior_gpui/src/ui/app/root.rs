@@ -2,7 +2,7 @@
 //! connects the migrated views to the existing Rust application services.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     pin::Pin,
     rc::Rc,
@@ -170,11 +170,17 @@ pub struct AppRoot {
     main_window_display_id: Option<gpui::DisplayId>,
     chat_activation_subscription: Option<gpui::Subscription>,
     conversation_search_subscription: Option<gpui::Subscription>,
-    chat_sync_timer_started: bool,
     main_window_active: bool,
     main_window_presented: bool,
     last_auth_state: i32,
-    calendar_refresh_started_at: Option<std::time::Instant>,
+    last_incoming_call_json: Arc<str>,
+    active_incoming_call: Option<crate::ui::meeting::IncomingCallToastData>,
+    last_live_meetings_json: Arc<str>,
+    active_live_meetings: Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>,
+    last_calendar_reminder_json: Arc<str>,
+    last_calendar_invalidation_revision: u64,
+    last_typing_revision: u64,
+    last_rail_unread_counts: (usize, usize),
     focus_handle: FocusHandle,
     show_chat_previews: bool,
     page: NavigationTarget,
@@ -211,6 +217,7 @@ pub struct AppRoot {
     last_account_action_revision: i32,
     last_chat_auth_state: i32,
     last_conversations_json: Arc<str>,
+    last_hidden_chat_ids: Arc<HashSet<String>>,
     last_sections_json: Arc<str>,
     last_projected_counts: (usize, usize),
     last_chrome_synced: Option<(Theme, Locale, NavigationTarget)>,
@@ -239,6 +246,37 @@ pub struct AppRoot {
     last_meeting_issue: Arc<str>,
     last_meeting_video_frame_id: Option<usize>,
     last_meeting_camera_preview_image_id: Option<usize>,
+    last_meeting_live_key: Option<(
+        Arc<str>,
+        Arc<str>,
+        Arc<str>,
+        Arc<str>,
+        bool,
+        bool,
+        bool,
+        bool,
+        Arc<str>,
+    )>,
+    last_prejoin_camera_key: Option<(Arc<str>, Arc<str>)>,
+    last_auth_ui_key: Option<(i32, bool, Arc<str>, Arc<str>)>,
+    last_calendar_sync_key: Option<(NaiveDate, Arc<str>, Arc<str>, bool)>,
+    last_top_bar_key: Option<(Theme, Locale, String, String, String, i32, String)>,
+    last_account_menu_presence: String,
+    last_chat_meta_key: Option<(
+        i32,
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Arc<str>,
+        bool,
+        Arc<str>,
+        bool,
+        bool,
+    )>,
     prejoin_devices_generation: u64,
     pending_meeting_action: Option<PendingMeetingAction>,
     meeting_join_url: String,
@@ -312,6 +350,7 @@ struct BackendSnapshot {
     startup_stage: i32,
     startup_error: Arc<str>,
     conversations_json: Arc<str>,
+    hidden_chat_ids: Arc<HashSet<String>>,
     next_conversations_json: Arc<str>,
     chat_sync_updates_json: Arc<str>,
     chat_unread_states_json: Arc<str>,
@@ -366,6 +405,15 @@ struct BackendSnapshot {
     meeting_result_json: Arc<str>,
     meeting_issue: Arc<str>,
     meeting_busy: bool,
+    incoming_call_json: Arc<str>,
+    live_meetings_json: Arc<str>,
+    calendar_reminder_json: Arc<str>,
+    calendar_invalidation_revision: u64,
+    typing_snapshot: Arc<crate::application::typing_manager::TypingStateSnapshot>,
+    typing_revision: u64,
+    chat_unread_count: usize,
+    activity_unread_count: usize,
+    rail_badges_revision: u64,
 }
 
 fn meeting_preview_pixels(width: u32, height: u32) -> Option<usize> {
@@ -391,29 +439,7 @@ fn i420_video_preview_to_render_image(
     if frame.pixels.len() != expected_len {
         return None;
     }
-    let width = usize::try_from(frame.width).ok()?;
-    let height = usize::try_from(frame.height).ok()?;
-    let y_len = meeting_preview_pixels(frame.width, frame.height)?;
-    let chroma_width = usize::try_from(frame.chroma_width).ok()?;
-    let chroma_height = usize::try_from(frame.chroma_height).ok()?;
-    let chroma_len = chroma_width.checked_mul(chroma_height)?;
-    let output_len = y_len.checked_mul(4)?;
-    let mut bgra = vec![0; output_len];
-    let (y_plane, chroma) = frame.pixels.split_at(y_len);
-    let (u_plane, v_plane) = chroma.split_at(chroma_len);
-    for row in 0..height {
-        for column in 0..width {
-            let y = (i32::from(y_plane[row * width + column]) - 16).max(0);
-            let chroma_index = (row / 2) * chroma_width + column / 2;
-            let u = i32::from(u_plane[chroma_index]) - 128;
-            let v = i32::from(v_plane[chroma_index]) - 128;
-            let red = ((298 * y + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let green = ((298 * y - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let blue = ((298 * y + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            let pixel = (row * width + column) * 4;
-            bgra[pixel..pixel + 4].copy_from_slice(&[blue, green, red, 255]);
-        }
-    }
+    let bgra = crate::infrastructure::local::media_devices::i420_to_bgra_fast(frame)?;
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, bgra)?;
     video_preview_to_render_image(buffer)
 }
@@ -496,8 +522,9 @@ impl AppRoot {
             || self.is_opening_window(WindowRole::LoginBrowser)
         {
             Some(WindowRole::LoginBrowser)
-        } else if self.meeting_prejoin_window.is_some()
-            || self.is_opening_window(WindowRole::MeetingPrejoin)
+        } else if WindowRole::MeetingPrejoin.relationship().modality == WindowModality::ApplicationModal
+            && (self.meeting_prejoin_window.is_some()
+                || self.is_opening_window(WindowRole::MeetingPrejoin))
         {
             Some(WindowRole::MeetingPrejoin)
         } else {
@@ -739,11 +766,17 @@ impl AppRoot {
             main_window_display_id: None,
             chat_activation_subscription: None,
             conversation_search_subscription: None,
-            chat_sync_timer_started: false,
             main_window_active: false,
             main_window_presented: false,
             last_auth_state: AUTH_CHECKING,
-            calendar_refresh_started_at: None,
+            last_incoming_call_json: crate::app_backend::shared_empty_str(),
+            active_incoming_call: None,
+            last_live_meetings_json: crate::app_backend::shared_empty_array_json(),
+            active_live_meetings: Vec::new(),
+            last_calendar_reminder_json: crate::app_backend::shared_empty_str(),
+            last_calendar_invalidation_revision: 0,
+            last_typing_revision: 0,
+            last_rail_unread_counts: (0, 0),
             focus_handle: cx.focus_handle(),
             show_chat_previews,
             page: NavigationTarget::Chat,
@@ -780,6 +813,7 @@ impl AppRoot {
             last_account_action_revision: 0,
             last_chat_auth_state: -1,
             last_conversations_json: crate::app_backend::shared_empty_str(),
+            last_hidden_chat_ids: Arc::default(),
             last_sections_json: crate::app_backend::shared_empty_str(),
             last_projected_counts: (0, 0),
             last_chrome_synced: None,
@@ -808,6 +842,13 @@ impl AppRoot {
             last_meeting_issue: crate::app_backend::shared_empty_str(),
             last_meeting_video_frame_id: None,
             last_meeting_camera_preview_image_id: None,
+            last_meeting_live_key: None,
+            last_prejoin_camera_key: None,
+            last_auth_ui_key: None,
+            last_calendar_sync_key: None,
+            last_top_bar_key: None,
+            last_account_menu_presence: String::new(),
+            last_chat_meta_key: None,
             prejoin_devices_generation: 0,
             pending_meeting_action: None,
             meeting_join_url: String::new(),
@@ -915,7 +956,6 @@ impl AppRoot {
         )
         .detach();
         self.sync_backend(cx);
-        self.start_visible_chat_sync_timer(cx);
     }
 }
 

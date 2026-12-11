@@ -728,7 +728,44 @@ fn run_camera_session(
     };
     unsafe { session.commitConfiguration() };
     let frame_transform = camera_video_connection_transform(&output);
+    let sync_clock_slot = Arc::new(std::sync::OnceLock::<Retained<CMClock>>::new());
+    let delegate = CameraFrameDelegate::new(CameraFrameDelegateIvars {
+        frames,
+        stats: Arc::clone(&stats),
+        release_frames: release_tx,
+        sequence: AtomicU64::new(0),
+        camera_name: name,
+        device_identity: identity.clone(),
+        synchronization_clock: Arc::clone(&sync_clock_slot),
+        frame_transform,
+    });
+    let callback_queue = DispatchQueue::new(
+        "com.superiorteams.media.avfoundation.video-output",
+        DispatchQueueAttr::SERIAL,
+    );
+    let protocol_delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
+        ProtocolObject::from_ref(&*delegate);
+    // Attach the sample-buffer delegate BEFORE `startRunning()` so AVFoundation
+    // delivers the very first sensor frame immediately without dropping initial
+    // frames or reconfiguring the live capture graph.
+    unsafe {
+        output.setSampleBufferDelegate_queue(Some(protocol_delegate), Some(&callback_queue));
+    }
+
+    let cleanup_delegate = |output: &AVCaptureVideoDataOutput,
+                            callback_queue: &DispatchQueue,
+                            commands: &Receiver<CameraCommand>| {
+        unsafe {
+            output.setSampleBufferDelegate_queue(None, None);
+        }
+        callback_queue.exec_sync(|| {});
+        drain_camera_release_frames(commands);
+    };
+
     if format_lease.is_some() && inject_session_start_failure_after_format_lease() {
+        cleanup_delegate(&output, &callback_queue, &commands);
+        drop(delegate);
+        drop(callback_queue);
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
@@ -738,6 +775,9 @@ fn run_camera_session(
     unsafe { session.startRunning() };
     if !unsafe { session.isRunning() } {
         unsafe { session.stopRunning() };
+        cleanup_delegate(&output, &callback_queue, &commands);
+        drop(delegate);
+        drop(callback_queue);
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
@@ -757,8 +797,10 @@ fn run_camera_session(
     if camera_was_disconnected(&device, &disconnected) {
         unsafe {
             session.stopRunning();
-            output.setSampleBufferDelegate_queue(None, None);
         }
+        cleanup_delegate(&output, &callback_queue, &commands);
+        drop(delegate);
+        drop(callback_queue);
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
@@ -773,34 +815,16 @@ fn run_camera_session(
     stats
         .synchronization_clock_available
         .store(synchronization_clock.is_some(), Ordering::Relaxed);
-    let delegate = CameraFrameDelegate::new(CameraFrameDelegateIvars {
-        frames,
-        stats: Arc::clone(&stats),
-        release_frames: release_tx,
-        sequence: AtomicU64::new(0),
-        camera_name: name,
-        device_identity: identity.clone(),
-        synchronization_clock,
-        frame_transform,
-    });
-    let callback_queue = DispatchQueue::new(
-        "com.superiorteams.media.avfoundation.video-output",
-        DispatchQueueAttr::SERIAL,
-    );
-    let protocol_delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
-        ProtocolObject::from_ref(&*delegate);
-    unsafe {
-        output.setSampleBufferDelegate_queue(Some(protocol_delegate), Some(&callback_queue));
+    if let Some(clock) = synchronization_clock {
+        let _ = sync_clock_slot.set(clock);
     }
     if ready.send(Ok(frame_transform)).is_err() {
         unsafe {
             session.stopRunning();
-            output.setSampleBufferDelegate_queue(None, None);
         }
-        callback_queue.exec_sync(|| {});
+        cleanup_delegate(&output, &callback_queue, &commands);
         drop(delegate);
         drop(callback_queue);
-        drain_camera_release_frames(&commands);
         if let Some(lease) = format_lease.as_mut() {
             lease.restore()?;
         }
@@ -1161,7 +1185,7 @@ struct CameraFrameDelegateIvars {
     sequence: AtomicU64,
     camera_name: String,
     device_identity: String,
-    synchronization_clock: Option<Retained<CMClock>>,
+    synchronization_clock: Arc<std::sync::OnceLock<Retained<CMClock>>>,
     frame_transform: Option<FrameTransform>,
 }
 
@@ -1194,7 +1218,7 @@ define_class!(
             let presentation_time = self
                 .ivars()
                 .synchronization_clock
-                .as_ref()
+                .get()
                 .and_then(|clock| to_host_clock_time(source_timestamp, clock));
             let Some(arrival_time_ns) = host_clock_now_ns() else {
                 self.ivars().stats.rejected.fetch_add(1, Ordering::Relaxed);

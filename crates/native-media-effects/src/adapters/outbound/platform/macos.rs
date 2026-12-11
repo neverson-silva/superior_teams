@@ -41,7 +41,7 @@ mod vision_impl {
     use superiorteams_media_core::frame::{PixelFormat, VideoFrame};
 
     use crate::application::ports::outbound::{PersonSegmentationPort, SegmentationMask};
-    use crate::domain::compute::HardwareBackend;
+    use crate::domain::compute::{HardwareBackend, QualityProfile};
     use crate::domain::errors::EffectsError;
 
     /// Real macOS Apple Vision person segmenter backed by
@@ -68,10 +68,11 @@ mod vision_impl {
                 // SAFETY: Vision owns and validates the request and sequence handler.
                 let request = unsafe { VNGeneratePersonSegmentationRequest::new() };
                 unsafe {
-                    // Accurate enables Apple Vision's neural alpha-matting refinement
-                    // for clean hair strands, glasses, and shoulder edges.
+                    // Balanced delivers ~12 ms real-time person segmentation on
+                    // Apple Silicon (paired with our GPU Joint Bilateral RGB-guided
+                    // edge refiner for crisp hair and shoulder boundaries).
                     request
-                        .setQualityLevel(VNGeneratePersonSegmentationRequestQualityLevel::Accurate);
+                        .setQualityLevel(VNGeneratePersonSegmentationRequestQualityLevel::Balanced);
                     request.setOutputPixelFormat(kCVPixelFormatType_OneComponent8);
                 }
                 let handler = unsafe { VNSequenceRequestHandler::new() };
@@ -92,6 +93,23 @@ mod vision_impl {
     impl PersonSegmentationPort for AppleVisionSegmenter {
         fn backend(&self) -> HardwareBackend {
             HardwareBackend::AppleVision
+        }
+
+        fn set_quality(&mut self, quality: QualityProfile) {
+            let level = match quality {
+                QualityProfile::Low | QualityProfile::Medium => {
+                    VNGeneratePersonSegmentationRequestQualityLevel::Fast
+                }
+                QualityProfile::High | QualityProfile::Auto => {
+                    VNGeneratePersonSegmentationRequestQualityLevel::Balanced
+                }
+                QualityProfile::Ultra => VNGeneratePersonSegmentationRequestQualityLevel::Accurate,
+            };
+            autoreleasepool(|_| unsafe {
+                if self.request.qualityLevel() != level {
+                    self.request.setQualityLevel(level);
+                }
+            });
         }
 
         fn segment(&mut self, frame: &VideoFrame) -> Result<SegmentationMask, EffectsError> {

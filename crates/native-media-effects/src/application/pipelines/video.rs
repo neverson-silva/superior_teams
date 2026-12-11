@@ -104,7 +104,20 @@ impl VideoPipelineOrchestrator {
             return Ok(frame);
         }
 
+        let configured_quality = self
+            .shared
+            .quality_profile
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(QualityProfile::Auto);
+        let active_quality = if configured_quality != QualityProfile::Auto {
+            configured_quality
+        } else {
+            self.adaptive_quality.current_quality()
+        };
+
         let mask = if config.requires_segmentation() {
+            self.segmenter.set_quality(active_quality);
             match self.obtain_mask(&frame, &config) {
                 Ok(mask) => Some(mask),
                 Err(err) => {
@@ -179,10 +192,13 @@ impl VideoPipelineOrchestrator {
                         backend: active_backend,
                     };
                 }
-                let quality = self
-                    .adaptive_quality
-                    .observe_frame_us(elapsed_us)
-                    .unwrap_or_else(|| self.adaptive_quality.current_quality());
+                let quality = if configured_quality != QualityProfile::Auto {
+                    configured_quality
+                } else {
+                    self.adaptive_quality
+                        .observe_frame_us(elapsed_us)
+                        .unwrap_or_else(|| self.adaptive_quality.current_quality())
+                };
                 if let Ok(mut m) = self.shared.metrics.lock() {
                     m.frames_processed += 1;
                     m.last_process_us = elapsed_us;
@@ -224,6 +240,25 @@ impl VideoPipelineOrchestrator {
         self.cached_frame_dims = None;
         self.segmenter.reset();
         self.compositor.reset();
+    }
+
+    /// Pre-warms the neural segmentation engine and GPU compositor buffers for
+    /// the supplied frame geometry so toggling blur or virtual backgrounds
+    /// applies instantaneously with zero cold-start lag.
+    pub fn warmup(&mut self, frame: &VideoFrame) {
+        let warmup_cfg = VideoEffectsConfig {
+            background: BackgroundMode::Blur(crate::domain::video::BlurIntensity::High),
+            ..Default::default()
+        };
+        let mask = self.segmenter.segment(frame).ok();
+        let _ = self
+            .compositor
+            .compose(frame.clone(), mask.as_ref(), &warmup_cfg);
+        if let Some(m) = mask {
+            let fmt = &frame.metadata().format;
+            self.cached_mask = Some(m);
+            self.cached_frame_dims = Some((fmt.width, fmt.height));
+        }
     }
 
     fn obtain_mask(

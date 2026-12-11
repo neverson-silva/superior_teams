@@ -56,16 +56,22 @@ pub fn probe_host_capabilities() -> CapabilityReport {
         eligible.push(HardwareBackend::Wgpu);
     }
 
-    let mut compiled_features = vec!["audio", "video", "cpu", "gpu", "sonora", "telemetry"];
+    let mut compiled_features = vec![
+        "audio",
+        "video",
+        "cpu",
+        "gpu",
+        "sonora",
+        "tract-onnx",
+        "neural-segmentation",
+        "telemetry",
+    ];
     if cfg!(target_os = "macos") {
         compiled_features.push("macos-vision-metal");
     } else if cfg!(target_os = "windows") {
         compiled_features.push("windows-dx12");
     } else if cfg!(target_os = "linux") {
         compiled_features.push("linux-vulkan");
-    }
-    if cfg!(feature = "bgmatte") {
-        compiled_features.push("bgmatte");
     }
 
     CapabilityReport {

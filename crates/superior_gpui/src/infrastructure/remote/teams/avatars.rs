@@ -1,4 +1,5 @@
 use super::{message_media::read_bounded_media_body, *};
+use futures_util::StreamExt;
 
 const CUSTOM_AVATAR_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -10,8 +11,23 @@ impl StartupData {
         &self,
         items: &[Conversation],
     ) -> Result<HashMap<String, Option<String>>, AppError> {
-        use futures_util::StreamExt;
+        self.chat_custom_avatar_photos_with_account(items, None).await
+    }
 
+    pub async fn chat_custom_avatar_photos_to_disk(
+        &self,
+        account_id: &str,
+        items: &[Conversation],
+    ) -> Result<HashMap<String, Option<String>>, AppError> {
+        self.chat_custom_avatar_photos_with_account(items, Some(account_id))
+            .await
+    }
+
+    async fn chat_custom_avatar_photos_with_account(
+        &self,
+        items: &[Conversation],
+        cache_account_id: Option<&str>,
+    ) -> Result<HashMap<String, Option<String>>, AppError> {
         let candidates = items
             .iter()
             .filter(|item| item.has_custom_avatar)
@@ -22,23 +38,36 @@ impl StartupData {
             })
             .take(32)
             .collect::<Vec<_>>();
+        let cache_account = cache_account_id.map(str::to_owned);
         let fetched = futures_util::stream::iter(candidates)
             .map(|(chat_id, reference)| {
                 let startup_data = self.clone();
+                let cache_account = cache_account.clone();
                 async move {
+                    let key = format!("chat-avatar:{}", chat_id.to_ascii_lowercase());
                     (
                         chat_id,
-                        startup_data.fetch_custom_avatar_photo(&reference).await,
+                        startup_data
+                            .fetch_custom_avatar_photo(&reference, cache_account.as_deref(), &key)
+                            .await,
                     )
                 }
             })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        Ok(fetched.into_iter().collect())
+        Ok(fetched
+            .into_iter()
+            .filter_map(|(chat_id, photo)| photo.map(|photo| (chat_id, Some(photo))))
+            .collect())
     }
 
-    async fn fetch_custom_avatar_photo(&self, reference: &str) -> Option<String> {
+    async fn fetch_custom_avatar_photo(
+        &self,
+        reference: &str,
+        cache_account_id: Option<&str>,
+        key: &str,
+    ) -> Option<String> {
         let _permit = CHAT_AVATAR_DOWNLOADS.acquire().await.ok()?;
         let url = validated_chat_avatar_url(reference).ok()?;
         let mut token = self.teams_media_token(false).await.ok()?;
@@ -46,6 +75,14 @@ impl StartupData {
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             token = self.teams_media_token(true).await.ok()?;
             response = self.request_teams_media_image(&url, &token).await.ok()?;
+        }
+        if crate::startup_trace::enabled() {
+            crate::startup_trace::event(
+                "avatar.http",
+                crate::startup_trace::generation(),
+                "chat-custom-avatar",
+                &format!("status={}", response.status().as_u16()),
+            );
         }
         if !response.status().is_success() {
             return None;
@@ -72,20 +109,40 @@ impl StartupData {
         if bytes.is_empty() || !valid_avatar_image(&bytes) {
             return None;
         }
-        Some(avatar_data_url(&mime, &bytes))
+        persist_fetched_avatar(cache_account_id, key, &mime, &bytes)
     }
 
     pub async fn chat_avatar_photos(
         &self,
         user_ids: Vec<String>,
     ) -> Result<HashMap<String, Option<String>>, AppError> {
-        self.chat_avatar_photos_for_account(user_ids, None).await
+        self.chat_avatar_photos_inner(user_ids, None, None).await
+    }
+
+    pub async fn chat_avatar_photos_to_disk(
+        &self,
+        cache_account_id: &str,
+        user_ids: Vec<String>,
+    ) -> Result<HashMap<String, Option<String>>, AppError> {
+        self.chat_avatar_photos_inner(user_ids, None, Some(cache_account_id))
+            .await
     }
 
     pub async fn chat_avatar_photos_for_account(
         &self,
         user_ids: Vec<String>,
         current_user_id: Option<String>,
+    ) -> Result<HashMap<String, Option<String>>, AppError> {
+        let cache_account = current_user_id.clone();
+        self.chat_avatar_photos_inner(user_ids, current_user_id, cache_account.as_deref())
+            .await
+    }
+
+    async fn chat_avatar_photos_inner(
+        &self,
+        user_ids: Vec<String>,
+        current_user_id: Option<String>,
+        cache_account_id: Option<&str>,
     ) -> Result<HashMap<String, Option<String>>, AppError> {
         let _permit = CHAT_PROFILE_PHOTO_REQUESTS.acquire().await.map_err(|_| {
             AppError::new(
@@ -94,15 +151,29 @@ impl StartupData {
             )
         })?;
         let batch_started = std::time::Instant::now();
-        let mut ids = user_ids
+        let normalized_ids = user_ids
             .into_iter()
+            .map(|id| profile_user_id(&id))
+            .collect::<Vec<_>>();
+        let mut ids = normalized_ids
+            .iter()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            .map(|id| id.to_ascii_lowercase())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut bot_ids = normalized_ids
+            .into_iter()
+            .filter(|id| valid_bot_profile_id(id))
             .collect::<Vec<_>>();
         ids.sort_unstable();
         ids.dedup();
+        bot_ids.sort_unstable();
+        bot_ids.dedup();
+        ids.extend(bot_ids.iter().cloned());
         ids.truncate(64);
-        let ids_len = ids.len();
+        let allowed_ids = ids.iter().cloned().collect::<std::collections::HashSet<_>>();
+        bot_ids.retain(|id| allowed_ids.contains(id));
+        ids.retain(|id| uuid::Uuid::parse_str(id).is_ok());
+        let ids_len = allowed_ids.len();
 
         let current_user_id = current_user_id
             .map(|id| profile_user_id(&id))
@@ -112,7 +183,7 @@ impl StartupData {
             ids.retain(|id| id != current_user_id);
         }
 
-        if ids.is_empty() && current_user_id.is_none() {
+        if ids.is_empty() && current_user_id.is_none() && bot_ids.is_empty() {
             return Ok(HashMap::new());
         }
 
@@ -134,17 +205,19 @@ impl StartupData {
             }
         };
 
+        let cache_account = cache_account_id.map(str::to_owned);
         let mut tasks = tokio::task::JoinSet::new();
         if let Some(id) = current_user_id {
             let startup_data = self.clone();
             let http = self.http.clone();
             let fallback_token = token.clone();
+            let cache_account = cache_account.clone();
             tasks.spawn(async move {
-                let primary_result = startup_data.current_user_photo().await;
+                let primary_result = startup_data.current_user_photo_for_cache(cache_account.as_deref(), &id).await;
                 let result = if matches!(&primary_result, Ok(Some(_))) {
                     primary_result
                 } else if let Some(fallback_token) = fallback_token {
-                    match graph_profile_photo(&http, &fallback_token, &id).await {
+                    match graph_profile_photo_for_cache(&http, &fallback_token, &id, cache_account.as_deref()).await {
                         Ok(Some(photo)) => Ok(Some(photo)),
                         Ok(None) | Err(_) => primary_result,
                     }
@@ -165,8 +238,16 @@ impl StartupData {
                 if let Some(id) = pending.next() {
                     let http = self.http.clone();
                     let token = token.to_owned();
+                    let cache_account = cache_account.clone();
                     tasks.spawn(async move {
-                        (id.clone(), graph_profile_photo(&http, &token, &id).await)
+                        let photo = graph_profile_photo_for_cache(
+                            &http,
+                            &token,
+                            &id,
+                            cache_account.as_deref(),
+                        )
+                        .await;
+                        (id, photo)
                     });
                 }
             }
@@ -192,9 +273,55 @@ impl StartupData {
             if let (Some(id), Some(token)) = (pending.next(), token.as_deref()) {
                 let http = self.http.clone();
                 let token = token.to_owned();
-                tasks.spawn(
-                    async move { (id.clone(), graph_profile_photo(&http, &token, &id).await) },
-                );
+                let cache_account = cache_account.clone();
+                tasks.spawn(async move {
+                    let photo = graph_profile_photo_for_cache(
+                        &http,
+                        &token,
+                        &id,
+                        cache_account.as_deref(),
+                    )
+                    .await;
+                    (id, photo)
+                });
+            }
+        }
+        if !bot_ids.is_empty() {
+            match self.chat_service_profiles(bot_ids.clone()).await {
+                Ok(profiles) => {
+                    let fetched = futures_util::stream::iter(bot_ids.iter().cloned())
+                        .map(|id| {
+                            let image_url = profiles
+                                .get(&id)
+                                .and_then(|profile| profile.image_url.clone());
+                            let startup_data = self.clone();
+                            let cache_account = cache_account.clone();
+                            async move {
+                                let photo = match image_url {
+                                    Some(url) => {
+                                        startup_data
+                                            .fetch_bot_profile_photo(
+                                                &url,
+                                                cache_account.as_deref(),
+                                                &id,
+                                            )
+                                            .await
+                                    }
+                                    None => None,
+                                };
+                                (id, photo)
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .collect::<Vec<_>>()
+                        .await;
+                    for (id, photo) in fetched {
+                        photos.insert(id, photo);
+                    }
+                }
+                Err(error) => {
+                    request_error.get_or_insert(error);
+                }
             }
         }
         if crate::startup_trace::enabled() {
@@ -227,13 +354,60 @@ impl StartupData {
         Ok(photos)
     }
 
-    pub(super) async fn current_user_photo(&self) -> Result<Option<String>, AppError> {
+    async fn fetch_bot_profile_photo(
+        &self,
+        image_url: &str,
+        cache_account_id: Option<&str>,
+        key: &str,
+    ) -> Option<String> {
+        let _permit = CHAT_AVATAR_DOWNLOADS.acquire().await.ok()?;
+        let url = validated_bot_profile_image_url(image_url)?;
+        let response = self
+            .media_http
+            .get(url)
+            .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return None;
+        }
+        let bytes = read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES)
+            .await
+            .ok()??;
+        if bytes.is_empty() || !valid_avatar_image(&bytes) {
+            return None;
+        }
+        persist_fetched_avatar(cache_account_id, key, &mime, &bytes)
+    }
+
+    pub(super) async fn current_user_photo_for_cache(
+        &self,
+        cache_account_id: Option<&str>,
+        key: &str,
+    ) -> Result<Option<String>, AppError> {
         let token = self
             .auth
             .access_token("https://graph.microsoft.com", "User.Read")
             .await
             .map_err(auth_app_error)?;
-        graph_current_user_photo(&self.http, &token).await
+        graph_current_user_photo_for_cache(&self.http, &token, cache_account_id, key).await
     }
 
     /// Resolves the signed-in user's avatar independently from participant
@@ -243,12 +417,14 @@ impl StartupData {
         &self,
         user_id: &str,
     ) -> Result<Option<String>, AppError> {
-        let primary = self.current_user_photo().await;
+        let photo_key = profile_user_id(user_id);
+        let primary = self
+            .current_user_photo_for_cache(Some(user_id), &photo_key)
+            .await;
         if matches!(&primary, Ok(Some(_))) {
             return primary;
         }
-        let user_id = profile_user_id(user_id);
-        if uuid::Uuid::parse_str(&user_id).is_err() {
+        if uuid::Uuid::parse_str(&photo_key).is_err() {
             return primary;
         }
         let fallback = async {
@@ -257,7 +433,7 @@ impl StartupData {
                 .access_token("https://graph.microsoft.com", PROFILE_PHOTO_SCOPE)
                 .await
                 .map_err(auth_app_error)?;
-            graph_profile_photo(&self.http, &token, &user_id).await
+            graph_profile_photo_for_cache(&self.http, &token, &photo_key, Some(user_id)).await
         }
         .await;
         match fallback {
@@ -355,7 +531,6 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                     "hasCustomAvatar": item.has_custom_avatar,
                     "avatarPhotoMetadataKnown": item.avatar_photo_metadata_known,
                     "membersJson": members_json,
-                    "typingNames": "",
                     "profileId": profile_id
                 })
             })
@@ -409,6 +584,27 @@ pub fn chat_profiles_for_members_json(
         );
     }
     Value::Object(profiles).to_string()
+}
+
+pub fn chat_profile_photo_updates_json(photos: &HashMap<String, Option<String>>) -> String {
+    let mut updates = serde_json::Map::new();
+    for (id, photo) in photos {
+        let Some(source) = photo.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let normalized_id = profile_user_id(id);
+        if normalized_id.is_empty() {
+            continue;
+        }
+        updates.insert(
+            normalized_id.clone(),
+            json!({
+                "id": normalized_id,
+                "photo": source,
+            }),
+        );
+    }
+    Value::Object(updates).to_string()
 }
 
 pub fn chat_profiles_json(
@@ -582,7 +778,7 @@ pub fn chat_avatar_ids_all(items: &[Conversation]) -> Vec<String> {
         .iter()
         .flat_map(|item| item.avatar_members.iter().take(4))
         .map(|member| profile_user_id(&member.user_id))
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok() || valid_bot_profile_id(id))
         .filter(|id| seen.insert(id.clone()))
         .collect()
 }
@@ -665,10 +861,48 @@ pub(super) fn profile_user_id(user_id: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn valid_bot_profile_id(user_id: &str) -> bool {
+    let Some(bot_id) = user_id.strip_prefix("28:") else {
+        return false;
+    };
+    !bot_id.is_empty()
+        && bot_id.len() <= 256
+        && bot_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn validated_bot_profile_image_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let trusted_host = host == "office.net"
+        || host.ends_with(".office.net")
+        || host == "microsoft.com"
+        || host.ends_with(".microsoft.com");
+    (url.scheme() == "https"
+        && trusted_host
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.path() != "/")
+    .then_some(url)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn graph_profile_photo(
     http: &reqwest::Client,
     token: &str,
     user_id: &str,
+) -> Result<Option<String>, AppError> {
+    graph_profile_photo_for_cache(http, token, user_id, None).await
+}
+
+pub(super) async fn graph_profile_photo_for_cache(
+    http: &reqwest::Client,
+    token: &str,
+    user_id: &str,
+    cache_account_id: Option<&str>,
 ) -> Result<Option<String>, AppError> {
     let started = std::time::Instant::now();
     let trace = crate::startup_trace::enabled();
@@ -756,12 +990,22 @@ pub(super) async fn graph_profile_photo(
             ),
         ));
     }
-    graph_photo_data_url(response).await
+    graph_photo_persisted(response, cache_account_id, &profile_user_id(user_id)).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn graph_current_user_photo(
     http: &reqwest::Client,
     token: &str,
+) -> Result<Option<String>, AppError> {
+    graph_current_user_photo_for_cache(http, token, None, "me").await
+}
+
+pub(super) async fn graph_current_user_photo_for_cache(
+    http: &reqwest::Client,
+    token: &str,
+    cache_account_id: Option<&str>,
+    key: &str,
 ) -> Result<Option<String>, AppError> {
     let url = graph_current_user_photo_url()?;
     let response = http
@@ -794,11 +1038,20 @@ pub(super) async fn graph_current_user_photo(
             ),
         ));
     }
-    graph_photo_data_url(response).await
+    graph_photo_persisted(response, cache_account_id, key).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn graph_photo_data_url(
     response: reqwest::Response,
+) -> Result<Option<String>, AppError> {
+    graph_photo_persisted(response, None, "").await
+}
+
+pub(super) async fn graph_photo_persisted(
+    response: reqwest::Response,
+    cache_account_id: Option<&str>,
+    key: &str,
 ) -> Result<Option<String>, AppError> {
     let Some(mime) = response
         .headers()
@@ -830,7 +1083,36 @@ pub(super) async fn graph_photo_data_url(
     if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(avatar_data_url(mime, &bytes)))
+    Ok(persist_fetched_avatar(cache_account_id, key, mime, &bytes))
+}
+
+fn persist_fetched_avatar(
+    cache_account_id: Option<&str>,
+    key: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Option<String> {
+    if let Some(account_id) = cache_account_id.filter(|id| !id.trim().is_empty())
+        && !key.trim().is_empty()
+        && let Ok(file_url) = crate::infrastructure::local::avatar_cache::save_avatar_bytes_to_disk(
+            account_id, key, mime, bytes,
+        )
+    {
+        return Some(file_url);
+    }
+    if let Some((prepared, ext)) =
+        crate::infrastructure::local::avatar_cache::prepare_avatar_disk_bytes(mime, bytes)
+    {
+        let prepared_mime = match ext {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => mime,
+        };
+        return Some(avatar_data_url(prepared_mime, &prepared));
+    }
+    Some(avatar_data_url(mime, bytes))
 }
 
 fn avatar_data_url(mime: &str, bytes: &[u8]) -> String {

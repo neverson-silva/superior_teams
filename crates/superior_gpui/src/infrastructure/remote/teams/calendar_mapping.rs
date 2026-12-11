@@ -147,6 +147,9 @@ pub(super) fn graph_calendar_event(value: Value) -> Option<CalendarEvent> {
                 && (url.contains("teams.microsoft.com/") || url.contains("teams.cloud.microsoft/"))
         })
         .map(str::to_owned);
+    let thread_id = online_url
+        .as_deref()
+        .and_then(extract_thread_id_from_join_url);
     let event_type = value
         .get("type")
         .and_then(Value::as_str)
@@ -211,7 +214,7 @@ pub(super) fn graph_calendar_event(value: Value) -> Option<CalendarEvent> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned),
-        thread_id: None,
+        thread_id,
         location: value
             .pointer("/location/displayName")
             .and_then(Value::as_str)
@@ -233,4 +236,18 @@ pub(super) fn graph_calendar_event(value: Value) -> Option<CalendarEvent> {
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+pub(super) fn extract_thread_id_from_join_url(join_url: &str) -> Option<String> {
+    let parsed = Url::parse(join_url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let idx = segments
+        .iter()
+        .position(|seg| seg.eq_ignore_ascii_case("meetup-join"))?;
+    let raw = segments.get(idx + 1)?;
+    let decoded = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    (decoded.starts_with("19:") && decoded.contains("@thread")).then_some(decoded)
 }

@@ -85,15 +85,15 @@ impl AppRoot {
                 );
                 if enabled {
                     let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-                    let (camera_id, empty_list) = prejoin.read_with(cx, |view, _| {
-                        (
-                            view.camera_devices
-                                .get(view.selected_camera)
-                                .map(|device| device.id.clone()),
-                            view.camera_devices.is_empty(),
-                        )
+                    let camera_id = prejoin.read_with(cx, |view, _| {
+                        view.camera_devices
+                            .get(view.selected_camera)
+                            .map(|device| device.id.clone())
                     });
-                    if empty_list {
+                    let waiting_for_devices =
+                        camera_id.as_deref().is_none_or(|id| id == "default-camera");
+                    let camera_id = camera_id.filter(|id| id != "default-camera");
+                    if waiting_for_devices {
                         self.refresh_prejoin_devices(cx);
                     }
                     Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
@@ -112,7 +112,8 @@ impl AppRoot {
                 let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
                 let camera_on = prejoin.read_with(cx, |view, _| view.camera_on);
                 if camera_on {
-                    Pin::new(&mut self.backend).start_meeting_camera_preview(Some(camera_id));
+                    let camera_id = (camera_id != "default-camera").then_some(camera_id);
+                    Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
                 }
             }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::RefreshDevices) => {
@@ -130,7 +131,9 @@ impl AppRoot {
                     )
                 });
                 if camera_on {
-                    Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
+                    Pin::new(&mut self.backend).start_meeting_camera_preview(
+                        camera_id.filter(|id| id != "default-camera"),
+                    );
                 }
             }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::TestAudio(active)) => {
@@ -344,29 +347,37 @@ impl AppRoot {
         .detach();
     }
 
-    pub(super) fn open_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
-        self.refresh_prejoin_devices(cx);
-        self.meeting.update(cx, |view, cx| view.show_prejoin(cx));
-        let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-        let meeting_title = prejoin.read_with(cx, |view, _| view.meeting_title.clone());
-        let view = self.meeting.clone();
-        let title = format!(
+    pub(super) fn meeting_prejoin_title(&self, meeting_title: &str) -> String {
+        format!(
             "{} | {}",
             tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
             meeting_title
-        );
+        )
+    }
+
+    pub(super) fn restore_meeting_prejoin(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(window) = self.meeting_prejoin_window {
             if window
                 .update(cx, |_, window, _| {
-                    window.set_window_title(&title);
-                    window.activate_window();
+                    if !matches!(WindowRole::set_native_visible(window, true), Ok(true)) {
+                        window.activate_window();
+                    }
                 })
                 .is_ok()
             {
-                return;
+                return true;
             }
             self.meeting_prejoin_window = None;
         }
+        self.is_opening_window(WindowRole::MeetingPrejoin)
+    }
+
+    pub(super) fn open_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
+        let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+        let title = prejoin.read_with(cx, |view, _| self.meeting_prejoin_title(&view.meeting_title));
+        self.refresh_prejoin_devices(cx);
+        self.meeting.update(cx, |view, cx| view.show_prejoin(cx));
+        let view = self.meeting.clone();
 
         let display_id = self.main_window_display_id;
         let restore_bounds = Bounds::centered(display_id, size(px(1120.), px(728.)), cx);
@@ -387,11 +398,6 @@ impl AppRoot {
         options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
         WindowRole::MeetingPrejoin.configure_options(&mut options);
         policy.configure_window_options(&mut options);
-        options.icon = Some(std::sync::Arc::new(
-            image::load_from_memory(include_bytes!("../../../../assets/logo_st.png"))
-                .expect("the bundled prejoin window icon must be a valid PNG")
-                .to_rgba8(),
-        ));
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
@@ -416,9 +422,24 @@ impl AppRoot {
             |root, handle, _| root.meeting_prejoin_window = handle,
             cx,
         );
+        let (camera_on, camera_id) = prejoin.read_with(cx, |view, _| {
+            (
+                view.camera_on,
+                view.camera_devices
+                    .get(view.selected_camera)
+                    .map(|device| device.id.clone())
+                    .filter(|id| id != "default-camera"),
+            )
+        });
+        if camera_on {
+            Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
+        }
     }
 
     pub(super) fn close_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
+        if self.pending_meeting_action == Some(PendingMeetingAction::Prejoin) {
+            self.pending_meeting_action = None;
+        }
         self.cancel_window_open(WindowRole::MeetingPrejoin);
         if let Some(window) = self.meeting_prejoin_window.take() {
             let _ = window.update(cx, |_, window, _| {

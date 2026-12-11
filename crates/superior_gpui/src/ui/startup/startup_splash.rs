@@ -26,7 +26,6 @@ pub struct StartupSplashView {
     dragging_window: bool,
     pub last_intent: Option<StartupIntent>,
     intent_handler: Option<Rc<dyn Fn(StartupIntent)>>,
-    timer_generation: u64,
     close_generation: u64,
 }
 
@@ -42,7 +41,6 @@ impl StartupSplashView {
             dragging_window: false,
             last_intent: None,
             intent_handler: None,
-            timer_generation: 0,
             close_generation: 0,
         }
     }
@@ -75,31 +73,8 @@ impl StartupSplashView {
         if !active {
             self.dragging_window = false;
         }
-        if readiness_changed {
-            self.timer_generation = self.timer_generation.wrapping_add(1);
-            if active && startup_ready {
-                let generation = self.timer_generation;
-                let task = cx.spawn(
-                    async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                        // Qt polls every 80 ms and finishes once the 650 ms
-                        // ready interval has elapsed, so the first eligible
-                        // tick arrives at 720 ms.
-                        cx.background_executor()
-                            .timer(Duration::from_millis(720))
-                            .await;
-                        let _ = view.update(cx, |view, cx| {
-                            if view.active
-                                && view.startup_ready
-                                && view.timer_generation == generation
-                            {
-                                view.emit_intent(StartupIntent::Finished);
-                                cx.notify();
-                            }
-                        });
-                    },
-                );
-                task.detach();
-            }
+        if readiness_changed && active && startup_ready {
+            self.emit_intent(StartupIntent::Finished);
         }
         cx.notify();
     }
@@ -143,8 +118,8 @@ impl StartupSplashView {
                 "Sincronizando equipes e conversas",
             ),
             _ => (
-                "startup.statuses.opening-saved-chats",
-                "Abrindo chats salvos",
+                "startup.statuses.syncing-messages",
+                "Sincronizando conversas recentes…",
             ),
         };
         tr(self.locale, key, fallback)

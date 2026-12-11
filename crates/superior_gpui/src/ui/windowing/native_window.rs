@@ -313,6 +313,9 @@ pub(super) fn set_visible(window: &Window, visible: bool) -> Result<bool, String
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     let native = view.window().ok_or("GPUI view has no AppKit window")?;
     if visible {
+        if native.isMiniaturized() {
+            native.deminiaturize(None);
+        }
         native.makeKeyAndOrderFront(None);
     } else {
         native.orderOut(None);

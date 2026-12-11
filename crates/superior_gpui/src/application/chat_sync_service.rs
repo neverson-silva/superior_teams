@@ -4,6 +4,8 @@
 //! the intended low latency event source; this worker fills gaps after restart,
 //! reconnect, or a missed event.
 
+use std::collections::HashSet;
+
 use crate::{
     application::{message_engine::MessageEngine, message_remote::MessageRemote},
     errors::AppError,
@@ -20,6 +22,7 @@ pub const MAX_CHATS_PER_SWEEP: usize = 8;
 #[derive(Default)]
 pub struct ChatSyncSweep {
     pub changed_chat_ids: Vec<String>,
+    pub hidden_chat_ids: Option<HashSet<String>>,
     pub catalog_page_synced: bool,
     pub catalog_has_more: bool,
     pub cached_chats_remain: bool,
@@ -75,6 +78,9 @@ pub async fn sync_sweep<R: MessageRemote>(
         Ok(page) => {
             outcome.catalog_page_synced = page.is_some();
             outcome.catalog_has_more = page.unwrap_or(false);
+            if outcome.catalog_page_synced {
+                outcome.hidden_chat_ids = engine.hidden_chat_ids().await.ok();
+            }
         }
         Err(error) => outcome.issue = Some(error),
     }

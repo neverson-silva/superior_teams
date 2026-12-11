@@ -131,6 +131,11 @@ impl VideoEffectsProcessor {
     pub fn new(orchestrator: VideoPipelineOrchestrator) -> Self {
         Self { orchestrator }
     }
+
+    /// Pre-warms Apple Vision / GPU shaders and buffers for instant effect toggle.
+    pub fn warmup(&mut self, frame: &VideoFrame) {
+        self.orchestrator.warmup(frame);
+    }
 }
 
 impl VideoProcessor for VideoEffectsProcessor {

@@ -8,7 +8,7 @@ SDK multimídia independente, multiplataforma, hexagonal e acelerado por hardwar
 - **Application (`src/application/`)**: ports inbound/outbound, orquestradores de pipeline (`AudioPipelineOrchestrator`, `VideoPipelineOrchestrator`) e coordenador compartilhado (`EffectsCoordinator`).
 - **Adapters (`src/adapters/`)**:
   - **Inbound**: SDK (`NativeMediaEffects`) e integração com `native-media-engine` (`AudioProcessor`, `VideoProcessor`, `AudioRenderReferenceSink`).
-  - **Outbound**: `SonoraAudioDspAdapter` (AEC3, NS, AGC2, HPF), `CpuVideoCompositor` (`fast_image_resize`, blur separável, background replacement/removal, color adjustments, `Rgba8`/`Bgra8`/`Nv12`/`Gray8`), `WgpuVideoCompositor` (feature `gpu`), `CpuHeuristicSegmenter` e probes por SO (`macos`, `windows`, `linux`).
+  - **Outbound**: `SonoraAudioDspAdapter` (AEC3, NS, AGC2, HPF), `TractNeuralSegmenter` (segmentação neural de pessoa 100% Rust via `tract-onnx` + MediaPipe Selfie Segmenter embarcado, idêntico em macOS, Windows e Linux), `AppleVisionSegmenter` (opcional via `PreferNpu` no macOS), `CpuVideoCompositor` (`fast_image_resize`, blur separável, background replacement/removal, color adjustments, `Rgba8`/`Bgra8`/`Nv12`/`Gray8`), `WgpuVideoCompositor` (Metal/DX12/Vulkan), `CpuHeuristicSegmenter` (apenas fallback de emergência/testes determinísticos) e probes por SO (`macos`, `windows`, `linux`).
 
 ## Exemplo de Consumo
 

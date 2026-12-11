@@ -13,6 +13,7 @@ dist-ssr
 *.local
 /src-tauri/target
 /crates/native-media-engine/target
+/crates/target
 /crates/video-effects/target
 /superior_qt/crates/app-desktop/target
 /src-tauri/gen/schemas

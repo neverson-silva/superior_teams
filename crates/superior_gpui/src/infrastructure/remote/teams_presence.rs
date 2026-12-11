@@ -13,6 +13,8 @@ const PRESENCE_RESOURCE: &str = "https://presence.teams.microsoft.com";
 const PRESENCE_SCOPE: &str = "user_impersonation";
 const PRESENCE_URL: &str = "https://presence.teams.microsoft.com/v1/presence/getpresence/";
 const SUBSCRIBE_URL: &str = "https://presence.teams.microsoft.com/v1/pubsub/subscriptions/";
+const ENDPOINTS_URL: &str = "https://presence.teams.microsoft.com/v1/me/endpoints/";
+const REPORT_ACTIVITY_URL: &str = "https://presence.teams.microsoft.com/v1/me/reportmyactivity/";
 const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
 const CLIENT_VERSION: &str = "1415/26091712213";
 const ORGID_PREFIX: &str = "8:orgid:";
@@ -158,6 +160,175 @@ pub async fn subscribe(
     Err(last_error)
 }
 
+/// Incrementally adds and/or removes UPS presence subscriptions without
+/// purging existing subscriptions (`shouldPurgePreviousSubscriptions: false`).
+pub async fn subscribe_delta(
+    auth: &AuthService,
+    endpoint_id: &str,
+    trouter_uri: &str,
+    add_ids: &[String],
+    remove_ids: &[String],
+) -> Result<(), String> {
+    if endpoint_id.is_empty() || trouter_uri.is_empty() {
+        return Err("presence subscription endpoint is incomplete".into());
+    }
+    let add = normalized_ids(add_ids);
+    let remove = normalized_ids(remove_ids);
+    if add.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    let client = http_client();
+    let url = format!("{SUBSCRIBE_URL}{endpoint_id}");
+    let extra = presence_pubsub_headers(endpoint_id, "Teams-V2-Web", Some("cdlworker"))?;
+
+    if !remove.is_empty() {
+        for chunk in remove.chunks(MAX_SUBSCRIBE_IDS) {
+            let body = build_subscription_payload(trouter_uri, false, &[], chunk);
+            let _ = send_with_retry(auth, &client, &url, body, Some(extra.clone())).await?;
+        }
+    }
+    for chunk in add.chunks(MAX_SUBSCRIBE_IDS) {
+        let body = build_subscription_payload(trouter_uri, false, chunk, &[]);
+        let _ = send_with_retry(auth, &client, &url, body, Some(extra.clone())).await?;
+    }
+    Ok(())
+}
+
+/// Registers this desktop endpoint with Unified Presence Service so Teams
+/// tracks live availability via Trouter `user.activity` (`"Transport"`) or
+/// direct fallback (`"Direct"`).
+pub async fn register_endpoint(
+    auth: &AuthService,
+    endpoint_id: &str,
+    activity_reporting: &str,
+) -> Result<(), String> {
+    if endpoint_id.is_empty() {
+        return Err("endpoint_id is empty".into());
+    }
+    let client = http_client();
+    let token = auth
+        .access_token(PRESENCE_RESOURCE, PRESENCE_SCOPE)
+        .await
+        .map_err(|error| error.message)?;
+    let headers = presence_pubsub_headers(endpoint_id, "Teams-V2-Desktop", None)?;
+    let body = build_endpoint_registration_body(endpoint_id, activity_reporting);
+    let response = client
+        .put(ENDPOINTS_URL)
+        .bearer_auth(token)
+        .header("Origin", TEAMS_ORIGIN)
+        .headers(headers)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("register presence endpoint failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "register presence endpoint HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes this desktop endpoint from UPS on clean shutdown or endpoint rotate.
+pub async fn unregister_endpoint(auth: &AuthService, endpoint_id: &str) {
+    if endpoint_id.is_empty() {
+        return;
+    }
+    let Ok(token) = auth.access_token(PRESENCE_RESOURCE, PRESENCE_SCOPE).await else {
+        return;
+    };
+    let Ok(headers) = presence_pubsub_headers(endpoint_id, "Teams-V2-Desktop", None) else {
+        return;
+    };
+    let _ = http_client()
+        .delete(format!("{ENDPOINTS_URL}{endpoint_id}"))
+        .bearer_auth(token)
+        .header("Origin", TEAMS_ORIGIN)
+        .headers(headers)
+        .send()
+        .await;
+}
+
+/// Direct HTTP activity fallback — used ONLY when Trouter has been offline
+/// for more than 120 seconds.
+pub async fn report_direct_activity(
+    auth: &AuthService,
+    endpoint_id: &str,
+    is_active: bool,
+) -> Result<(), String> {
+    let client = http_client();
+    let headers = presence_pubsub_headers(endpoint_id, "Teams-V2-Desktop", None)?;
+    let body = json!({
+        "endpointId": endpoint_id,
+        "isActive": is_active,
+    });
+    let _ = send_with_retry(auth, &client, REPORT_ACTIVITY_URL, body, Some(headers)).await?;
+    Ok(())
+}
+
+pub fn build_subscription_payload(
+    trouter_uri: &str,
+    purge: bool,
+    add: &[String],
+    remove: &[String],
+) -> Value {
+    json!({
+        "trouterUri": trouter_uri,
+        "shouldPurgePreviousSubscriptions": purge,
+        "subscriptionsToAdd": add.iter().map(|id| json!({"mri": format!("{ORGID_PREFIX}{id}"), "source": "ups"})).collect::<Vec<_>>(),
+        "subscriptionsToRemove": remove.iter().map(|id| json!({"mri": format!("{ORGID_PREFIX}{id}"), "source": "ups"})).collect::<Vec<_>>(),
+    })
+}
+
+pub fn build_endpoint_registration_body(endpoint_id: &str, activity_reporting: &str) -> Value {
+    json!({
+        "id": endpoint_id,
+        "availability": "Available",
+        "activity": "Available",
+        "activityReporting": activity_reporting,
+        "deviceType": "Desktop",
+    })
+}
+
+fn presence_pubsub_headers(
+    endpoint_id: &str,
+    user_agent: &str,
+    client_type: Option<&str>,
+) -> Result<reqwest::header::HeaderMap, String> {
+    let mut extra = reqwest::header::HeaderMap::new();
+    extra.insert(
+        "x-ms-client-user-agent",
+        user_agent
+            .parse()
+            .map_err(|_| "invalid user agent header")?,
+    );
+    extra.insert(
+        "x-ms-correlation-id",
+        uuid::Uuid::new_v4()
+            .to_string()
+            .parse()
+            .map_err(|_| "invalid correlation header")?,
+    );
+    extra.insert(
+        "x-ms-client-version",
+        CLIENT_VERSION
+            .parse()
+            .map_err(|_| "invalid client version header")?,
+    );
+    extra.insert(
+        "x-ms-endpoint-id",
+        endpoint_id.parse().map_err(|_| "invalid endpoint header")?,
+    );
+    if let Some(ct) = client_type {
+        extra.insert(
+            "x-ms-client-type",
+            ct.parse().map_err(|_| "invalid client type header")?,
+        );
+    }
+    Ok(extra)
+}
+
 async fn subscribe_once(
     auth: &AuthService,
     endpoint_id: &str,
@@ -167,42 +338,8 @@ async fn subscribe_once(
     let client = http_client();
     let url = format!("{SUBSCRIBE_URL}{endpoint_id}");
     for (index, chunk) in ids.chunks(MAX_SUBSCRIBE_IDS).enumerate() {
-        let body = json!({
-            "trouterUri": trouter_uri,
-            "shouldPurgePreviousSubscriptions": index == 0,
-            "subscriptionsToAdd": chunk.iter().map(|id| json!({"mri": format!("{ORGID_PREFIX}{id}"), "source": "ups"})).collect::<Vec<_>>(),
-            "subscriptionsToRemove": []
-        });
-        let mut extra = reqwest::header::HeaderMap::new();
-        extra.insert(
-            "x-ms-client-user-agent",
-            "Teams-V2-Web"
-                .parse()
-                .map_err(|_| "invalid user agent header")?,
-        );
-        extra.insert(
-            "x-ms-correlation-id",
-            uuid::Uuid::new_v4()
-                .to_string()
-                .parse()
-                .map_err(|_| "invalid correlation header")?,
-        );
-        extra.insert(
-            "x-ms-client-version",
-            CLIENT_VERSION
-                .parse()
-                .map_err(|_| "invalid client version header")?,
-        );
-        extra.insert(
-            "x-ms-endpoint-id",
-            endpoint_id.parse().map_err(|_| "invalid endpoint header")?,
-        );
-        extra.insert(
-            "x-ms-client-type",
-            "cdlworker"
-                .parse()
-                .map_err(|_| "invalid client type header")?,
-        );
+        let body = build_subscription_payload(trouter_uri, index == 0, chunk, &[]);
+        let extra = presence_pubsub_headers(endpoint_id, "Teams-V2-Web", Some("cdlworker"))?;
         let _ = send_with_retry(auth, &client, &url, body, Some(extra)).await?;
     }
     Ok(())
@@ -307,10 +444,7 @@ fn parse_presence_rows(rows: &[Value], observed_at: u64) -> Vec<CachedPresence> 
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::infrastructure::remote::shared_http_client()
 }
 
 fn now_ms() -> u64 {

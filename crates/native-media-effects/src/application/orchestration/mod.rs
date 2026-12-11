@@ -42,6 +42,25 @@ impl EffectsCoordinator {
         }
     }
 
+    pub fn preference(&self) -> ComputePreference {
+        self.preference
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(ComputePreference::Adaptive)
+    }
+
+    pub fn quality_profile(&self) -> QualityProfile {
+        self.video_state
+            .quality_profile
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(QualityProfile::Auto)
+    }
+
+    pub fn fallback_enabled(&self) -> bool {
+        self.fallback_enabled.lock().map(|g| *g).unwrap_or(true)
+    }
+
     pub fn metrics_snapshot(&self) -> EffectsMetricsSnapshot {
         let audio = self
             .audio_state

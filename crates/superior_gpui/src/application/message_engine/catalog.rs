@@ -42,6 +42,10 @@ impl<R: MessageRemote> MessageEngine<R> {
             .await
     }
 
+    pub async fn list_reconciled_chats(&self) -> Result<Vec<Conversation>, AppError> {
+        self.database.list_reconciled_conversations().await
+    }
+
     pub async fn cached_chat_sections(
         &self,
     ) -> Result<Option<Vec<crate::domain::chat_section::ChatSection>>, AppError> {
@@ -72,6 +76,15 @@ impl<R: MessageRemote> MessageEngine<R> {
 
     pub async fn chat_is_hidden(&self, chat_id: String) -> Result<bool, AppError> {
         self.database.conversation_is_hidden(chat_id).await
+    }
+
+    pub async fn hidden_chat_ids(&self) -> Result<HashSet<String>, AppError> {
+        self.database.hidden_chat_ids().await
+    }
+
+    pub async fn hide_chat_locally(&self, chat_id: String) -> Result<(), AppError> {
+        validate_chat_message_action_id(&chat_id, "chat")?;
+        self.database.set_conversation_hidden(chat_id, true).await
     }
 
     pub async fn resolve_search_chat(&self, chat_id: String) -> Result<Conversation, AppError> {
@@ -126,6 +139,26 @@ impl<R: MessageRemote> MessageEngine<R> {
             .save_conversations(vec![conversation.clone()])
             .await?;
         Ok(conversation)
+    }
+
+    pub async fn verify_startup_chat(&self, chat_id: String) -> Result<Option<Conversation>, AppError> {
+        validate_chat_message_action_id(&chat_id, "chat")?;
+        let current_user_id = self.display_user().await?;
+        let mut conversation = self
+            .remote
+            .chat_details(chat_id.clone(), current_user_id)
+            .await?;
+        if conversation.provider_hidden.is_none() {
+            return Ok(None);
+        }
+        // Details can confirm visibility, but only a list page establishes rank.
+        conversation.catalog_order = None;
+        self.database.save_conversations(vec![conversation]).await?;
+        Ok(self
+            .database
+            .conversations_for_ids(vec![chat_id])
+            .await?
+            .pop())
     }
 
     pub async fn chat_unread_states(
@@ -200,6 +233,14 @@ impl<R: MessageRemote> MessageEngine<R> {
     }
 
     pub async fn refresh_chats(&self) -> Result<ConversationPage, AppError> {
+        self.refresh_first_chat_page(false).await
+    }
+
+    pub async fn refresh_startup_chats(&self) -> Result<ConversationPage, AppError> {
+        self.refresh_first_chat_page(true).await
+    }
+
+    async fn refresh_first_chat_page(&self, startup: bool) -> Result<ConversationPage, AppError> {
         // ChatSvc addresses the signed-in account as `ME`; listing conversations must
         // not be blocked by a separate Microsoft Graph `/me` permission.
         // Serialize refreshes with pagination: a page cursor is valid only for the
@@ -207,11 +248,14 @@ impl<R: MessageRemote> MessageEngine<R> {
         // cache write so a concurrent refresh cannot restore an older cursor.
         let mut cursor = self.chat_next_link.lock().await;
         let _catalog = self.background_chat_catalog_sync.lock().await;
-        *cursor = None;
         let current_user_id = self.database.current_user_id().await?.unwrap_or_default();
         self.chat_catalog_page_requests
             .fetch_add(1, Ordering::Relaxed);
-        let page = self.remote.list_chats(current_user_id, None).await?;
+        let page = if startup {
+            self.remote.startup_chat_page(current_user_id).await?
+        } else {
+            self.remote.list_chats(current_user_id, None).await?
+        };
         if let Some(id) = page.display_user_id {
             *self.display_user_id.write().await = Some(id);
         }
@@ -424,6 +468,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                         has_custom_avatar: false,
                         avatar_photo_metadata_known: false,
                         avatar_photo_ref: None,
+                        provider_hidden: None,
                         activity_moves_chat: None,
                     };
                     if let Ok(page) = self.local_latest_page(id.clone()).await
@@ -479,7 +524,9 @@ impl<R: MessageRemote> MessageEngine<R> {
                             continue;
                         }
                         self.database.save_conversations(vec![chat.clone()]).await?;
-                        chats.push(chat);
+                        if chat.provider_hidden != Some(true) {
+                            chats.push(chat);
+                        }
                     }
                     Ok(Err(error))
                         if matches!(
@@ -502,7 +549,9 @@ impl<R: MessageRemote> MessageEngine<R> {
                                     continue;
                                 }
                                 self.database.save_conversations(vec![chat.clone()]).await?;
-                                chats.push(chat);
+                                if chat.provider_hidden != Some(true) {
+                                    chats.push(chat);
+                                }
                             }
                             _ => unresolved_chat_ids.push(id),
                         }

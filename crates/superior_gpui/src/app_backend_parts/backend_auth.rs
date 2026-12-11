@@ -1,13 +1,13 @@
 use super::*;
 
-fn take_startup_presence_plan(
+fn take_startup_plan(
     result: &mut Result<Option<crate::startup_data::StartupBootstrap>, AuthError>,
-) -> Option<StartupPresencePlan> {
+) -> Option<StartupPlan> {
     let bootstrap = result.as_mut().ok()?.as_mut()?;
-    Some(StartupPresencePlan {
-        local_snapshot_ready: bootstrap.local_snapshot_ready,
+    Some(StartupPlan {
         initial_presence_ids: std::mem::take(&mut bootstrap.initial_presence_refresh_ids),
         user_id: bootstrap.profile.id.clone(),
+        selected_chat_id: bootstrap.selected_chat_id.clone().unwrap_or_default(),
     })
 }
 
@@ -29,6 +29,12 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
     let selection_generation = this.rust().selection_generation.clone();
     let background_sync_abort = this.rust().background_chat_sync_abort.clone();
     let realtime_stop = this.rust().realtime_stop.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this.rust().realtime_hub.clone();
+    let presence_manager = this.rust().presence_manager.clone();
+    let active_incoming_ring = this.rust().active_incoming_ring.clone();
+    let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
+    let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
     let startup_generation = this.rust().startup_generation.clone();
     let calendar_generation = this.rust().calendar_generation.clone();
     let expected_generation = startup_generation
@@ -42,7 +48,11 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
         &startup_operation,
         "",
     );
-    let startup_data = StartupData::new(auth.clone());
+    let startup_data = StartupData::with_caches(
+        auth.clone(),
+        this.rust().teams_media_token_cache.clone(),
+        authz_cache.clone(),
+    );
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
         eprintln!("[startup] Tokio runtime unavailable during session restoration");
@@ -110,17 +120,20 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
             }
             Err(error) => Err(error),
         };
-        let presence_plan = take_startup_presence_plan(&mut result);
-        let local_ready = presence_plan
-            .as_ref()
-            .is_some_and(|plan| plan.local_snapshot_ready && plan.initial_presence_ids.is_empty());
+        let startup_plan = take_startup_plan(&mut result);
         let refresh_engine = engine_slot.lock().await.clone();
         let calendar_database = database_slot.lock().await.clone();
+        if let Ok(Some(bootstrap)) = result.as_ref() {
+            *activity_feed_snapshot.lock().await = bootstrap.activity_feed_snapshot.clone();
+        }
         let refresh_thread = ui_dispatcher.clone();
         let _ = ui_dispatcher.queue(move |mut object| {
             object.as_mut().set_busy(false);
             match result {
                 Ok(Some(bootstrap)) => {
+                    let bootstrap_activity_unread = bootstrap.activity_feed_snapshot.bell_count();
+                    let bootstrap_chat_unread = bootstrap.chat_unread_count;
+                    object.as_mut().set_hidden_chat_ids(bootstrap.hidden_chat_ids);
                     object.as_mut().set_selected_chat_id(String::from(
                         bootstrap.selected_chat_id.as_deref().unwrap_or_default(),
                     ));
@@ -154,13 +167,14 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_chat_sections_json(String::from(bootstrap_sections));
                     object
                         .as_mut()
-                        .set_chat_profiles_json(String::from(bootstrap.profiles_json));
+                        .queue_chat_profile_updates(String::from(bootstrap.profiles_json));
                     object
                         .as_mut()
-                        .set_chat_custom_avatars_json(String::from(bootstrap.custom_avatars_json));
+                        .queue_chat_custom_avatar_updates(String::from(bootstrap.custom_avatars_json));
                     object
                         .as_mut()
                         .queue_chat_presence_updates(bootstrap.presence_updates_json);
+                    object.as_mut().clear_typing_snapshot();
                     object
                         .as_mut()
                         .set_current_user_photo(String::from(bootstrap.current_user_photo));
@@ -175,27 +189,18 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                     object.as_mut().set_profile_json(String::from(
                         serde_json::to_string(&bootstrap.profile).unwrap_or_else(|_| "{}".into()),
                     ));
+                    object
+                        .as_mut()
+                        .set_rail_unread_counts(bootstrap_chat_unread, bootstrap_activity_unread);
                     object.as_mut().set_startup_error(String::from(""));
                     object.as_mut().set_sync_ready(true);
                     object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_startup_stage(2);
-                    object.as_mut().set_startup_ready(local_ready);
-                    if local_ready {
-                        crate::startup_trace::event(
-                            "startup_ready",
-                            expected_generation,
-                            &startup_operation,
-                            &format!(
-                                "source=local_cache conversation_count={} section_count={}",
-                                bootstrap.conversations.len(),
-                                bootstrap.chat_sections.len()
-                            ),
-                        );
-                    }
                     object.as_mut().set_auth_state(AUTHENTICATED);
                     object.as_mut().set_auth_error_code(0);
                 }
                 Ok(None) => {
+                    object.as_mut().set_rail_unread_counts(0, 0);
                     object.as_mut().set_sync_ready(false);
                     object.as_mut().set_startup_ready(false);
                     object.as_mut().set_auth_state(AUTH_ANONYMOUS);
@@ -216,7 +221,17 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 }
             }
         });
-        if let (Some(engine), Some(presence_plan)) = (refresh_engine, presence_plan) {
+        if let (Some(engine), Some(startup_plan)) = (refresh_engine, startup_plan) {
+            let realtime_ctx = RealtimeRuntimeContext {
+                authz_cache,
+                realtime_hub,
+                presence_manager,
+                active_incoming_ring,
+                startup_data: startup_data.clone(),
+                database: calendar_database.clone(),
+                reminder_notify: calendar_reminder_notify,
+                activity_feed_snapshot,
+            };
             refresh_catalog_in_background(
                 auth.clone(),
                 engine,
@@ -230,7 +245,8 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 selection_generation,
                 background_sync_abort,
                 realtime_stop,
-                presence_plan,
+                realtime_ctx,
+                startup_plan,
             )
             .await;
         }
@@ -284,6 +300,8 @@ pub(super) fn sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                 }
                 Err(error) => {
                     eprintln!("[auth] could not begin Microsoft sign-in: {error}");
+                    object.as_mut().set_incoming_call_json(String::new());
+                    object.as_mut().set_live_meetings_json(String::from("[]"));
                     object.as_mut().set_auth_url(String::from(""));
                     object
                         .as_mut()
@@ -316,6 +334,12 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
     let selection_generation = this.rust().selection_generation.clone();
     let background_sync_abort = this.rust().background_chat_sync_abort.clone();
     let realtime_stop = this.rust().realtime_stop.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this.rust().realtime_hub.clone();
+    let presence_manager = this.rust().presence_manager.clone();
+    let active_incoming_ring = this.rust().active_incoming_ring.clone();
+    let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
+    let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
     let startup_generation = this.rust().startup_generation.clone();
     let calendar_generation = this.rust().calendar_generation.clone();
     let expected_generation = startup_generation
@@ -329,8 +353,11 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
         &startup_operation,
         "",
     );
-    let startup_data =
-        StartupData::with_media_token_cache(auth.clone(), teams_media_token_cache.clone());
+    let startup_data = StartupData::with_caches(
+        auth.clone(),
+        teams_media_token_cache.clone(),
+        authz_cache.clone(),
+    );
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
         this.as_mut().set_busy(false);
@@ -382,18 +409,21 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
             }
             Err(error) => Err(error),
         };
-        let presence_plan = take_startup_presence_plan(&mut result);
-        let local_ready = presence_plan
-            .as_ref()
-            .is_some_and(|plan| plan.local_snapshot_ready && plan.initial_presence_ids.is_empty());
+        let startup_plan = take_startup_plan(&mut result);
         let refresh_engine = engine_slot.lock().await.clone();
         let calendar_database = database_slot.lock().await.clone();
+        if let Ok(Some(bootstrap)) = result.as_ref() {
+            *activity_feed_snapshot.lock().await = bootstrap.activity_feed_snapshot.clone();
+        }
         let refresh_thread = ui_dispatcher.clone();
         let _ = ui_dispatcher.queue(move |mut object| {
             object.as_mut().set_busy(false);
             object.as_mut().set_auth_url(String::from(""));
             match result {
                 Ok(Some(bootstrap)) => {
+                    let bootstrap_activity_unread = bootstrap.activity_feed_snapshot.bell_count();
+                    let bootstrap_chat_unread = bootstrap.chat_unread_count;
+                    object.as_mut().set_hidden_chat_ids(bootstrap.hidden_chat_ids);
                     let bootstrap_sections = serde_json::to_string(&bootstrap.chat_sections)
                         .unwrap_or_else(|_| "[]".into());
                     object.as_mut().set_selected_chat_id(String::from(
@@ -407,15 +437,13 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                     object
                         .as_mut()
                         .set_chat_sections_json(String::from(bootstrap_sections));
-                    object.as_mut().set_chat_profiles_json(String::from(
-                        crate::startup_data::chat_profiles_json(
-                            &bootstrap.conversations,
-                            &std::collections::HashMap::new(),
-                        ),
-                    ));
+                    object.as_mut().queue_chat_profile_updates(bootstrap.profiles_json);
+                    object.as_mut().queue_chat_custom_avatar_updates(bootstrap.custom_avatars_json);
+                    object.as_mut().set_current_user_photo(bootstrap.current_user_photo);
                     object
                         .as_mut()
                         .clear_chat_presence_updates();
+                    object.as_mut().clear_typing_snapshot();
                     object
                         .as_mut()
                         .queue_chat_presence_updates(bootstrap.presence_updates_json);
@@ -430,27 +458,18 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                     object.as_mut().set_profile_json(String::from(
                         serde_json::to_string(&bootstrap.profile).unwrap_or_else(|_| "{}".into()),
                     ));
+                    object
+                        .as_mut()
+                        .set_rail_unread_counts(bootstrap_chat_unread, bootstrap_activity_unread);
                     object.as_mut().set_startup_error(String::from(""));
                     object.as_mut().set_sync_ready(true);
                     object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_startup_stage(2);
-                    object.as_mut().set_startup_ready(local_ready);
-                    if local_ready {
-                        crate::startup_trace::event(
-                            "startup_ready",
-                            expected_generation,
-                            &startup_operation,
-                            &format!(
-                                "source=first_login conversation_count={} section_count={}",
-                                bootstrap.conversations.len(),
-                                bootstrap.chat_sections.len()
-                            ),
-                        );
-                    }
                     object.as_mut().set_auth_state(AUTHENTICATED);
                     object.as_mut().set_auth_error_code(0);
                 }
                 Ok(None) => {
+                    object.as_mut().set_rail_unread_counts(0, 0);
                     object.as_mut().set_startup_ready(false);
                     object.as_mut().set_auth_state(AUTH_ANONYMOUS);
                     object.as_mut().set_auth_error_code(0);
@@ -470,7 +489,17 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 }
             }
         });
-        if let (Some(engine), Some(presence_plan)) = (refresh_engine, presence_plan) {
+        if let (Some(engine), Some(startup_plan)) = (refresh_engine, startup_plan) {
+            let realtime_ctx = RealtimeRuntimeContext {
+                authz_cache,
+                realtime_hub,
+                presence_manager,
+                active_incoming_ring,
+                startup_data: startup_data.clone(),
+                database: calendar_database.clone(),
+                reminder_notify: calendar_reminder_notify,
+                activity_feed_snapshot,
+            };
             refresh_catalog_in_background(
                 auth.clone(),
                 engine,
@@ -484,7 +513,8 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 selection_generation,
                 background_sync_abort,
                 realtime_stop,
-                presence_plan,
+                realtime_ctx,
+                startup_plan,
             )
             .await;
         }
@@ -548,6 +578,12 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
     let selection_generation = this.rust().selection_generation.clone();
     let background_sync_abort = this.rust().background_chat_sync_abort.clone();
     let realtime_stop = this.rust().realtime_stop.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this.rust().realtime_hub.clone();
+    let presence_manager = this.rust().presence_manager.clone();
+    let active_incoming_ring = this.rust().active_incoming_ring.clone();
+    let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
+    let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
     this.rust()
         .selection_generation
         .fetch_add(1, Ordering::AcqRel);
@@ -599,6 +635,18 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
             *database_slot.lock().await = None;
             *engine_slot.lock().await = None;
             *user_id_slot.lock().await = None;
+            realtime_hub
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            *presence_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                crate::application::presence_manager::PresenceManager::new();
+            *active_incoming_ring.lock().await = None;
+            *activity_feed_snapshot.lock().await =
+                crate::application::activity_badge::ActivityFeedSnapshot::default();
+            authz_cache.clear().await;
             message_media_urls.lock().await.clear();
             message_media_pending.lock().await.clear();
             teams_media_token_cache.clear().await;
@@ -611,6 +659,21 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 .await
                 .map(|page| crate::startup_data::chat_presence_ids(&page.items))
                 .unwrap_or_default();
+            let database = database_slot.lock().await.clone();
+            let realtime_ctx = RealtimeRuntimeContext {
+                authz_cache: authz_cache.clone(),
+                realtime_hub,
+                presence_manager,
+                active_incoming_ring,
+                startup_data: StartupData::with_caches(
+                    auth.clone(),
+                    teams_media_token_cache.clone(),
+                    authz_cache,
+                ),
+                database,
+                reminder_notify: calendar_reminder_notify,
+                activity_feed_snapshot,
+            };
             start_realtime_listener(
                 auth.clone(),
                 engine.clone(),
@@ -621,6 +684,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 selection_generation.clone(),
                 presence_user_ids,
                 realtime_stop.clone(),
+                realtime_ctx,
             )
             .await;
             let task = start_background_chat_sync(
@@ -644,11 +708,11 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                     object
                         .as_mut()
                         .set_chat_sync_updates_json(String::from("[]"));
-                    object.as_mut().set_chat_profiles_json(String::from("{}"));
                     object.as_mut().set_current_user_photo(String::from(""));
                     object
                         .as_mut()
                         .clear_chat_presence_updates();
+                    object.as_mut().clear_typing_snapshot();
                     object
                         .as_mut()
                         .set_account_presence_json(String::from("{}"));
@@ -675,6 +739,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_calendar_activity_json(String::from("{}"));
                     object.as_mut().set_calendar_issue(String::from(""));
                     object.as_mut().set_calendar_busy(false);
+                    object.as_mut().set_rail_unread_counts(0, 0);
                     object.as_mut().set_startup_error(String::from(""));
                     object.as_mut().set_message_sending(false);
                     object.as_mut().set_message_issue(String::from(""));
@@ -684,6 +749,8 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                     object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_auth_state(AUTH_ANONYMOUS);
                     object.as_mut().set_auth_error_code(0);
+                    object.as_mut().set_incoming_call_json(String::new());
+                    object.as_mut().set_live_meetings_json(String::from("[]"));
                     object.as_mut().set_auth_url(String::from(""));
                 }
                 Err(error) => {

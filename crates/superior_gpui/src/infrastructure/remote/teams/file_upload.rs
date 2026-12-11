@@ -22,16 +22,7 @@ pub(super) async fn upload_file_chunks(
             "O Graph retornou uma URL de envio insegura.",
         ));
     }
-    let upload_http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| {
-            AppError::new(
-                "chat_file_upload",
-                "Não foi possível preparar o envio do arquivo.",
-            )
-        })?;
+    let upload_http = crate::infrastructure::remote::shared_upload_http_client();
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Result<(u64, Vec<u8>), AppError>>(1);
     let reader = tokio::task::spawn_blocking(move || {
         let mut offset = 0u64;

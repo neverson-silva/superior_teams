@@ -297,6 +297,10 @@ impl<R: MessageRemote> MessageEngine<R> {
         Ok(())
     }
 
+    pub async fn unread_non_muted_chat_count(&self) -> Result<usize, AppError> {
+        self.database.unread_non_muted_chat_count().await
+    }
+
     pub async fn set_chat_muted(&self, chat_id: String, muted: bool) -> Result<(), AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
         if self

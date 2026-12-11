@@ -502,24 +502,18 @@ pub(super) fn map_chat_service_conversation(
     let named_peer = direct
         .then(|| chat_service_named_peer(value, current_user_id))
         .flatten();
-    let mut participants = value["members"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let member_values = chat_service_value_ci(value, "members")
+        .and_then(chat_service_array)
+        .unwrap_or_default();
+    let mut participants = member_values
+        .iter()
         .filter_map(|member| {
-            let raw_id = ["userId", "mri", "id"]
-                .iter()
-                .find_map(|key| member[*key].as_str())?;
+            let raw_id = chat_service_member_id(member)?;
             let user_id = raw_id.strip_prefix("8:orgid:").unwrap_or(raw_id);
             if user_id.is_empty() || same_user(user_id, current_user_id) {
                 return None;
             }
-            let display_name = ["displayName", "friendlyName"]
-                .iter()
-                .find_map(|key| member[*key].as_str())
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned);
+            let display_name = chat_service_member_name(member).map(str::to_owned);
             Some(crate::domain::message::ConversationParticipant {
                 user_id: user_id.to_owned(),
                 display_name,
@@ -539,13 +533,32 @@ pub(super) fn map_chat_service_conversation(
     }
     let last_message = &value["lastMessage"];
     let last_sender = last_message.get("from").and_then(chat_service_sender_id);
-    if let Some(member) = participants.iter_mut().find(|member| {
-        member.display_name.is_none()
-            && last_sender
-                .as_deref()
-                .is_some_and(|sender| same_user(&member.user_id, sender))
-    }) {
-        member.display_name = chat_service_sender_name(last_message).map(str::to_owned);
+    if direct {
+        participants.retain(|member| !same_user(&member.user_id, current_user_id));
+        if let Some(sender_id) = last_sender
+            .as_deref()
+            .filter(|sender| !same_user(sender, current_user_id))
+        {
+            if let Some(member) = participants
+                .iter_mut()
+                .find(|member| same_user(&member.user_id, sender_id))
+            {
+                if member.display_name.is_none() {
+                    member.display_name = chat_service_sender_name(last_message).map(str::to_owned);
+                }
+            } else {
+                // In one-to-one bot chats, ChatSvc can return the signed-in
+                // user in `members` while the bot appears only as `lastMessage.from`.
+                // Prefer that actual peer so the row gets its display name and avatar.
+                participants.insert(
+                    0,
+                    crate::domain::message::ConversationParticipant {
+                        user_id: sender_id.to_owned(),
+                        display_name: chat_service_sender_name(last_message).map(str::to_owned),
+                    },
+                );
+            }
+        }
     }
     let participants = avatar_members(participants, current_user_id, direct);
     let preview = if chat_type == "meeting" && is_member_joined_activity(last_message) {
@@ -576,6 +589,7 @@ pub(super) fn map_chat_service_conversation(
     } else {
         None
     };
+    let provider_hidden = chat_service_hidden(value, last_arrival);
     let format_timestamp = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Millis, true);
     let last_message_at = last_arrival.or(meeting_activity).map(format_timestamp);
     let effective_activity_at = last_arrival
@@ -602,6 +616,11 @@ pub(super) fn map_chat_service_conversation(
                     .filter(|sender| !same_user(sender, current_user_id))
                     .and_then(|_| chat_service_sender_name(last_message).map(str::to_owned))
             })
+            .or_else(|| {
+                chat_service_sender_is_automated(last_message)
+                    .then(|| chat_service_sender_name(last_message).map(str::to_owned))
+                    .flatten()
+            })
     } else {
         topic.map(str::to_owned)
     }
@@ -617,16 +636,23 @@ pub(super) fn map_chat_service_conversation(
     });
     // ChatSvc usually keeps the configured picture under threadProperties,
     // while some catalog responses expose it at the conversation root.
-    let avatar_photo_ref = properties["picture"]
-        .as_str()
-        .or_else(|| value["picture"].as_str())
+    let avatar_pictures = [
+        chat_service_value_ci(properties, "picture"),
+        chat_service_value_ci(&value["properties"], "picture"),
+        chat_service_value_ci(value, "picture"),
+    ];
+    let avatar_photo_ref = avatar_pictures
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
         .map(str::trim)
-        .filter(|picture| {
+        .find(|picture| {
             !picture.is_empty() && picture.len() <= 4096 && !picture.chars().any(char::is_control)
         })
         .map(str::to_owned);
     Some(Conversation {
         id,
+        provider_hidden,
         title,
         preview,
         effective_activity_at,
@@ -641,48 +667,144 @@ pub(super) fn map_chat_service_conversation(
         avatar_photo_metadata_known: value
             .get("avatarPhotoMetadataKnown")
             .and_then(Value::as_bool)
-            .unwrap_or(true),
+            .unwrap_or_else(|| avatar_pictures.iter().any(Option::is_some)),
         avatar_photo_ref,
         activity_moves_chat: None,
     })
 }
 
+fn chat_service_hidden(value: &Value, last_arrival: Option<DateTime<Utc>>) -> Option<bool> {
+    let properties = &value["properties"];
+    let flags = [properties, &value["threadProperties"]]
+        .into_iter()
+        .filter_map(|bag| chat_service_value_ci(bag, "hidden"))
+        .filter_map(|flag| {
+            flag.as_bool().or_else(|| {
+                flag.as_str()
+                    .and_then(|s| s.trim().to_ascii_lowercase().parse::<bool>().ok())
+            })
+        });
+    let mut hidden = None;
+    for flag in flags {
+        if flag {
+            return Some(true);
+        }
+        hidden = Some(false);
+    }
+
+    let hidden_at = ["historyHiddenTime", "unpinnedTime", "clearHistoryTime"]
+        .into_iter()
+        .filter_map(|key| parse_chat_service_timestamp(chat_service_value_ci(properties, key)))
+        .filter(|time| time.timestamp_millis() > 0)
+        .max();
+    if let Some(hidden_at) = hidden_at {
+        let latest = last_arrival.max(parse_chat_service_timestamp(
+            value.get("lastMessageTimeUtc"),
+        ));
+        return Some(latest.is_none_or(|time| time <= hidden_at));
+    }
+    hidden.or_else(|| {
+        ["historyHiddenTime", "unpinnedTime"]
+            .into_iter()
+            .any(|key| chat_service_value_ci(properties, key).is_some_and(Value::is_null))
+            .then_some(false)
+    })
+}
+
 pub(super) fn chat_service_sender_id(value: &Value) -> Option<String> {
-    let sender = value.get("from")?.as_str()?;
-    let id = sender.rsplit('/').next()?;
+    let sender = chat_service_value_ci(value, "from")?;
+    let id = if let Some(sender) = sender.as_str() {
+        sender.rsplit('/').next()?
+    } else {
+        let identity = chat_service_identity(sender);
+        chat_service_value_ci(identity, "mri")
+            .or_else(|| chat_service_value_ci(identity, "userId"))
+            .or_else(|| chat_service_value_ci(identity, "id"))?
+            .as_str()?
+    };
     Some(id.strip_prefix("8:orgid:").unwrap_or(id).to_owned())
 }
 
+fn chat_service_sender_is_automated(value: &Value) -> bool {
+    let Some(sender) = chat_service_value_ci(value, "from") else {
+        return false;
+    };
+    chat_service_value_ci(sender, "application").is_some()
+        || chat_service_value_ci(sender, "bot").is_some()
+}
+
 pub(super) fn chat_service_named_peer(value: &Value, current_user_id: &str) -> Option<String> {
-    value["members"]
-        .as_array()?
+    chat_service_array(chat_service_value_ci(value, "members")?)?
         .iter()
         .filter(|member| {
-            let id = ["userId", "mri", "id"]
-                .iter()
-                .find_map(|key| member[*key].as_str());
+            let id = chat_service_member_id(member);
             !id.is_some_and(|id| {
                 let normalized = id.strip_prefix("8:orgid:").unwrap_or(id);
                 same_user(normalized, current_user_id)
             })
         })
-        .find_map(|member| {
-            ["displayName", "friendlyName"]
-                .iter()
-                .find_map(|key| {
-                    member[*key]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                })
-                .map(str::to_owned)
-        })
+        .find_map(|member| chat_service_member_name(member).map(str::to_owned))
 }
 
 pub(super) fn chat_service_sender_name(value: &Value) -> Option<&str> {
-    ["imdisplayname", "imDisplayName"]
+    chat_service_value_ci(value, "imdisplayname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            ["displayName", "friendlyName", "name"]
+                .iter()
+                .find_map(|key| chat_service_value_ci(value, key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .or_else(|| {
+            let sender = chat_service_value_ci(value, "from")?;
+            let identity = chat_service_identity(sender);
+            ["displayName", "friendlyName", "name"]
+                .iter()
+                .find_map(|key| chat_service_value_ci(identity, key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+}
+
+fn chat_service_identity(value: &Value) -> &Value {
+    [
+        "user",
+        "application",
+        "bot",
+        "aadUser",
+        "identity",
+        "emailAddress",
+    ]
+    .iter()
+    .find_map(|key| chat_service_value_ci(value, key))
+    .unwrap_or(value)
+}
+
+fn chat_service_member_id(member: &Value) -> Option<&str> {
+    let identity = chat_service_identity(member);
+    ["userId", "mri", "id"]
         .iter()
-        .find_map(|key| value[*key].as_str())
+        .find_map(|key| chat_service_value_ci(member, key).and_then(Value::as_str))
+        .or_else(|| {
+            ["userId", "mri", "id"]
+                .iter()
+                .find_map(|key| chat_service_value_ci(identity, key).and_then(Value::as_str))
+        })
+}
+
+fn chat_service_member_name(member: &Value) -> Option<&str> {
+    let identity = chat_service_identity(member);
+    ["displayName", "friendlyName", "name", "title"]
+        .iter()
+        .find_map(|key| chat_service_value_ci(member, key).and_then(Value::as_str))
+        .or_else(|| {
+            ["displayName", "friendlyName", "name", "title"]
+                .iter()
+                .find_map(|key| chat_service_value_ci(identity, key).and_then(Value::as_str))
+        })
         .map(str::trim)
         .filter(|name| !name.is_empty())
 }
@@ -877,7 +999,8 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
 }
 
 fn is_member_joined_activity(value: &Value) -> bool {
-    chat_service_value_ci(value, "messagetype").and_then(Value::as_str)
+    chat_service_value_ci(value, "messagetype")
+        .and_then(Value::as_str)
         .is_some_and(is_meeting_join_activity)
 }
 
@@ -913,8 +1036,8 @@ pub(super) fn map_chat_service_message(
         .or_else(|| value.get("messageType"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let created_at = chat_service_message_arrival(value)?
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let created_at =
+        chat_service_message_arrival(value)?.to_rfc3339_opts(SecondsFormat::Millis, true);
     if is_meeting_chat_id(chat_id) && is_member_joined_activity(value) {
         return Some(Message {
             id,
@@ -941,6 +1064,11 @@ pub(super) fn map_chat_service_message(
     }
     let deleted = value["properties"]["deletetime"]
         .as_i64()
+        .or_else(|| {
+            value["properties"]["deletetime"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
         .is_some_and(|time| time > 0);
     let raw_body = value
         .get("content")
@@ -966,13 +1094,23 @@ pub(super) fn map_chat_service_message(
         .or_else(|| value["properties"]["mentions"].as_array().cloned())
         .or_else(|| serde_json::from_str(value["properties"]["mentions"].as_str()?).ok())
         .unwrap_or_default();
-    let content = if deleted {
+    let mut content = if deleted {
         MessageContent::default()
     } else if message_type == "Text" {
         parse_message_text(raw_body.to_owned(), attachments, mentions)
     } else {
         parse_message_content(raw_body, attachments, mentions)
     };
+    let lower_message_type = message_type.to_ascii_lowercase();
+    if !deleted
+        && (lower_message_type.contains("card")
+            || lower_message_type.contains("announcement")
+            || raw_body.to_ascii_lowercase().contains("<attachment"))
+    {
+        crate::infrastructure::remote::message_content::mark_card_attachment_pending(
+            &mut content,
+        );
+    }
     Some(Message {
         id,
         chat_id: chat_id.to_owned(),

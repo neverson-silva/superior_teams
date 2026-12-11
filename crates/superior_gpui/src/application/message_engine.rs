@@ -434,6 +434,7 @@ mod sync_integration_tests {
                 has_custom_avatar: false,
                 avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
+                provider_hidden: None,
                 activity_moves_chat: None,
             }])
             .await

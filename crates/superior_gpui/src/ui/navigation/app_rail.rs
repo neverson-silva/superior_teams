@@ -1,11 +1,12 @@
 use gpui::{Context, Render, Window, div, prelude::*, px, rgb};
 use std::rc::Rc;
 
+use super::notification_badge::render_icon_with_badge;
 use crate::ui::{
-    assets::{app_rail_image, fluent_icon, rail_tool_icon},
+    assets::{app_rail_image, rail_tool_icon, tinted_fluent_icon},
     i18n::{Locale, tr, tr_args},
     shared::StyledToolTip,
-    theme::{Theme, ThemeVariant},
+    theme::Theme,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub struct AppRailView {
     pub locale: Locale,
     pub current_page: NavigationTarget,
     pub unread_count: usize,
+    pub activity_unread_count: usize,
     pub activity_notice: bool,
     pub last_intent: Option<NavigationIntent>,
     selection_visible: bool,
@@ -43,8 +45,9 @@ impl AppRailView {
             theme,
             locale,
             current_page,
-            unread_count: 3,
-            activity_notice: true,
+            unread_count: 0,
+            activity_unread_count: 0,
+            activity_notice: false,
             last_intent: None,
             selection_visible: true,
             intent_handler: None,
@@ -74,6 +77,25 @@ impl AppRailView {
 
     pub fn take_intent(&mut self) -> Option<NavigationIntent> {
         self.last_intent.take()
+    }
+
+    pub fn set_unread_counts(
+        &mut self,
+        unread_count: usize,
+        activity_unread_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let activity_notice = activity_unread_count > 0;
+        if self.unread_count == unread_count
+            && self.activity_unread_count == activity_unread_count
+            && self.activity_notice == activity_notice
+        {
+            return;
+        }
+        self.unread_count = unread_count;
+        self.activity_unread_count = activity_unread_count;
+        self.activity_notice = activity_notice;
+        cx.notify();
     }
 
     fn navigate(&mut self, target: NavigationTarget, external: bool) {
@@ -113,7 +135,10 @@ impl AppRailView {
             && self.current_page == target
             && matches!(
                 target,
-                NavigationTarget::Teams | NavigationTarget::Calendar | NavigationTarget::Chat
+                NavigationTarget::Activity
+                    | NavigationTarget::Teams
+                    | NavigationTarget::Calendar
+                    | NavigationTarget::Chat
             );
         let label = self.destination_label(target);
         let external = matches!(
@@ -121,70 +146,66 @@ impl AppRailView {
             NavigationTarget::VivaEngage | NavigationTarget::OneDrive
         );
         let pending_target = target;
-        let icon_tone = if selected || self.theme.variant == ThemeVariant::HighContrast {
-            "brand"
-        } else if self.theme.is_dark {
-            "muted"
+        let icon_color = if selected {
+            theme.color_rgb("railActiveIcon")
         } else {
-            "light"
+            theme.color_rgb("railInactiveIcon")
         };
-        let asset_name = match target {
-            NavigationTarget::VivaEngage => Some("VivaEngage"),
-            NavigationTarget::Activity => Some("Activity"),
-            NavigationTarget::Teams => Some("Teams"),
-            NavigationTarget::Calendar => Some("Calendar"),
-            NavigationTarget::Chat => Some("Chat"),
-            NavigationTarget::Calls => Some("Calls"),
-            NavigationTarget::OneDrive => Some("OneDrive"),
-            NavigationTarget::Settings => None,
-        };
-        let icon_name = match target {
-            NavigationTarget::Activity => "Alert24Regular",
-            NavigationTarget::Teams => {
+        let icon = match target {
+            NavigationTarget::Activity => tinted_fluent_icon(
+                if selected {
+                    "Alert24Filled"
+                } else {
+                    "Alert24Regular"
+                },
+                icon_color,
+                24.0,
+            ),
+            NavigationTarget::Teams => tinted_fluent_icon(
                 if selected {
                     "PeopleTeam24Filled"
                 } else {
                     "PeopleTeam24Regular"
-                }
-            }
-            NavigationTarget::Calendar => {
+                },
+                icon_color,
+                24.0,
+            ),
+            NavigationTarget::Calendar => tinted_fluent_icon(
                 if selected {
                     "CalendarMonth24Filled"
                 } else {
                     "CalendarMonth24Regular"
-                }
-            }
-            NavigationTarget::Chat => {
+                },
+                icon_color,
+                24.0,
+            ),
+            NavigationTarget::Chat => tinted_fluent_icon(
                 if selected {
                     "Chat24Filled"
                 } else {
                     "Chat24Regular"
-                }
-            }
-            NavigationTarget::Calls => "Call24Regular",
-            NavigationTarget::VivaEngage
-            | NavigationTarget::OneDrive
-            | NavigationTarget::Settings => "",
-        };
-        let use_asset = if target == NavigationTarget::Chat {
-            selected
-        } else {
-            !selected && asset_name.is_some()
-        };
-        let icon = if use_asset {
-            let asset_name = asset_name.expect("asset exists for the rail icon");
-            app_rail_image(
-                asset_name,
-                30.0,
-                if selected {
-                    theme.brand_bright
-                } else {
-                    theme.muted
                 },
-            )
-        } else {
-            fluent_icon(icon_name, icon_tone, 24.0)
+                icon_color,
+                24.0,
+            ),
+            NavigationTarget::Calls => tinted_fluent_icon("Call24Regular", icon_color, 24.0),
+            // 48×48 PNGs rendered at 24 logical px map 1:1 on 2x Retina (no upscaling blur).
+            NavigationTarget::VivaEngage => app_rail_image("VivaEngage", 24.0, icon_color),
+            NavigationTarget::OneDrive => app_rail_image("OneDrive", 24.0, icon_color),
+            NavigationTarget::Settings => tinted_fluent_icon("Settings24Regular", icon_color, 24.0),
         };
+        let badge_label = match target {
+            NavigationTarget::Activity => {
+                crate::application::activity_badge::format_rail_badge_count(
+                    self.activity_unread_count,
+                )
+            }
+            NavigationTarget::Chat => {
+                crate::application::activity_badge::format_rail_badge_count(self.unread_count)
+            }
+            _ => None,
+        };
+        let icon_with_badge = render_icon_with_badge(theme, icon, badge_label.as_deref());
         let tooltip_label = if external {
             let service = label.to_string();
             tr_args(
@@ -224,7 +245,7 @@ impl AppRailView {
                             .rounded(px(6.))
                             .group_hover("rail-hit", |style| style.bg(rgb(theme.surface2))),
                     )
-                    .child(div().relative().child(icon))
+                    .child(icon_with_badge)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if external {
                             this.navigate(pending_target, true);
@@ -252,44 +273,9 @@ impl AppRailView {
                         .w(px(3.))
                         .h(px(28.))
                         .rounded(px(2.))
-                        .bg(rgb(theme.brand_bright)),
+                        .bg(rgb(theme.color_rgb("railActiveIcon"))),
                 )
             })
-            .when(
-                target == NavigationTarget::Activity && self.activity_notice,
-                |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(7.))
-                            .right(px(8.))
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(rgb(theme.color_rgb("railNoticeBackground"))),
-                    )
-                },
-            )
-            .when(
-                target == NavigationTarget::Chat && self.unread_count > 0,
-                |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(3.))
-                            .right(px(5.))
-                            .size(px(16.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgb(theme.brand))
-                            .text_size(px(9.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.color_rgb("textOnAccent")))
-                            .child(self.unread_count.to_string()),
-                    )
-                },
-            )
     }
 }
 

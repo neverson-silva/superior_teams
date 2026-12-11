@@ -11,7 +11,7 @@ use gpui::{
     Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
 };
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 #[derive(Clone, Debug, Default)]
 pub struct DetachedSharedFile {
@@ -62,8 +62,11 @@ pub struct ChatConversationWindow {
     pub initials: String,
     pub tint: u32,
     pub group: bool,
+    pub typing_preview: String,
     pub messages: Vec<ChatMessage>,
     pub message_media_json: String,
+    message_media: Arc<serde_json::Value>,
+    message_image_cache: Option<Entity<super::lru_image_cache::BoundedLruImageCache>>,
     pub shared_files: Vec<DetachedSharedFile>,
     pub apps: Vec<DetachedChatApp>,
     pub selected_tab: String,
@@ -99,8 +102,11 @@ impl ChatConversationWindow {
             initials: "ST".into(),
             tint: 0x5b5fc7,
             group: true,
+            typing_preview: String::new(),
             messages: Vec::new(),
             message_media_json: "{}".into(),
+            message_media: Arc::new(serde_json::Value::Null),
+            message_image_cache: None,
             shared_files: Vec::new(),
             apps: Vec::new(),
             selected_tab: "chat".into(),
@@ -173,8 +179,24 @@ impl ChatConversationWindow {
         self.messages = messages;
     }
 
+    pub fn set_typing_preview(
+        &mut self,
+        typing_preview: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.typing_preview == typing_preview {
+            return false;
+        }
+        self.typing_preview = typing_preview;
+        cx.notify();
+        true
+    }
+
     pub fn set_message_media_json(&mut self, message_media_json: String, cx: &mut Context<Self>) {
         if self.message_media_json != message_media_json {
+            let parsed = serde_json::from_str::<serde_json::Value>(&message_media_json)
+                .unwrap_or(serde_json::Value::Null);
+            self.message_media = Arc::new(parsed);
             self.message_media_json = message_media_json;
             let media_json = self.message_media_json.clone();
             if let Some(dialog) = &self.preview_dialog {
@@ -420,10 +442,17 @@ impl Render for ChatConversationWindow {
                 quote: None,
                 edited: false,
             }
-            .render_with_image_media(
+            .render_with_parsed_media_in_cache(
                 cx,
                 &self.chat_id,
-                &self.message_media_json,
+                &self.message_media,
+                Some(
+                    self.message_image_cache
+                        .get_or_insert_with(|| {
+                            super::lru_image_cache::BoundedLruImageCache::new(48, cx)
+                        })
+                        .clone(),
+                ),
                 |this, url, cx| {
                     this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
                     cx.notify();
@@ -557,8 +586,13 @@ impl Render for ChatConversationWindow {
                 ))
         });
 
+        let detached_image_cache = self
+            .message_image_cache
+            .get_or_insert_with(|| super::lru_image_cache::BoundedLruImageCache::new(48, cx))
+            .clone();
         let chat_body = div()
             .id("detached-chat-messages")
+            .image_cache(detached_image_cache)
             .flex()
             .flex_col_reverse()
             .flex_1()
@@ -895,6 +929,13 @@ impl Render for ChatConversationWindow {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(self.chat_title.clone()),
                     )
+                    .when(!self.typing_preview.is_empty(), |header| {
+                        header.child(super::chat_list_item::render_header_typing_badge(
+                            t,
+                            &self.chat_id,
+                            &self.typing_preview,
+                        ))
+                    })
                     .children(tabs)
                     .child(
                         div()

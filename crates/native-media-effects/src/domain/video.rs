@@ -1,6 +1,6 @@
 //! Domain models and validation rules for real-time video effects.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::domain::errors::EffectsError;
 
@@ -44,7 +44,7 @@ pub enum BackgroundMode {
     ImageRgba {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        rgba: Arc<[u8]>,
     },
     /// Removes the background by setting alpha = mask (for RGBA/BGRA outputs).
     Remove,

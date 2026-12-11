@@ -23,7 +23,9 @@ use superiorteams_media_core::frame::{
     PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
 };
 
-use crate::adapters::outbound::video::cpu_compositor::{CpuVideoCompositor, resize_rgba_cover};
+use crate::adapters::outbound::video::cpu_compositor::{
+    CpuVideoCompositor, compute_auto_frame_crop, resize_rgba_cover,
+};
 use crate::application::ports::outbound::{SegmentationMask, VideoCompositorPort};
 use crate::domain::compute::HardwareBackend;
 use crate::domain::errors::EffectsError;
@@ -50,6 +52,9 @@ struct StudioUniforms {
     mode: u32,
     blur_radius: u32,
     blur_sigma: f32,
+    wide_blur_radius: u32,
+    wide_blur_sigma: f32,
+    wide_blur_stride: u32,
     has_mask: u32,
     solid_r: f32,
     solid_g: f32,
@@ -61,8 +66,9 @@ struct StudioUniforms {
     gamma: f32,
     mirror: u32,
     is_bgra: u32,
-    _pad0: u32,
-    _pad1: u32,
+    crop_x0: f32,
+    crop_y0: f32,
+    crop_scale: f32,
 }
 
 const STUDIO_WGSL: &str = r#"
@@ -74,6 +80,9 @@ struct Uniforms {
     mode: u32,
     blur_radius: u32,
     blur_sigma: f32,
+    wide_blur_radius: u32,
+    wide_blur_sigma: f32,
+    wide_blur_stride: u32,
     has_mask: u32,
     solid_r: f32,
     solid_g: f32,
@@ -85,8 +94,9 @@ struct Uniforms {
     gamma: f32,
     mirror: u32,
     is_bgra: u32,
-    _pad0: u32,
-    _pad1: u32,
+    crop_x0: f32,
+    crop_y0: f32,
+    crop_scale: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -260,41 +270,167 @@ fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
 }
 
-// Pass 3: Studio compositor with edge color-spill decontamination,
-// virtual background replacement, soft-focus skin smoothing, color grading, and mirror.
+// Pass 2C: Wide strided horizontal Gaussian bokeh on the already halo-free
+// background (`blur_out` -> `blur_tmp`) for aggressive Teams-grade optical blur.
+@compute @workgroup_size(8, 8, 1)
+fn blur_wide_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.width || gid.y >= u.height) {
+        return;
+    }
+    let idx = gid.y * u.width + gid.x;
+    let r = i32(min(u.wide_blur_radius, 28u));
+    let stride = i32(max(u.wide_blur_stride, 1u));
+    let inv_2_sigma2 = 1.0 / max(2.0 * u.wide_blur_sigma * u.wide_blur_sigma, 0.5);
+
+    var rgb_acc = vec3<f32>(0.0);
+    var w_acc = 0.0;
+
+    for (var k = -r; k <= r; k = k + 1) {
+        let nx = u32(clamp(i32(gid.x) + k * stride, 0, i32(u.width) - 1));
+        let sample = blur_out[gid.y * u.width + nx];
+        let d = f32(k);
+        let g_w = exp(-(d * d) * inv_2_sigma2);
+        rgb_acc = rgb_acc + sample.rgb * g_w;
+        w_acc = w_acc + g_w;
+    }
+    blur_tmp[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
+}
+
+// Pass 2D: Wide strided vertical Gaussian bokeh (`blur_tmp` -> `blur_out`).
+@compute @workgroup_size(8, 8, 1)
+fn blur_wide_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= u.width || gid.y >= u.height) {
+        return;
+    }
+    let idx = gid.y * u.width + gid.x;
+    let r = i32(min(u.wide_blur_radius, 28u));
+    let stride = i32(max(u.wide_blur_stride, 1u));
+    let inv_2_sigma2 = 1.0 / max(2.0 * u.wide_blur_sigma * u.wide_blur_sigma, 0.5);
+
+    var rgb_acc = vec3<f32>(0.0);
+    var w_acc = 0.0;
+
+    for (var k = -r; k <= r; k = k + 1) {
+        let ny = u32(clamp(i32(gid.y) + k * stride, 0, i32(u.height) - 1));
+        let sample = blur_tmp[ny * u.width + gid.x];
+        let d = f32(k);
+        let g_w = exp(-(d * d) * inv_2_sigma2);
+        rgb_acc = rgb_acc + sample.rgb * g_w;
+        w_acc = w_acc + g_w;
+    }
+    blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
+}
+
+fn sample_src_bilinear(fx: f32, fy: f32) -> vec4<f32> {
+    let max_x = f32(u.width - 1u);
+    let max_y = f32(u.height - 1u);
+    let cx = clamp(fx, 0.0, max_x);
+    let cy = clamp(fy, 0.0, max_y);
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, u.width - 1u);
+    let y1 = min(y0 + 1u, u.height - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let c00 = unpack_src(src_pixels[y0 * u.width + x0]);
+    let c10 = unpack_src(src_pixels[y0 * u.width + x1]);
+    let c01 = unpack_src(src_pixels[y1 * u.width + x0]);
+    let c11 = unpack_src(src_pixels[y1 * u.width + x1]);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn sample_refined_mask_bilinear(fx: f32, fy: f32) -> f32 {
+    let max_x = f32(u.width - 1u);
+    let max_y = f32(u.height - 1u);
+    let cx = clamp(fx, 0.0, max_x);
+    let cy = clamp(fy, 0.0, max_y);
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, u.width - 1u);
+    let y1 = min(y0 + 1u, u.height - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let m00 = refined_mask[y0 * u.width + x0];
+    let m10 = refined_mask[y0 * u.width + x1];
+    let m01 = refined_mask[y1 * u.width + x0];
+    let m11 = refined_mask[y1 * u.width + x1];
+    return mix(mix(m00, m10, tx), mix(m01, m11, tx), ty);
+}
+
+fn sample_blur_bilinear(fx: f32, fy: f32) -> vec3<f32> {
+    let max_x = f32(u.width - 1u);
+    let max_y = f32(u.height - 1u);
+    let cx = clamp(fx, 0.0, max_x);
+    let cy = clamp(fy, 0.0, max_y);
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, u.width - 1u);
+    let y1 = min(y0 + 1u, u.height - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let b00 = blur_out[y0 * u.width + x0].rgb;
+    let b10 = blur_out[y0 * u.width + x1].rgb;
+    let b01 = blur_out[y1 * u.width + x0].rgb;
+    let b11 = blur_out[y1 * u.width + x1].rgb;
+    return mix(mix(b00, b10, tx), mix(b01, b11, tx), ty);
+}
+
+// Pass 3: Studio compositor with auto-framing bilinear crop, edge color-spill
+// decontamination, virtual background replacement, soft-focus skin smoothing,
+// color grading, and mirror.
 @compute @workgroup_size(8, 8, 1)
 fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) {
         return;
     }
     let sx = select(gid.x, (u.width - 1u) - gid.x, u.mirror != 0u);
-    let src_idx = gid.y * u.width + sx;
     let dst_idx = gid.y * u.width + gid.x;
 
-    let fg_raw = unpack_src(src_pixels[src_idx]);
+    let use_crop = u.crop_scale < 0.999;
+    var src_fx = f32(sx);
+    var src_fy = f32(gid.y);
+    var fg_raw: vec4<f32>;
+    var alpha: f32;
+    if (use_crop) {
+        let u_norm = (f32(sx) + 0.5) / f32(u.width);
+        let v_norm = (f32(gid.y) + 0.5) / f32(u.height);
+        src_fx = (u.crop_x0 + u_norm * u.crop_scale) * f32(u.width) - 0.5;
+        src_fy = (u.crop_y0 + v_norm * u.crop_scale) * f32(u.height) - 0.5;
+        fg_raw = sample_src_bilinear(src_fx, src_fy);
+        alpha = sample_refined_mask_bilinear(src_fx, src_fy);
+    } else {
+        let src_idx = gid.y * u.width + sx;
+        fg_raw = unpack_src(src_pixels[src_idx]);
+        alpha = refined_mask[src_idx];
+    }
     var fg_rgb = fg_raw.rgb;
-    let alpha = refined_mask[src_idx];
 
-    // Optional soft-focus (edge-preserving skin smoothing on foreground).
+    // Optional soft-focus (resolution-aware edge-preserving bilateral skin smoothing).
     if (u.soft_focus > 0.001 && alpha > 0.05) {
+        let cx_i = i32(clamp(round(src_fx), 0.0, f32(u.width - 1u)));
+        let cy_i = i32(clamp(round(src_fy), 0.0, f32(u.height - 1u)));
+        let sf_stride = i32(max(1u, (u.width + 320u) / 640u));
+        let inv_2_sc2 = 1.0 / (2.0 * 0.14 * 0.14);
+        let inv_2_ss2 = 1.0 / (2.0 * 2.6 * 2.6);
         var sf_acc = fg_rgb;
         var sf_w = 1.0;
-        for (var dy = -2; dy <= 2; dy = dy + 1) {
-            let ny = u32(clamp(i32(gid.y) + dy, 0, i32(u.height) - 1));
-            for (var dx = -2; dx <= 2; dx = dx + 1) {
+        for (var dy = -4; dy <= 4; dy = dy + 1) {
+            let ny = u32(clamp(cy_i + dy * sf_stride, 0, i32(u.height) - 1));
+            for (var dx = -4; dx <= 4; dx = dx + 1) {
                 if (dx == 0 && dy == 0) {
                     continue;
                 }
-                let nx = u32(clamp(i32(sx) + dx, 0, i32(u.width) - 1));
+                let nx = u32(clamp(cx_i + dx * sf_stride, 0, i32(u.width) - 1));
                 let nr = unpack_src(src_pixels[ny * u.width + nx]).rgb;
                 let d = nr - fg_rgb;
-                let w = exp(-dot(d, d) / (2.0 * 0.12 * 0.12));
+                let spatial = f32(dx * dx + dy * dy);
+                let w = exp(-dot(d, d) * inv_2_sc2 - spatial * inv_2_ss2);
                 sf_acc = sf_acc + nr * w;
                 sf_w = sf_w + w;
             }
         }
         let smoothed = sf_acc / sf_w;
-        fg_rgb = mix(fg_rgb, smoothed, clamp(u.soft_focus, 0.0, 1.0) * 0.55 * alpha);
+        fg_rgb = mix(fg_rgb, smoothed, clamp(u.soft_focus, 0.0, 1.0) * 0.82 * alpha);
     }
 
     var out_rgb = fg_rgb;
@@ -302,14 +438,22 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (u.mode == 1u) {
         // Halo-free Gaussian bokeh blur.
-        let bg_rgb = blur_out[src_idx].rgb;
+        let bg_rgb = select(
+            blur_out[gid.y * u.width + sx].rgb,
+            sample_blur_bilinear(src_fx, src_fy),
+            use_crop,
+        );
         out_rgb = mix(bg_rgb, fg_rgb, alpha);
     } else if (u.mode == 2u) {
         // Solid studio color with subtle edge decontamination.
         let solid = vec3<f32>(u.solid_r, u.solid_g, u.solid_b);
         var clean_fg = fg_rgb;
         if (alpha > 0.04 && alpha < 0.92) {
-            let local_bg = blur_out[src_idx].rgb;
+            let local_bg = select(
+                blur_out[gid.y * u.width + sx].rgb,
+                sample_blur_bilinear(src_fx, src_fy),
+                use_crop,
+            );
             let spill = (1.0 - alpha) * 0.35;
             clean_fg = clamp((fg_rgb - local_bg * spill) / max(1.0 - spill, 0.5), vec3<f32>(0.0), vec3<f32>(1.0));
         }
@@ -321,7 +465,11 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         let bg_rgb = unpack_rgba(bg_image_pixels[dst_idx]).rgb;
         var clean_fg = fg_rgb;
         if (alpha > 0.04 && alpha < 0.92) {
-            let local_bg = blur_out[src_idx].rgb;
+            let local_bg = select(
+                blur_out[gid.y * u.width + sx].rgb,
+                sample_blur_bilinear(src_fx, src_fy),
+                use_crop,
+            );
             let spill = (1.0 - alpha) * 0.40;
             clean_fg = clamp((fg_rgb - local_bg * spill) / max(1.0 - spill, 0.5), vec3<f32>(0.0), vec3<f32>(1.0));
         }
@@ -373,6 +521,8 @@ struct GpuState {
     refine_pipeline: wgpu::ComputePipeline,
     blur_h_pipeline: wgpu::ComputePipeline,
     blur_v_pipeline: wgpu::ComputePipeline,
+    blur_wide_h_pipeline: wgpu::ComputePipeline,
+    blur_wide_v_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     buffers: Option<GpuBuffers>,
@@ -387,6 +537,7 @@ pub struct WgpuVideoCompositor {
     active_backend: HardwareBackend,
     gpu_dispatches: AtomicU64,
     cpu_fallbacks: AtomicU64,
+    smooth_crop: Option<[f32; 3]>,
 }
 
 impl WgpuVideoCompositor {
@@ -438,6 +589,8 @@ impl WgpuVideoCompositor {
                 let refine_pipeline = make_pipeline("studio-refine-mask", "refine_mask");
                 let blur_h_pipeline = make_pipeline("studio-blur-h", "blur_h");
                 let blur_v_pipeline = make_pipeline("studio-blur-v", "blur_v");
+                let blur_wide_h_pipeline = make_pipeline("studio-blur-wide-h", "blur_wide_h");
+                let blur_wide_v_pipeline = make_pipeline("studio-blur-wide-v", "blur_wide_v");
                 let composite_pipeline = make_pipeline("studio-composite", "composite");
 
                 let active_backend = match info.backend {
@@ -451,6 +604,8 @@ impl WgpuVideoCompositor {
                         refine_pipeline,
                         blur_h_pipeline,
                         blur_v_pipeline,
+                        blur_wide_h_pipeline,
+                        blur_wide_v_pipeline,
                         composite_pipeline,
                         bind_group_layout,
                         buffers: None,
@@ -462,6 +617,7 @@ impl WgpuVideoCompositor {
                     active_backend,
                     gpu_dispatches: AtomicU64::new(0),
                     cpu_fallbacks: AtomicU64::new(0),
+                    smooth_crop: None,
                 };
             }
         }
@@ -471,6 +627,7 @@ impl WgpuVideoCompositor {
             active_backend: HardwareBackend::CpuSimd,
             gpu_dispatches: AtomicU64::new(0),
             cpu_fallbacks: AtomicU64::new(0),
+            smooth_crop: None,
         }
     }
 
@@ -515,8 +672,7 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         let fmt = &frame.metadata().format;
         let can_run_on_gpu = self.gpu.is_some()
             && matches!(fmt.pixel_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
-            && frame.cpu_bytes().is_some()
-            && !config.auto_framing;
+            && frame.cpu_bytes().is_some();
 
         if !can_run_on_gpu {
             self.cpu_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -660,10 +816,10 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             } => {
                 let key = UploadedBgKey::RgbaHash(*bw, *bh, quick_bytes_hash(rgba));
                 if bufs.uploaded_bg != key {
-                    let fitted = if *bw == w && *bh == h {
-                        rgba.clone()
+                    let fitted: std::borrow::Cow<'_, [u8]> = if *bw == w && *bh == h {
+                        std::borrow::Cow::Borrowed(rgba.as_ref())
                     } else {
-                        resize_rgba_cover(rgba, *bw, *bh, w, h)
+                        std::borrow::Cow::Owned(resize_rgba_cover(rgba, *bw, *bh, w, h))
                     };
                     gpu.queue.write_buffer(&bufs.bg_image_buf, 0, &fitted);
                     bufs.uploaded_bg = key;
@@ -725,32 +881,112 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             (0u32, 0u32, 0u32)
         };
 
-        let (mode, blur_radius, blur_sigma, solid_r, solid_g, solid_b, run_blur_passes) =
-            match &config.background {
-                BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off => {
-                    let (r, s) = match intensity {
-                        BlurIntensity::Off => (0, 1.0),
-                        BlurIntensity::Low => (10, 5.0),
-                        BlurIntensity::Medium => (18, 9.0),
-                        BlurIntensity::High => (26, 13.0),
-                    };
-                    (1u32, r, s, 0.0, 0.0, 0.0, true)
-                }
-                BackgroundMode::SolidColor { r, g, b } => (
-                    2u32,
-                    5u32,
-                    2.5f32,
-                    *r as f32 / 255.0,
-                    *g as f32 / 255.0,
-                    *b as f32 / 255.0,
-                    has_mask != 0,
-                ),
-                BackgroundMode::Remove => (3u32, 0u32, 1.0, 0.0, 0.0, 0.0, false),
-                BackgroundMode::Image { .. } | BackgroundMode::ImageRgba { .. } => {
-                    (4u32, 5u32, 2.5f32, 0.0, 0.0, 0.0, has_mask != 0)
-                }
-                _ => (0u32, 0u32, 1.0, 0.0, 0.0, 0.0, false),
-            };
+        // Resolution-aware blur scaling so 720p/1080p webcams get rich,
+        // aggressive Teams-grade optical bokeh (~70-95px effective spread).
+        let res_scale = (w as f32 / 640.0).clamp(0.5, 2.5);
+        let (
+            mode,
+            blur_radius,
+            blur_sigma,
+            wide_blur_radius,
+            wide_blur_sigma,
+            wide_blur_stride,
+            solid_r,
+            solid_g,
+            solid_b,
+            run_blur_passes,
+            run_wide_blur,
+        ) = match &config.background {
+            BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off => {
+                let (r1, s1, r2, s2, stride) = match intensity {
+                    BlurIntensity::Off => (0, 1.0, 0, 1.0, 1),
+                    BlurIntensity::Low => (
+                        (10.0 * res_scale).round().clamp(4.0, 16.0) as u32,
+                        (5.0 * res_scale).clamp(2.0, 8.0),
+                        (10.0 * res_scale).round().clamp(4.0, 16.0) as u32,
+                        (5.5 * res_scale).clamp(2.5, 9.0),
+                        if w >= 640 { 2 } else { 1 },
+                    ),
+                    BlurIntensity::Medium => (
+                        (14.0 * res_scale).round().clamp(6.0, 22.0) as u32,
+                        (7.0 * res_scale).clamp(3.0, 11.0),
+                        (18.0 * res_scale).round().clamp(6.0, 24.0) as u32,
+                        (9.5 * res_scale).clamp(3.5, 13.0),
+                        if w >= 960 {
+                            3
+                        } else if w >= 480 {
+                            2
+                        } else {
+                            1
+                        },
+                    ),
+                    BlurIntensity::High => (
+                        (18.0 * res_scale).round().clamp(8.0, 26.0) as u32,
+                        (9.5 * res_scale).clamp(4.0, 14.0),
+                        (24.0 * res_scale).round().clamp(8.0, 28.0) as u32,
+                        (13.0 * res_scale).clamp(4.5, 16.0),
+                        if w >= 960 {
+                            4
+                        } else if w >= 480 {
+                            3
+                        } else {
+                            1
+                        },
+                    ),
+                };
+                (1u32, r1, s1, r2, s2, stride, 0.0, 0.0, 0.0, true, true)
+            }
+            BackgroundMode::SolidColor { r, g, b } => (
+                2u32,
+                5u32,
+                2.5f32,
+                0u32,
+                1.0f32,
+                1u32,
+                *r as f32 / 255.0,
+                *g as f32 / 255.0,
+                *b as f32 / 255.0,
+                has_mask != 0,
+                false,
+            ),
+            BackgroundMode::Remove => (
+                3u32, 0u32, 1.0, 0u32, 1.0, 1u32, 0.0, 0.0, 0.0, false, false,
+            ),
+            BackgroundMode::Image { .. } | BackgroundMode::ImageRgba { .. } => (
+                4u32,
+                5u32,
+                2.5f32,
+                0u32,
+                1.0f32,
+                1u32,
+                0.0,
+                0.0,
+                0.0,
+                has_mask != 0,
+                false,
+            ),
+            _ => (
+                0u32, 0u32, 1.0, 0u32, 1.0, 1u32, 0.0, 0.0, 0.0, false, false,
+            ),
+        };
+
+        let [crop_x0, crop_y0, crop_scale] = if config.auto_framing {
+            if let Some(m) = mask {
+                let crop = compute_auto_frame_crop(
+                    &m.data,
+                    m.width as usize,
+                    m.height as usize,
+                    self.smooth_crop,
+                );
+                self.smooth_crop = Some(crop);
+                crop
+            } else {
+                self.smooth_crop.unwrap_or([0.0, 0.0, 1.0])
+            }
+        } else {
+            self.smooth_crop = None;
+            [0.0, 0.0, 1.0]
+        };
 
         let uniforms = StudioUniforms {
             width: w,
@@ -760,6 +996,9 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             mode,
             blur_radius,
             blur_sigma,
+            wide_blur_radius,
+            wide_blur_sigma,
+            wide_blur_stride,
             has_mask,
             solid_r,
             solid_g,
@@ -771,8 +1010,9 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             gamma: config.color.gamma,
             mirror: u32::from(config.mirror),
             is_bgra: u32::from(meta.format.pixel_format == PixelFormat::Bgra8),
-            _pad0: 0,
-            _pad1: 0,
+            crop_x0,
+            crop_y0,
+            crop_scale,
         };
         gpu.queue
             .write_buffer(&bufs.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -795,12 +1035,21 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             pass.set_pipeline(&gpu.refine_pipeline);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
 
-            // Pass 2A & 2B: Foreground-aware separable Gaussian blur (also feeds local_bg for edge spill decontamination)
+            // Pass 2A & 2B: Foreground-aware separable Gaussian blur (halo-free)
             if run_blur_passes {
                 pass.set_pipeline(&gpu.blur_h_pipeline);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
 
                 pass.set_pipeline(&gpu.blur_v_pipeline);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+
+            // Pass 2C & 2D: Wide strided Gaussian bokeh cascade (Teams-grade strong blur)
+            if run_wide_blur {
+                pass.set_pipeline(&gpu.blur_wide_h_pipeline);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+                pass.set_pipeline(&gpu.blur_wide_v_pipeline);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
 
@@ -854,6 +1103,7 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         if let Some(gpu) = &mut self.gpu {
             gpu.buffers = None;
         }
+        self.smooth_crop = None;
         self.cpu_fallback.reset();
     }
 }

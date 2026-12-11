@@ -74,6 +74,14 @@ pub fn select_backend_candidates(
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
         ],
+        (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferNpu) => vec![
+            HardwareBackend::AppleVision,
+            HardwareBackend::AppleNeuralEngine,
+            HardwareBackend::OpenVinoNpu,
+            HardwareBackend::QualcommQnn,
+            HardwareBackend::CpuSimd,
+            HardwareBackend::CpuScalar,
+        ],
         (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferCpu) => vec![
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
@@ -90,7 +98,11 @@ pub fn select_backend_candidates(
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
         ],
+        // Adaptive selects the unified cross-platform SIMD neural segmenter across
+        // macOS, Windows, and Linux so all OSes run identical segmentation logic.
         (WorkloadKind::VideoAiSegmentation, _) => vec![
+            HardwareBackend::CpuSimd,
+            HardwareBackend::CpuScalar,
             HardwareBackend::AppleVision,
             HardwareBackend::AppleNeuralEngine,
             HardwareBackend::OpenVinoNpu,
@@ -100,8 +112,6 @@ pub fn select_backend_candidates(
             HardwareBackend::OpenVinoGpu,
             HardwareBackend::Metal,
             HardwareBackend::Wgpu,
-            HardwareBackend::CpuSimd,
-            HardwareBackend::CpuScalar,
         ],
     };
 

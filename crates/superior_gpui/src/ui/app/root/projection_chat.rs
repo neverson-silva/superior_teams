@@ -265,9 +265,6 @@ fn apply_patch_to_entry(
     if let Some(preview) = patch.preview {
         model.preview = preview.unwrap_or_default();
     }
-    if let Some(typing_names) = patch.typing_names {
-        model.typing_names = typing_names.unwrap_or_default();
-    }
     if let Some(profile_id) = patch.profile_id {
         model.profile_id = profile_id.unwrap_or_default();
     }
@@ -397,25 +394,53 @@ impl ChatCatalog {
     }
 
     pub fn replace_base(&mut self, base_json: &str) {
-        self.replace_base_preserving_selection(base_json, "");
+        self.replace_base_preserving_selection(base_json, None);
     }
 
-    pub fn replace_base_preserving_selection(&mut self, base_json: &str, selected_chat_id: &str) {
+    pub fn replace_base_preserving_selection(&mut self, base_json: &str, selected_chat_id: Option<&str>) {
+        let mut base_rows = serde_json::from_str::<Vec<RawCatalogRow>>(base_json).unwrap_or_default();
+        if selected_chat_id.is_some() {
+            for row in base_rows.iter_mut().filter(|row| row.group) {
+                let Some(&index) = self.index_by_id.get(&row.chat_id) else {
+                    continue;
+                };
+                let current = &self.models[index];
+                if current.avatar_photo_metadata_known && !row.avatar_photo_metadata_known {
+                    row.has_custom_avatar = current.has_custom_avatar;
+                    row.avatar_photo_metadata_known = true;
+                }
+            }
+        }
+        let missing_rosters = base_rows
+            .iter()
+            .filter(|row| row.group && matches!(row.members_json.trim(), "" | "[]"))
+            .map(|row| row.chat_id.as_str())
+            .collect::<HashSet<_>>();
+        let mut previous_rosters = HashMap::new();
         let mut retained_extra = Vec::new();
         for (model, entry) in self.models.drain(..).zip(self.meta.drain(..)) {
-            if !model.chat_id.is_empty()
-                && (entry.source == CatalogRowSource::ExtraPage || model.chat_id == selected_chat_id)
-            {
-                retained_extra.push((model, entry));
+            if selected_chat_id.is_some() && !model.chat_id.is_empty() {
+                if missing_rosters.contains(model.chat_id.as_str()) && !entry.avatar_members.is_empty() {
+                    previous_rosters.insert(model.chat_id.clone(), entry.avatar_members.clone());
+                }
+                if entry.source == CatalogRowSource::ExtraPage
+                    || selected_chat_id == Some(model.chat_id.as_str())
+                {
+                    retained_extra.push((model, entry));
+                }
             }
         }
         self.index_by_id.clear();
 
-        let base_rows = serde_json::from_str::<Vec<RawCatalogRow>>(base_json).unwrap_or_default();
         self.models.reserve(base_rows.len() + retained_extra.len());
         self.meta.reserve(base_rows.len() + retained_extra.len());
         for raw in base_rows {
-            let (model, entry) = catalog_row_from_raw(raw, CatalogRowSource::Base);
+            let (model, mut entry) = catalog_row_from_raw(raw, CatalogRowSource::Base);
+            if model.group && entry.avatar_members.is_empty()
+                && let Some(roster) = previous_rosters.remove(&model.chat_id)
+            {
+                entry.avatar_members = roster;
+            }
             let model = Arc::new(model);
             if model.chat_id.is_empty() {
                 self.models.push(model);
@@ -603,12 +628,19 @@ impl ChatCatalog {
         let Some(&index) = self.index_by_id.get(&chat_id) else {
             return false;
         };
-        let Some(members) = roster.get("members").and_then(Value::as_array) else {
-            return false;
-        };
-        if members.is_empty() {
-            return false;
+        let mut metadata_changed = false;
+        if let Some(has_custom) = roster.get("hasCustomAvatar").and_then(Value::as_bool)
+            && let Some(known) = roster.get("avatarPhotoMetadataKnown").and_then(Value::as_bool)
+        {
+            let model = Arc::make_mut(&mut self.models[index]);
+            metadata_changed = model.has_custom_avatar != has_custom
+                || model.avatar_photo_metadata_known != known;
+            model.has_custom_avatar = has_custom;
+            model.avatar_photo_metadata_known = known;
         }
+        let Some(members) = roster.get("members").and_then(Value::as_array).filter(|members| !members.is_empty()) else {
+            return metadata_changed;
+        };
         let parsed = members
             .iter()
             .map(|member| CatalogAvatarMember {
@@ -620,7 +652,7 @@ impl ChatCatalog {
             self.meta[index].avatar_members = parsed;
             true
         } else {
-            false
+            metadata_changed
         }
     }
 
@@ -656,7 +688,9 @@ impl ChatCatalog {
             let profile_photo = (!profile_id.is_empty())
                 .then(|| profiles.photo(&profile_id).cloned())
                 .flatten();
-            let custom_avatar = profiles.custom_photos.get(&model.chat_id).cloned();
+            let custom_avatar = (model.has_custom_avatar || !model.avatar_photo_metadata_known)
+                .then(|| profiles.custom_photos.get(&model.chat_id).cloned())
+                .flatten();
             let raw_presence = if profile_id.is_empty() {
                 ""
             } else {
@@ -706,13 +740,13 @@ impl ChatCatalog {
     }
 }
 
-const MAX_CHAT_PROFILES: usize = 8192;
+const MAX_CHAT_PROFILES: usize = 4096;
 // Bound legacy cached sources as well as the responses limited by the adapter.
-const MAX_PROFILE_PHOTO_SOURCE: usize = 2 * 1024 * 1024;
-const MAX_CUSTOM_PHOTO_SOURCE: usize = 12 * 1024 * 1024;
-const MAX_PROFILE_PHOTO_BYTES: usize = 48 * 1024 * 1024;
-const MAX_CUSTOM_PHOTO_BYTES: usize = 24 * 1024 * 1024;
-const MAX_CUSTOM_PHOTOS: usize = 1024;
+const MAX_PROFILE_PHOTO_SOURCE: usize = 512 * 1024;
+const MAX_CUSTOM_PHOTO_SOURCE: usize = 1024 * 1024;
+const MAX_PROFILE_PHOTO_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CUSTOM_PHOTO_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CUSTOM_PHOTOS: usize = 512;
 
 // Keep metadata independently of photo eviction so last-known presence survives.
 #[derive(Default)]
@@ -889,21 +923,21 @@ impl ChatProfileCache {
         true
     }
 
-    pub fn merge_custom_photos(&mut self, json: &str, roster: &Value) {
+    pub fn merge_custom_photos(&mut self, updates: &[String], rosters: &[Value]) {
         self.revision += 1;
-        if let Ok(Value::Object(updates)) = serde_json::from_str(json) {
-            for (chat_id, photo) in updates {
-                self.insert_custom_photo(chat_id, photo.as_str().unwrap_or(""));
+        for roster in rosters {
+            if let Some(chat_id) = roster.get("chatId").and_then(Value::as_str)
+                && let Some(photo) = roster.get("customAvatarSource").and_then(Value::as_str)
+            {
+                self.insert_custom_photo(chat_id.to_owned(), photo);
             }
         }
-        if let Some(chat_id) = roster.get("chatId").and_then(Value::as_str) {
-            self.insert_custom_photo(
-                chat_id.to_owned(),
-                roster
-                    .get("customAvatarSource")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+        for update in updates {
+            if let Ok(Value::Object(photos)) = serde_json::from_str(update) {
+                for (chat_id, photo) in photos {
+                    self.insert_custom_photo(chat_id, photo.as_str().unwrap_or(""));
+                }
+            }
         }
         self.custom_photos
             .enforce_budget(MAX_CUSTOM_PHOTO_BYTES, MAX_CUSTOM_PHOTOS, "");
@@ -1090,10 +1124,13 @@ pub(super) fn project_messages(json: &str) -> Vec<ChatMessage> {
 pub(super) fn first_sectioned_chat_id(
     conversations: &[Arc<ConversationViewModel>],
     sections: &[ChatSectionViewModel],
+    hidden_chat_ids: &HashSet<String>,
 ) -> Option<String> {
+    let visible = |chat: &&Arc<ConversationViewModel>| !hidden_chat_ids.contains(&chat.chat_id);
     if sections.is_empty() {
         return conversations
             .iter()
+            .filter(visible)
             .min_by(|left, right| compare_activity_rows(left, right))
             .map(|chat| chat.chat_id.clone());
     }
@@ -1106,6 +1143,7 @@ pub(super) fn first_sectioned_chat_id(
         if section.kind == "conversations" {
             conversations
                 .iter()
+                .filter(visible)
                 .filter(|chat| {
                     !explicit_membership.contains(&chat.chat_id)
                         && !section.chat_ids.contains(&chat.chat_id)
@@ -1116,6 +1154,7 @@ pub(super) fn first_sectioned_chat_id(
             section.chat_ids.iter().find_map(|chat_id| {
                 conversations
                     .iter()
+                    .filter(visible)
                     .find(|chat| &chat.chat_id == chat_id)
                     .map(|chat| chat.chat_id.clone())
             })
@@ -1322,5 +1361,30 @@ mod chat_catalog_delta_tests {
             0
         );
         assert_eq!(projected["48:notes"].presence, "unknown");
+    }
+
+    #[test]
+    fn catalog_sync_and_base_refresh_do_not_couple_or_wipe_typing_state() {
+        let mut catalog = ChatCatalog::default();
+        catalog.replace_base(&avatar_fixture_rows().to_string());
+        let mut refreshed = HashSet::new();
+        // Sync updates updating preview/time/unread succeed normally without touching typing state.
+        let sync_patch = json!([{
+            "chatId": "chat-1",
+            "preview": "Nova mensagem",
+            "time": "14:32",
+            "unread": "1",
+            "unreadKnown": true,
+            "typingNames": ""
+        }]);
+        catalog.apply_sync_updates(&sync_patch.to_string(), &mut refreshed);
+        let row = catalog
+            .models()
+            .iter()
+            .find(|m| m.chat_id == "chat-1")
+            .expect("chat-1 exists");
+        assert_eq!(row.preview, "Nova mensagem");
+        assert_eq!(row.time, "14:32");
+        assert_eq!(row.unread, "1");
     }
 }

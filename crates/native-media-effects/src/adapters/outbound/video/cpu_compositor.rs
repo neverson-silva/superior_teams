@@ -30,6 +30,7 @@ pub struct CpuVideoCompositor {
     refined_mask: Vec<u8>,
     cached_bg_image: Option<CachedImage>,
     scaled_bg_cache: Option<(u32, u32, Vec<u8>)>,
+    smooth_crop: Option<[f32; 3]>,
 }
 
 impl CpuVideoCompositor {
@@ -41,6 +42,7 @@ impl CpuVideoCompositor {
             refined_mask: Vec::new(),
             cached_bg_image: None,
             scaled_bg_cache: None,
+            smooth_crop: None,
         }
     }
 
@@ -57,7 +59,7 @@ impl CpuVideoCompositor {
                 rgba,
             } => {
                 if *width == target_w && *height == target_h {
-                    return Ok(Some(rgba.as_slice()));
+                    return Ok(Some(rgba.as_ref()));
                 }
                 let needs_rescale = self
                     .scaled_bg_cache
@@ -217,8 +219,8 @@ impl VideoCompositorPort for CpuVideoCompositor {
             self.blur_tmp.resize(rgba_len, 0);
             self.rgba_bg.resize(rgba_len, 0);
             self.rgba_bg.copy_from_slice(&self.rgba_work);
-            separable_box_blur_rgba(&mut self.rgba_bg, &mut self.blur_tmp, w, h, 2);
-            let k = config.soft_focus.clamp(0.0, 1.0) * 0.45;
+            separable_box_blur_rgba(&mut self.rgba_bg, &mut self.blur_tmp, w, h, 3);
+            let k = config.soft_focus.clamp(0.0, 1.0) * 0.65;
             for (dst, src) in self.rgba_work.iter_mut().zip(self.rgba_bg.iter()) {
                 *dst = ((*dst as f32) * (1.0 - k) + (*src as f32) * k)
                     .round()
@@ -231,7 +233,11 @@ impl VideoCompositorPort for CpuVideoCompositor {
         }
 
         if config.auto_framing && !self.refined_mask.is_empty() {
-            apply_mask_auto_framing(&mut self.rgba_work, &self.refined_mask, w, h);
+            let crop = compute_auto_frame_crop(&self.refined_mask, w, h, self.smooth_crop);
+            self.smooth_crop = Some(crop);
+            apply_normalized_crop_rgba(&mut self.rgba_work, w, h, crop);
+        } else {
+            self.smooth_crop = None;
         }
 
         if config.mirror {
@@ -252,6 +258,7 @@ impl VideoCompositorPort for CpuVideoCompositor {
     fn reset(&mut self) {
         self.refined_mask.clear();
         self.scaled_bg_cache = None;
+        self.smooth_crop = None;
     }
 }
 
@@ -658,41 +665,86 @@ fn apply_color_adjustments(rgba: &mut [u8], adj: &ColorAdjustments) {
     }
 }
 
-fn apply_mask_auto_framing(rgba: &mut [u8], mask: &[u8], w: usize, h: usize) {
-    let mut min_x = w;
-    let mut min_y = h;
+/// Computes a temporally smoothed, aspect-ratio-preserving normalized crop
+/// `[crop_x0, crop_y0, crop_scale]` in `0.0..=1.0` centered on the detected
+/// person's head and upper torso.
+pub(crate) fn compute_auto_frame_crop(
+    mask: &[u8],
+    mw: usize,
+    mh: usize,
+    prev_crop: Option<[f32; 3]>,
+) -> [f32; 3] {
+    if mw < 8 || mh < 8 || mask.len() < mw * mh {
+        return prev_crop.unwrap_or([0.0, 0.0, 1.0]);
+    }
+    let step = if mw > 256 { 2 } else { 1 };
+    let mut min_x = mw;
+    let mut min_y = mh;
     let mut max_x = 0usize;
     let mut max_y = 0usize;
-    let mut found = false;
+    let mut sum_x = 0u64;
+    let mut count = 0u64;
 
-    for y in 0..h {
-        for x in 0..w {
-            if mask[y * w + x] >= 128 {
+    let mut y = 0;
+    while y < mh {
+        let row = &mask[y * mw..(y + 1) * mw];
+        let mut x = 0;
+        while x < mw {
+            if row[x] >= 128 {
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
-                found = true;
+                sum_x += x as u64;
+                count += 1;
             }
+            x += step;
         }
-    }
-    if !found || w < 8 || h < 8 {
-        return;
+        y += step;
     }
 
-    let box_w = (max_x - min_x + 1).max(w / 3);
-    let box_h = (max_y - min_y + 1).max(h / 3);
-    // Add 25% headroom/margin around the detected foreground person.
-    let target_w = ((box_w as f32 * 1.25) as usize).clamp(w / 2, w);
-    let target_h = ((box_h as f32 * 1.25) as usize).clamp(h / 2, h);
-    if target_w >= w && target_h >= h {
-        return;
+    if count < 8 {
+        return prev_crop.unwrap_or([0.0, 0.0, 1.0]);
     }
 
-    let cx = (min_x + max_x) / 2;
-    let cy = (min_y + max_y) / 2;
-    let x0 = cx.saturating_sub(target_w / 2).min(w - target_w);
-    let y0 = cy.saturating_sub(target_h / 2).min(h - target_h);
+    let span_x = (max_x - min_x + 1) as f32 / mw as f32;
+    let span_y = (max_y - min_y + 1) as f32 / mh as f32;
+    let head_y = min_y as f32 / mh as f32;
+    let bottom_y = max_y as f32 / mh as f32;
+    let cx = (sum_x as f64 / count as f64) as f32 / mw as f32;
+    let cy = ((min_y + max_y) as f32 * 0.5) / mh as f32;
+
+    // Aspect-preserving normalized zoom (1.28x - 1.82x) so Auto Framing
+    // smoothly centers and punches in without distorting facial proportions.
+    let target_scale = (span_x * 1.40).max(span_y * 1.05).clamp(0.55, 0.78);
+    let target_x0 = (cx - 0.5 * target_scale).clamp(0.0, 1.0 - target_scale);
+    let target_y0 = if bottom_y > 0.85 {
+        // Webcam framing where torso meets bottom edge: keep ~14% headroom above head.
+        (head_y - 0.14 * target_scale).clamp(0.0, 1.0 - target_scale)
+    } else {
+        (cy - 0.52 * target_scale).clamp(0.0, 1.0 - target_scale)
+    };
+
+    if let Some([px0, py0, ps]) = prev_crop {
+        let alpha = 0.18f32;
+        let s = (ps + (target_scale - ps) * alpha).clamp(0.55, 1.0);
+        let x0 = (px0 + (target_x0 - px0) * alpha).clamp(0.0, 1.0 - s);
+        let y0 = (py0 + (target_y0 - py0) * alpha).clamp(0.0, 1.0 - s);
+        [x0, y0, s]
+    } else {
+        [target_x0, target_y0, target_scale]
+    }
+}
+
+fn apply_normalized_crop_rgba(rgba: &mut [u8], w: usize, h: usize, crop: [f32; 3]) {
+    let [cx0, cy0, scale] = crop;
+    if scale >= 0.999 || w < 8 || h < 8 {
+        return;
+    }
+    let target_w = ((w as f32 * scale).round() as usize).clamp(4, w);
+    let target_h = ((h as f32 * scale).round() as usize).clamp(4, h);
+    let x0 = ((cx0 * w as f32).round() as usize).min(w - target_w);
+    let y0 = ((cy0 * h as f32).round() as usize).min(h - target_h);
 
     let mut cropped = vec![0u8; target_w * target_h * 4];
     for row in 0..target_h {

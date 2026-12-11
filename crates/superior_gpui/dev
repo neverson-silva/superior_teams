@@ -2,28 +2,69 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SHARED_TARGET_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/target"
 cd "$SCRIPT_DIR"
 
-case "${1:-}" in
-    -h|--help)
-        cat <<'HELP'
-Uso: ./dev [--watch|--hot-reload|--no-watch] [opções]
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$SHARED_TARGET_DIR}"
 
-Sem argumentos, inicia dx serve com hot patch GPUI habilitado.
-  --watch, --hot-reload  Ativa explicitamente hot reload.
-  --no-watch             Usa cargo run sem watcher.
-  --help                 Mostra esta ajuda.
+mode="run"
+trouter_trace="${SUPERIOR_TROUTER_TRACE-1}"
+
+while (($# > 0)); do
+    case "$1" in
+        -h|--help)
+            cat <<'HELP'
+Uso: ./dev [--watch|--hot-reload|--no-watch] [--no-trace] [-- <args>]
+
+Sem argumentos, executa `cargo run --bin superior-teams-gpui` dentro de
+`crates/superior_gpui` com `CARGO_TARGET_DIR=crates/target` e
+`SUPERIOR_TROUTER_TRACE=1` para reaproveitar todo o build em `crates/target`.
+  --watch, --hot-reload        Inicia dx serve com hot patch GPUI habilitado.
+  --no-watch, --no-hot-reload  Força `cargo run` sem watcher (padrão).
+  --plain                      Alias para --no-watch.
+  --no-trace                   Desabilita `SUPERIOR_TROUTER_TRACE`.
+  --help                       Mostra esta ajuda.
 HELP
-        exit 0
-        ;;
-    --watch|--hot-reload)
-        shift
-        ;;
-    --no-watch|--no-hot-reload|--plain)
-        shift
+            exit 0
+            ;;
+        --watch|--hot-reload)
+            mode="watch"
+            shift
+            ;;
+        --no-watch|--no-hot-reload|--plain)
+            mode="run"
+            shift
+            ;;
+        --no-trace)
+            trouter_trace=""
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ "$trouter_trace" == "0" ]]; then
+    trouter_trace=""
+fi
+
+if [[ -n "$trouter_trace" ]]; then
+    export SUPERIOR_TROUTER_TRACE="$trouter_trace"
+else
+    unset SUPERIOR_TROUTER_TRACE || true
+fi
+
+if [[ "$mode" == "run" ]]; then
+    if (($# > 0)); then
         exec cargo run --bin superior-teams-gpui -- "$@"
-        ;;
-esac
+    fi
+    exec cargo run --bin superior-teams-gpui
+fi
 
 if ! command -v dx >/dev/null 2>&1; then
     printf '%s\n' 'Instale o dx 0.7.10: https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10' >&2

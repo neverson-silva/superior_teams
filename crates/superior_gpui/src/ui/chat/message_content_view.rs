@@ -68,6 +68,16 @@ pub struct ProtectedMessageImageRequest {
     pub source_value: String,
 }
 
+struct MessageContentActions<T: 'static> {
+    open_link: Rc<dyn Fn(&mut T, String, &mut Context<T>)>,
+    open_profile: Rc<dyn Fn(&mut T, String, String, &mut Context<T>)>,
+    open_quote: Rc<dyn Fn(&mut T, String, &mut Context<T>)>,
+    open_file: Rc<dyn Fn(&mut T, String, &mut Context<T>)>,
+    open_preview: Rc<dyn Fn(&mut T, MessageAttachmentPreviewRequest, &mut Context<T>)>,
+    retry_image: Rc<dyn Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>)>,
+    image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+}
+
 impl MessageContentView {
     fn media_only(content: &Value) -> bool {
         let mut blocks = content
@@ -193,19 +203,13 @@ impl MessageContentView {
                         128.
                     }
                 }
-                "code" => {
-                    let code = block
-                        .get("code")
+                "code" => 390.,
+                "card" => 296.0_f32.max(measure(
+                    block
+                        .get("title")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let font = if cfg!(target_os = "macos") {
-                        "Menlo"
-                    } else {
-                        "monospace"
-                    };
-                    (measure_text(code, 12., FontWeight::NORMAL, Some(font), window) + 20.)
-                        .max(320.)
-                }
+                        .unwrap_or_default(),
+                )),
                 "list" => block
                     .get("items")
                     .and_then(Value::as_array)
@@ -321,6 +325,7 @@ impl MessageContentView {
     /// shell. Any missing or failed protected sources are described by
     /// [`protected_image_requests`] so the shell can start/retry network work
     /// outside the UI render pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_with_image_media<T: 'static>(
         &self,
         cx: &Context<T>,
@@ -334,25 +339,92 @@ impl MessageContentView {
         on_retry_protected_image: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>)
         + 'static,
     ) -> impl IntoElement {
+        self.render_with_image_media_in_cache(
+            cx,
+            chat_id,
+            message_media_json,
+            None,
+            on_open_link,
+            on_profile_requested,
+            on_quote_requested,
+            on_open_file,
+            on_open_preview,
+            on_retry_protected_image,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_with_image_media_in_cache<T: 'static>(
+        &self,
+        cx: &Context<T>,
+        chat_id: &str,
+        message_media_json: &str,
+        image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+        on_open_link: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_profile_requested: impl Fn(&mut T, String, String, &mut Context<T>) + 'static,
+        on_quote_requested: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_open_file: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_open_preview: impl Fn(&mut T, MessageAttachmentPreviewRequest, &mut Context<T>) + 'static,
+        on_retry_protected_image: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>)
+        + 'static,
+    ) -> impl IntoElement {
+        let media_urls = serde_json::from_str::<Value>(message_media_json).unwrap_or(Value::Null);
+        self.render_with_parsed_media_in_cache(
+            cx,
+            chat_id,
+            &media_urls,
+            image_cache,
+            on_open_link,
+            on_profile_requested,
+            on_quote_requested,
+            on_open_file,
+            on_open_preview,
+            on_retry_protected_image,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_with_parsed_media_in_cache<T: 'static>(
+        &self,
+        cx: &Context<T>,
+        chat_id: &str,
+        media_urls: &Value,
+        image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+        on_open_link: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_profile_requested: impl Fn(&mut T, String, String, &mut Context<T>) + 'static,
+        on_quote_requested: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_open_file: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+        on_open_preview: impl Fn(&mut T, MessageAttachmentPreviewRequest, &mut Context<T>) + 'static,
+        on_retry_protected_image: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>)
+        + 'static,
+    ) -> impl IntoElement {
+        let content = serde_json::from_str::<Value>(&self.content_json).unwrap_or(Value::Null);
+        let actions = MessageContentActions {
+            open_link: Rc::new(on_open_link),
+            open_profile: Rc::new(on_profile_requested),
+            open_quote: Rc::new(on_quote_requested),
+            open_file: Rc::new(on_open_file),
+            open_preview: Rc::new(on_open_preview),
+            retry_image: Rc::new(on_retry_protected_image),
+            image_cache,
+        };
+        self.render_content(cx, chat_id, media_urls, &content, &actions, true)
+    }
+
+    fn render_content<T: 'static>(
+        &self,
+        cx: &Context<T>,
+        chat_id: &str,
+        media_urls: &Value,
+        content: &Value,
+        actions: &MessageContentActions<T>,
+        top_level: bool,
+    ) -> AnyElement {
         let theme = self.theme;
         let locale = self.locale;
-        let chat_id = chat_id.to_owned();
-        let media_urls = serde_json::from_str::<Value>(message_media_json).unwrap_or(Value::Null);
-        let on_open_link: Rc<dyn Fn(&mut T, String, &mut Context<T>)> = Rc::new(on_open_link);
-        let on_profile_requested: Rc<dyn Fn(&mut T, String, String, &mut Context<T>)> =
-            Rc::new(on_profile_requested);
-        let on_quote_requested: Rc<dyn Fn(&mut T, String, &mut Context<T>)> =
-            Rc::new(on_quote_requested);
-        let on_open_file: Rc<dyn Fn(&mut T, String, &mut Context<T>)> = Rc::new(on_open_file);
-        let on_open_preview: Rc<dyn Fn(&mut T, MessageAttachmentPreviewRequest, &mut Context<T>)> =
-            Rc::new(on_open_preview);
-        let on_retry_protected_image: Rc<
-            dyn Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>),
-        > = Rc::new(on_retry_protected_image);
-        let mut content = serde_json::from_str::<Value>(&self.content_json).unwrap_or(Value::Null);
         let source_blocks = content
-            .get_mut("blocks")
-            .and_then(Value::as_array_mut)
+            .get("blocks")
+            .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
         let (blocks, image_gallery_groups) = expand_image_galleries(source_blocks);
@@ -365,6 +437,144 @@ impl MessageContentView {
         let mut index = 0;
         while index < blocks.len() {
             let block = &blocks[index];
+            if block.get("kind").and_then(Value::as_str) == Some("card") {
+                let heading = block
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let body = self.render_content(cx, chat_id, media_urls, block, actions, false);
+                let buttons = block
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(action_index, action)| {
+                        let url = action.get("url")?.as_str()?.to_owned();
+                        let label = action.get("label")?.as_str()?.to_owned();
+                        if !safe_http_url(&url) {
+                            return None;
+                        }
+                        let open_link = actions.open_link.clone();
+                        let open_link_from_keyboard = open_link.clone();
+                        let keyboard_url = url.clone();
+                        Some(
+                            div()
+                                .id(("message-card-action", action_index))
+                                .focusable()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .text_size(px(12.))
+                                .text_color(rgb(theme.brand_bright))
+                                .hover(|button| button.bg(theme.color("surface3")))
+                                .child(label)
+                                .child(fluent_icon("OpenRegular", icon_tone(theme), 13.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    open_link(this, url.clone(), cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "return" | "space"
+                                        ) {
+                                            cx.stop_propagation();
+                                            open_link_from_keyboard(this, keyboard_url.clone(), cx);
+                                        }
+                                    },
+                                )),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let has_body = block
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| !blocks.is_empty());
+                rendered_blocks.push(
+                    div()
+                        .id(("message-card", index))
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .bg(rgb(theme.surface2))
+                        .when(!heading.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_color(rgb(theme.text))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(localize_backend_text(locale, heading)),
+                            )
+                        })
+                        .when(has_body, |card| card.child(body))
+                        .when(!buttons.is_empty(), |card| {
+                            card.child(div().flex().flex_wrap().gap(px(6.)).children(buttons))
+                        })
+                        .into_any_element(),
+                );
+                index += 1;
+                continue;
+            }
+            if block.get("kind").and_then(Value::as_str) == Some("list") {
+                let items = block
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let ordered = block
+                    .get("ordered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let reversed = block
+                    .get("reversed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut number = block
+                    .get("start")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(if reversed { items.len() as i64 } else { 1 });
+                let rows = items.iter().enumerate().map(|(item_index, item)| {
+                    let marker = if ordered {
+                        number = item.get("value").and_then(Value::as_i64).unwrap_or(number);
+                        let label = format!("{number}.");
+                        number = number.saturating_add(if reversed { -1 } else { 1 });
+                        label
+                    } else {
+                        "•".to_owned()
+                    };
+                    let body = self.render_content(cx, chat_id, media_urls, item, actions, false);
+                    div()
+                        .id(("message-list-item", item_index))
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().flex_shrink_0().child(marker))
+                        .child(div().flex_1().min_w(px(0.)).child(body))
+                });
+                rendered_blocks.push(
+                    div()
+                        .id(("message-list", index))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(rows)
+                        .into_any_element(),
+                );
+                index += 1;
+                continue;
+            }
             let youtube_preview = block.get("kind").and_then(Value::as_str) == Some("link")
                 && block.get("preview").is_some()
                 && block
@@ -380,8 +590,8 @@ impl MessageContentView {
                     &blocks[start..index],
                     locale,
                     cx,
-                    on_open_link.clone(),
-                    on_profile_requested.clone(),
+                    actions.open_link.clone(),
+                    actions.open_profile.clone(),
                     &self.message_id,
                     start,
                 ));
@@ -399,7 +609,7 @@ impl MessageContentView {
                 let images = &blocks[start..index];
                 let gallery_urls: Vec<String> = images
                     .iter()
-                    .map(|image| resolve_image_url(image, &media_urls, &chat_id, &self.message_id))
+                    .map(|image| resolve_image_url(image, media_urls, chat_id, &self.message_id))
                     .collect();
                 let image_dimensions: Vec<(u32, u32)> = images
                     .iter()
@@ -419,12 +629,12 @@ impl MessageContentView {
                     .collect();
                 let protected_gallery: Vec<Option<ProtectedMessageImageRequest>> = images
                     .iter()
-                    .map(|image| protected_image_request(image, &chat_id, &self.message_id))
+                    .map(|image| protected_image_request(image, chat_id, &self.message_id))
                     .collect();
                 let protected_failed: Vec<bool> = images
                     .iter()
                     .map(|image| {
-                        protected_image_failed(image, &media_urls, &chat_id, &self.message_id)
+                        protected_image_failed(image, media_urls, chat_id, &self.message_id)
                     })
                     .collect();
                 let gallery = div()
@@ -435,7 +645,7 @@ impl MessageContentView {
                     })
                     .gap(px(4.))
                     .children(images.iter().enumerate().map(|(gallery_index, image)| {
-                        let url = resolve_image_url(image, &media_urls, &chat_id, &self.message_id);
+                        let url = resolve_image_url(image, media_urls, chat_id, &self.message_id);
                         let alt = image
                             .get("alt")
                             .and_then(Value::as_str)
@@ -460,14 +670,15 @@ impl MessageContentView {
                             is_gallery: gallery_group.is_some() || images.len() > 1,
                             gallery_index,
                         };
-                        let retry_image = on_retry_protected_image.clone();
+                        let retry_image = actions.retry_image.clone();
                         let protected_request = protected_gallery[gallery_index].clone();
-                        let tile = tile.render_with_protected_retry(
+                        let tile = tile.render_with_protected_retry_in_cache(
                             cx,
                             natural_width,
                             natural_height,
                             protected_failed[gallery_index],
                             protected_request,
+                            actions.image_cache.clone(),
                             move |this, request, cx| retry_image(this, request, cx),
                         );
                         let request = MessageAttachmentPreviewRequest::Image {
@@ -481,7 +692,7 @@ impl MessageContentView {
                             active_index: gallery_index,
                         };
                         let captured_bounds = Rc::new(RefCell::new(None));
-                        let open_preview = on_open_preview.clone();
+                        let open_preview = actions.open_preview.clone();
                         let open_preview_key = open_preview.clone();
                         let key_request = request.clone();
                         let key_bounds = captured_bounds.clone();
@@ -548,7 +759,7 @@ impl MessageContentView {
                     && safe_http_url(url)
                 {
                     let url = url.to_owned();
-                    let open_link = on_open_link.clone();
+                    let open_link = actions.open_link.clone();
                     rendered_blocks.push(
                         div()
                             .id(SharedString::from(format!(
@@ -570,7 +781,7 @@ impl MessageContentView {
                         .filter(|message_id| !message_id.is_empty())
                 {
                     let message_id = message_id.to_owned();
-                    let jump_to_message = on_quote_requested.clone();
+                    let jump_to_message = actions.open_quote.clone();
                     rendered_blocks.push(
                         div()
                             .id(SharedString::from(format!(
@@ -590,7 +801,9 @@ impl MessageContentView {
                 index += 1;
             }
         }
-        if let Some(body) = body_fallback_if_needed(rendered_blocks.is_empty(), &self.body) {
+        if top_level
+            && let Some(body) = body_fallback_if_needed(rendered_blocks.is_empty(), &self.body)
+        {
             rendered_blocks.push(
                 div()
                     .text_size(px(14.))
@@ -599,93 +812,59 @@ impl MessageContentView {
                     .into_any_element(),
             );
         }
-        let attachment_rows =
-            attachments
-                .iter()
-                .enumerate()
-                .map(|(attachment_index, attachment)| {
-                    let name = attachment
-                        .get("name")
-                        .or_else(|| attachment.get("fileName"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Arquivo compartilhado");
-                    let content_type = attachment
-                        .get("contentType")
-                        .or_else(|| attachment.get("contenttype"))
-                        .or_else(|| attachment.get("mimeType"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Arquivo compartilhado");
-                    let kind = content_type.to_ascii_lowercase();
-                    let lower_name = name.to_ascii_lowercase();
-                    let path = attachment
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .filter(|path| !path.trim().is_empty())
-                        .or_else(|| attachment.get("url").and_then(Value::as_str))
-                        .unwrap_or_default();
-                    let shared_url = attachment
-                        .get("webUrl")
-                        .and_then(Value::as_str)
-                        .filter(|url| !url.trim().is_empty())
-                        .or_else(|| attachment.get("contentUrl").and_then(Value::as_str))
-                        .unwrap_or_default();
-                    let is_reference = kind == "reference";
-                    let is_pdf = kind == "application/pdf" || lower_name.ends_with(".pdf");
-                    let is_media = kind.starts_with("video/") || kind.starts_with("audio/");
-                    let icon = if kind.starts_with("video/") {
-                        "Video20Filled"
-                    } else if is_pdf {
-                        "DocumentTextRegular"
-                    } else {
-                        "DocumentRegular"
-                    };
-                    let action_icon = if is_reference || is_pdf {
-                        "OpenRegular"
-                    } else if is_media {
-                        "PlayFilled"
-                    } else {
-                        "ArrowDownloadRegular"
-                    };
-                    let action = if is_reference {
-                        if let Some(url) = safe_sharepoint_file_url(shared_url) {
-                            let url = url.to_owned();
-                            let open_link = on_open_link.clone();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "message-attachment-open-{}-{attachment_index}",
-                                    self.message_id
-                                )))
-                                .px(px(7.))
-                                .cursor_pointer()
-                                .child(fluent_icon(action_icon, icon_tone(theme), 16.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    open_link(this, url.clone(), cx);
-                                }))
-                                .into_any_element()
-                        } else {
-                            let request = MessageAttachmentPreviewRequest::ReferenceError {
-                                name: name.to_owned(),
-                            };
-                            let open_preview = on_open_preview.clone();
-                            div()
-                                .id(SharedString::from(format!(
-                                    "message-attachment-open-{}-{attachment_index}",
-                                    self.message_id
-                                )))
-                                .px(px(7.))
-                                .cursor_pointer()
-                                .child(fluent_icon("ErrorCircleRegular", icon_tone(theme), 16.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    open_preview(this, request.clone(), cx);
-                                }))
-                                .into_any_element()
-                        }
-                    } else if is_pdf {
-                        let open_preview = on_open_preview.clone();
-                        let request = MessageAttachmentPreviewRequest::Pdf {
-                            name: name.to_owned(),
-                            path: path.to_owned(),
-                        };
+        let attachment_rows = attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, attachment)| {
+                !crate::domain::message_content::is_teams_card_attachment(attachment)
+            })
+            .map(|(attachment_index, attachment)| {
+                let name = attachment
+                    .get("name")
+                    .or_else(|| attachment.get("fileName"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Arquivo compartilhado");
+                let content_type = attachment
+                    .get("contentType")
+                    .or_else(|| attachment.get("contenttype"))
+                    .or_else(|| attachment.get("mimeType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Arquivo compartilhado");
+                let kind = content_type.to_ascii_lowercase();
+                let lower_name = name.to_ascii_lowercase();
+                let path = attachment
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.trim().is_empty())
+                    .or_else(|| attachment.get("url").and_then(Value::as_str))
+                    .unwrap_or_default();
+                let shared_url = attachment
+                    .get("webUrl")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.trim().is_empty())
+                    .or_else(|| attachment.get("contentUrl").and_then(Value::as_str))
+                    .unwrap_or_default();
+                let is_reference = kind == "reference";
+                let is_pdf = kind == "application/pdf" || lower_name.ends_with(".pdf");
+                let is_media = kind.starts_with("video/") || kind.starts_with("audio/");
+                let icon = if kind.starts_with("video/") {
+                    "Video20Filled"
+                } else if is_pdf {
+                    "DocumentTextRegular"
+                } else {
+                    "DocumentRegular"
+                };
+                let action_icon = if is_reference || is_pdf {
+                    "OpenRegular"
+                } else if is_media {
+                    "PlayFilled"
+                } else {
+                    "ArrowDownloadRegular"
+                };
+                let action = if is_reference {
+                    if let Some(url) = safe_sharepoint_file_url(shared_url) {
+                        let url = url.to_owned();
+                        let open_link = actions.open_link.clone();
                         div()
                             .id(SharedString::from(format!(
                                 "message-attachment-open-{}-{attachment_index}",
@@ -694,87 +873,123 @@ impl MessageContentView {
                             .px(px(7.))
                             .cursor_pointer()
                             .child(fluent_icon(action_icon, icon_tone(theme), 16.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                open_link(this, url.clone(), cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        let request = MessageAttachmentPreviewRequest::ReferenceError {
+                            name: name.to_owned(),
+                        };
+                        let open_preview = actions.open_preview.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "message-attachment-open-{}-{attachment_index}",
+                                self.message_id
+                            )))
+                            .px(px(7.))
+                            .cursor_pointer()
+                            .child(fluent_icon("ErrorCircleRegular", icon_tone(theme), 16.))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 open_preview(this, request.clone(), cx);
                             }))
                             .into_any_element()
-                    } else if is_media {
-                        let open_preview = on_open_preview.clone();
-                        let request = MessageAttachmentPreviewRequest::Media {
-                            name: name.to_owned(),
-                            content_type: content_type.to_owned(),
-                            path: path.to_owned(),
-                            playable: local_media_path(path),
-                        };
-                        div()
-                            .id(SharedString::from(format!(
-                                "message-attachment-open-{}-{attachment_index}",
-                                self.message_id
-                            )))
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .child(fluent_icon(action_icon, icon_tone(theme), 16.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                open_preview(this, request.clone(), cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        let name = name.to_owned();
-                        let open_file = on_open_file.clone();
-                        div()
-                            .id(SharedString::from(format!(
-                                "message-attachment-open-{}-{attachment_index}",
-                                self.message_id
-                            )))
-                            .px(px(7.))
-                            .cursor_pointer()
-                            .child(fluent_icon(action_icon, icon_tone(theme), 16.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                open_file(this, name.clone(), cx);
-                            }))
-                            .into_any_element()
+                    }
+                } else if is_pdf {
+                    let open_preview = actions.open_preview.clone();
+                    let request = MessageAttachmentPreviewRequest::Pdf {
+                        name: name.to_owned(),
+                        path: path.to_owned(),
                     };
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(54.))
-                        .px(px(9.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme.color_rgb("surface3")))
-                        .border_1()
-                        .border_color(rgb(theme.line))
-                        .child(fluent_icon(icon, icon_tone(theme), 17.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(localize_backend_text(locale, name)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.muted))
-                                        .child(content_type.to_owned()),
-                                ),
-                        )
-                        .child(action)
+                        .id(SharedString::from(format!(
+                            "message-attachment-open-{}-{attachment_index}",
+                            self.message_id
+                        )))
+                        .px(px(7.))
+                        .cursor_pointer()
+                        .child(fluent_icon(action_icon, icon_tone(theme), 16.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            open_preview(this, request.clone(), cx);
+                        }))
                         .into_any_element()
-                });
-        let fallback_attachments = if attachments.is_empty() {
+                } else if is_media {
+                    let open_preview = actions.open_preview.clone();
+                    let request = MessageAttachmentPreviewRequest::Media {
+                        name: name.to_owned(),
+                        content_type: content_type.to_owned(),
+                        path: path.to_owned(),
+                        playable: local_media_path(path),
+                    };
+                    div()
+                        .id(SharedString::from(format!(
+                            "message-attachment-open-{}-{attachment_index}",
+                            self.message_id
+                        )))
+                        .px(px(7.))
+                        .cursor_pointer()
+                        .child(fluent_icon(action_icon, icon_tone(theme), 16.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            open_preview(this, request.clone(), cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    let name = name.to_owned();
+                    let open_file = actions.open_file.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "message-attachment-open-{}-{attachment_index}",
+                            self.message_id
+                        )))
+                        .px(px(7.))
+                        .cursor_pointer()
+                        .child(fluent_icon(action_icon, icon_tone(theme), 16.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            open_file(this, name.clone(), cx);
+                        }))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(54.))
+                    .px(px(9.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme.color_rgb("surface3")))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .child(fluent_icon(icon, icon_tone(theme), 17.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(localize_backend_text(locale, name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(content_type.to_owned()),
+                            ),
+                    )
+                    .child(action)
+                    .into_any_element()
+            });
+        let fallback_attachments = if top_level && attachments.is_empty() {
             self.attachment_names
                 .iter()
                 .enumerate()
                 .map(|(index, name)| {
                     let name_for_action = name.clone();
-                    let open_file = on_open_file.clone();
+                    let open_file = actions.open_file.clone();
                     div()
                         .id(SharedString::from(format!(
                             "message-attachment-fallback-{}-{index}",
@@ -831,7 +1046,7 @@ impl MessageContentView {
             } else {
                 "messageIncomingText"
             }))
-            .when(self.quote.is_some(), |element| {
+            .when(top_level && self.quote.is_some(), |element| {
                 element.child(
                     div()
                         .px(px(10.))
@@ -850,7 +1065,7 @@ impl MessageContentView {
             .when(meeting_blocks.is_some(), |element| {
                 element.child(meeting_blocks.unwrap_or_else(|| div().into_any_element()))
             })
-            .when(self.edited, |element| {
+            .when(top_level && self.edited, |element| {
                 element.child(
                     div()
                         .text_size(px(9.))
@@ -858,7 +1073,7 @@ impl MessageContentView {
                         .child(tr(locale, "message-edited.label", "Editada")),
                 )
             })
-            .when(self.outgoing, |element| element)
+            .into_any_element()
     }
 
     /// Enumerate message-image requests without starting I/O. The shell can
@@ -882,6 +1097,7 @@ impl MessageContentView {
                 is_renderable_image(block, image_gallery_groups[*index].is_some())
             })
             .map(|(_, block)| block)
+            .chain(blocks.iter().flat_map(nested_image_blocks))
             .filter_map(|block| protected_image_request(block, chat_id, &self.message_id))
             .collect()
     }
@@ -910,6 +1126,7 @@ impl MessageContentView {
                 is_renderable_image(block, image_gallery_groups[*index].is_some())
             })
             .map(|(_, block)| block)
+            .chain(blocks.iter().flat_map(nested_image_blocks))
             .filter_map(|block| {
                 protected_image_request(block, chat_id, &self.message_id).filter(|_| {
                     protected_image_failed(block, &media_urls, chat_id, &self.message_id)
@@ -917,6 +1134,49 @@ impl MessageContentView {
             })
             .collect()
     }
+}
+
+fn nested_image_blocks(block: &Value) -> Vec<&Value> {
+    fn children<'a>(container: &'a Value, images: &mut Vec<&'a Value>) {
+        for child in container
+            .get("blocks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match child.get("kind").and_then(Value::as_str) {
+                Some("image") => images.push(child),
+                Some("card") => children(child, images),
+                Some("list") => {
+                    for item in child
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        children(item, images);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut images = Vec::new();
+    match block.get("kind").and_then(Value::as_str) {
+        Some("card") => children(block, &mut images),
+        Some("list") => {
+            for item in block
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                children(item, &mut images);
+            }
+        }
+        _ => {}
+    }
+    images
 }
 
 fn icon_tone(theme: Theme) -> &'static str {
@@ -1080,7 +1340,7 @@ fn is_protected_teams_image_url(raw_url: &str) -> bool {
         || (host.ends_with(".asm.skype.com") && path.starts_with("/v1/objects/"))
         || (host.ends_with(".asyncgw.teams.microsoft.com")
             && path == "/urlp/v1/url/image/Thumbnail")
-        || (host == "statics.teams.cdn.office.net" && path.starts_with('/'))
+        || crate::infrastructure::remote::message_content::is_teams_cdn_image_url(raw_url)
 }
 
 fn is_public_message_image_url(raw_url: &str) -> bool {
@@ -1245,10 +1505,21 @@ struct CodeBlock {
     outgoing: bool,
 }
 
+const CODE_FONT_SIZE: f32 = 12.;
+const CODE_LINE_HEIGHT: f32 = 19.;
+const CODE_PREVIEW_LINES: usize = 16;
+const CODE_HORIZONTAL_PADDING: f32 = 12.;
+const CODE_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "monospace"
+};
+
 #[derive(Default)]
-struct CopyFeedback {
-    generation: u64,
-    visible: bool,
+struct CodePanelState {
+    copy_generation: u64,
+    copied: bool,
+    expanded: bool,
 }
 
 impl gpui::RenderOnce for CodeBlock {
@@ -1258,146 +1529,212 @@ impl gpui::RenderOnce for CodeBlock {
 
         let theme = self.theme;
         let locale = self.locale;
-        let family = if cfg!(target_os = "macos") {
-            "Menlo"
+        let state =
+            window.use_keyed_state("message-code-panel", cx, |_, _| CodePanelState::default());
+        let copied = state.read(cx).copied;
+        let expanded = state.read(cx).expanded;
+        let line_count = self.source.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let visible_lines = if expanded {
+            line_count
         } else {
-            "monospace"
+            line_count.min(CODE_PREVIEW_LINES)
         };
-        let mut font = window.text_style().font();
-        font.family = family.into();
-        let font_id = window.text_system().resolve_font(&font);
-        let font_size = px(12.);
-        let line_height = (window.text_system().ascent(font_id, font_size)
-            + window.text_system().descent(font_id, font_size))
-        .ceil()
-            / px(1.);
-        let width = measure_text(&self.source, 12., FontWeight::NORMAL, Some(family), window)
-            .ceil()
-            .max(1.);
-        let height =
-            (self.source.bytes().filter(|byte| *byte == b'\n').count() + 1) as f32 * line_height;
-        let mut key = DefaultHasher::new();
-        (&self.source, &self.language).hash(&mut key);
-        let outgoing = self.outgoing;
-        let input = window.use_keyed_state(
-            ("message-code-editor", key.finish() as usize),
-            cx,
-            |_, cx| {
-                TeamTextArea::new(
-                    cx,
-                    theme,
-                    locale,
-                    "",
-                    "",
-                    self.source.to_string(),
-                    width,
-                    height,
-                    rgba(0),
-                    theme.line,
-                    |_, _| {},
+        let height = visible_lines as f32 * CODE_LINE_HEIGHT;
+        let mut content_key = DefaultHasher::new();
+        (&self.source, &self.language, self.outgoing).hash(&mut content_key);
+        let content_key = content_key.finish() as usize;
+        let metrics =
+            window.use_keyed_state(("message-code-width", content_key), cx, |window, _| {
+                measure_text(
+                    &self.source,
+                    CODE_FONT_SIZE,
+                    FontWeight::NORMAL,
+                    Some(CODE_FONT),
+                    window,
                 )
-                .with_text_metrics(12., line_height)
-                .with_code(self.language.to_string(), outgoing, cx)
-            },
-        );
+                .ceil()
+                .max(1.)
+            });
+        let width = *metrics.read(cx);
+        let input = window.use_keyed_state(("message-code-editor", content_key), cx, |_, cx| {
+            TeamTextArea::new(
+                cx,
+                theme,
+                locale,
+                "",
+                "",
+                self.source.to_string(),
+                width,
+                height,
+                rgba(0),
+                theme.line,
+                |_, _| {},
+            )
+            .with_text_metrics(CODE_FONT_SIZE, CODE_LINE_HEIGHT)
+            .with_code(self.language.to_string(), self.outgoing, cx)
+        });
         input.update(cx, |field, cx| {
             field.set_theme_locale(theme, locale, cx);
             field.configure_size(width, height, cx);
         });
-        let feedback = window.use_keyed_state("message-code-copy-feedback", cx, |_, _| {
-            CopyFeedback::default()
-        });
-        let copied = feedback.read(cx).visible;
-        let source = self.source;
-        let input_for_copy = input.clone();
-        let surface: gpui::Hsla = theme.color("surface3").into();
+
+        let language = match self.language.as_ref() {
+            "" | "plaintext" | "text" | "code" => {
+                tr(locale, "message-content.plainCode", "Texto simples")
+            }
+            other => SharedString::from(other.to_owned()),
+        };
+        let copy_state = state.clone();
+        let source = self.source.clone();
+        let copy = move |cx: &mut gpui::App| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.to_string()));
+            copy_state.update(cx, |state, cx| {
+                state.copy_generation = state.copy_generation.wrapping_add(1);
+                state.copied = true;
+                cx.notify();
+                let generation = state.copy_generation;
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1400))
+                        .await;
+                    let _ = view.update(cx, |state, cx| {
+                        if state.copy_generation == generation {
+                            state.copied = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            });
+        };
+        let expand = move |cx: &mut gpui::App| {
+            state.update(cx, |state, cx| {
+                state.expanded = !state.expanded;
+                cx.notify();
+            });
+        };
+
         div()
+            .w_full()
+            .min_w(px(0.))
             .flex()
             .flex_col()
-            .rounded(px(7.))
+            .overflow_hidden()
+            .rounded(px(8.))
             .border_1()
             .border_color(rgb(theme.line))
-            .bg(surface.opacity(0.9))
+            .bg(rgb(theme.surface2))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(28.))
-                    .pl(px(10.))
-                    .pr(px(5.))
+                    .gap(px(6.))
+                    .min_h(px(34.))
+                    .px(px(8.))
+                    .bg(theme.color("surface3"))
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(10.))
+                            .min_w(px(0.))
+                            .truncate()
+                            .pl(px(4.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.muted))
-                            .child(self.language),
+                            .child(language),
                     )
+                    .when(line_count > CODE_PREVIEW_LINES, |header| {
+                        header.child(code_control(
+                            "message-code-expand",
+                            tr(
+                                locale,
+                                if expanded {
+                                    "message-content.collapseCode"
+                                } else {
+                                    "message-content.expandCode"
+                                },
+                                if expanded { "Recolher" } else { "Expandir" },
+                            ),
+                            if expanded {
+                                "ChevronUpRegular"
+                            } else {
+                                "ChevronDownRegular"
+                            },
+                            theme,
+                            expand,
+                        ))
+                    })
                     .child(
                         div()
-                            .id("copy-message-code")
-                            .size(px(26.))
+                            .min_w(px(89.))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(fluent_icon("CopyRegular", icon_tone(theme), 15.))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    crate::ui::shared::StyledToolTip::new(theme, "Copiar código")
-                                })
-                                .into()
-                            })
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    source.to_string(),
-                                ));
-                                input_for_copy.update(cx, |field, cx| field.select_range(0, 0, cx));
-                                feedback.update(cx, |feedback, cx| {
-                                    feedback.generation = feedback.generation.wrapping_add(1);
-                                    feedback.visible = true;
-                                    cx.notify();
-                                    let generation = feedback.generation;
-                                    cx.spawn(async move |view, cx| {
-                                        cx.background_executor()
-                                            .timer(std::time::Duration::from_millis(1200))
-                                            .await;
-                                        let _ = view.update(cx, |feedback, cx| {
-                                            if feedback.generation == generation {
-                                                feedback.visible = false;
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                });
-                            }),
+                            .justify_end()
+                            .child(code_control(
+                                "message-code-copy",
+                                if copied {
+                                    tr(locale, "message-content.copied", "Copiado")
+                                } else {
+                                    tr(locale, "message-content.copy", "Copiar")
+                                },
+                                if copied {
+                                    "CheckmarkRegular"
+                                } else {
+                                    "CopyRegular"
+                                },
+                                theme,
+                                copy,
+                            )),
                     ),
             )
-            .child(div().h(px(1.)).bg(rgb(theme.line)))
             .child(
                 div()
                     .id("message-code-horizontal-scroll")
+                    .min_w(px(0.))
                     .overflow_x_scroll()
                     .child(
                         div()
-                            .w(px(width + 20.))
-                            .pl(px(10.))
-                            .pt(px(8.))
-                            .pb(px(10.))
+                            .w(px(width + CODE_HORIZONTAL_PADDING * 2.))
+                            .px(px(CODE_HORIZONTAL_PADDING))
+                            .py(px(10.))
                             .child(input),
                     ),
             )
-            .when(copied, |panel| {
-                panel.child(
-                    div()
-                        .pl(px(10.))
-                        .pb(px(5.))
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.muted))
-                        .child("Copiado"),
-                )
-            })
     }
+}
+
+fn code_control(
+    id: &'static str,
+    label: SharedString,
+    icon: &'static str,
+    theme: Theme,
+    action: impl Fn(&mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let action = Rc::new(action);
+    let keyboard_action = action.clone();
+    div()
+        .id(id)
+        .focusable()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_size(px(11.))
+        .text_color(rgb(theme.text))
+        .hover(|button| button.bg(rgb(theme.surface2)))
+        .child(fluent_icon(icon, icon_tone(theme), 14.))
+        .child(label)
+        .on_click(move |_, _, cx| action(cx))
+        .on_key_down(move |event, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "return" | "space") {
+                cx.stop_propagation();
+                keyboard_action(cx);
+            }
+        })
 }
 
 fn measure_text(
@@ -1606,63 +1943,6 @@ fn render_block(block: &Value, theme: Theme, locale: Locale, outgoing: bool) -> 
                                 .child(localize_backend_text(locale, preview)),
                         ),
                 )
-                .into_any_element()
-        }
-        "list" => {
-            let ordered = block
-                .get("ordered")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let rows = block
-                .get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(index, item)| {
-                    let item_blocks = item
-                        .get("blocks")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let text = item_blocks
-                        .iter()
-                        .map(|part| {
-                            part.get("text")
-                                .or_else(|| part.get("url"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                        })
-                        .collect::<String>();
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.))
-                        .text_size(px(14.))
-                        .child(if ordered {
-                            let number = item
-                                .get("value")
-                                .and_then(Value::as_i64)
-                                .filter(|number| *number != 0)
-                                .unwrap_or(index as i64 + 1);
-                            format!("{number}.")
-                        } else {
-                            "•".to_owned()
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(14.))
-                                .line_height(px(20.))
-                                .text_color(text_color)
-                                .child(localize_backend_text(locale, &text)),
-                        )
-                });
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .children(rows)
                 .into_any_element()
         }
         "code" => CodeBlock {

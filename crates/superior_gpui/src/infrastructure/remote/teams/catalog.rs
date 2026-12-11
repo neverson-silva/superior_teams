@@ -44,7 +44,6 @@ impl StartupData {
         database.save_current_user_profile(profile.clone()).await?;
         database.clear_local_read_overrides().await?;
 
-        let cached_conversation_count = database.count_visible_conversations().await?;
         if crate::startup_trace::enabled() {
             let (stored, visible, hidden, meeting_prefixed, meeting_unprefixed) =
                 database.conversation_inventory_counts().await?;
@@ -53,7 +52,7 @@ impl StartupData {
                 startup_generation,
                 &operation,
                 &format!(
-                    "stored_count={stored} visible_non_channel_count={visible} hidden_count={hidden} meeting_id_prefix_count={meeting_prefixed} meeting_without_prefix_count={meeting_unprefixed} counted_visible_count={cached_conversation_count}"
+                    "stored_count={stored} visible_non_channel_count={visible} hidden_count={hidden} meeting_id_prefix_count={meeting_prefixed} meeting_without_prefix_count={meeting_unprefixed}"
                 ),
             );
         }
@@ -62,32 +61,18 @@ impl StartupData {
             "local_query_started",
             startup_generation,
             &operation,
-            "entity=conversations offset=0 limit=100 paging=all",
+            "entity=conversations offset=0 limit=100",
         );
-        let mut conversations = Vec::with_capacity(cached_conversation_count);
-        let mut offset = 0usize;
-        let mut local_page_count = 0usize;
-        loop {
-            let local_page = database.list_conversations_page(offset, 100).await?;
-            let page_len = local_page.items.len();
-            if page_len == 0 {
-                break;
-            }
-            conversations.extend(local_page.items);
-            offset = offset.saturating_add(page_len);
-            local_page_count += 1;
-            if !local_page.has_more {
-                break;
-            }
-        }
+        let cached_page = database.list_conversations_page(0, 100).await?;
+        let mut conversations = cached_page.items;
         crate::startup_trace::event(
             "local_query_completed",
             startup_generation,
             &operation,
             &format!(
-                "entity=conversations count={} page_count={} has_more=false",
+                "entity=conversations count={} has_more={}",
                 conversations.len(),
-                local_page_count
+                cached_page.has_more,
             ),
         );
         if crate::startup_trace::enabled() {
@@ -229,7 +214,11 @@ impl StartupData {
                 conversations.len()
             ),
         );
-        let saved_chat_id = database.last_selected_chat_id().await?;
+        let hidden_chat_ids = database.hidden_chat_ids().await?;
+        let saved_chat_id = database
+            .last_selected_chat_id()
+            .await?
+            .filter(|id| !hidden_chat_ids.contains(id));
         if let Some(saved_id) = saved_chat_id.as_deref()
             && !conversations.iter().any(|chat| chat.id == saved_id)
         {
@@ -333,10 +322,17 @@ impl StartupData {
                 custom_avatars_json.len()
             ),
         );
+        let (chat_unread_count, activity_snapshot) = tokio::join!(
+            database.unread_non_muted_chat_count(),
+            database.cached_activity_feed_snapshot(),
+        );
+        let chat_unread_count = chat_unread_count.unwrap_or(0);
+        let activity_feed_snapshot = activity_snapshot.unwrap_or_default();
         Ok(StartupBootstrap {
             database,
             profile,
             conversations,
+            hidden_chat_ids,
             chat_sections,
             local_snapshot_ready,
             selected_chat_id,
@@ -347,6 +343,8 @@ impl StartupData {
             presence_updates_json,
             initial_presence_refresh_ids,
             current_user_photo,
+            chat_unread_count,
+            activity_feed_snapshot,
         })
     }
 

@@ -10,19 +10,26 @@ impl StartupData {
         auth: AuthService,
         media_token_cache: TeamsMediaTokenCache,
     ) -> Self {
+        Self::with_caches(auth, media_token_cache, AuthzRegionCache::new())
+    }
+
+    pub fn with_caches(
+        auth: AuthService,
+        media_token_cache: TeamsMediaTokenCache,
+        authz_cache: AuthzRegionCache,
+    ) -> Self {
         Self {
             auth,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
-            media_http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            http: crate::infrastructure::remote::shared_http_client(),
+            media_http: crate::infrastructure::remote::shared_no_redirect_http_client(),
             media_token_cache,
+            authz_cache,
         }
+    }
+
+    pub fn with_authz_cache(mut self, authz_cache: AuthzRegionCache) -> Self {
+        self.authz_cache = authz_cache;
+        self
     }
 
     /// Creates a real Teams instant meeting using the same Meet Now service
@@ -167,61 +174,29 @@ impl StartupData {
         &self,
         force_refresh: bool,
     ) -> Result<(String, String), AppError> {
-        let aad_token = if force_refresh {
-            self.auth
-                .refresh_access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
-                .await
+        let snapshot = if force_refresh {
+            self.authz_cache.force_refresh(&self.auth).await
         } else {
-            self.auth
-                .access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
-                .await
+            self.authz_cache.get(&self.auth).await
         }
-        .map_err(auth_app_error)?;
-        let response = self
-            .http
-            .post(MEET_NOW_AUTHZ_URL)
-            .bearer_auth(aad_token)
-            .header(reqwest::header::CONTENT_LENGTH, "0")
-            .send()
-            .await
-            .map_err(|_| {
-                AppError::new(
-                    "meeting_authorization_unavailable",
-                    "Não foi possível autorizar a criação de uma reunião no Teams.",
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err(AppError::new(
-                "meeting_authorization_failed",
-                format!(
-                    "A autorização do Teams respondeu HTTP {}.",
-                    response.status().as_u16()
-                ),
-            ));
-        }
-        let body = response.json::<Value>().await.map_err(|_| {
+        .map_err(|detail| {
             AppError::new(
-                "meeting_authorization_invalid",
-                "A Microsoft retornou uma resposta de autorização inválida.",
+                "meeting_authorization_failed",
+                format!("Não foi possível autorizar a criação de uma reunião no Teams ({detail})."),
             )
         })?;
-        let skype_token = body
-            .pointer("/tokens/skypeToken")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                AppError::new(
-                    "meeting_authorization_invalid",
-                    "A Microsoft não retornou a autorização de reunião.",
-                )
-            })?
-            .to_owned();
-        let middle_tier = body
-            .pointer("/regionGtms/middleTier")
-            .and_then(Value::as_str)
+        if snapshot.skype_token.is_empty() {
+            return Err(AppError::new(
+                "meeting_authorization_invalid",
+                "A Microsoft não retornou a autorização de reunião.",
+            ));
+        }
+        let middle_tier = snapshot
+            .middle_tier_url
+            .as_deref()
             .and_then(validated_middle_tier_base)
             .unwrap_or_else(|| MEET_NOW_DEFAULT_MIDDLE_TIER.to_owned());
-        Ok((skype_token, middle_tier))
+        Ok((snapshot.skype_token, middle_tier))
     }
 
     pub(super) async fn request_meet_now(

@@ -67,6 +67,21 @@ pub(super) fn load_calendar_range(
                 return;
             }
         };
+        if !force_refresh
+            && let Ok(Some(delta_range)) = database
+                .delta_calendar_range(starts_at.clone(), ends_at.clone())
+                .await
+        {
+            let json = calendar_events_ui_json(&delta_range, zone);
+            let cached_generation = generation.clone();
+            let _ = ui_dispatcher.queue(move |mut object| {
+                if cached_generation.load(Ordering::Acquire) == expected {
+                    object.as_mut().set_calendar_events_json(String::from(json));
+                    object.as_mut().set_calendar_busy(false);
+                }
+            });
+            return;
+        }
         let cached = database
             .cached_calendar_range(starts_at.clone(), ends_at.clone())
             .await;
@@ -380,8 +395,19 @@ pub(super) fn create_instant_meeting(
 ) {
     let title = title.to_string();
     let request_id = request_id.to_string();
+    let operation = format!(
+        "meeting-create-{}",
+        crate::startup_trace::short_hash(&request_id)
+    );
+    let operation_started = std::time::Instant::now();
     let generation = this.rust().meeting_generation.clone();
     let expected = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    crate::startup_trace::event(
+        "meeting_started",
+        expected,
+        &operation,
+        "phase=instant_create",
+    );
     this.as_mut()
         .set_meeting_request_id(String::from(request_id.clone()));
     this.as_mut().set_meeting_result_json(String::from(""));
@@ -389,6 +415,7 @@ pub(super) fn create_instant_meeting(
     this.as_mut().set_meeting_busy(true);
 
     let auth = this.rust().auth.clone();
+    let authz_cache = this.rust().authz_cache.clone();
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
         this.as_mut().set_meeting_busy(false);
@@ -396,10 +423,40 @@ pub(super) fn create_instant_meeting(
             .set_meeting_issue(String::from(crate::errors::ui_issue_json(
                 "meeting_request",
             )));
+        crate::startup_trace::event(
+            "meeting_phase",
+            expected,
+            &operation,
+            "phase=instant_create outcome=error error_code=meeting_runtime_unavailable",
+        );
         return;
     };
     runtime.spawn(async move {
-        let result = StartupData::new(auth).create_instant_meeting(&title).await;
+        let result = StartupData::new(auth)
+            .with_authz_cache(authz_cache)
+            .create_instant_meeting(&title)
+            .await;
+        match &result {
+            Ok(_) => crate::startup_trace::event(
+                "meeting_phase",
+                expected,
+                &operation,
+                &format!(
+                    "phase=instant_create elapsed_us={} outcome=ok",
+                    operation_started.elapsed().as_micros()
+                ),
+            ),
+            Err(error) => crate::startup_trace::event(
+                "meeting_phase",
+                expected,
+                &operation,
+                &format!(
+                    "phase=instant_create elapsed_us={} outcome=error error_code={}",
+                    operation_started.elapsed().as_micros(),
+                    error.code
+                ),
+            ),
+        }
         let _ = ui_dispatcher.queue(move |mut object| {
             if generation.load(Ordering::Acquire) != expected {
                 return;
@@ -445,12 +502,32 @@ pub(super) fn join_meeting(
     let microphone_device_id = microphone_device_id.clone();
     let speaker_device_id = speaker_device_id.clone();
     let request_id = request_id.to_string();
+    let operation = format!(
+        "meeting-join-{}",
+        crate::startup_trace::short_hash(&request_id)
+    );
+    let operation_started = std::time::Instant::now();
+    crate::startup_trace::event(
+        "meeting_started",
+        crate::startup_trace::generation(),
+        &operation,
+        &format!(
+            "phase=join_request audio_mode={} camera_enabled={} microphone_enabled={}",
+            audio_mode, camera_enabled, microphone_enabled
+        ),
+    );
     let meeting_data = if meeting_data_text.trim().is_empty() {
         None
     } else {
         match serde_json::from_str::<serde_json::Value>(&meeting_data_text) {
             Ok(value) if value.is_object() => Some(value),
             _ => {
+                crate::startup_trace::event(
+                    "meeting_phase",
+                    crate::startup_trace::generation(),
+                    &operation,
+                    "phase=meeting_data_parse outcome=error error_code=meeting_request",
+                );
                 this.as_mut().set_meeting_call_busy(false);
                 this.as_mut().set_meeting_call_state(String::from("failed"));
                 this.as_mut()
@@ -464,6 +541,12 @@ pub(super) fn join_meeting(
 
     let generation = this.rust().meeting_call_generation.clone();
     let expected = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    crate::startup_trace::event(
+        "meeting_join_generation",
+        expected,
+        &operation,
+        "phase=join_request",
+    );
     let commands = this.rust().meeting_call_commands.clone();
     if let Some(previous) = commands.lock().ok().and_then(|mut slot| slot.take()) {
         let _ = previous.send(MeetingCallCommand::Leave);
@@ -488,6 +571,13 @@ pub(super) fn join_meeting(
     this.as_mut().set_meeting_call_busy(true);
 
     let auth = this.rust().auth.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this
+        .rust()
+        .realtime_hub
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
         if let Ok(mut slot) = commands.lock() {
@@ -499,11 +589,18 @@ pub(super) fn join_meeting(
             .set_meeting_call_issue(String::from(crate::errors::ui_issue_json(
                 "meeting_request",
             )));
+        crate::startup_trace::event(
+            "meeting_phase",
+            expected,
+            &operation,
+            "phase=join_request outcome=error error_code=meeting_runtime_unavailable",
+        );
         return;
     };
 
     let media_effects = this.rust().media_effects.clone();
     let dispatcher_runtime = runtime.clone();
+    let dispatcher_operation = operation.clone();
     runtime.spawn(async move {
         let (updates_tx, mut updates_rx) =
             crate::application::meeting_call::meeting_call_update_channel(64);
@@ -541,6 +638,29 @@ pub(super) fn join_meeting(
         });
         let dispatcher = dispatcher_runtime.spawn(async move {
             while let Some(update) = updates_rx.recv().await {
+                match update.kind.as_str() {
+                    "state" => crate::startup_trace::event(
+                        "meeting_state",
+                        expected,
+                        &dispatcher_operation,
+                        &format!(
+                            "state={} since_request_us={}",
+                            update.data["value"].as_str().unwrap_or("unknown"),
+                            operation_started.elapsed().as_micros()
+                        ),
+                    ),
+                    "issue" => crate::startup_trace::event(
+                        "meeting_issue",
+                        expected,
+                        &dispatcher_operation,
+                        &format!(
+                            "error_code={} since_request_us={}",
+                            update.data["code"].as_str().unwrap_or("meeting_request"),
+                            operation_started.elapsed().as_micros()
+                        ),
+                    ),
+                    _ => {}
+                }
                 let expected = expected;
                 let generation = update_generation.clone();
                 let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
@@ -560,10 +680,30 @@ pub(super) fn join_meeting(
                                     object.as_mut().set_meeting_call_video_frame(None);
                                 }
                             }
-                            "roster" => object.as_mut().set_meeting_call_roster_json(String::from(
-                                serde_json::to_string(&update.data)
-                                    .unwrap_or_else(|_| "{\"participants\":{}}".into()),
-                            )),
+                            "roster" => {
+                                if let Some(participants) = update
+                                    .data
+                                    .get("participants")
+                                    .and_then(serde_json::Value::as_object)
+                                {
+                                    let ids: Vec<String> = participants
+                                        .values()
+                                        .filter_map(|p| {
+                                            p.get("userId")
+                                                .or_else(|| p.get("id"))
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::to_owned)
+                                        })
+                                        .collect();
+                                    if !ids.is_empty() {
+                                        object.as_mut().watch_presence_users(ids);
+                                    }
+                                }
+                                object.as_mut().set_meeting_call_roster_json(String::from(
+                                    serde_json::to_string(&update.data)
+                                        .unwrap_or_else(|_| "{\"participants\":{}}".into()),
+                                ))
+                            }
                             "network" => {
                                 object.as_mut().set_meeting_call_network_json(String::from(
                                     serde_json::to_string(&update.data)
@@ -601,8 +741,13 @@ pub(super) fn join_meeting(
             }
         });
 
-        let joined = MeetingCall::join(
+        let setup_started = std::time::Instant::now();
+        let joined = MeetingCall::join_with_hub(
             auth,
+            authz_cache,
+            realtime_hub,
+            expected,
+            &operation,
             &join_url,
             meeting_data,
             &audio_mode,
@@ -614,14 +759,79 @@ pub(super) fn join_meeting(
         )
         .await;
         let result = match joined {
-            Ok(call) => call.run(command_rx, updates_tx, Some(media_effects)).await,
+            Ok(call) => {
+                crate::startup_trace::event(
+                    "meeting_phase",
+                    expected,
+                    &operation,
+                    &format!(
+                        "phase=join_setup elapsed_us={} outcome=ok",
+                        setup_started.elapsed().as_micros()
+                    ),
+                );
+                let run_started = std::time::Instant::now();
+                let result = call.run(command_rx, updates_tx, Some(media_effects)).await;
+                match &result {
+                    Ok(()) => crate::startup_trace::event(
+                        "meeting_phase",
+                        expected,
+                        &operation,
+                        &format!(
+                            "phase=call_run elapsed_us={} outcome=ok",
+                            run_started.elapsed().as_micros()
+                        ),
+                    ),
+                    Err(error) => crate::startup_trace::event(
+                        "meeting_phase",
+                        expected,
+                        &operation,
+                        &format!(
+                            "phase=call_run elapsed_us={} outcome=error error_code={}",
+                            run_started.elapsed().as_micros(),
+                            error.code
+                        ),
+                    ),
+                }
+                result
+            }
             Err(error) => {
+                crate::startup_trace::event(
+                    "meeting_phase",
+                    expected,
+                    &operation,
+                    &format!(
+                        "phase=join_setup elapsed_us={} outcome=error error_code={}",
+                        setup_started.elapsed().as_micros(),
+                        error.code
+                    ),
+                );
                 drop(updates_tx);
                 Err(error)
             }
         };
         let _ = dispatcher.await;
         let _ = frame_dispatcher.await;
+        match &result {
+            Ok(()) => crate::startup_trace::event(
+                "meeting_complete",
+                expected,
+                &operation,
+                &format!(
+                    "outcome=ok since_request_us={}",
+                    operation_started.elapsed().as_micros()
+                ),
+            ),
+            Err(error) => crate::startup_trace::event(
+                "meeting_complete",
+                expected,
+                &operation,
+                &format!(
+                    "outcome=error error_code={} since_request_us={}",
+                    error.code,
+                    operation_started.elapsed().as_micros()
+                ),
+            ),
+        }
         let _ = ui_dispatcher.queue(move |mut object| {
             if generation.load(Ordering::Acquire) != expected {
                 return;
@@ -755,6 +965,7 @@ pub(super) fn start_meeting_camera_preview(
                     }
                 };
             let frame_interval = std::time::Duration::from_millis(33);
+            let mut first_frame_sent = false;
             while capture_generation.load(Ordering::Acquire) == expected {
                 let frame_started = std::time::Instant::now();
                 match capture.next_preview_frame() {
@@ -778,8 +989,13 @@ pub(super) fn start_meeting_camera_preview(
                         if frame_sender.blocking_send(update).is_err() || finished {
                             break;
                         }
+                        first_frame_sent = true;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let poll_wait = if first_frame_sent { 4 } else { 1 };
+                        std::thread::sleep(std::time::Duration::from_millis(poll_wait));
+                        continue;
+                    }
                     Err(error) => {
                         let _ = frame_sender.blocking_send(CameraPreviewUpdate {
                             image: None,
@@ -884,7 +1100,7 @@ pub(super) fn set_meeting_video_background(
                             BackgroundMode::ImageRgba {
                                 width: tw,
                                 height: th,
-                                rgba: trgba,
+                                rgba: trgba.into(),
                             },
                         );
                     }
@@ -902,7 +1118,7 @@ pub(super) fn set_meeting_video_background(
                             BackgroundMode::ImageRgba {
                                 width,
                                 height,
-                                rgba,
+                                rgba: rgba.into(),
                             },
                         );
                     }
@@ -936,7 +1152,7 @@ pub(super) fn set_meeting_custom_background_path(
                     BackgroundMode::ImageRgba {
                         width,
                         height,
-                        rgba,
+                        rgba: rgba.into(),
                     },
                 );
             }
@@ -952,22 +1168,23 @@ pub(super) fn set_meeting_camera_adjustment(
     use native_media_effects::{ColorAdjustments, VideoControlPort};
     let effects = this.rust().media_effects.clone();
     match name.as_str() {
-        "auto_framing" | "AutoFraming" => {
+        "auto_framing" | "AutoFraming" | "autoFraming" => {
             let _ = effects.video().set_auto_framing(enabled);
         }
         "brightness" | "AdjustBrightness" => {
             let mut color = effects.video().config().color;
             if enabled {
-                color.brightness = 0.14;
-                color.contrast = 1.05;
-                color.gamma = 1.12;
+                color.brightness = 0.08;
+                color.contrast = 1.06;
+                color.saturation = 1.06;
+                color.gamma = 1.32;
             } else {
                 color = ColorAdjustments::default();
             }
             let _ = effects.video().set_color_adjustments(color);
         }
-        "soft_focus" | "SoftFocus" => {
-            let strength = if enabled { 0.35 } else { 0.0 };
+        "soft_focus" | "SoftFocus" | "softFocus" => {
+            let strength = if enabled { 0.50 } else { 0.0 };
             let _ = effects.video().set_soft_focus(strength);
         }
         _ => {}

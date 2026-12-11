@@ -12,6 +12,7 @@ mod chat_section_manager_dialog;
 mod circular_avatar_effect;
 mod fluent_glyph;
 mod local_message_history;
+mod lru_image_cache;
 mod message_attachment_preview_dialog;
 mod message_composer;
 mod message_content_view;
@@ -31,7 +32,9 @@ pub use chat_conversation_window::{
 };
 pub use chat_list::ChatList;
 pub use chat_list_item::ChatListItem;
-pub(super) use chat_list_item::{avatar_image_source, clear_avatar_images};
+pub(super) use chat_list_item::{
+    avatar_image_source, clear_avatar_images, drain_evicted_avatar_images,
+};
 pub use chat_members_dialog::ChatMembersDialog;
 pub use chat_profile_hover_card::{ChatProfileHoverCard, ChatProfileHoverCardIntent, HoverProfile};
 pub use chat_section_action::ChatSectionAction;
@@ -798,6 +801,11 @@ pub enum ChatAction {
     JoinMeeting {
         title: String,
     },
+    JoinLiveMeeting {
+        thread_id: String,
+        title: String,
+        join_url: String,
+    },
     OpenMembers {
         chat_id: String,
     },
@@ -1376,6 +1384,8 @@ pub struct ChatView {
     current_user_id: String,
     current_user_display_name: String,
     avatar_data: HashMap<String, ChatAvatarData>,
+    sidebar_image_cache: Option<Entity<lru_image_cache::BoundedLruImageCache>>,
+    message_image_cache: Option<Entity<lru_image_cache::BoundedLruImageCache>>,
     /// Decoded message-author photos keyed by their projected source string.
     requested_avatar_rosters: HashSet<String>,
     profile_cards: HashMap<String, Entity<ChatProfileHoverCard>>,
@@ -1389,10 +1399,12 @@ pub struct ChatView {
     sections: Vec<ChatSectionViewModel>,
     messages: Vec<ChatMessage>,
     message_media_json: String,
+    message_media: Arc<serde_json::Value>,
     members: Vec<ChatMemberViewModel>,
     projection_chat_id: Option<String>,
     read_overrides: HashMap<String, String>,
     hidden_chat_ids: HashSet<String>,
+    backend_hidden_chat_ids: Arc<HashSet<String>>,
     cleared_history_ids: HashSet<String>,
     reaction_overrides: HashMap<(String, String), Option<String>>,
     section_expanded_overrides: HashMap<String, bool>,
@@ -1536,6 +1548,8 @@ pub struct ChatView {
     notice: Option<String>,
     has_more: bool,
     show_previews: bool,
+    live_meetings: HashMap<String, crate::application::live_meeting_monitor::LiveMeetingInfo>,
+    typing_by_conversation: Arc<crate::application::typing_manager::TypingStateSnapshot>,
 }
 impl ChatView {
     pub fn new(theme: Theme, locale: Locale) -> Self {
@@ -1549,6 +1563,8 @@ impl ChatView {
             current_user_id: String::new(),
             current_user_display_name: String::new(),
             avatar_data: HashMap::new(),
+            sidebar_image_cache: None,
+            message_image_cache: None,
             requested_avatar_rosters: HashSet::new(),
             profile_cards: HashMap::new(),
             profile_hover_generation: 0,
@@ -1561,10 +1577,12 @@ impl ChatView {
             sections: Vec::new(),
             messages: Vec::new(),
             message_media_json: "{}".into(),
+            message_media: Arc::new(serde_json::Value::Null),
             members: Vec::new(),
             projection_chat_id: None,
             read_overrides: HashMap::new(),
             hidden_chat_ids: HashSet::new(),
+            backend_hidden_chat_ids: Arc::default(),
             cleared_history_ids: HashSet::new(),
             reaction_overrides: HashMap::new(),
             section_expanded_overrides: HashMap::new(),
@@ -1708,6 +1726,8 @@ impl ChatView {
             notice: None,
             has_more: false,
             show_previews: true,
+            live_meetings: HashMap::new(),
+            typing_by_conversation: Arc::new(HashMap::new()),
         }
     }
     pub fn with_action_handler(
@@ -1722,6 +1742,150 @@ impl ChatView {
     pub fn set_action_handler(&mut self, on_action: impl Fn(ChatAction) + 'static) {
         self.action_handler = Some(Rc::new(on_action));
     }
+    pub fn set_live_meetings(
+        &mut self,
+        meetings: Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let next: HashMap<String, crate::application::live_meeting_monitor::LiveMeetingInfo> =
+            meetings
+                .into_iter()
+                .map(|m| (m.thread_id.clone(), m))
+                .collect();
+        if self.live_meetings != next {
+            self.live_meetings = next;
+            cx.notify();
+        }
+    }
+    pub fn set_typing_state(
+        &mut self,
+        next: Arc<crate::application::typing_manager::TypingStateSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if Arc::ptr_eq(&self.typing_by_conversation, &next)
+            || *self.typing_by_conversation == *next
+        {
+            return false;
+        }
+        self.typing_by_conversation = next;
+        cx.notify();
+        true
+    }
+
+    /// Resolves and formats the current typing indicator label for a conversation
+    /// from the centralized ephemeral state, using only local in-memory caches
+    /// (zero network or database queries).
+    pub(crate) fn typing_preview_for(
+        &self,
+        chat_id: &str,
+        is_group: bool,
+        fallback_direct_title: &str,
+    ) -> String {
+        let Some(participants) = self.typing_by_conversation.get(chat_id) else {
+            return String::new();
+        };
+        if participants.is_empty() {
+            return String::new();
+        }
+        let resolved: Vec<String> = participants
+            .iter()
+            .map(|participant| {
+                self.resolve_typing_participant_name(
+                    chat_id,
+                    is_group,
+                    fallback_direct_title,
+                    participant,
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        chat_list_item::format_typing_indicator_text(self.locale, is_group, &refs)
+    }
+
+    /// Convenience lookup used by detached windows sharing the same centralized state.
+    pub(crate) fn typing_preview_for_chat_id(&self, chat_id: &str) -> String {
+        if let Some(chat) = self
+            .conversation_catalog
+            .iter()
+            .find(|row| row.chat_id == chat_id)
+        {
+            self.typing_preview_for(chat_id, chat.group, &chat.title)
+        } else {
+            self.typing_preview_for(chat_id, true, "")
+        }
+    }
+
+    fn resolve_typing_participant_name(
+        &self,
+        chat_id: &str,
+        is_group: bool,
+        fallback_direct_title: &str,
+        participant: &crate::application::typing_manager::TypingParticipantSnapshot,
+    ) -> String {
+        let direct_name = participant.display_name.trim();
+        if !direct_name.is_empty() {
+            return direct_name.to_owned();
+        }
+        if !is_group {
+            let direct_title = fallback_direct_title.trim();
+            if !direct_title.is_empty() {
+                return direct_title.to_owned();
+            }
+        }
+        if let Some(avatar_data) = self.avatar_data.get(chat_id)
+            && let Some(member) = avatar_data.members.iter().find(|member| {
+                crate::application::typing_manager::normalize_participant_id(&member.user_id)
+                    == participant.participant_id
+            })
+        {
+            let name = member.display_name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+        if self.selected_chat_id.as_deref() == Some(chat_id)
+            && let Some(member) = self.members.iter().find(|member| {
+                crate::application::typing_manager::normalize_participant_id(&member.user_id)
+                    == participant.participant_id
+            })
+        {
+            let name = member.display_name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+        if let Some(row) = self.conversation_catalog.iter().find(|row| {
+            !row.group
+                && !row.profile_id.is_empty()
+                && crate::application::typing_manager::normalize_participant_id(&row.profile_id)
+                    == participant.participant_id
+        }) {
+            let name = row.title.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    pub(super) fn ensure_sidebar_image_cache(
+        &mut self,
+        cx: &mut gpui::App,
+    ) -> Entity<lru_image_cache::BoundedLruImageCache> {
+        self.sidebar_image_cache
+            .get_or_insert_with(|| lru_image_cache::BoundedLruImageCache::new(200, cx))
+            .clone()
+    }
+
+    pub(super) fn ensure_message_image_cache(
+        &mut self,
+        cx: &mut gpui::App,
+    ) -> Entity<lru_image_cache::BoundedLruImageCache> {
+        self.message_image_cache
+            .get_or_insert_with(|| lru_image_cache::BoundedLruImageCache::new(48, cx))
+            .clone()
+    }
+
     pub fn set_authenticated(&mut self, authenticated: bool) {
         if self.authenticated != authenticated {
             self.local_message_history.clear();
@@ -1732,6 +1896,9 @@ impl ChatView {
             self.hidden_chat_ids.clear();
             self.cleared_history_ids.clear();
             self.messages.clear();
+            self.typing_by_conversation = Arc::new(HashMap::new());
+            self.sidebar_image_cache = None;
+            self.message_image_cache = None;
             self.message_snapshot_chat_id = None;
             self.showing_message_context = false;
             self.conversation_search_open = false;
@@ -1963,7 +2130,9 @@ impl ChatView {
         &mut self,
         conversations: Option<Vec<Arc<ConversationViewModel>>>,
         sections: Option<Vec<ChatSectionViewModel>>,
+        hidden_chat_ids: Arc<HashSet<String>>,
     ) {
+        self.backend_hidden_chat_ids = hidden_chat_ids;
         if let Some(mut catalog) = conversations {
             let mut local_chats = self
                 .conversation_catalog
@@ -2240,6 +2409,9 @@ impl ChatView {
 
     pub fn set_message_media_json(&mut self, message_media_json: String, cx: &mut Context<Self>) {
         if self.message_media_json != message_media_json {
+            let parsed = serde_json::from_str::<serde_json::Value>(&message_media_json)
+                .unwrap_or(serde_json::Value::Null);
+            self.message_media = Arc::new(parsed);
             self.message_media_json = message_media_json;
             cx.notify();
         }
@@ -2933,8 +3105,7 @@ impl ChatView {
                 let search = self.filter_text.trim().to_lowercase();
                 let matches_search = search.is_empty()
                     || chat.title.to_lowercase().contains(&search)
-                    || chat.preview.to_lowercase().contains(&search)
-                    || chat.typing_names.to_lowercase().contains(&search);
+                    || chat.preview.to_lowercase().contains(&search);
                 let matches_filter = match self.filter {
                     ChatFilter::Chats => true,
                     ChatFilter::Unread => !chat.unread.is_empty(),
@@ -3185,6 +3356,10 @@ impl ChatView {
             model.unread.clear();
             model.unread_known = true;
         }
+    }
+
+    pub(crate) fn read_overrides(&self) -> &HashMap<String, String> {
+        &self.read_overrides
     }
 
     pub(crate) fn reconcile_chat_read_overrides(
@@ -4857,7 +5032,10 @@ impl ChatView {
 
         self.conversations = projected
             .into_iter()
-            .filter(|chat| !self.hidden_chat_ids.contains(&chat.chat_id))
+            .filter(|chat| {
+                !self.hidden_chat_ids.contains(&chat.chat_id)
+                    && !self.backend_hidden_chat_ids.contains(&chat.chat_id)
+            })
             .map(|mut chat| {
                 if let Some(unread) = self.read_overrides.get(&chat.chat_id) {
                     let model = chat.model_mut();
@@ -5057,6 +5235,9 @@ impl ChatView {
     }
 
     fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        chat_list_item::drain_evicted_avatar_images(cx);
+        presence_badge::drain_evicted_presence_masks(cx);
+        crate::ui::assets::drain_evicted_tinted_images(cx);
         let theme = self.theme;
         let locale = self.locale;
         let selected_id = self.selected_chat_id.clone();
@@ -5524,10 +5705,12 @@ impl ChatView {
                 let release_chat_id = context_chat_id.clone();
                 let hover_cancel_chat_id = context_chat_id.clone();
                 let click_chat_id = context_chat_id.clone();
+                let typing_preview =
+                    self.typing_preview_for(&chat.chat_id, chat.group, &chat.title);
                 let row = chat_list_item::render_row_with_profile_hover(
                     theme,
                     locale,
-                    &chat.chat_id,
+                    &row_key,
                     &chat.initials,
                     chat.tint,
                     &chat.title,
@@ -5541,12 +5724,11 @@ impl ChatView {
                     avatar_presence,
                     selected,
                     chat.group,
-                    chat.has_custom_avatar || (chat.group && !chat.avatar_photo_metadata_known),
                     chat.muted,
                     chat.meeting,
                     chat.active_meeting,
                     chat.draft,
-                    &chat.typing_names,
+                    &typing_preview,
                     &avatar_members,
                     profile_photo,
                     avatar_data.custom_avatar.as_deref(),
@@ -5919,6 +6101,7 @@ impl ChatView {
             .pr(px(9.))
             .pt(px(8.))
             .children(filter_buttons);
+        let sidebar_image_cache = self.ensure_sidebar_image_cache(cx);
         div()
             .flex()
             .flex_col()
@@ -5926,6 +6109,7 @@ impl ChatView {
             .flex_none()
             .h_full()
             .bg(theme.color("chatList"))
+            .image_cache(sidebar_image_cache)
             .child(sidebar_header)
             .child(div().flex_none().h(px(1.)).bg(rgb(theme.line)))
             .child(filters_row)
@@ -6116,7 +6300,7 @@ impl ChatView {
                 .into_any_element();
         };
         let chat_title = chat.title.clone();
-        let title: SharedString = chat_title.clone().into();
+        let title: SharedString = localize_backend_text(locale, &chat_title).into();
         let mut title_font = window.text_style().font();
         title_font.weight = gpui::FontWeight::SEMIBOLD;
         let title_width = window
@@ -6183,7 +6367,6 @@ impl ChatView {
             &header_initials,
             chat.tint,
             group_conversation,
-            chat.has_custom_avatar || (group_conversation && !chat.avatar_photo_metadata_known),
             &header_members,
             avatar_data.profile_photo.as_deref(),
             avatar_data.custom_avatar.as_deref(),
@@ -6317,6 +6500,8 @@ impl ChatView {
             icon_tone,
             cx.listener(|this, _, _, cx| this.toggle_calls(cx)),
         );
+        let header_typing_preview =
+            self.typing_preview_for(&chat.chat_id, group_conversation, &chat_title);
         let header = div()
             .flex()
             .items_center()
@@ -6370,6 +6555,13 @@ impl ChatView {
                             cx.notify();
                         })),
                 )
+            })
+            .when(!header_typing_preview.is_empty(), |header| {
+                header.child(chat_list_item::render_header_typing_badge(
+                    theme,
+                    &chat.chat_id,
+                    &header_typing_preview,
+                ))
             })
             .child(tab_strip)
             .child(div().flex_1().min_w(px(0.)))
@@ -6930,15 +7122,75 @@ impl ChatView {
             };
             conversation_body = conversation_body.child(panel);
         }
+        let live_meeting_bar = self.live_meetings.get(&chat.chat_id).cloned().map(|live| {
+            let live_thread = live.thread_id.clone();
+            let live_title = live.title.clone();
+            let live_url = live.join_url.clone().unwrap_or_default();
+            let status_text = match live.participant_count {
+                Some(n) if n > 1 => format!("Reunião em andamento · {n} participantes"),
+                Some(1) => "Reunião em andamento · 1 participante".to_owned(),
+                _ => "Reunião em andamento agora".to_owned(),
+            };
+            div()
+                .id("chat-live-meeting-bar")
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(38.))
+                .flex_none()
+                .px(px(14.))
+                .gap(px(10.))
+                .bg(rgb(theme.color_rgb("brandWash")))
+                .border_b_1()
+                .border_color(rgb(theme.line))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(0x13a10e)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.text))
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("chat-live-meeting-join-now")
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.brand))
+                        .hover(|s| s.bg(rgb(theme.brand_bright)))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.emit(ChatAction::JoinLiveMeeting {
+                                thread_id: live_thread.clone(),
+                                title: live_title.clone(),
+                                join_url: live_url.clone(),
+                            });
+                        }))
+                        .child("Ingressar agora"),
+                )
+        });
+        let message_image_cache = self.ensure_message_image_cache(cx);
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .image_cache(message_image_cache)
             .bg(rgb(theme.color_rgb("surface1")))
             .child(header)
             .child(div().h(px(1.)).flex_none().bg(rgb(theme.line)))
+            .when_some(live_meeting_bar, |container, bar| container.child(bar))
             .child(conversation_body)
             .into_any_element()
     }
@@ -10998,4 +11250,330 @@ fn section_manager_overlay(_theme: Theme, panel: gpui::AnyElement) -> impl IntoE
         .justify_center()
         .bg(gpui::rgba(0x00000066))
         .child(panel)
+}
+
+#[cfg(test)]
+mod typing_view_tests {
+    use super::*;
+    use crate::application::typing_manager::{
+        TypingEvent, TypingManager, TypingParticipantSnapshot, TypingStateSnapshot,
+    };
+    use std::time::Instant;
+
+    fn make_chat(
+        id: &str,
+        title: &str,
+        preview: &str,
+        time: &str,
+        unread: &str,
+        group: bool,
+        profile_id: &str,
+    ) -> Arc<ConversationViewModel> {
+        Arc::new(ConversationViewModel {
+            chat_id: id.into(),
+            title: title.into(),
+            preview: preview.into(),
+            time: time.into(),
+            unread: unread.into(),
+            group,
+            profile_id: profile_id.into(),
+            ..ConversationViewModel::default()
+        })
+    }
+
+    fn setup_view_with_sections() -> ChatView {
+        let mut view = ChatView::new(Theme::dark(), Locale::PtBr);
+        view.authenticated = true;
+        let chats = vec![
+            make_chat("19:direct-1", "Ana Silva", "Oi!", "10:00", "1", false, "u-ana"),
+            make_chat("19:group-1", "Time Core", "Tudo certo", "09:50", "", true, ""),
+            make_chat("19:direct-2", "Bruno Costa", "Valeu", "09:40", "", false, "u-bruno"),
+            make_chat("19:offscreen", "Carla Dias", "Até logo", "08:00", "", false, "u-carla"),
+        ];
+        // Note: 19:group-1 appears in BOTH Favorites AND Custom section simultaneously!
+        let sections = vec![
+            ChatSectionViewModel {
+                section_id: "favorites".into(),
+                title: "Favoritos".into(),
+                kind: "favorites".into(),
+                expanded: true,
+                chat_ids: vec!["19:group-1".into()],
+            },
+            ChatSectionViewModel {
+                section_id: "custom-projects".into(),
+                title: "Projetos".into(),
+                kind: "custom".into(),
+                expanded: true,
+                chat_ids: vec!["19:group-1".into(), "19:direct-1".into()],
+            },
+            ChatSectionViewModel {
+                section_id: "conversations".into(),
+                title: "Conversas".into(),
+                kind: "conversations".into(),
+                expanded: true,
+                chat_ids: Vec::new(),
+            },
+        ];
+        view.set_catalog_projection(Some(chats), Some(sections), Arc::new(HashSet::new()));
+        view.avatar_data.insert(
+            "19:group-1".into(),
+            ChatAvatarData {
+                members: vec![
+                    ChatAvatarMember {
+                        user_id: "8:orgid:u-ana".into(),
+                        display_name: "Ana Silva".into(),
+                        photo: None,
+                    },
+                    ChatAvatarMember {
+                        user_id: "8:orgid:u-bruno".into(),
+                        display_name: "Bruno Costa".into(),
+                        photo: None,
+                    },
+                ],
+                ..ChatAvatarData::default()
+            },
+        );
+        view
+    }
+
+    #[test]
+    fn typing_direct_non_selected_and_navigation_preserves_state_and_metadata() {
+        let mut view = setup_view_with_sections();
+        // Currently selected chat is direct-2; direct-1 is NOT selected.
+        view.set_selected_chat(Some("19:direct-2".into()));
+        let mut snap: TypingStateSnapshot = HashMap::new();
+        snap.insert(
+            "19:direct-1".into(),
+            vec![TypingParticipantSnapshot {
+                participant_id: "u-ana".into(),
+                display_name: String::new(), // tests zero-HTTP fallback to direct chat title!
+            }],
+        );
+        view.typing_by_conversation = Arc::new(snap);
+
+        // Non-selected direct chat shows typing immediately using first name only from local title fallback.
+        assert_eq!(
+            view.typing_preview_for("19:direct-1", false, "Ana Silva"),
+            "Ana está digitando..."
+        );
+        // Selected chat has no typing.
+        assert_eq!(view.typing_preview_for("19:direct-2", false, "Bruno Costa"), "");
+
+        // Ordering, timestamps, and unread markers remain completely untouched!
+        let direct1 = view
+            .conversation_catalog
+            .iter()
+            .find(|c| c.chat_id == "19:direct-1")
+            .unwrap();
+        assert_eq!(direct1.time, "10:00");
+        assert_eq!(direct1.unread, "1");
+        assert_eq!(direct1.preview, "Oi!");
+
+        // Navigating to 19:direct-1 preserves the exact same typing state for ChatView header!
+        view.set_selected_chat(Some("19:direct-1".into()));
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:direct-1"),
+            "Ana está digitando..."
+        );
+    }
+
+    #[test]
+    fn typing_group_transitions_three_two_one_zero_and_local_name_resolution() {
+        let mut view = setup_view_with_sections();
+        let mut mgr = TypingManager::new();
+        let t0 = Instant::now();
+
+        // 1 person (empty display_name resolved locally from avatar_data.members -> zero HTTP)
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-ana".into(),
+                display_name: String::new(),
+                active: true,
+                event_timestamp_ms: Some(1),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Ana está digitando..."
+        );
+
+        // 2 people
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-bruno".into(),
+                display_name: String::new(),
+                active: true,
+                event_timestamp_ms: Some(2),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Ana e Bruno estão digitando..."
+        );
+
+        // 3 people (3rd resolved from 1:1 conversation_catalog row!)
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-carla".into(),
+                display_name: String::new(),
+                active: true,
+                event_timestamp_ms: Some(3),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Várias pessoas estão digitando..."
+        );
+
+        // 3 -> 2
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-bruno".into(),
+                display_name: String::new(),
+                active: false,
+                event_timestamp_ms: Some(4),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Ana e Carla estão digitando..."
+        );
+
+        // 2 -> 1
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-ana".into(),
+                display_name: String::new(),
+                active: false,
+                event_timestamp_ms: Some(5),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Carla está digitando..."
+        );
+
+        // 1 -> 0 restores original preview (empty typing label)
+        mgr.on_typing(
+            TypingEvent {
+                conversation_id: "19:group-1".into(),
+                participant_id: "u-carla".into(),
+                display_name: String::new(),
+                active: false,
+                event_timestamp_ms: Some(6),
+            },
+            t0,
+        );
+        view.typing_by_conversation = Arc::new(mgr.snapshot());
+        assert_eq!(view.typing_preview_for_chat_id("19:group-1"), "");
+    }
+
+    #[test]
+    fn typing_shared_across_multiple_sections_and_virtualization_and_catalog_refresh() {
+        let mut view = setup_view_with_sections();
+        let mut snap: TypingStateSnapshot = HashMap::new();
+        snap.insert(
+            "19:group-1".into(),
+            vec![TypingParticipantSnapshot {
+                participant_id: "u-ana".into(),
+                display_name: "Ana".into(),
+            }],
+        );
+        snap.insert(
+            "19:offscreen".into(),
+            vec![TypingParticipantSnapshot {
+                participant_id: "u-carla".into(),
+                display_name: "Carla".into(),
+            }],
+        );
+        view.typing_by_conversation = Arc::new(snap);
+
+        // Verify Favorites, custom section, and Conversations all read the centralized state,
+        // and if the same conversation is projected in two sections simultaneously, both share
+        // identical typing state while keeping distinct GPUI row keys.
+        let model = view
+            .conversation_catalog
+            .iter()
+            .find(|c| c.chat_id == "19:group-1")
+            .cloned()
+            .unwrap();
+        let multi_section_rows = vec![
+            ProjectedConversationRow::new(Arc::clone(&model), SharedString::from("favorites")),
+            ProjectedConversationRow::new(Arc::clone(&model), SharedString::from("custom-projects")),
+        ];
+        let keys: HashSet<String> = multi_section_rows.iter().map(chat_list_row_key).collect();
+        assert_eq!(keys.len(), 2);
+        for row in &multi_section_rows {
+            assert_eq!(
+                view.typing_preview_for(&row.chat_id, row.group, &row.title),
+                "Ana está digitando..."
+            );
+        }
+        // Also verify direct-1 (custom section) and offscreen (conversations section)
+        assert!(view
+            .conversations
+            .iter()
+            .any(|row| row.chat_id == "19:group-1" && row.section_id.as_ref() == "favorites"));
+        assert!(view
+            .conversations
+            .iter()
+            .any(|row| row.chat_id == "19:direct-1" && row.section_id.as_ref() == "custom-projects"));
+        assert!(view
+            .conversations
+            .iter()
+            .any(|row| row.chat_id == "19:offscreen" && row.section_id.as_ref() == "conversations"));
+
+        // Virtualized off-screen item queries centralized state directly when scrolled into view
+        assert_eq!(
+            view.typing_preview_for("19:offscreen", false, "Carla Dias"),
+            "Carla está digitando..."
+        );
+
+        // Full catalog refresh (e.g., new message or section hydration) MUST NOT wipe typing state!
+        let refreshed_catalog = view.conversation_catalog.clone();
+        view.set_catalog_projection(Some(refreshed_catalog), None, Arc::new(HashSet::new()));
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:group-1"),
+            "Ana está digitando..."
+        );
+        assert_eq!(
+            view.typing_preview_for_chat_id("19:offscreen"),
+            "Carla está digitando..."
+        );
+    }
+
+    #[test]
+    fn typing_cleared_on_logout_and_account_switch() {
+        let mut view = setup_view_with_sections();
+        let mut snap: TypingStateSnapshot = HashMap::new();
+        snap.insert(
+            "19:direct-1".into(),
+            vec![TypingParticipantSnapshot {
+                participant_id: "u-ana".into(),
+                display_name: "Ana".into(),
+            }],
+        );
+        view.typing_by_conversation = Arc::new(snap);
+        assert!(!view.typing_preview_for_chat_id("19:direct-1").is_empty());
+
+        // Logout clears ephemeral typing state immediately
+        view.set_authenticated(false);
+        assert!(view.typing_by_conversation.is_empty());
+        assert_eq!(view.typing_preview_for_chat_id("19:direct-1"), "");
+    }
 }

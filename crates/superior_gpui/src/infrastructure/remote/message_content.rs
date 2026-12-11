@@ -4,7 +4,12 @@ use ego_tree::NodeRef;
 use scraper::{Html, node::Node};
 use serde_json::Value;
 
-use crate::domain::message_content::{ImageSource, MessageBlock, MessageContent, MessageListItem};
+use crate::domain::message_content::{
+    ImageSource, MessageBlock, MessageContent, MessageListItem, is_teams_card_attachment,
+};
+
+mod cards;
+use cards::CardAttachments;
 
 const MAX_BLOCKS: usize = 512;
 const MAX_MARKUP_NODES: usize = 4096;
@@ -64,43 +69,33 @@ fn parse_markup(
             .collect(),
         mention_user_ids: mention_user_ids(&mentions),
         remaining_nodes: MAX_MARKUP_NODES,
+        cards: CardAttachments::new(&attachments),
         channel,
     };
     walk(*document.root_element(), &mut blocks, &mut context, 0);
     normalize_text_blocks(&mut blocks);
+    blocks.extend(std::mem::take(&mut context.cards).remaining());
     blocks.truncate(MAX_BLOCKS);
     let mut content = MessageContent {
         blocks,
         attachments,
         mentions,
         meeting_event: None,
+        card_attachment_pending: false,
     };
+    remove_duplicated_card_text(&mut content);
     append_attachment_media(&mut content, &context);
     content
 }
 
 fn append_attachment_media(content: &mut MessageContent, context: &MarkupContext<'_>) {
     let mut media = Vec::new();
-    let mut remaining_nodes = MAX_MARKUP_NODES;
     for attachment in &content.attachments {
-        if remaining_nodes == 0 || media.len() == 32 {
+        if media.len() == 32 {
             break;
         }
-        if let Some(data) = attachment
-            .get("contentType")
-            .and_then(Value::as_str)
-            .filter(|kind| kind.eq_ignore_ascii_case("application/vnd.microsoft.card.adaptive"))
-            .and_then(|_| attachment.get("content"))
-        {
-            if let Some(json) = data.as_str() {
-                if json.len() <= 131_072
-                    && let Ok(parsed) = serde_json::from_str::<Value>(json)
-                {
-                    collect_card_images(&parsed, context, &mut media, &mut remaining_nodes, 0);
-                }
-            } else {
-                collect_card_images(data, context, &mut media, &mut remaining_nodes, 0);
-            }
+        if is_teams_card_attachment(attachment) {
+            continue;
         }
         if media.len() < 32 {
             let is_image = attachment
@@ -142,54 +137,172 @@ fn append_attachment_media(content: &mut MessageContent, context: &MarkupContext
     }));
 }
 
-fn collect_card_images(
-    node: &Value,
-    context: &MarkupContext<'_>,
-    media: &mut Vec<MessageBlock>,
-    remaining: &mut usize,
-    depth: usize,
-) {
-    if *remaining == 0 || media.len() == 32 || depth > MAX_MARKUP_DEPTH {
+pub(crate) fn recover_card_blocks(content: &mut MessageContent) {
+    if content.attachments.is_empty()
+        || !content
+            .leaf_blocks()
+            .any(|block| matches!(block, MessageBlock::Card { .. }))
+    {
+        let cards = CardAttachments::new(&content.attachments)
+            .remaining()
+            .collect::<Vec<_>>();
+        if !cards.is_empty() {
+            let card_images: HashSet<_> = cards
+                .iter()
+                .filter_map(|block| match block {
+                    MessageBlock::Card { blocks, .. } => Some(blocks),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|block| match block {
+                    MessageBlock::Image { source, .. } => Some(source),
+                    _ => None,
+                })
+                .collect();
+            // Older rows appended recovered card images to the end of the body.
+            while matches!(content.blocks.last(), Some(MessageBlock::Image { source, .. }) if card_images.contains(source))
+            {
+                content.blocks.pop();
+            }
+            content.blocks.extend(cards);
+        }
+    }
+    if content
+        .leaf_blocks()
+        .any(|block| matches!(block, MessageBlock::Card { .. }))
+    {
+        content.card_attachment_pending = false;
+    }
+    remove_duplicated_card_text(content);
+}
+
+/// Records that the provider identified a card message but omitted its card
+/// attachment. Collapse an exact duplicated fallback body so the chat remains
+/// readable while the card is recovered from Graph.
+pub(crate) fn mark_card_attachment_pending(content: &mut MessageContent) {
+    if content
+        .attachments
+        .iter()
+        .any(is_teams_card_attachment)
+        || content
+            .leaf_blocks()
+            .any(|block| matches!(block, MessageBlock::Card { .. }))
+    {
+        content.card_attachment_pending = false;
         return;
     }
-    *remaining -= 1;
-    match node {
-        Value::Array(items) => {
-            for item in items {
-                collect_card_images(item, context, media, remaining, depth + 1);
-                if *remaining == 0 || media.len() == 32 {
-                    break;
-                }
-            }
+
+    content.card_attachment_pending = true;
+    for block in &mut content.blocks {
+        let MessageBlock::Text { text } = block else {
+            continue;
+        };
+        if let Some(first_copy) = first_copy_of_repeated_text(text) {
+            *text = first_copy;
         }
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("Image")
-                && let Some(source) = object
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .and_then(|url| context.classify_image(url))
-            {
-                let alt = object
-                    .get("altText")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                media.push(MessageBlock::Image {
-                    source,
-                    alt: alt.chars().take(256).collect(),
-                    width: None,
-                    height: None,
-                    inline_emoji: false,
-                });
-            } else {
-                for key in ["body", "items", "columns", "images", "card"] {
-                    if let Some(value) = object.get(key) {
-                        collect_card_images(value, context, media, remaining, depth + 1);
-                    }
-                }
-            }
-        }
-        _ => {}
     }
+}
+
+fn first_copy_of_repeated_text(text: &str) -> Option<String> {
+    let compact = text
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<Vec<_>>();
+    if compact.len() < 8 || compact.len() % 2 != 0 {
+        return None;
+    }
+    let midpoint = compact.len() / 2;
+    if compact[..midpoint] != compact[midpoint..] {
+        return None;
+    }
+
+    let mut non_whitespace = 0;
+    let mut boundary = None;
+    for (index, character) in text.char_indices() {
+        if !character.is_whitespace() {
+            non_whitespace += 1;
+            if non_whitespace == midpoint {
+                boundary = Some(index + character.len_utf8());
+                break;
+            }
+        }
+    }
+    boundary.map(|boundary| text[..boundary].trim_end().to_owned())
+}
+
+fn remove_duplicated_card_text(content: &mut MessageContent) {
+    let mut card_text = Vec::new();
+    for block in content.leaf_blocks() {
+        let MessageBlock::Card {
+            title,
+            blocks,
+            actions,
+        } = block
+        else {
+            continue;
+        };
+        let normalized_title = normalize_card_text(title);
+        if !normalized_title.is_empty() {
+            card_text.push(normalized_title);
+        }
+        let mut text = title.clone();
+        append_card_text(blocks, &mut text);
+        for action in actions {
+            text.push_str(&action.label);
+        }
+        let normalized = normalize_card_text(&text);
+        if !normalized.is_empty() {
+            card_text.push(normalized);
+        }
+    }
+    if card_text.is_empty() {
+        return;
+    }
+    content.blocks.retain(|block| {
+        let MessageBlock::Text { text } = block else {
+            return true;
+        };
+        let normalized = normalize_card_text(text);
+        !card_text
+            .iter()
+            .any(|card| normalized.as_str() == card.as_str() || is_exact_duplicate(&normalized, card))
+    });
+}
+
+fn append_card_text(blocks: &[MessageBlock], output: &mut String) {
+    for block in blocks {
+        match block {
+            MessageBlock::Text { text }
+            | MessageBlock::Mention { text, .. }
+            | MessageBlock::Link { text, .. } => output.push_str(text),
+            MessageBlock::List { items, .. } => {
+                for item in items {
+                    append_card_text(&item.blocks, output);
+                }
+            }
+            MessageBlock::Card { title, blocks, .. } => {
+                output.push_str(title);
+                append_card_text(blocks, output);
+            }
+            MessageBlock::Quote { preview, .. } => output.push_str(preview),
+            MessageBlock::Code { code, .. } => output.push_str(code),
+            MessageBlock::Image { alt, .. } => output.push_str(alt),
+        }
+    }
+}
+
+fn normalize_card_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+fn is_exact_duplicate(text: &str, reference: &str) -> bool {
+    if text.len() < 8 || reference.is_empty() || text.len() % 2 != 0 {
+        return false;
+    }
+    let half = text.len() / 2;
+    text.get(..half) == Some(reference) && text.get(half..) == Some(reference)
 }
 
 pub(crate) fn recover_attachment_media(content: &mut MessageContent) -> bool {
@@ -198,6 +311,7 @@ pub(crate) fn recover_attachment_media(content: &mut MessageContent) -> bool {
         mention_ids: HashSet::new(),
         mention_user_ids: HashMap::new(),
         remaining_nodes: MAX_MARKUP_NODES,
+        cards: CardAttachments::default(),
         channel: None,
     };
     append_attachment_media(content, &context);
@@ -219,7 +333,9 @@ pub(crate) fn parse_message_text(
         attachments,
         mentions,
         meeting_event: None,
+        card_attachment_pending: false,
     };
+    recover_card_blocks(&mut content);
     recover_attachment_media(&mut content);
     content
 }
@@ -291,6 +407,7 @@ struct MarkupContext<'a> {
     mention_ids: HashSet<String>,
     mention_user_ids: HashMap<String, String>,
     remaining_nodes: usize,
+    cards: CardAttachments,
     channel: Option<(&'a str, &'a str, Option<&'a str>, &'a str)>,
 }
 
@@ -364,6 +481,12 @@ fn walk(
         }
         Node::Element(element) => {
             let tag = element.name();
+            if tag == "attachment"
+                && let Some(card) = element.attr("id").and_then(|id| context.cards.take(id))
+            {
+                blocks.push(card);
+                return;
+            }
             if matches!(tag, "script" | "style" | "noscript") {
                 return;
             }
@@ -520,6 +643,13 @@ fn walk(
                     })
                     .and_then(language_from_class)
                     .or_else(|| element.attr("class").and_then(language_from_class))
+                    .or_else(|| {
+                        if tag == "codeblock" {
+                            element.attr("class").and_then(normalize_code_language)
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_else(|| "plaintext".to_string());
                 let mut code = String::new();
                 append_exact_text(code_node.unwrap_or(node), &mut code);
@@ -729,14 +859,18 @@ fn language_from_class(class: &str) -> Option<String> {
         let language = token
             .strip_prefix("language-")
             .or_else(|| token.strip_prefix("lang-"))?;
-        let language = language.trim().to_ascii_lowercase();
-        (!language.is_empty()
-            && language.len() <= 32
-            && language
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '+' || ch == '-'))
-        .then_some(language)
+        normalize_code_language(language)
     })
+}
+
+fn normalize_code_language(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'#')))
+    .then(|| value.to_ascii_lowercase())
 }
 
 pub(super) fn classify_image_source(source: &str) -> Option<ImageSource> {
@@ -973,7 +1107,10 @@ pub(crate) fn is_teams_cdn_image_url(source: &str) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
-        && url.host_str() == Some("statics.teams.cdn.office.net")
+        && matches!(
+            url.host_str(),
+            Some("statics.teams.cdn.office.net" | "dev.praise.myanalytics.cdn.office.net")
+        )
 }
 
 /// Markup whitespace on a block boundary is structural, not a visible line in

@@ -100,7 +100,7 @@ fn video_config_rejects_invalid_color_and_image_buffers() {
         background: BackgroundMode::ImageRgba {
             width: 10,
             height: 10,
-            rgba: vec![0; 10],
+            rgba: std::sync::Arc::from(vec![0; 10]),
         },
         ..Default::default()
     };
@@ -152,15 +152,24 @@ fn backend_selection_respects_per_workload_preferences() {
         select_backend_candidates(WorkloadKind::AudioDsp, ComputePreference::Adaptive, &caps);
     assert_eq!(audio_candidates[0], HardwareBackend::CpuSimd);
 
-    // Video AI segmentation prefers AppleVision/NPU -> Metal -> CPU.
+    // Video AI segmentation under Adaptive uses unified cross-platform SIMD
+    // neural inference first so macOS, Windows, and Linux run identically.
     let seg_candidates = select_backend_candidates(
         WorkloadKind::VideoAiSegmentation,
         ComputePreference::Adaptive,
         &caps,
     );
-    assert_eq!(seg_candidates[0], HardwareBackend::AppleVision);
+    assert_eq!(seg_candidates[0], HardwareBackend::CpuSimd);
+    assert!(seg_candidates.contains(&HardwareBackend::AppleVision));
     assert!(seg_candidates.contains(&HardwareBackend::Metal));
-    assert!(seg_candidates.contains(&HardwareBackend::CpuSimd));
+
+    // PreferNpu prioritizes AppleVision / OS NPU backends when eligible.
+    let npu_candidates = select_backend_candidates(
+        WorkloadKind::VideoAiSegmentation,
+        ComputePreference::PreferNpu,
+        &caps,
+    );
+    assert_eq!(npu_candidates[0], HardwareBackend::AppleVision);
 
     // CpuOnly excludes GPU and Vision.
     let cpu_only = select_backend_candidates(

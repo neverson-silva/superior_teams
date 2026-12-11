@@ -1,3 +1,4 @@
+pub(crate) mod avatar_cache;
 pub mod database;
 pub(crate) mod media_devices;
 pub(crate) mod meeting_backgrounds;

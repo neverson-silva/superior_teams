@@ -153,6 +153,8 @@ impl TeamTextArea {
         self.framed = false;
         self.horizontal_padding = 0.;
         self.vertical_padding = 0.;
+        self.selected_range = 0..0;
+        self.ensure_cursor_visible = false;
         let text = self.text.clone();
         let task = cx.spawn(async move |view, cx| {
             let spans = cx

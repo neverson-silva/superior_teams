@@ -154,6 +154,7 @@ impl GraphChat {
         // preserves a picture and flag already learned from ChatSvc.
         Conversation {
             id: self.id,
+            provider_hidden: self.viewpoint.as_ref().and_then(|viewpoint| viewpoint.is_hidden),
             title,
             preview,
             effective_activity_at: last_message_at.clone(),

@@ -97,6 +97,10 @@ pub fn tr_args<'a>(
 /// Resolve the backend text markers used by the Qt UI before rendering text.
 /// Markers may include a plural count, for example `key|count=2`.
 pub fn localize_backend_text(locale: Locale, value: &str) -> String {
+    if let Some(issue) = localize_issue_payload(locale, value) {
+        return issue;
+    }
+
     let mut result = String::with_capacity(value.len());
     let mut remaining = value;
     while let Some(start) = remaining.find("⟪i18n:") {
@@ -122,6 +126,27 @@ pub fn localize_backend_text(locale: Locale, value: &str) -> String {
     }
     result.push_str(remaining);
     result
+}
+
+fn localize_issue_payload(locale: Locale, value: &str) -> Option<String> {
+    let payload = serde_json::from_str::<serde_json::Value>(value).ok()?;
+    let object = payload.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+
+    let key = object.get("key")?.as_str()?;
+    if !key.starts_with("errors.") && !key.starts_with("startup.errors.") {
+        return None;
+    }
+
+    let fallback = tr(
+        locale,
+        "errors.generic",
+        "Não foi possível concluir esta ação.",
+    )
+    .to_string();
+    Some(tr(locale, key, &fallback).to_string())
 }
 
 fn localize_plural(value: &str, count: i64) -> String {

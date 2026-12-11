@@ -27,6 +27,7 @@ impl AppRoot {
                 {
                     Pin::new(&mut self.backend).select_chat(chat_id)
                 }
+                self.sync_local_rail_badges(cx);
             }
             ChatAction::SearchMessages {
                 chat_id,
@@ -53,6 +54,29 @@ impl AppRoot {
             }
             ChatAction::JoinMeeting { title } => {
                 self.begin_instant_meeting(title, cx);
+            }
+            ChatAction::JoinLiveMeeting {
+                thread_id,
+                title,
+                join_url,
+            } => {
+                let effective_url = if !join_url.trim().is_empty() {
+                    join_url
+                } else {
+                    format!(
+                        "https://teams.microsoft.com/l/meetup-join/{}/0",
+                        percent_encoding::utf8_percent_encode(
+                            &thread_id,
+                            percent_encoding::NON_ALPHANUMERIC
+                        )
+                    )
+                };
+                self.open_prejoin_for_realtime_meeting(
+                    title,
+                    effective_url,
+                    self.meeting_camera_enabled,
+                    cx,
+                );
             }
             ChatAction::OpenCalendar => {
                 self.page = NavigationTarget::Calendar;
@@ -374,11 +398,14 @@ impl AppRoot {
                 )
                 .detach();
             }
-            ChatAction::AddReaction { .. }
-            | ChatAction::MarkRead { .. }
-            | ChatAction::MarkUnread { .. }
-            | ChatAction::RemoveHistory { .. }
-            | ChatAction::HideChat { .. } => {}
+            ChatAction::HideChat { chat_id } => {
+                Pin::new(&mut self.backend).hide_chat(chat_id);
+                self.sync_local_rail_badges(cx);
+            }
+            ChatAction::MarkRead { .. } | ChatAction::MarkUnread { .. } => {
+                self.sync_local_rail_badges(cx);
+            }
+            ChatAction::AddReaction { .. } | ChatAction::RemoveHistory { .. } => {}
         }
     }
 
@@ -459,6 +486,7 @@ impl AppRoot {
         let intent_sender = self.intent_sender.clone();
         let detached_chat_id = chat_id.clone();
         let chat_id_for_view = chat_id.clone();
+        let initial_typing_preview = self.chat.read(cx).typing_preview_for_chat_id(&chat_id);
         let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(840.), px(680.)), cx));
         let mut policy = WindowChromePolicy::current();
         policy.window_title = "Superior Teams — Conversa";
@@ -499,6 +527,7 @@ impl AppRoot {
                         ChatConversationWindow::new(theme, locale, chat_id_for_view, title.clone());
                     view.set_preview_dialog(preview_dialog);
                     view.set_chat_identity(title, initials, tint, group);
+                    view.typing_preview = initial_typing_preview;
                     view.set_action_handler(move |intent, cx| {
                         let message_added =
                             matches!(&intent, ChatConversationWindowIntent::MessageAdded(_));

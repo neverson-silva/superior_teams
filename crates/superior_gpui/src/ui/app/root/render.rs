@@ -27,25 +27,15 @@ impl Render for AppRoot {
         }
         if self.chat_activation_subscription.is_none() {
             self.main_window_active = window.is_window_active();
+            Pin::new(&mut self.backend).set_user_activity(self.main_window_active);
             self.chat_activation_subscription =
-                Some(cx.observe_window_activation(window, |this, window, cx| {
+                Some(cx.observe_window_activation(window, |this, window, _cx| {
                     let active = window.is_window_active();
-                    let became_active = active && !this.main_window_active;
-                    this.main_window_active = active;
-                    if became_active {
-                        this.sync_visible_chat_now();
-                        if this.screen == WindowScreen::Main
-                            && this.page == NavigationTarget::Calendar
-                            && this.backend.rust().auth_state == AUTHENTICATED
-                        {
-                            this.request_calendar_range(0, cx);
-                            this.calendar_refresh_started_at = Some(std::time::Instant::now());
-                        }
+                    if active != this.main_window_active {
+                        this.main_window_active = active;
+                        Pin::new(&mut this.backend).set_user_activity(active);
                     }
                 }));
-            if self.main_window_active {
-                self.sync_visible_chat_now();
-            }
         }
         let screen = match self.screen {
             WindowScreen::Splash | WindowScreen::Authentication => {
@@ -249,6 +239,93 @@ impl Render for AppRoot {
                                 ),
                         )
                     })
+                    .when(
+                        self.active_incoming_call.is_some() || !self.active_live_meetings.is_empty(),
+                        |element| {
+                            let incoming = self.active_incoming_call.clone();
+                            let live_meetings = self.active_live_meetings.clone();
+                            let theme = self.theme;
+                            element.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(16.))
+                                    .right(px(16.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .when_some(incoming, |stack, data| {
+                                        let accept_audio_data = data.clone();
+                                        let accept_video_data = data.clone();
+                                        stack.child(crate::ui::meeting::render_incoming_call_toast(
+                                            theme,
+                                            &data,
+                                            move |this: &mut Self, cx| {
+                                                this.accept_incoming_call_overlay(
+                                                    &accept_audio_data,
+                                                    false,
+                                                    cx,
+                                                );
+                                            },
+                                            move |this: &mut Self, cx| {
+                                                this.accept_incoming_call_overlay(
+                                                    &accept_video_data,
+                                                    true,
+                                                    cx,
+                                                );
+                                            },
+                                            |this: &mut Self, cx| {
+                                                this.active_incoming_call = None;
+                                                Pin::new(&mut this.backend).decline_incoming_call();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                    })
+                                    .children(live_meetings.into_iter().take(2).map(|meeting| {
+                                        let join_meeting = meeting.clone();
+                                        let chat_thread = meeting.thread_id.clone();
+                                        let dismiss_thread = meeting.thread_id.clone();
+                                        crate::ui::meeting::render_meeting_started_banner(
+                                            theme,
+                                            &meeting,
+                                            move |this: &mut Self, cx| {
+                                                let url = join_meeting
+                                                    .join_url
+                                                    .clone()
+                                                    .unwrap_or_default();
+                                                this.open_prejoin_for_realtime_meeting(
+                                                    join_meeting.title.clone(),
+                                                    url,
+                                                    this.meeting_camera_enabled,
+                                                    cx,
+                                                );
+                                                Pin::new(&mut this.backend)
+                                                    .dismiss_live_meeting_banner(
+                                                        join_meeting.thread_id.clone(),
+                                                    );
+                                            },
+                                            move |this: &mut Self, cx| {
+                                                this.page = NavigationTarget::Chat;
+                                                this.search_results_visible = false;
+                                                Pin::new(&mut this.backend)
+                                                    .select_chat(chat_thread.clone());
+                                                cx.notify();
+                                            },
+                                            move |this: &mut Self, cx| {
+                                                this.active_live_meetings
+                                                    .retain(|m| m.thread_id != dismiss_thread);
+                                                Pin::new(&mut this.backend)
+                                                    .dismiss_live_meeting_banner(
+                                                        dismiss_thread.clone(),
+                                                    );
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        },
+                    )
                     .when(application_modal_active, |element| {
                         element.child(application_modal_input_shield())
                     })
@@ -312,5 +389,63 @@ impl AppRoot {
 
     pub(super) fn settings_view(&self, _cx: &mut Context<Self>) -> gpui::AnyElement {
         self.settings.clone().into_any_element()
+    }
+
+    pub(super) fn open_prejoin_for_realtime_meeting(
+        &mut self,
+        title: String,
+        join_url: String,
+        camera_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.meeting_join_url = join_url.clone();
+        self.meeting_data_json = "{}".into();
+        self.meeting_camera_enabled = camera_enabled;
+        self.meeting.update(cx, |view, cx| {
+            let prejoin = view.prejoin();
+            prejoin.update(cx, |prejoin, cx| {
+                prejoin.reset_for_new_window();
+                prejoin.camera_on = camera_enabled;
+                cx.notify();
+            });
+            view.set_prejoin_data(cx, title, join_url);
+            view.show_prejoin(cx);
+        });
+        self.open_meeting_prejoin_window(cx);
+    }
+
+    pub(super) fn accept_incoming_call_overlay(
+        &mut self,
+        data: &crate::ui::meeting::IncomingCallToastData,
+        with_video: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_incoming_call = None;
+        Pin::new(&mut self.backend).accept_incoming_call(with_video);
+        let title = if !data.subject.trim().is_empty() {
+            data.subject.clone()
+        } else {
+            data.caller_name.clone()
+        };
+        if let Some(thread) = data
+            .thread_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            let join_url = format!(
+                "https://teams.microsoft.com/l/meetup-join/{}/0",
+                percent_encoding::utf8_percent_encode(thread, percent_encoding::NON_ALPHANUMERIC)
+            );
+            self.open_prejoin_for_realtime_meeting(title, join_url, with_video, cx);
+        } else {
+            // 1:1 direct call accepted directly via POST {links.acceptance}
+            // without requiring a meeting thread_id.
+            self.meeting.update(cx, |view, cx| {
+                view.set_prejoin_data(cx, title, "");
+                view.show_live(cx);
+            });
+            self.open_live_meeting_window(cx);
+        }
+        cx.notify();
     }
 }

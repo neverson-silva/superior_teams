@@ -9,17 +9,12 @@ impl StartupData {
         &self,
         user_id: &str,
     ) -> Result<crate::domain::user::ChatUserProfile, AppError> {
-        let user_id = user_id
-            .strip_prefix("8:orgid:")
-            .unwrap_or(user_id)
-            .trim()
-            .to_ascii_lowercase();
-        if uuid::Uuid::parse_str(&user_id).is_err() {
-            return Err(AppError::new(
+        let user_id = normalize_chat_profile_id(user_id).ok_or_else(|| {
+            AppError::new(
                 "account_identity_missing",
                 "O identificador do usuário é inválido.",
-            ));
-        }
+            )
+        })?;
         self.chat_service_profiles(vec![user_id.clone()])
             .await?
             .remove(&user_id)
@@ -43,18 +38,13 @@ impl StartupData {
             .collect()
     }
 
-    async fn chat_service_profiles(
+    pub(super) async fn chat_service_profiles(
         &self,
         mut ids: Vec<String>,
     ) -> Result<HashMap<String, crate::domain::user::ChatUserProfile>, AppError> {
         ids = ids
             .into_iter()
-            .map(|id| {
-                id.strip_prefix("8:orgid:")
-                    .unwrap_or(&id)
-                    .to_ascii_lowercase()
-            })
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .filter_map(|id| normalize_chat_profile_id(&id))
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -70,7 +60,13 @@ impl StartupData {
         for chunk in ids.chunks(100) {
             let mris = chunk
                 .iter()
-                .map(|id| format!("8:orgid:{id}"))
+                .map(|id| {
+                    if id.starts_with("28:") {
+                        id.clone()
+                    } else {
+                        format!("8:orgid:{id}")
+                    }
+                })
                 .collect::<Vec<_>>();
             let send_request = |token: &str| {
                 self.http
@@ -136,7 +132,7 @@ impl StartupData {
             .flat_map(|chat| chat.avatar_members.iter())
             .filter(|member| member.display_name.is_none())
             .map(|member| member.user_id.to_ascii_lowercase())
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+            .filter(|id| normalize_chat_profile_id(id).is_some())
             .collect::<Vec<_>>();
         ids.sort_unstable();
         ids.dedup();
@@ -185,6 +181,7 @@ impl StartupData {
         &self,
         current_user_id: &str,
         cursor: Option<&str>,
+        enrich: bool,
     ) -> Result<RemoteChatPage, AppError> {
         let url = match cursor.and_then(|value| value.strip_prefix(CHAT_LIST_CURSOR_PREFIX)) {
             Some(value) => normalize_chat_service_catalog_url(value, CHAT_SERVICE_ROOT)?,
@@ -222,12 +219,14 @@ impl StartupData {
                 map_chat_service_conversation(record, chat_service_user_id, index)
             })
             .collect::<Vec<_>>();
-        if cursor.is_none() {
-            self.fill_recent_meeting_previews(&mut conversations, chat_service_user_id)
+        if enrich {
+            if cursor.is_none() {
+                self.fill_recent_meeting_previews(&mut conversations, chat_service_user_id)
+                    .await;
+            }
+            self.fill_chat_service_conversation_names(&mut conversations)
                 .await;
         }
-        self.fill_chat_service_conversation_names(&mut conversations)
-            .await;
         let raw_backward_link = body
             .pointer("/_metadata/backwardLink")
             .and_then(Value::as_str)
@@ -252,9 +251,10 @@ impl StartupData {
                 crate::startup_trace::generation(),
                 &crate::startup_trace::next_operation("chat-service-catalog"),
                 &format!(
-                    "source=chat_service raw_count={} mapped_count={} backward_link_present={} cursor_present={} cursor_rejection_reason={} cursor_path_shape={} root_cursor_present={} root_next_link_present={} metadata_present={}",
+                    "source=chat_service raw_count={} mapped_count={} hidden_count={} backward_link_present={} cursor_present={} cursor_rejection_reason={} cursor_path_shape={} root_cursor_present={} root_next_link_present={} metadata_present={}",
                     records.len(),
                     conversations.len(),
+                    conversations.iter().filter(|chat| chat.provider_hidden == Some(true)).count(),
                     raw_backward_link.is_some(),
                     next_link.is_some(),
                     cursor_rejection_reason.unwrap_or("none"),
@@ -287,7 +287,11 @@ impl StartupData {
         let candidates = conversations
             .iter()
             .enumerate()
-            .filter(|(_, chat)| chat.chat_type == "meeting" && chat.preview.trim().is_empty())
+            .filter(|(_, chat)| {
+                chat.chat_type == "meeting"
+                    && chat.provider_hidden != Some(true)
+                    && chat.preview.trim().is_empty()
+            })
             .take(MAX_MEETINGS)
             .map(|(index, chat)| (index, chat.id.clone()))
             .collect::<Vec<_>>();
@@ -473,6 +477,31 @@ fn profile_text(profile: &Value, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn normalize_chat_profile_id(id: &str) -> Option<String> {
+    let id = id.trim();
+    if let Some(bot_id) = id
+        .strip_prefix("28:")
+        .or_else(|| id.get(..3).filter(|prefix| prefix.eq_ignore_ascii_case("28:")).map(|_| &id[3..]))
+    {
+        if !bot_id.is_empty()
+            && bot_id.len() <= 256
+            && bot_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Some(format!("28:{}", bot_id.to_ascii_lowercase()));
+        }
+        return None;
+    }
+    let id = id
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
+        .map(|_| &id[8..])
+        .unwrap_or(id)
+        .to_ascii_lowercase();
+    uuid::Uuid::parse_str(&id).ok().map(|_| id)
+}
+
 fn parse_chat_service_profiles(
     body: &Value,
 ) -> HashMap<String, crate::domain::user::ChatUserProfile> {
@@ -481,17 +510,17 @@ fn parse_chat_service_profiles(
         .into_iter()
         .flatten()
         .filter_map(|profile| {
-            let id = profile
-                .get("objectId")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .or_else(|| {
-                    profile
-                        .get("mri")
-                        .and_then(Value::as_str)?
-                        .strip_prefix("8:orgid:")
-                })?
-                .to_ascii_lowercase();
+            let mri = profile.get("mri").and_then(Value::as_str);
+            let raw_id = if profile.get("type").and_then(Value::as_str) == Some("BOT") {
+                mri?
+            } else {
+                profile
+                    .get("objectId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .or_else(|| mri?.strip_prefix("8:orgid:"))?
+            };
+            let id = normalize_chat_profile_id(raw_id)?;
             Some((
                 id.clone(),
                 crate::domain::user::ChatUserProfile {
@@ -501,6 +530,8 @@ fn parse_chat_service_profiles(
                     user_principal_name: profile_text(profile, "userPrincipalName"),
                     job_title: profile_text(profile, "jobTitle"),
                     department: profile_text(profile, "department"),
+                    image_url: profile_text(profile, "imageUri")
+                        .filter(|url| url.starts_with("https://") && url.len() <= 4096),
                 },
             ))
         })

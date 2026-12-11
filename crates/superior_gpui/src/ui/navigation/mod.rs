@@ -1,9 +1,12 @@
 mod account_menu;
 mod app_rail;
 mod app_top_bar;
+mod notification_badge;
+mod rail_preview;
 
 pub use account_menu::{AccountMenuIntent, AccountMenuPage, AccountMenuView};
 pub use app_rail::{AppRailView, NavigationIntent, NavigationTarget};
+pub(crate) use rail_preview::open_rail_badge_preview_window;
 #[cfg(target_os = "macos")]
 pub(crate) use app_top_bar::mac_titlebar_double_click_action;
 pub use app_top_bar::{AppTopBarView, TopBarIntent};

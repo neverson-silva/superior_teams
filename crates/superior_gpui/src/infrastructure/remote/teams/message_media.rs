@@ -1,5 +1,9 @@
 use super::*;
 
+fn valid_skype_media_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 8192 && !token.contains(['\r', '\n'])
+}
+
 impl StartupData {
     /// Fetches a supported image referenced by a real Graph chat message.
     /// Protected Teams media uses the existing tokens; public Giphy and Tenor
@@ -111,13 +115,45 @@ impl StartupData {
         {
             return Ok(token.value.clone());
         }
+        // The established image authorization uses the Teams media origin.
+        // The regional authz service also supports the shared media token.
+        let token = match self.fetch_media_authorization(force_refresh).await {
+            Ok(token) => token,
+            Err(primary_error) => {
+                let snapshot = if force_refresh {
+                    self.authz_cache.force_refresh(&self.auth).await
+                } else {
+                    self.authz_cache.get(&self.auth).await
+                }
+                .map_err(|_| primary_error)?;
+                if !valid_skype_media_token(&snapshot.skype_token) {
+                    return Err(AppError::new(
+                        "chat_image_invalid",
+                        "A Microsoft não retornou autorização para imagens Teams.",
+                    ));
+                }
+                CachedTeamsMediaToken {
+                    value: snapshot.skype_token,
+                    expires_at: snapshot.expires_at,
+                }
+            }
+        };
+        let value = token.value.clone();
+        *cached = Some(token);
+        Ok(value)
+    }
+
+    async fn fetch_media_authorization(
+        &self,
+        force_refresh: bool,
+    ) -> Result<CachedTeamsMediaToken, AppError> {
         let aad_token = if force_refresh {
             self.auth
-                .refresh_access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
+                .refresh_access_token(TEAMS_SPACES_RESOURCE, TEAMS_MEDIA_AUTHZ_SCOPE)
                 .await
         } else {
             self.auth
-                .access_token(TEAMS_SPACES_RESOURCE, SPACES_AUTHZ_SCOPE)
+                .access_token(TEAMS_SPACES_RESOURCE, TEAMS_MEDIA_AUTHZ_SCOPE)
                 .await
         }
         .map_err(auth_app_error)?;
@@ -152,9 +188,7 @@ impl StartupData {
         let token = value
             .pointer("/tokens/skypeToken")
             .and_then(Value::as_str)
-            .filter(|token| {
-                !token.is_empty() && token.len() <= 8192 && !token.contains(['\r', '\n'])
-            })
+            .filter(|token| valid_skype_media_token(token))
             .ok_or_else(|| {
                 AppError::new(
                     "chat_image_invalid",
@@ -168,11 +202,10 @@ impl StartupData {
             .unwrap_or(300)
             .saturating_sub(30)
             .max(30);
-        *cached = Some(CachedTeamsMediaToken {
-            value: token.clone(),
+        Ok(CachedTeamsMediaToken {
+            value: token,
             expires_at: Instant::now() + Duration::from_secs(lifetime),
-        });
-        Ok(token)
+        })
     }
 
     pub(super) async fn request_teams_media_image(

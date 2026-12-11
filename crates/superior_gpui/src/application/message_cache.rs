@@ -285,6 +285,19 @@ fn estimated_blocks_bytes(blocks: &[MessageBlock], capacity: usize) -> usize {
                         + estimated_blocks_bytes(media, media.capacity())
                 }
                 MessageBlock::Code { language, code } => language.capacity() + code.capacity(),
+                MessageBlock::Card {
+                    title,
+                    blocks,
+                    actions,
+                } => {
+                    title.capacity()
+                        + estimated_blocks_bytes(blocks, blocks.capacity())
+                        + actions.capacity() * size_of::<crate::domain::message_content::CardLink>()
+                        + actions
+                            .iter()
+                            .map(|action| action.label.capacity() + action.url.capacity())
+                            .sum::<usize>()
+                }
                 MessageBlock::Image { source, alt, .. } => {
                     alt.capacity()
                         + match source {

@@ -1,7 +1,7 @@
 use crate::ui::theme::Theme;
 use gpui::{Div, Rgba, div, img, prelude::*, px, rgb};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
@@ -135,34 +135,78 @@ fn transparent() -> Rgba {
     }
 }
 
+const MAX_PRESENCE_MASKS: usize = 32;
+
+#[derive(Default)]
+struct MaskCache {
+    entries: HashMap<(&'static str, u32), Option<Arc<gpui::Image>>>,
+    order: VecDeque<(&'static str, u32)>,
+}
+
+static EVICTED_PRESENCE_MASKS: OnceLock<Mutex<Vec<Arc<gpui::Image>>>> = OnceLock::new();
+
+pub(in crate::ui) fn drain_evicted_presence_masks(cx: &mut gpui::App) {
+    let Some(slot) = EVICTED_PRESENCE_MASKS.get() else {
+        return;
+    };
+    let evicted = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard)
+    };
+    for image in evicted {
+        image.remove_asset(cx);
+    }
+}
+
 /// Recolor one of the white Fluent `-mask.svg` assets, the GPUI equivalent of
 /// the QML `MultiEffect` colorization. Images are cached per glyph and color
 /// so rendering only clones an `Arc`.
 fn tinted_mask(name: &'static str, color: u32, size: f32) -> gpui::AnyElement {
-    static MASKS: OnceLock<Mutex<HashMap<(&'static str, u32), Option<Arc<gpui::Image>>>>> =
-        OnceLock::new();
-    let color = color & 0x00ff_ffff;
-    let image = MASKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry((name, color))
-        .or_insert_with(|| {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("assets/fluent")
-                .join(format!("{name}-mask.svg"));
-            let source = std::fs::read_to_string(path).ok()?;
-            // Rasterize above the badge size so Retina displays stay crisp;
-            // the viewBox keeps the original Fluent geometry.
-            let source = with_raster_size(&source, 64)
-                .replace("#ffffff", &format!("#{color:06x}"))
-                .replace("#FFFFFF", &format!("#{color:06x}"));
-            Some(Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Svg,
-                source.into_bytes(),
-            )))
-        })
-        .clone();
+    static MASKS: OnceLock<Mutex<MaskCache>> = OnceLock::new();
+    let key = (name, color & 0x00ff_ffff);
+    let image = {
+        let mut cache = MASKS
+            .get_or_init(|| Mutex::new(MaskCache::default()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = cache.entries.get(&key) {
+            existing.clone()
+        } else {
+            let color = key.1;
+            let loaded = (|| {
+                let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("assets/fluent")
+                    .join(format!("{name}-mask.svg"));
+                let source = std::fs::read_to_string(path).ok()?;
+                // Rasterize above the badge size so Retina displays stay crisp;
+                // the viewBox keeps the original Fluent geometry.
+                let source = with_raster_size(&source, 64)
+                    .replace("#ffffff", &format!("#{color:06x}"))
+                    .replace("#FFFFFF", &format!("#{color:06x}"));
+                Some(Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Svg,
+                    source.into_bytes(),
+                )))
+            })();
+            while cache.entries.len() >= MAX_PRESENCE_MASKS {
+                let Some(oldest) = cache.order.pop_front() else {
+                    break;
+                };
+                if let Some(Some(evicted)) = cache.entries.remove(&oldest) {
+                    let slot = EVICTED_PRESENCE_MASKS.get_or_init(|| Mutex::new(Vec::new()));
+                    slot.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(evicted);
+                }
+            }
+            cache.entries.insert(key, loaded.clone());
+            cache.order.push_back(key);
+            loaded
+        }
+    };
     match image {
         Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
         None => div().size(px(size)).into_any_element(),

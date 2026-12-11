@@ -44,7 +44,8 @@ impl Database {
                 avatar_photo_metadata_known INTEGER NOT NULL DEFAULT 0,
                 catalog_order INTEGER,
                 sidebar_activity_at TEXT,
-                is_hidden INTEGER NOT NULL DEFAULT 0
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                is_hidden_by_provider INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS messages (
                 chat_id TEXT NOT NULL,
@@ -144,6 +145,23 @@ impl Database {
                 saved_at INTEGER NOT NULL,
                 PRIMARY KEY(account_id, starts_at, ends_at)
             );
+            CREATE TABLE IF NOT EXISTS calendar_delta_events (
+                account_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                starts_at TEXT NOT NULL,
+                ends_at TEXT NOT NULL,
+                cancelled INTEGER NOT NULL DEFAULT 0,
+                data_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(account_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS calendar_delta_state (
+                account_id TEXT PRIMARY KEY,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                delta_link TEXT NOT NULL,
+                last_synced_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS calendar_search_entries (
                 account_id TEXT NOT NULL,
                 range_start TEXT NOT NULL,
@@ -211,6 +229,16 @@ impl Database {
         if !has_hidden_state {
             connection.execute_batch(
                 "ALTER TABLE conversations ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let has_provider_visibility: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='is_hidden_by_provider')",
+            (),
+            |row| row.get(0),
+        )?;
+        if !has_provider_visibility {
+            connection.execute_batch(
+                "ALTER TABLE conversations ADD COLUMN is_hidden_by_provider INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
         // Older Graph cache entries can carry meeting thread ids while being
@@ -488,11 +516,19 @@ impl Database {
 
 #[track_caller]
 fn caller_label() -> &'static str {
+    static LABELS: std::sync::OnceLock<Mutex<HashMap<(&'static str, u32), &'static str>>> =
+        std::sync::OnceLock::new();
     let location = std::panic::Location::caller();
-    let file = location.file();
-    let file = file.rsplit('/').next().unwrap_or(file);
-    // Vazamento intencional e limitado: um rótulo por ponto de chamada, para
-    // identificar a query lenta sem registrar conteúdo do banco.
-    let label = format!("{file}:{}", location.line());
-    Box::leak(label.into_boxed_str())
+    let key = (location.file(), location.line());
+    let map = LABELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&cached) = guard.get(&key) {
+        return cached;
+    }
+    let file = key.0.rsplit('/').next().unwrap_or(key.0);
+    // Internado uma única vez por ponto de chamada para identificar query lenta
+    // sem vazar memória a cada execução.
+    let label: &'static str = Box::leak(format!("{file}:{}", key.1).into_boxed_str());
+    guard.insert(key, label);
+    label
 }

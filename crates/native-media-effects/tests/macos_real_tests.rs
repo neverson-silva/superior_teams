@@ -110,4 +110,5 @@ fn macos_full_audio_and_video_pipeline_with_render_reference_bridge() {
     eprintln!("[MACOS REAL TEST] 30 frames + 30 audio blocks completed in {elapsed_ms}ms");
     assert_eq!(effects.audio().metrics().blocks_processed, 30);
     assert_eq!(effects.video().metrics().frames_processed, 30);
+    assert!(effects.video().metrics().segmentation_runs > 0);
 }

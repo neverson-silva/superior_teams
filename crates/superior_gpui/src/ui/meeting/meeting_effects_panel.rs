@@ -37,8 +37,11 @@ pub enum MeetingEffectsAction {
     Close,
 }
 
-type ContextActionHandler =
-    dyn for<'a> Fn(MeetingEffectsAction, &mut Context<'a, MeetingEffectsPanel>);
+type ContextActionHandler = dyn for<'a> Fn(
+    MeetingEffectsAction,
+    &MeetingEffectsPanel,
+    &mut Context<'a, MeetingEffectsPanel>,
+);
 
 pub struct MeetingEffectsPanel {
     pub theme: Theme,
@@ -75,7 +78,7 @@ impl Default for MeetingEffectsPanel {
             auto_framing: false,
             adjust_brightness: false,
             soft_focus: false,
-            soft_focus_strength: 35,
+            soft_focus_strength: 50,
             backgrounds: Vec::new(),
             backgrounds_loading: false,
             backgrounds_unavailable: false,
@@ -115,7 +118,7 @@ impl MeetingEffectsPanel {
 
     pub fn set_context_action_handler(
         &mut self,
-        handler: impl for<'a> Fn(MeetingEffectsAction, &mut Context<'a, Self>) + 'static,
+        handler: impl for<'a> Fn(MeetingEffectsAction, &Self, &mut Context<'a, Self>) + 'static,
     ) {
         self.context_action_handler = Some(Rc::new(handler));
     }
@@ -230,11 +233,11 @@ impl MeetingEffectsPanel {
 
     fn dispatch(&mut self, action: MeetingEffectsAction, cx: &mut Context<Self>) {
         self.last_action = Some(action.clone());
-        if let Some(handler) = &self.action_handler {
+        if let Some(handler) = self.action_handler.clone() {
             handler(action.clone());
         }
-        if let Some(handler) = &self.context_action_handler {
-            handler(action, cx);
+        if let Some(handler) = self.context_action_handler.clone() {
+            handler(action, self, cx);
         }
         cx.notify();
     }
@@ -295,7 +298,7 @@ impl MeetingEffectsPanel {
             self.popover_icon_card(
                 "blur",
                 "SparkleRegular",
-                tr(self.locale, "meeting.backgroundBlur", "Desfocar").to_string(),
+                tr(self.locale, "meeting.backgroundBlur", "Borrar").to_string(),
                 true,
                 cx,
             )
@@ -869,7 +872,7 @@ impl MeetingEffectsPanel {
                                     .child(self.drawer_quick_button(
                                         "blur",
                                         "SparkleRegular",
-                                        tr(self.locale, "meeting.backgroundBlur", "Desfocar")
+                                        tr(self.locale, "meeting.backgroundBlur", "Borrar")
                                             .to_string(),
                                         cx,
                                     )),

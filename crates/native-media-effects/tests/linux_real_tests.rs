@@ -233,4 +233,5 @@ fn linux_sonora_aec3_and_ns_and_video_soak() {
     assert!(out_rms < in_rms * 0.5);
     assert_eq!(effects.audio().metrics().blocks_processed, 200);
     assert_eq!(effects.video().metrics().frames_processed, 100);
+    assert!(effects.video().metrics().segmentation_runs > 0);
 }

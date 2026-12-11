@@ -22,6 +22,9 @@ pub(crate) fn is_meeting_join_activity(message_type: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
     pub id: String,
+    /// Visibility reported by the provider for the signed-in account.
+    #[serde(default, skip_serializing)]
+    pub provider_hidden: Option<bool>,
     pub title: String,
     pub preview: String,
     pub last_message_at: Option<String>,

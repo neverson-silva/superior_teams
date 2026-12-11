@@ -32,10 +32,14 @@ impl AppRoot {
                     cx.notify();
                 });
             }
-            CalendarIntent::OpenQuickMeeting => self.quick_meeting_dialog.update(cx, |view, cx| {
-                view.open();
-                cx.notify();
-            }),
+            CalendarIntent::OpenQuickMeeting => {
+                if !self.restore_meeting_prejoin(cx) {
+                    self.quick_meeting_dialog.update(cx, |view, cx| {
+                        view.open();
+                        cx.notify();
+                    });
+                }
+            }
             CalendarIntent::OpenEvent {
                 event_id,
                 title,
@@ -78,10 +82,30 @@ impl AppRoot {
                     });
                 }
             }
-            CalendarIntent::JoinEvent {
-                event_id: _,
-                join_url,
-            } => cx.open_url(&join_url),
+            CalendarIntent::JoinEvent { event_id, join_url } => {
+                let is_teams_meeting = join_url.starts_with("https://")
+                    && (join_url.contains("teams.microsoft.com/")
+                        || join_url.contains("teams.cloud.microsoft/"));
+                if is_teams_meeting {
+                    let title = self
+                        .calendar
+                        .read(cx)
+                        .events
+                        .iter()
+                        .find(|event| event.event_id == event_id)
+                        .map(|event| event.title.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "Reunião".to_owned());
+                    self.open_prejoin_for_realtime_meeting(
+                        title,
+                        join_url,
+                        self.meeting_camera_enabled,
+                        cx,
+                    );
+                } else {
+                    cx.open_url(&join_url);
+                }
+            }
             CalendarIntent::OpenConversation(chat_id) => {
                 self.page = NavigationTarget::Chat;
                 Pin::new(&mut self.backend).select_chat(chat_id);
@@ -820,21 +844,22 @@ impl AppRoot {
     }
 
     pub(super) fn begin_instant_meeting(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.restore_meeting_prejoin(cx) {
+            return;
+        }
         let title = if title.trim().is_empty() {
             crate::ui::i18n::tr(self.locale, "calls.meetingUntitled", "Untitled meeting")
                 .to_string()
         } else {
             title
         };
-        if self.meeting_prejoin_window.is_none() {
-            self.meeting.update(cx, |view, cx| {
-                let prejoin = view.prejoin();
-                prejoin.update(cx, |prejoin, cx| {
-                    prejoin.reset_for_new_window();
-                    cx.notify();
-                });
+        self.meeting.update(cx, |view, cx| {
+            let prejoin = view.prejoin();
+            prejoin.update(cx, |prejoin, cx| {
+                prejoin.reset_for_new_window();
+                cx.notify();
             });
-        }
+        });
         self.pending_meeting_action = Some(PendingMeetingAction::Prejoin);
         self.meeting_join_url.clear();
         self.meeting_data_json = "{}".into();

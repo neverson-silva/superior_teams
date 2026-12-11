@@ -5,10 +5,11 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
@@ -657,8 +658,44 @@ pub struct MeetingCall {
 }
 
 impl MeetingCall {
+    #[allow(clippy::too_many_arguments)]
     pub async fn join(
         auth: AuthService,
+        join_url: &str,
+        meeting_data: Option<Value>,
+        audio_mode: &str,
+        camera_enabled: bool,
+        camera_device_id: Option<String>,
+        microphone_enabled: bool,
+        microphone_device_id: Option<String>,
+        speaker_device_id: Option<String>,
+    ) -> Result<Self, AppError> {
+        let operation = crate::startup_trace::next_operation("meeting-join");
+        Self::join_with_hub(
+            auth,
+            crate::infrastructure::remote::teams::AuthzRegionCache::new(),
+            None,
+            crate::startup_trace::generation(),
+            &operation,
+            join_url,
+            meeting_data,
+            audio_mode,
+            camera_enabled,
+            camera_device_id,
+            microphone_enabled,
+            microphone_device_id,
+            speaker_device_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn join_with_hub(
+        auth: AuthService,
+        authz_cache: crate::infrastructure::remote::teams::AuthzRegionCache,
+        realtime_hub: Option<crate::infrastructure::remote::teams_realtime::RealtimeHubHandle>,
+        generation: u64,
+        operation: &str,
         join_url: &str,
         meeting_data: Option<Value>,
         audio_mode: &str,
@@ -681,12 +718,31 @@ impl MeetingCall {
             ));
         }
 
-        let mut realtime = MeetingRealtime::open(auth.clone()).await?;
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let route_prefix = format!("callAgent/{call_id}/");
+        let realtime = trace_meeting_phase(
+            generation,
+            operation,
+            "realtime_connect",
+            MeetingRealtime::open_multiplexed_or_dedicated(
+                auth.clone(),
+                authz_cache,
+                realtime_hub,
+                route_prefix,
+            ),
+        )
+        .await?;
         let graph_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
             .build()
             .map_err(|error| AppError::new("meeting_http", error.to_string()))?;
-        let identity = load_identity(&auth, &graph_client).await?;
+        let identity = trace_meeting_phase(
+            generation,
+            operation,
+            "identity_lookup",
+            load_identity(&auth, &graph_client),
+        )
+        .await?;
         let participant = MeetingParticipant {
             mri: format!("8:orgid:{}", identity.id),
             display_name: identity.display_name,
@@ -694,57 +750,109 @@ impl MeetingCall {
             participant_id: uuid::Uuid::new_v4().to_string(),
             language_id: "en-gb".into(),
         };
-        let call_id = uuid::Uuid::new_v4().to_string();
         let callbacks = CallbackLinks::new(&realtime.surl, &call_id);
-        let client = TeamsSignalingClient::new(auth.clone());
+        let client = TeamsSignalingClient::with_trace(
+            auth.clone(),
+            generation,
+            operation.to_owned(),
+        );
 
-        let mut target = resolve_target(
-            &client,
-            &participant,
-            &callbacks,
-            meeting_data.as_ref(),
-            join_url,
+        let mut target = trace_meeting_phase(
+            generation,
+            operation,
+            "resolve_target",
+            resolve_target(
+                &client,
+                &participant,
+                &callbacks,
+                meeting_data.as_ref(),
+                join_url,
+            ),
         )
         .await?;
         if target.meeting_data.is_none() {
             target.meeting_data = meeting_data.clone();
         }
 
-        let mut conversation = client
-            .post_json(
-                EP_CONV,
-                meeting_protocol::subscribe_body(&participant, &callbacks, &target),
-            )
-            .await
-            .and_then(|body| meeting_protocol::conversation_from(&body).map_err(protocol_error))?;
+        let mut conversation = trace_meeting_phase(
+            generation,
+            operation,
+            "subscribe_conversation",
+            async {
+                client
+                    .post_json(
+                        EP_CONV,
+                        meeting_protocol::subscribe_body(&participant, &callbacks, &target),
+                    )
+                    .await
+                    .and_then(|body| {
+                        meeting_protocol::conversation_from(&body).map_err(protocol_error)
+                    })
+            },
+        )
+        .await?;
 
-        let mut peer = open_rtc_peer(&auth).await?;
-        let audio_track = peer
-            .add_track("main-audio", "audio", Codec::Opus)
-            .await
-            .map_err(|error| AppError::new("meeting_audio_track", error.to_string()))?;
-        let camera_track = peer
-            .add_track("main-video", "camera", Codec::H264)
-            .await
-            .map_err(|error| AppError::new("meeting_camera_track", error.to_string()))?;
-        for _ in 2..=10 {
-            peer.add_video_receiver()
+        let mut peer = open_rtc_peer(&auth, generation, operation).await?;
+        let audio_track = trace_meeting_phase(
+            generation,
+            operation,
+            "audio_track_setup",
+            async {
+                peer.add_track("main-audio", "audio", Codec::Opus)
+                    .await
+                    .map_err(|error| AppError::new("meeting_audio_track", error.to_string()))
+            },
+        )
+        .await?;
+        let camera_track = trace_meeting_phase(
+            generation,
+            operation,
+            "camera_track_setup",
+            async {
+                peer.add_track("main-video", "camera", Codec::H264)
+                    .await
+                    .map_err(|error| AppError::new("meeting_camera_track", error.to_string()))
+            },
+        )
+        .await?;
+        trace_meeting_phase(generation, operation, "video_receiver_setup", async {
+            for _ in 2..=10 {
+                peer.add_video_receiver().await.map_err(|error| {
+                    AppError::new("meeting_video_receiver", error.to_string())
+                })?;
+            }
+            Ok(())
+        })
+        .await?;
+        let screen_track = trace_meeting_phase(
+            generation,
+            operation,
+            "screen_track_setup",
+            async {
+                peer.add_track("applicationsharing-video", "screen", Codec::H264)
+                    .await
+                    .map_err(|error| AppError::new("meeting_share_track", error.to_string()))
+            },
+        )
+        .await?;
+        trace_meeting_phase(generation, operation, "data_channel_setup", async {
+            peer.create_channel("main-channel")
                 .await
-                .map_err(|error| AppError::new("meeting_video_receiver", error.to_string()))?;
-        }
-        let screen_track = peer
-            .add_track("applicationsharing-video", "screen", Codec::H264)
-            .await
-            .map_err(|error| AppError::new("meeting_share_track", error.to_string()))?;
-        let _channel = peer
-            .create_channel("main-channel")
-            .await
-            .map_err(|error| AppError::new("meeting_data_channel", error.to_string()))?;
+                .map_err(|error| AppError::new("meeting_data_channel", error.to_string()))
+        })
+        .await?;
 
-        let browser_offer = peer
-            .create_offer()
-            .await
-            .map_err(|error| AppError::new("meeting_offer", error.to_string()))?;
+        let browser_offer = trace_meeting_phase(
+            generation,
+            operation,
+            "offer_creation",
+            async {
+                peer.create_offer()
+                    .await
+                    .map_err(|error| AppError::new("meeting_offer", error.to_string()))
+            },
+        )
+        .await?;
         let plan = OfferPlan {
             screen_share_mids: vec!["11".into()],
             gallery_mids: (2..=10).map(|mid| mid.to_string()).collect(),
@@ -762,8 +870,11 @@ impl MeetingCall {
             // streams even with the local camera disabled.
             vec!["Audio".to_owned(), "Video".to_owned()]
         };
-        let join_response = client
-            .post_json(
+        let join_response = trace_meeting_phase(
+            generation,
+            operation,
+            "teams_join_request",
+            client.post_json(
                 &conversation.controller,
                 meeting_protocol::join_body(
                     &participant,
@@ -773,8 +884,9 @@ impl MeetingCall {
                     &media_leg,
                     &modalities,
                 ),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         if let Ok(joined) = meeting_protocol::conversation_from(&join_response) {
             let mut links = conversation.links.clone();
             links.extend(joined.links);
@@ -1932,29 +2044,42 @@ struct GraphIdentity {
     display_name: String,
 }
 
-async fn open_rtc_peer(auth: &AuthService) -> Result<RtcPeer, AppError> {
-    let relay = fetch_relay_grant(auth).await?;
-    let route = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
-    route
-        .connect(relay.server)
-        .await
-        .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
-    let mut local = route
-        .local_addr()
-        .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
-    local.set_port(0);
-    drop(route);
-    timeout(Duration::from_secs(15), RtcPeer::bind_relay(local, relay))
-        .await
-        .map_err(|_| {
-            AppError::new(
-                "meeting_relay_timeout",
-                "A alocação TURN do Teams excedeu 15 segundos.",
-            )
-        })?
-        .map_err(|error| AppError::new("meeting_relay", error.to_string()))
+async fn open_rtc_peer(
+    auth: &AuthService,
+    generation: u64,
+    operation: &str,
+) -> Result<RtcPeer, AppError> {
+    let relay = trace_meeting_phase(
+        generation,
+        operation,
+        "turn_credentials",
+        fetch_relay_grant(auth),
+    )
+    .await?;
+    trace_meeting_phase(generation, operation, "turn_allocation", async {
+        let route = UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
+        route
+            .connect(relay.server)
+            .await
+            .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
+        let mut local = route
+            .local_addr()
+            .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
+        local.set_port(0);
+        drop(route);
+        timeout(Duration::from_secs(15), RtcPeer::bind_relay(local, relay))
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    "meeting_relay_timeout",
+                    "A alocação TURN do Teams excedeu 15 segundos.",
+                )
+            })?
+            .map_err(|error| AppError::new("meeting_relay", error.to_string()))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2014,6 +2139,38 @@ fn protocol_error(error: meeting_protocol::MeetingProtocolError) -> AppError {
     AppError::new("meeting_protocol", error.to_string())
 }
 
+async fn trace_meeting_phase<T, F>(
+    generation: u64,
+    operation: &str,
+    phase: &str,
+    future: F,
+) -> Result<T, AppError>
+where
+    F: Future<Output = Result<T, AppError>>,
+{
+    let started = StdInstant::now();
+    let result = future.await;
+    let elapsed_us = started.elapsed().as_micros();
+    match &result {
+        Ok(_) => crate::startup_trace::event(
+            "meeting_phase",
+            generation,
+            operation,
+            &format!("phase={phase} elapsed_us={elapsed_us} outcome=ok"),
+        ),
+        Err(error) => crate::startup_trace::event(
+            "meeting_phase",
+            generation,
+            operation,
+            &format!(
+                "phase={phase} elapsed_us={elapsed_us} outcome=error error_code={}",
+                error.code
+            ),
+        ),
+    }
+    result
+}
+
 fn callback_kind(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("callAgent/")?;
     let parts = rest.trim_end_matches('/').split('/').collect::<Vec<_>>();
@@ -2024,6 +2181,8 @@ struct TeamsSignalingClient {
     auth: AuthService,
     http: reqwest::Client,
     chain_id: String,
+    trace: Option<(u64, String)>,
+    request_sequence: AtomicU64,
 }
 
 impl TeamsSignalingClient {
@@ -2035,18 +2194,83 @@ impl TeamsSignalingClient {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             chain_id: uuid::Uuid::new_v4().to_string(),
+            trace: None,
+            request_sequence: AtomicU64::new(1),
+        }
+    }
+
+    fn with_trace(auth: AuthService, generation: u64, operation: String) -> Self {
+        let mut client = Self::new(auth);
+        client.trace = Some((generation, operation));
+        client
+    }
+
+    fn trace_phase(&self, phase: &str, started: StdInstant, outcome: &str, error_code: &str) {
+        if let Some((generation, operation)) = &self.trace {
+            crate::startup_trace::event(
+                "meeting_phase",
+                *generation,
+                operation,
+                &format!(
+                    "phase={phase} elapsed_us={} outcome={outcome} error_code={error_code}",
+                    started.elapsed().as_micros()
+                ),
+            );
+        }
+    }
+
+    fn trace_http_request(
+        &self,
+        request: u64,
+        endpoint: &str,
+        attempt: u8,
+        status: Option<u16>,
+        started: StdInstant,
+        outcome: &str,
+    ) {
+        if let Some((generation, operation)) = &self.trace {
+            crate::startup_trace::event(
+                "meeting_signaling_http",
+                *generation,
+                operation,
+                &format!(
+                    "request={request} endpoint={endpoint} attempt={attempt} status={} elapsed_us={} outcome={outcome}",
+                    status.map_or_else(|| "none".to_owned(), |status| status.to_string()),
+                    started.elapsed().as_micros()
+                ),
+            );
         }
     }
 
     async fn post_json(&self, url: &str, body: Value) -> Result<Value, AppError> {
         let routed = routed_url(url)?;
-        let mut token = self
-            .auth
-            .access_token(IC3_RESOURCE, IC3_SCOPE)
-            .await
-            .map_err(|error| AppError::new("meeting_signaling_auth", error.message))?;
+        let request = self.request_sequence.fetch_add(1, Ordering::Relaxed);
+        let endpoint = if url == EP_CONV {
+            "epconv"
+        } else {
+            "meeting_controller"
+        };
+        let token_started = StdInstant::now();
+        let mut token = match self.auth.access_token(IC3_RESOURCE, IC3_SCOPE).await {
+            Ok(token) => {
+                self.trace_phase("signaling_access_token", token_started, "ok", "none");
+                token
+            }
+            Err(error) => {
+                self.trace_phase(
+                    "signaling_access_token",
+                    token_started,
+                    "error",
+                    "meeting_signaling_auth",
+                );
+                return Err(AppError::new("meeting_signaling_auth", error.message));
+            }
+        };
         for attempt in 0..2 {
-            let response = self.http.post(&routed)
+            let started = StdInstant::now();
+            let response = match self
+                .http
+                .post(&routed)
                 .bearer_auth(&token)
                 .header("X-Microsoft-Skype-Chain-ID", &self.chain_id)
                 .header("X-Microsoft-Skype-Message-ID", uuid::Uuid::new_v4().to_string())
@@ -2057,21 +2281,82 @@ impl TeamsSignalingClient {
                 .header("X-MS-Migration", "True")
                 .header("content-type", "application/json")
                 .json(&body)
-                .send().await.map_err(|error| AppError::new("meeting_signaling", error.to_string()))?;
-            if response.status().as_u16() == 401 && attempt == 0 {
-                token = self
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    self.trace_http_request(
+                        request,
+                        endpoint,
+                        attempt as u8,
+                        None,
+                        started,
+                        "transport_error",
+                    );
+                    return Err(AppError::new("meeting_signaling", error.to_string()));
+                }
+            };
+            let status = response.status();
+            if status.as_u16() == 401 && attempt == 0 {
+                self.trace_http_request(
+                    request,
+                    endpoint,
+                    attempt as u8,
+                    Some(status.as_u16()),
+                    started,
+                    "refresh_token",
+                );
+                let refresh_started = StdInstant::now();
+                token = match self
                     .auth
                     .refresh_access_token(IC3_RESOURCE, IC3_SCOPE)
                     .await
-                    .map_err(|error| AppError::new("meeting_signaling_auth", error.message))?;
+                {
+                    Ok(token) => {
+                        self.trace_phase(
+                            "signaling_refresh_token",
+                            refresh_started,
+                            "ok",
+                            "none",
+                        );
+                        token
+                    }
+                    Err(error) => {
+                        self.trace_phase(
+                            "signaling_refresh_token",
+                            refresh_started,
+                            "error",
+                            "meeting_signaling_auth",
+                        );
+                        return Err(AppError::new("meeting_signaling_auth", error.message));
+                    }
+                };
                 continue;
             }
-            let status = response.status();
-            let text = response
-                .text()
-                .await
-                .map_err(|error| AppError::new("meeting_signaling", error.to_string()))?;
+            let text = match response.text().await {
+                Ok(text) => text,
+                Err(error) => {
+                    self.trace_http_request(
+                        request,
+                        endpoint,
+                        attempt as u8,
+                        Some(status.as_u16()),
+                        started,
+                        "body_error",
+                    );
+                    return Err(AppError::new("meeting_signaling", error.to_string()));
+                }
+            };
             if !status.is_success() {
+                self.trace_http_request(
+                    request,
+                    endpoint,
+                    attempt as u8,
+                    Some(status.as_u16()),
+                    started,
+                    "http_error",
+                );
                 let excerpt = text.chars().take(240).collect::<String>();
                 return Err(AppError::new(
                     "meeting_signaling",
@@ -2079,14 +2364,43 @@ impl TeamsSignalingClient {
                 ));
             }
             if text.trim().is_empty() {
+                self.trace_http_request(
+                    request,
+                    endpoint,
+                    attempt as u8,
+                    Some(status.as_u16()),
+                    started,
+                    "ok_empty_body",
+                );
                 return Ok(Value::Null);
             }
-            return serde_json::from_str(&text).map_err(|error| {
-                AppError::new(
-                    "meeting_signaling_response",
-                    format!("Resposta Teams inválida: {error}"),
-                )
-            });
+            return match serde_json::from_str(&text) {
+                Ok(value) => {
+                    self.trace_http_request(
+                        request,
+                        endpoint,
+                        attempt as u8,
+                        Some(status.as_u16()),
+                        started,
+                        "ok",
+                    );
+                    Ok(value)
+                }
+                Err(error) => {
+                    self.trace_http_request(
+                        request,
+                        endpoint,
+                        attempt as u8,
+                        Some(status.as_u16()),
+                        started,
+                        "invalid_json",
+                    );
+                    Err(AppError::new(
+                        "meeting_signaling_response",
+                        format!("Resposta Teams inválida: {error}"),
+                    ))
+                }
+            };
         }
         Err(AppError::new(
             "meeting_signaling_auth",

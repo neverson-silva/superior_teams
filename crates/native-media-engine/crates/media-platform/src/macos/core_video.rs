@@ -135,14 +135,16 @@ impl MacCoreVideoPixelBuffer {
             .map_err(|_| VideoIoError::InvalidRequest("preview dimensions overflow".into()))?;
         let height_usize = usize::try_from(height)
             .map_err(|_| VideoIoError::InvalidRequest("preview dimensions overflow".into()))?;
-        let status =
-            unsafe { CVPixelBufferLockBaseAddress(&self.pixel_buffer, CVPixelBufferLockFlags(0)) };
+        let status = unsafe {
+            CVPixelBufferLockBaseAddress(&self.pixel_buffer, CVPixelBufferLockFlags::ReadOnly)
+        };
         if status != 0 {
             return Err(VideoIoError::Adapter(format!(
                 "Core Video could not lock preview pixels (status {status})"
             )));
         }
-        let _lock = PixelBufferBaseAddressLock(&self.pixel_buffer);
+        let _lock =
+            PixelBufferBaseAddressLock(&self.pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
         if CVPixelBufferGetWidth(&self.pixel_buffer) < width_usize
             || CVPixelBufferGetHeight(&self.pixel_buffer) < height_usize
         {
@@ -295,12 +297,12 @@ impl MacCoreVideoPixelBuffer {
     }
 }
 
-struct PixelBufferBaseAddressLock<'a>(&'a CVPixelBuffer);
+struct PixelBufferBaseAddressLock<'a>(&'a CVPixelBuffer, CVPixelBufferLockFlags);
 
 impl Drop for PixelBufferBaseAddressLock<'_> {
     fn drop(&mut self) {
         unsafe {
-            CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags(0));
+            CVPixelBufferUnlockBaseAddress(self.0, self.1);
         }
     }
 }

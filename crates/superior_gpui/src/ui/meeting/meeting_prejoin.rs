@@ -1,7 +1,7 @@
 use crate::ui::{
-    assets::{app_rail_image, fluent_icon, image as app_image},
+    assets::{fluent_icon, image as app_image},
     chat::avatar_image_source,
-    i18n::{Locale, tr},
+    i18n::{Locale, localize_backend_text, tr},
     shared::StyledToolTip,
     theme::{Theme, ThemeVariant},
 };
@@ -1172,7 +1172,7 @@ impl Render for MeetingPrejoin {
         };
         let effects_label: String = match self.background_choice.as_str() {
             "none" | "" => String::new(),
-            "blur" => tr(self.locale, "meeting.backgroundSelectedBlur", "Desfoque").to_string(),
+            "blur" => tr(self.locale, "meeting.backgroundSelectedBlur", "Borrar fundo").to_string(),
             "custom" => tr(
                 self.locale,
                 "meeting.backgroundCustom",
@@ -1320,28 +1320,13 @@ impl Render for MeetingPrejoin {
             .child(
                 div()
                     .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(20.))
-                            .flex_none()
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .child(app_image("logo_st.png", 20.)),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .text_size(px(12.))
-                            .text_ellipsis()
-                            .child(format!(
-                                "{} | {}",
-                                tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
-                                self.meeting_title
-                            )),
-                    ),
+                    .text_size(px(12.))
+                    .text_ellipsis()
+                    .child(format!(
+                        "{} | {}",
+                        tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
+                        self.meeting_title
+                    )),
             );
 
         let camera_panel = div()
@@ -1736,7 +1721,7 @@ impl Render for MeetingPrejoin {
             .flex_col()
             .items_center()
             .gap(px(5.))
-            .child(app_rail_image("Teams", 26., theme.text))
+            .child(app_image("logo_st.png", 48.))
             .child(
                 div()
                     .text_size(px(19.))
@@ -1862,7 +1847,7 @@ impl Render for MeetingPrejoin {
                         .text_right()
                         .text_size(px(12.))
                         .text_color(rgb(theme.danger))
-                        .child(self.join_issue.clone()),
+                        .child(localize_backend_text(self.locale, &self.join_issue)),
                 )
             });
 

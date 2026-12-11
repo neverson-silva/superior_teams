@@ -71,7 +71,7 @@ impl Database {
                 &format!(
                     "SELECT COUNT(*) FROM messages m
                      JOIN conversations c ON c.id=m.chat_id
-                     WHERE c.is_hidden=0 AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1)
+                     WHERE c.is_hidden=0 AND c.is_hidden_by_provider=0 AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1)
                        AND {filter} AND m.delivery_state='sent'
                        AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
                        AND (?2 IS NULL OR instr(m.search_sender_name,?2)>0)
@@ -134,7 +134,7 @@ impl Database {
                 let mut statement = connection.prepare(&format!(
                     "SELECT m.chat_id,m.id FROM messages m
                      JOIN conversations c ON c.id=m.chat_id
-                     WHERE ({predicate}) AND c.is_hidden=0
+                     WHERE ({predicate}) AND c.is_hidden=0 AND c.is_hidden_by_provider=0
                        AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1)
                        AND m.delivery_state='sent' AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
                        AND (?{sender_param} IS NULL OR instr(m.search_sender_name,?{sender_param})>0)
@@ -164,7 +164,7 @@ impl Database {
                     .join(",");
                 let values = chat_ids.into_iter().map(Value::Text).collect::<Vec<_>>();
                 let mut statement = connection.prepare(&format!(
-                    "SELECT id,title,chat_type,is_hidden FROM conversations WHERE id IN ({placeholders})"
+                    "SELECT id,title,chat_type,(is_hidden OR is_hidden_by_provider) FROM conversations WHERE id IN ({placeholders})"
                 ))?;
                 statement
                     .query_map(params_from_iter(values), |row| {
@@ -200,7 +200,7 @@ impl Database {
             let sql = format!("SELECT m.id, m.chat_id, m.sender_name, substr(m.body, 1, 500), m.created_at, m.is_mine
                  FROM messages AS m
                  WHERE m.chat_id=?1 AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
-                   AND EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.chat_id AND c.is_hidden=0)
+                   AND EXISTS (SELECT 1 FROM conversations c WHERE c.id=m.chat_id AND c.is_hidden=0 AND c.is_hidden_by_provider=0)
                    AND (instr(m.search_body, ?2) > 0 OR instr(m.search_content_json, ?2) > 0 OR instr(m.search_sender_name, ?2) > 0)
                    AND (?3='' OR instr(m.search_sender_name, ?3) > 0)
                    AND (?4='' OR m.created_at >= ?4) AND (?5='' OR m.created_at < ?5)
@@ -448,7 +448,7 @@ impl Database {
                         (EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{{}}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))
                  FROM messages m
                  JOIN conversations c ON c.id=m.chat_id
-                 WHERE c.is_hidden=0 AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1) AND {filter}
+                 WHERE c.is_hidden=0 AND c.is_hidden_by_provider=0 AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1) AND {filter}
                    AND m.delivery_state='sent' AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
                    AND (?4 IS NULL OR instr(m.search_sender_name,?4)>0)
                    AND (?5 IS NULL OR m.created_at>=?5)

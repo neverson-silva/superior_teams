@@ -380,11 +380,13 @@ impl ChatView {
             0.
         })
         .min(max_width);
+        let message_image_cache = self.message_image_cache.clone();
         let body = body_view
-            .render_with_image_media(
+            .render_with_parsed_media_in_cache(
                 cx,
                 self.selected_chat_id(),
-                &self.message_media_json,
+                &self.message_media,
+                message_image_cache,
                 |this, url, _| this.emit(ChatAction::OpenExternalUrl { url }),
                 |this, user_id, display_name, _| {
                     this.emit(ChatAction::OpenProfile {
