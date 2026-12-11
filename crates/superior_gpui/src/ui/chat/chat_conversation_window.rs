@@ -1,7 +1,5 @@
 use super::message_attachment_preview_dialog::MessageAttachmentPreviewDialog;
-use super::{
-    ChatMessage, MessageAttachmentPreviewRequest, ProtectedMessageImageRequest,
-};
+use super::{ChatMessage, MessageAttachmentPreviewRequest, ProtectedMessageImageRequest};
 use crate::ui::{
     i18n::{Locale, tr},
     teams::TeamTextArea,
@@ -29,14 +27,7 @@ pub struct DetachedChatApp {
 
 #[derive(Clone, Debug)]
 pub enum ChatConversationWindowIntent {
-    MessagesChanged {
-        chat_title: String,
-        snapshot: Vec<ChatMessage>,
-        added_message: ChatMessage,
-    },
-    ClosedForChat {
-        chat_id: String,
-    },
+    MessageAdded(ChatMessage),
     OpenExternalUrl {
         url: String,
     },
@@ -57,10 +48,10 @@ pub enum ChatConversationWindowIntent {
     },
 }
 
-type IntentHandler = Rc<dyn Fn(ChatConversationWindowIntent)>;
+type IntentHandler = Rc<dyn Fn(ChatConversationWindowIntent, &mut Context<ChatConversationWindow>)>;
 
-/// Detached conversation window with local demo state. The parent supplies the
-/// initial snapshots and receives message changes through the typed handler.
+/// Detached conversation window with local demo state. The parent supplies its
+/// initial timeline and receives new messages through the typed handler.
 pub struct ChatConversationWindow {
     pub theme: Theme,
     pub locale: Locale,
@@ -134,7 +125,7 @@ impl ChatConversationWindow {
         locale: Locale,
         id: impl Into<String>,
         title: impl Into<String>,
-        on_intent: impl Fn(ChatConversationWindowIntent) + 'static,
+        on_intent: impl Fn(ChatConversationWindowIntent, &mut Context<Self>) + 'static,
     ) -> Self {
         let mut view = Self::new(theme, locale, id, title);
         view.on_intent = Some(Rc::new(on_intent));
@@ -143,7 +134,7 @@ impl ChatConversationWindow {
 
     pub fn set_action_handler(
         &mut self,
-        on_intent: impl Fn(ChatConversationWindowIntent) + 'static,
+        on_intent: impl Fn(ChatConversationWindowIntent, &mut Context<Self>) + 'static,
     ) {
         self.on_intent = Some(Rc::new(on_intent));
     }
@@ -217,15 +208,9 @@ impl ChatConversationWindow {
         self.apps = apps;
     }
 
-    pub fn notify_closed(&self) {
-        self.emit(ChatConversationWindowIntent::ClosedForChat {
-            chat_id: self.chat_id.clone(),
-        });
-    }
-
-    fn emit(&self, intent: ChatConversationWindowIntent) {
+    fn emit(&self, intent: ChatConversationWindowIntent, cx: &mut Context<Self>) {
         if let Some(handler) = &self.on_intent {
-            handler(intent);
+            handler(intent, cx);
         }
     }
 
@@ -235,11 +220,7 @@ impl ChatConversationWindow {
             return;
         }
         let message = ChatMessage {
-            id: format!(
-                "detached-{}-{}",
-                chrono::Local::now().timestamp_millis(),
-                self.messages.len()
-            ),
+            id: format!("detached-{}", uuid::Uuid::new_v4()),
             created_at: chrono::Utc::now().to_rfc3339(),
             sender_id: String::new(),
             author: tr(self.locale, "chat-preview.you", "Você").to_string(),
@@ -259,11 +240,7 @@ impl ChatConversationWindow {
         self.messages.push(message.clone());
         self.message_scroll_handle
             .scroll_to_item(self.messages.len().saturating_sub(1));
-        self.emit(ChatConversationWindowIntent::MessagesChanged {
-            chat_title: self.chat_title.clone(),
-            snapshot: self.messages.clone(),
-            added_message: message,
-        });
+        self.emit(ChatConversationWindowIntent::MessageAdded(message), cx);
         self.draft.clear();
         self.important_draft = false;
         self.emoji_open = false;
@@ -446,14 +423,17 @@ impl Render for ChatConversationWindow {
                 &self.chat_id,
                 &self.message_media_json,
                 |this, url, cx| {
-                    this.emit(ChatConversationWindowIntent::OpenExternalUrl { url });
+                    this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
                     cx.notify();
                 },
                 |this, user_id, display_name, cx| {
-                    this.emit(ChatConversationWindowIntent::OpenProfile {
-                        user_id,
-                        display_name,
-                    });
+                    this.emit(
+                        ChatConversationWindowIntent::OpenProfile {
+                            user_id,
+                            display_name,
+                        },
+                        cx,
+                    );
                     cx.notify();
                 },
                 |this, message_id, cx| {
@@ -464,15 +444,21 @@ impl Render for ChatConversationWindow {
                     if let Some(dialog) = &this.preview_dialog {
                         dialog.update(cx, |view, cx| view.open(request.clone(), cx));
                     } else {
-                        this.emit(ChatConversationWindowIntent::OpenAttachmentPreview { request });
+                        this.emit(
+                            ChatConversationWindowIntent::OpenAttachmentPreview { request },
+                            cx,
+                        );
                     }
                     cx.notify();
                 },
                 |this, request, cx| {
-                    this.emit(ChatConversationWindowIntent::LoadMessageImage {
-                        request,
-                        retry: true,
-                    });
+                    this.emit(
+                        ChatConversationWindowIntent::LoadMessageImage {
+                            request,
+                            retry: true,
+                        },
+                        cx,
+                    );
                     cx.notify();
                 },
             )
@@ -873,6 +859,7 @@ impl Render for ChatConversationWindow {
             .flex()
             .flex_col()
             .size_full()
+            .font(crate::ui::theme::application_ui_font())
             .bg(rgb(t.surface))
             .text_color(rgb(t.text))
             .child(
@@ -1088,7 +1075,8 @@ fn render_composer(
     let rail_inset = crate::ui::theme::chat_layout::rail_inset(panel_width);
     let left_inset = rail_inset
         + if panel_width >= 384. {
-            crate::ui::theme::chat_layout::AVATAR_SIZE + crate::ui::theme::chat_layout::AVATAR_GUTTER
+            crate::ui::theme::chat_layout::AVATAR_SIZE
+                + crate::ui::theme::chat_layout::AVATAR_GUTTER
         } else {
             0.
         };

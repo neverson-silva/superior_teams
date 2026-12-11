@@ -672,7 +672,7 @@ fn account_initials(name: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn mac_titlebar_double_click_action() -> String {
+pub(crate) fn mac_titlebar_double_click_action() -> String {
     let output = std::process::Command::new("/usr/bin/defaults")
         .args(["read", "-g", "AppleActionOnDoubleClick"])
         .output();

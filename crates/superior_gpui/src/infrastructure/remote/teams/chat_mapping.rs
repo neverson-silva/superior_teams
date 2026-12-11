@@ -149,6 +149,9 @@ impl GraphChat {
             .last_message_preview
             .as_ref()
             .and_then(|preview| preview.created_date_time.clone());
+        // The Graph /me/chats contract used here has no group-chat picture or
+        // custom-avatar presence field. Keep those unset; save_conversations
+        // preserves a picture and flag already learned from ChatSvc.
         Conversation {
             id: self.id,
             title,
@@ -159,6 +162,7 @@ impl GraphChat {
             is_active_meeting: None,
             chat_type: chat_type.into(),
             is_unread,
+            muted: false,
             avatar_members: members,
             has_custom_avatar: false,
             avatar_photo_ref: None,
@@ -274,5 +278,33 @@ impl GraphBody {
         } else {
             plain_text(content)
         }
+    }
+}
+
+#[cfg(test)]
+mod message_mapping_tests {
+    use super::*;
+    use crate::domain::message_content::MessageBlock;
+
+    #[test]
+    fn graph_html_text_is_mapped_once_and_body_remains_only_a_fallback() {
+        let graph_message: GraphMessage = serde_json::from_value(serde_json::json!({
+            "id": "synthetic-message-1",
+            "createdDateTime": "2026-12-10T12:00:00Z",
+            "messageType": "message",
+            "from": { "user": { "id": "sender-1", "displayName": "Fixture Sender" } },
+            "body": { "contentType": "html", "content": "<p>fixture text once</p>" }
+        }))
+        .expect("synthetic Graph message should deserialize");
+
+        let mapped = graph_message.into_domain("synthetic-chat", "other-user");
+
+        assert_eq!(mapped.body, "fixture text once");
+        assert_eq!(
+            mapped.content.blocks,
+            vec![MessageBlock::Text {
+                text: "fixture text once".into()
+            }]
+        );
     }
 }

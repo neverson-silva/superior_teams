@@ -29,7 +29,7 @@ impl AppRoot {
                     let query = self
                         .top_bar
                         .read_with(cx, |view, _| view.search_text.clone());
-                    let query = if self.backend_snapshot().auth_state == AUTHENTICATED {
+                    let query = if self.backend.rust().auth_state == AUTHENTICATED {
                         query
                     } else {
                         String::new()
@@ -37,6 +37,7 @@ impl AppRoot {
                     self.request_calendar_search(&query);
                     self.search_flyout
                         .update(cx, |view, cx| view.set_open(true, cx));
+                    self.request_global_message_search(0, cx);
                 }
                 TopBarIntent::SearchChanged {
                     query,
@@ -44,7 +45,7 @@ impl AppRoot {
                 } => {
                     let show_flyout = field_focused && !query.trim().is_empty();
                     if show_flyout {
-                        let search_query = if self.backend_snapshot().auth_state == AUTHENTICATED {
+                        let search_query = if self.backend.rust().auth_state == AUTHENTICATED {
                             query.as_str()
                         } else {
                             ""
@@ -58,7 +59,7 @@ impl AppRoot {
                         // suggestions visible, while clearing after Enter does
                         // not reopen a flyout that was already closed.
                         if show_flyout {
-                            view.open = true;
+                            view.set_open(true, cx);
                         }
                         cx.notify();
                     });
@@ -66,6 +67,7 @@ impl AppRoot {
                         view.query = query;
                         cx.notify();
                     });
+                    self.request_global_message_search(0, cx);
                 }
                 TopBarIntent::SearchAccepted(query) => {
                     self.search_results_visible = true;
@@ -85,6 +87,12 @@ impl AppRoot {
                 }
                 TopBarIntent::ProfileRequested => {
                     self.account_profile_open = !self.account_profile_open;
+                    if self.account_profile_open {
+                        self.account_action_page = None;
+                        self.account_menu.update(cx, |view, cx| view.open(cx));
+                    } else {
+                        self.account_menu.update(cx, |view, cx| view.close(cx));
+                    }
                 }
                 TopBarIntent::SettingsRequested => {
                     self.page = NavigationTarget::Settings;
@@ -102,6 +110,62 @@ impl AppRoot {
                 } => save_window_preferences_values(x, y, width, height, maximized),
                 TopBarIntent::ToggleWindowSize | TopBarIntent::MinimizeWindow => {}
                 TopBarIntent::CloseWindow => cx.quit(),
+            },
+            AppIntent::AccountMenu(intent) => match intent {
+                AccountMenuIntent::Close => {
+                    self.account_profile_open = false;
+                    self.account_action_page = None;
+                    self.account_menu.update(cx, |view, cx| view.close(cx));
+                }
+                AccountMenuIntent::Back => {
+                    self.account_action_page = None;
+                    self.account_menu.update(cx, |view, cx| view.close(cx));
+                }
+                AccountMenuIntent::OpenPage(_) => {}
+                AccountMenuIntent::SignOut => {
+                    self.account_profile_open = false;
+                    self.account_action_page = None;
+                    self.account_menu.update(cx, |view, cx| view.close(cx));
+                    Pin::new(&mut self.backend).sign_out();
+                }
+                AccountMenuIntent::ShowAccount => {
+                    cx.open_url("https://myaccount.microsoft.com/");
+                }
+                AccountMenuIntent::ConnectAnotherAccount => {
+                    self.account_profile_open = false;
+                    self.open_authentication_window(cx);
+                }
+                AccountMenuIntent::SetPresence {
+                    availability,
+                    duration,
+                } => {
+                    let page = self.account_menu.read(cx).page();
+                    self.account_action_page = Some(page);
+                    Pin::new(&mut self.backend).set_account_presence(availability, duration);
+                }
+                AccountMenuIntent::SetWorkLocation { location } => {
+                    self.account_action_page = Some(AccountMenuPage::WorkLocation);
+                    self.account_work_location = if location == "clear" {
+                        None
+                    } else {
+                        Some(location.clone())
+                    };
+                    let work_location = self.account_work_location.clone();
+                    self.account_menu
+                        .update(cx, |view, cx| view.set_work_location(work_location, cx));
+                    let today = Local::now().date_naive();
+                    let tomorrow = today.succ_opt().unwrap_or(today);
+                    let midnight = Local
+                        .from_local_datetime(&tomorrow.and_hms_opt(0, 0, 0).unwrap_or_default())
+                        .single()
+                        .unwrap_or_else(Local::now);
+                    let ends_at = (midnight - Duration::milliseconds(1)).to_rfc3339();
+                    Pin::new(&mut self.backend).set_account_work_location(location, Some(ends_at));
+                }
+                AccountMenuIntent::SetStatusMessage { message, duration } => {
+                    self.account_action_page = Some(AccountMenuPage::StatusMessage);
+                    Pin::new(&mut self.backend).set_account_status_message(message, duration);
+                }
             },
             AppIntent::Chat(action) => self.handle_chat(action, cx),
             AppIntent::UserProfileDialog(intent) => self.handle_user_profile_dialog(intent, cx),
@@ -144,7 +208,7 @@ impl AppRoot {
                     });
                 }
                 SearchIntent::QueryChanged(query) => {
-                    let search_query = if self.backend_snapshot().auth_state == AUTHENTICATED {
+                    let search_query = if self.backend.rust().auth_state == AUTHENTICATED {
                         query.as_str()
                     } else {
                         ""
@@ -155,7 +219,7 @@ impl AppRoot {
                         view.query = query.clone();
                         // `set_query` also emits this intent when Enter is
                         // accepted; Qt has already closed the flyout then.
-                        view.open = show_flyout;
+                        view.set_open(show_flyout, cx);
                         cx.notify();
                     });
                     self.search.update(cx, |view, cx| {
@@ -166,16 +230,21 @@ impl AppRoot {
                         view.search_text = query;
                         cx.notify();
                     });
+                    self.request_global_message_search(0, cx);
                 }
-                SearchIntent::CategoryChanged(_) | SearchIntent::FiltersChanged { .. } => {}
+                SearchIntent::CategoryChanged(_) | SearchIntent::FiltersChanged { .. } => {
+                    self.request_global_message_search(0, cx);
+                }
+                SearchIntent::MessagePage(offset) => self.request_global_message_search(offset, cx),
                 SearchIntent::OpenConversation { title } => {
                     self.open_conversation_title(&title, cx);
                 }
                 SearchIntent::OpenMessage {
+                    chat_id,
+                    message_id,
                     chat_title,
-                    message_index,
                 } => {
-                    self.open_message_result(&chat_title, message_index, cx);
+                    self.open_message_result(chat_id, message_id, Some(chat_title), cx);
                 }
                 SearchIntent::OpenPerson { display_name } => {
                     let person = fixture_search_people()
@@ -235,12 +304,13 @@ impl AppRoot {
                         view.search_text = query;
                         cx.notify();
                     });
+                    self.request_global_message_search(0, cx);
                 }
                 SearchFlyoutIntent::ShowAll(category) => {
                     let query = self
                         .top_bar
                         .read_with(cx, |view, _| view.search_text.clone());
-                    let search_query = if self.backend_snapshot().auth_state == AUTHENTICATED {
+                    let search_query = if self.backend.rust().auth_state == AUTHENTICATED {
                         query.as_str()
                     } else {
                         ""
@@ -252,8 +322,7 @@ impl AppRoot {
                         cx.notify();
                     });
                     self.search_results_visible = true;
-                    let state = self.backend_snapshot();
-                    self.update_search_results(&state, cx);
+                    self.request_global_message_search(0, cx);
                 }
                 SearchFlyoutIntent::OpenConversation(title) => {
                     self.open_conversation_title(&title, cx);
@@ -270,11 +339,14 @@ impl AppRoot {
                     });
                 }
                 SearchFlyoutIntent::OpenMessage {
+                    chat_id,
+                    message_id,
                     chat_title,
-                    message_index,
-                } => self.open_message_result(&chat_title, message_index, cx),
-                SearchFlyoutIntent::CategoryChanged(_)
-                | SearchFlyoutIntent::PositiveFeedback
+                } => self.open_message_result(chat_id, message_id, Some(chat_title), cx),
+                SearchFlyoutIntent::CategoryChanged(_) => {
+                    self.request_global_message_search(0, cx);
+                }
+                SearchFlyoutIntent::PositiveFeedback
                 | SearchFlyoutIntent::NegativeFeedback
                 | SearchFlyoutIntent::Dismissed => {}
             },
@@ -287,8 +359,8 @@ impl AppRoot {
             AppIntent::Settings(intent) => self.handle_settings(intent, cx),
             AppIntent::Startup(StartupIntent::Finished) => {
                 if !self.splash_finished && !self.splash_closing {
-                    let state = self.backend_snapshot();
-                    if state.auth_state == AUTHENTICATED && state.startup_ready {
+                    let backend = self.backend.rust();
+                    if backend.auth_state == AUTHENTICATED && backend.startup_ready {
                         self.splash_closing = true;
                         self.splash_exit_generation = self.splash_exit_generation.wrapping_add(1);
                         let generation = self.splash_exit_generation;
@@ -304,9 +376,10 @@ impl AppRoot {
                                     {
                                         return;
                                     }
-                                    let state = root.backend_snapshot();
+                                    let backend = root.backend.rust();
                                     root.splash_closing = false;
-                                    if state.auth_state == AUTHENTICATED && state.startup_ready {
+                                    if backend.auth_state == AUTHENTICATED && backend.startup_ready
+                                    {
                                         root.splash_finished = true;
                                     }
                                     root.sync_backend(cx);
@@ -398,6 +471,13 @@ impl AppRoot {
             },
         }
         if was_searching != self.search_results_visible {
+            if self.search_results_visible {
+                self.update_search_results(cx);
+            } else {
+                self.search.update(cx, |view, cx| {
+                    view.set_results(SearchResults::default(), cx)
+                });
+            }
             self.rail.update(cx, |view, cx| {
                 view.set_selection_visible(!self.search_results_visible, cx)
             });

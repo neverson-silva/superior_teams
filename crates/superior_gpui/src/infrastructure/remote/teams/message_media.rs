@@ -1,9 +1,10 @@
 use super::*;
 
 impl StartupData {
-    /// Fetches a protected image referenced by a real Graph chat message.
-    /// Tokens remain in Rust; only the validated image bytes and MIME type
-    /// cross the local cache boundary.
+    /// Fetches a supported image referenced by a real Graph chat message.
+    /// Protected Teams media uses the existing tokens; public Giphy and Tenor
+    /// media is restricted to those hosts. Only validated image bytes cross
+    /// the local cache boundary.
     pub async fn fetch_message_image(
         &self,
         chat_id: &str,
@@ -85,6 +86,19 @@ impl StartupData {
                 .send()
                 .await
                 .map_err(message_image_network_error),
+            MessageImageAuth::Public => {
+                let response = request(&self.media_http)
+                    .send()
+                    .await
+                    .map_err(message_image_network_error)?;
+                if !is_public_message_image_url(response.url()) {
+                    return Err(AppError::new(
+                        "chat_image_invalid",
+                        "O redirecionamento da imagem saiu dos domínios Giphy e Tenor.",
+                    ));
+                }
+                Ok(response)
+            }
         }
     }
 
@@ -405,6 +419,10 @@ pub(super) fn resolve_message_image_url(
                 )
             }
         }
+        "public" => (
+            validated_public_message_image_url(source_value)?.to_string(),
+            MessageImageAuth::Public,
+        ),
         _ => {
             return Err(AppError::new(
                 "chat_image_invalid",
@@ -494,6 +512,38 @@ pub(super) fn validated_teams_message_image_url(raw_url: &str) -> Result<Url, Ap
     Ok(url)
 }
 
+fn validated_public_message_image_url(raw_url: &str) -> Result<Url, AppError> {
+    let url = Url::parse(raw_url).map_err(|_| {
+        AppError::new(
+            "chat_image_invalid",
+            "O endereço público da imagem da conversa é inválido.",
+        )
+    })?;
+    if !is_public_message_image_url(&url) {
+        return Err(AppError::new(
+            "chat_image_invalid",
+            "O endereço da imagem não pertence ao Giphy ou ao Tenor.",
+        ));
+    }
+    Ok(url)
+}
+
+fn is_public_message_image_url(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    host == "giphy.com"
+        || host.ends_with(".giphy.com")
+        || host == "tenor.com"
+        || host.ends_with(".tenor.com")
+}
+
 pub(super) fn message_image_network_error(_: reqwest::Error) -> AppError {
     AppError::new(
         "chat_image_unavailable",
@@ -501,8 +551,39 @@ pub(super) fn message_image_network_error(_: reqwest::Error) -> AppError {
     )
 }
 
-pub(super) async fn read_message_image_response(
+/// Return an absent body when it exceeds the requested limit, including
+/// responses with no Content-Length. Callers retain their own MIME and status rules.
+pub(super) async fn read_bounded_media_body(
     mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > max_bytes - bytes.len() {
+            return Ok(None);
+        }
+        let needed = bytes.len() + chunk.len();
+        if needed > bytes.capacity() {
+            let capacity = bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(max_bytes);
+            bytes.reserve_exact(capacity - bytes.len());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) async fn read_message_image_response(
+    response: reqwest::Response,
 ) -> Result<(Vec<u8>, &'static str), AppError> {
     if !response.status().is_success() {
         let status = response.status();
@@ -543,21 +624,20 @@ pub(super) async fn read_message_image_response(
             "O serviço de imagens retornou um formato não suportado.",
         ));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| {
-        AppError::new(
-            "chat_image_unavailable",
-            "A resposta da imagem não pôde ser lida.",
-        )
-    })? {
-        if bytes.len().saturating_add(chunk.len()) > MESSAGE_IMAGE_MAX_BYTES {
-            return Err(AppError::new(
+    let bytes = read_bounded_media_body(response, MESSAGE_IMAGE_MAX_BYTES)
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "chat_image_unavailable",
+                "A resposta da imagem não pôde ser lida.",
+            )
+        })?
+        .ok_or_else(|| {
+            AppError::new(
                 "chat_image_invalid",
                 "A imagem da conversa excede o limite de 8 MB.",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+            )
+        })?;
     if bytes.is_empty() {
         return Err(AppError::new(
             "chat_image_invalid",

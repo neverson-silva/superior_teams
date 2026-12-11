@@ -60,6 +60,9 @@ impl AppRoot {
                 anchor_x,
                 anchor_y,
             } => {
+                self.calendar_event_dialog.update(cx, |view, cx| {
+                    view.dismiss_immediately(cx);
+                });
                 self.pending_calendar_context_date = Some(date);
                 if let Some(event) = self.find_calendar_event(&event_id, cx) {
                     self.calendar_context_menu.update(cx, |view, cx| {
@@ -170,6 +173,14 @@ impl AppRoot {
                 )
             })
             .collect::<Vec<_>>();
+        let attendee_photos = attendees
+            .iter()
+            .filter_map(|(name, _, email)| {
+                self.chat_profile_cache
+                    .photo_for_email(email)
+                    .map(|photo| (name.clone(), photo.clone()))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         let hidden = result
             .get("hiddenByEvent")
             .and_then(Value::as_bool)
@@ -206,6 +217,7 @@ impl AppRoot {
                     .iter()
                     .map(|(name, response, _)| (name.clone(), *response))
                     .collect();
+                view.event.attendee_photos = attendee_photos;
                 view.event.attendees_loading = false;
                 view.event.attendees_hidden = hidden;
                 view.event.attendees_truncated = truncated;
@@ -426,6 +438,9 @@ impl AppRoot {
         anchor: Option<(gpui::Pixels, gpui::Pixels, bool)>,
         cx: &mut Context<Self>,
     ) {
+        self.calendar_context_menu.update(cx, |view, cx| {
+            view.dismiss_immediately(cx);
+        });
         let event = self.find_calendar_event(event_id, cx);
         self.calendar_event_dialog.update(cx, |view, cx| {
             if let Some(event) = event {
@@ -811,6 +826,15 @@ impl AppRoot {
         } else {
             title
         };
+        if self.meeting_prejoin_window.is_none() {
+            self.meeting.update(cx, |view, cx| {
+                let prejoin = view.prejoin();
+                prejoin.update(cx, |prejoin, cx| {
+                    prejoin.reset_for_new_window();
+                    cx.notify();
+                });
+            });
+        }
         self.pending_meeting_action = Some(PendingMeetingAction::Prejoin);
         self.meeting_join_url.clear();
         self.meeting_data_json = "{}".into();

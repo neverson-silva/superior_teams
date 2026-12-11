@@ -15,6 +15,10 @@ impl StartupData {
             .value
             .into_iter()
             .enumerate()
+            .filter(|(_, chat)| {
+                !chat.chat_type.eq_ignore_ascii_case("oneOnOne")
+                    || !is_self_direct_chat(&chat.id, current_user_id)
+            })
             .map(|(index, chat)| chat.into_domain(current_user_id, index))
             .collect();
         let next_link = page

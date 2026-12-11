@@ -1,3 +1,6 @@
+use self::media::{
+    GifFrame, MediaLoad, PdfPage, decode_gif_frames, render_pdf_pages, trace_buffers,
+};
 use super::message_content_view::{MessageAttachmentPreviewRequest, MessageImageSourceRect};
 use crate::ui::{
     assets::fluent_icon,
@@ -7,7 +10,7 @@ use crate::ui::{
 };
 use gpui::{
     Animation, AnimationExt, Context, FocusHandle, Focusable, ImageSource, MouseButton, ObjectFit,
-    Render, Window, div, img, prelude::*, px, rgb, rgba,
+    Render, Subscription, Task, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use serde_json::Value;
 use std::{
@@ -15,10 +18,18 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
+use superiorteams_media_engine::{
+    AudioPlaybackBufferPort, BufferedAudioPlaybackSessionPort, ManagedMediaSession,
+    ManagedMediaSessionPort, NativeMediaEngine,
+};
+
+mod media;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageAttachmentPreviewDialogIntent {
@@ -30,8 +41,8 @@ type IntentHandler = Rc<dyn Fn(MessageAttachmentPreviewDialogIntent)>;
 /// Modal preview shell for message attachments.
 ///
 /// PDF pages, GIF frames, and local MP4/H.264 video are decoded on blocking
-/// workers. Symphonia and CPAL provide audio output; unsupported video
-/// containers and codecs return an explicit preview error.
+/// workers. Native media output and video decoding are provided by the local
+/// media engine; unsupported containers and codecs return an explicit preview error.
 pub struct MessageAttachmentPreviewDialog {
     pub theme: Theme,
     pub locale: Locale,
@@ -46,13 +57,11 @@ pub struct MessageAttachmentPreviewDialog {
     image_load_failed: bool,
     image_loader_enabled: bool,
     image_loader_generation: u64,
-    pdf_generation: u64,
-    pdf_path: Option<String>,
+    media_load: Option<MediaLoad>,
     pdf_pages: Vec<PdfPage>,
     pdf_loading: bool,
     pdf_error: Option<String>,
-    gif_generation: u64,
-    gif_clock_generation: u64,
+    gif_clock: Option<Task<()>>,
     gif_path: Option<String>,
     gif_frames: Vec<GifFrame>,
     gif_frame_index: usize,
@@ -80,22 +89,10 @@ pub struct MessageAttachmentPreviewDialog {
     video_audio_error: Option<String>,
     on_intent: Option<IntentHandler>,
     focus_handle: Option<FocusHandle>,
+    window_close: Option<Subscription>,
     was_visible: bool,
     closing: bool,
     transition_generation: u64,
-}
-
-#[derive(Clone)]
-struct PdfPage {
-    image: Arc<gpui::RenderImage>,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Clone)]
-struct GifFrame {
-    image: Arc<gpui::RenderImage>,
-    delay: Duration,
 }
 
 #[derive(Clone)]
@@ -127,13 +124,19 @@ impl ImageFrameRect {
 }
 
 struct AudioPlayback {
-    _stream: cpal::Stream,
-    samples: Arc<[f32]>,
-    position_samples: Arc<AtomicUsize>,
+    position_frames: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    commands: mpsc::Sender<AudioPlaybackCommand>,
+    worker: Option<thread::JoinHandle<()>>,
+    duration_ms: u64,
     sample_rate: u32,
-    channels: usize,
+}
+
+enum AudioPlaybackCommand {
+    SetPlaying(bool),
+    Seek(u64),
+    Stop,
 }
 
 impl AudioPlayback {
@@ -142,17 +145,12 @@ impl AudioPlayback {
     }
 
     fn position_ms(&self) -> u64 {
-        let sample = self
-            .position_samples
-            .load(Ordering::Acquire)
-            .min(self.samples.len());
-        let frames = sample / self.channels.max(1);
+        let frames = self.position_frames.load(Ordering::Acquire);
         (frames as u128 * 1_000 / u128::from(self.sample_rate.max(1))) as u64
     }
 
     fn duration_ms(&self) -> u64 {
-        let frames = self.samples.len() / self.channels.max(1);
-        (frames as u128 * 1_000 / u128::from(self.sample_rate.max(1))) as u64
+        self.duration_ms
     }
 
     fn set_playing(&self, playing: bool) {
@@ -160,19 +158,28 @@ impl AudioPlayback {
             self.seek_ms(0);
         }
         self.playing.store(playing, Ordering::Release);
+        let _ = self
+            .commands
+            .send(AudioPlaybackCommand::SetPlaying(playing));
     }
 
     fn seek_ms(&self, position_ms: u64) {
         let frames = (u128::from(position_ms) * u128::from(self.sample_rate) / 1_000)
-            .min((self.samples.len() / self.channels.max(1)) as u128) as usize;
-        self.position_samples.store(
-            frames.saturating_mul(self.channels).min(self.samples.len()),
-            Ordering::Release,
-        );
-        self.finished.store(
-            frames >= self.samples.len() / self.channels.max(1),
-            Ordering::Release,
-        );
+            .min(u128::from(self.duration_ms) * u128::from(self.sample_rate) / 1_000)
+            as u64;
+        self.position_frames.store(frames, Ordering::Release);
+        self.finished
+            .store(position_ms >= self.duration_ms, Ordering::Release);
+        let _ = self.commands.send(AudioPlaybackCommand::Seek(position_ms));
+    }
+}
+
+impl Drop for AudioPlayback {
+    fn drop(&mut self) {
+        let _ = self.commands.send(AudioPlaybackCommand::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -192,13 +199,11 @@ impl MessageAttachmentPreviewDialog {
             image_load_failed: false,
             image_loader_enabled: true,
             image_loader_generation: 0,
-            pdf_generation: 0,
-            pdf_path: None,
+            media_load: None,
             pdf_pages: Vec::new(),
             pdf_loading: false,
             pdf_error: None,
-            gif_generation: 0,
-            gif_clock_generation: 0,
+            gif_clock: None,
             gif_path: None,
             gif_frames: Vec::new(),
             gif_frame_index: 0,
@@ -226,6 +231,7 @@ impl MessageAttachmentPreviewDialog {
             video_audio_error: None,
             on_intent: None,
             focus_handle: None,
+            window_close: None,
             was_visible: false,
             closing: false,
             transition_generation: 0,
@@ -233,6 +239,7 @@ impl MessageAttachmentPreviewDialog {
     }
 
     pub fn open(&mut self, request: MessageAttachmentPreviewRequest, cx: &mut Context<Self>) {
+        self.clear_raster_preview(cx);
         let pdf_path = match &request {
             MessageAttachmentPreviewRequest::Pdf { path, .. } => Some(path.clone()),
             _ => None,
@@ -255,21 +262,6 @@ impl MessageAttachmentPreviewDialog {
             } if content_type.starts_with("video/") => Some(path.clone()),
             _ => None,
         };
-        let image_path = match &request {
-            MessageAttachmentPreviewRequest::Image {
-                path,
-                gallery,
-                active_index,
-                ..
-            } => Some(
-                gallery
-                    .get(*active_index)
-                    .filter(|active| !active.is_empty())
-                    .unwrap_or(path)
-                    .clone(),
-            ),
-            _ => None,
-        };
         if let MessageAttachmentPreviewRequest::Image { active_index, .. } = &request {
             self.image_index = *active_index;
         }
@@ -287,19 +279,7 @@ impl MessageAttachmentPreviewDialog {
         self.was_visible = false;
         self.transition_generation = self.transition_generation.wrapping_add(1);
         self.zoom = 1.0;
-        self.pdf_generation = self.pdf_generation.wrapping_add(1);
-        self.pdf_path = pdf_path.clone();
-        self.pdf_pages.clear();
-        self.pdf_error = None;
         self.pdf_loading = pdf_path.is_some();
-        self.gif_generation = self.gif_generation.wrapping_add(1);
-        self.gif_clock_generation = self.gif_clock_generation.wrapping_add(1);
-        self.gif_path = None;
-        self.gif_frames.clear();
-        self.gif_frame_index = 0;
-        self.gif_playing = false;
-        self.gif_loading = false;
-        self.gif_error = None;
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.audio_clock_generation = self.audio_clock_generation.wrapping_add(1);
         self.audio_path = audio_path;
@@ -319,33 +299,29 @@ impl MessageAttachmentPreviewDialog {
         self.video_position_ms = 0;
         self.video_duration_ms = 0;
         self.video_audio_error = None;
-        if let Some(path) = image_path.filter(|path| is_gif_path(path)) {
+        if let Some(path) = self.current_image_path().filter(|path| is_gif_path(path)) {
             self.load_gif(path, cx);
         }
         if let Some(path) = pdf_path {
-            let generation = self.pdf_generation;
-            cx.spawn(
-                async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                    let render_path = path.clone();
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { render_pdf_pages(&render_path) })
-                        .await;
-                    let _ = view.update(cx, |view, cx| {
-                        if view.pdf_generation == generation
-                            && view.pdf_path.as_deref() == Some(path.as_str())
-                        {
-                            view.pdf_loading = false;
-                            match result {
-                                Ok(pages) => view.pdf_pages = pages,
-                                Err(error) => view.pdf_error = Some(error),
-                            }
-                            cx.notify();
+            self.media_load = Some(MediaLoad::spawn(
+                path,
+                render_pdf_pages,
+                cx,
+                |view, result, _| {
+                    view.pdf_loading = false;
+                    match result {
+                        Ok(pages) => {
+                            trace_buffers(
+                                "attachment_preview_ready",
+                                "pdf",
+                                pages.iter().map(|page| &page.image),
+                            );
+                            view.pdf_pages = pages;
                         }
-                    });
+                        Err(error) => view.pdf_error = Some(error),
+                    }
                 },
-            )
-            .detach();
+            ));
         }
         if let Some(path) = video_path {
             let generation = self.video_generation;
@@ -395,12 +371,15 @@ impl MessageAttachmentPreviewDialog {
         if !self.visible || self.closing {
             return;
         }
-        if !matches!(
-            self.request.as_ref(),
-            Some(MessageAttachmentPreviewRequest::Image { .. })
-        ) {
-            self.finish_close();
-            cx.notify();
+        // Only still images use the return-to-thumbnail animation. Release
+        // animated pixels and the request as soon as close is requested.
+        if self.gif_path.is_some()
+            || !matches!(
+                self.request,
+                Some(MessageAttachmentPreviewRequest::Image { .. })
+            )
+        {
+            self.dismiss(cx);
             return;
         }
         self.closing = true;
@@ -416,8 +395,7 @@ impl MessageAttachmentPreviewDialog {
                     if this.transition_generation != generation || !this.closing {
                         return;
                     }
-                    this.finish_close();
-                    cx.notify();
+                    this.dismiss(cx);
                 });
             },
         )
@@ -425,10 +403,14 @@ impl MessageAttachmentPreviewDialog {
         cx.notify();
     }
 
-    fn finish_close(&mut self) {
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
         self.visible = false;
         self.closing = false;
         self.was_visible = false;
+        self.request = None;
         self.zoom = 1.0;
         self.pan_x = 0.;
         self.pan_y = 0.;
@@ -437,12 +419,7 @@ impl MessageAttachmentPreviewDialog {
         self.image_loader_enabled = true;
         self.image_load_failed = false;
         self.loaded_image_dimensions = None;
-        self.pdf_generation = self.pdf_generation.wrapping_add(1);
-        self.pdf_loading = false;
-        self.gif_generation = self.gif_generation.wrapping_add(1);
-        self.gif_clock_generation = self.gif_clock_generation.wrapping_add(1);
-        self.gif_playing = false;
-        self.gif_loading = false;
+        self.clear_raster_preview(cx);
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.audio_clock_generation = self.audio_clock_generation.wrapping_add(1);
         self.audio_path = None;
@@ -455,6 +432,39 @@ impl MessageAttachmentPreviewDialog {
         self.video_path = None;
         self.video_frames.clear();
         self.video_frame_index = 0;
+        cx.notify();
+    }
+
+    fn clear_raster_preview(&mut self, cx: &mut Context<Self>) {
+        self.media_load = None;
+        self.clear_gif(cx);
+        trace_buffers(
+            "attachment_preview_released",
+            "pdf",
+            self.pdf_pages.iter().map(|page| &page.image),
+        );
+        for page in std::mem::take(&mut self.pdf_pages) {
+            cx.drop_image(page.image, None);
+        }
+        self.pdf_loading = false;
+        self.pdf_error = None;
+    }
+
+    fn clear_gif(&mut self, cx: &mut Context<Self>) {
+        self.gif_clock = None;
+        trace_buffers(
+            "attachment_preview_released",
+            "gif",
+            self.gif_frames.iter().map(|frame| &frame.image),
+        );
+        for frame in std::mem::take(&mut self.gif_frames) {
+            cx.drop_image(frame.image, None);
+        }
+        self.gif_path = None;
+        self.gif_frame_index = 0;
+        self.gif_playing = false;
+        self.gif_loading = false;
+        self.gif_error = None;
     }
 
     pub fn set_theme_locale(&mut self, theme: Theme, locale: Locale) {
@@ -463,6 +473,15 @@ impl MessageAttachmentPreviewDialog {
     }
 
     pub fn set_message_media_json(&mut self, message_media_json: &str, cx: &mut Context<Self>) {
+        if !self.visible
+            || self.closing
+            || !matches!(
+                self.request,
+                Some(MessageAttachmentPreviewRequest::Image { .. })
+            )
+        {
+            return;
+        }
         let previous_path = self.current_image_path();
         let Ok(media_urls) = serde_json::from_str::<Value>(message_media_json) else {
             return;
@@ -525,9 +544,9 @@ impl MessageAttachmentPreviewDialog {
                 self.image_load_failed = false;
                 self.image_loader_enabled = true;
                 self.image_loader_generation = self.image_loader_generation.wrapping_add(1);
-            }
-            if let Some(path) = path {
-                self.load_gif(path, cx);
+                if let Some(path) = path {
+                    self.load_gif(path, cx);
+                }
             }
             cx.notify();
         }
@@ -554,13 +573,15 @@ impl MessageAttachmentPreviewDialog {
         Some(
             gallery
                 .get(self.image_index.min(gallery.len().saturating_sub(1)))
-                .filter(|active| !active.is_empty())
                 .unwrap_or(path)
                 .clone(),
         )
     }
 
     fn navigate_image(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if !self.visible || self.closing {
+            return;
+        }
         let next_index = match self.request.as_mut() {
             Some(MessageAttachmentPreviewRequest::Image {
                 gallery,
@@ -601,61 +622,49 @@ impl MessageAttachmentPreviewDialog {
     }
 
     fn load_gif(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.gif_path.as_deref() == Some(path.as_str())
-            && (self.gif_loading || !self.gif_frames.is_empty())
-        {
+        if !self.visible || self.closing {
             return;
         }
-        self.gif_generation = self.gif_generation.wrapping_add(1);
-        self.gif_clock_generation = self.gif_clock_generation.wrapping_add(1);
-        let generation = self.gif_generation;
-        self.gif_path = Some(path.clone());
-        self.loaded_image_dimensions = None;
-        self.gif_frames.clear();
-        self.gif_frame_index = 0;
-        self.gif_playing = false;
-        self.gif_error = None;
+        if self.gif_path.as_deref() == Some(path.as_str()) {
+            self.loaded_image_dimensions = self
+                .gif_frames
+                .first()
+                .map(|frame| render_image_dimensions(&frame.image));
+            return;
+        }
+        self.media_load = None;
+        self.clear_gif(cx);
         if !is_gif_path(&path) {
-            self.gif_loading = false;
-            cx.notify();
             return;
         }
+        self.gif_path = Some(path.clone());
         self.gif_loading = true;
-        cx.spawn(
-            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let decode_path = path.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { decode_gif_frames(&decode_path) })
-                    .await;
-                let _ = view.update(cx, |view, cx| {
-                    if view.gif_generation != generation
-                        || view.gif_path.as_deref() != Some(path.as_str())
-                    {
-                        return;
-                    }
-                    view.gif_loading = false;
-                    match result {
-                        Ok(frames) if !frames.is_empty() => {
-                            let delays = frames.iter().map(|frame| frame.delay).collect::<Vec<_>>();
-                            view.loaded_image_dimensions = frames
-                                .first()
-                                .map(|frame| render_image_dimensions(&frame.image));
-                            view.gif_frames = frames;
-                            view.gif_frame_index = 0;
-                            view.gif_playing = delays.len() > 1;
-                            if view.gif_playing {
-                                view.start_gif_clock(generation, delays, cx);
-                            }
+        self.media_load = Some(MediaLoad::spawn(
+            path,
+            decode_gif_frames,
+            cx,
+            |view, result, cx| {
+                view.gif_loading = false;
+                match result {
+                    Ok(frames) => {
+                        trace_buffers(
+                            "attachment_preview_ready",
+                            "gif",
+                            frames.iter().map(|frame| &frame.image),
+                        );
+                        view.loaded_image_dimensions = frames
+                            .first()
+                            .map(|frame| render_image_dimensions(&frame.image));
+                        view.gif_frames = frames;
+                        view.gif_playing = view.gif_frames.len() > 1;
+                        if view.gif_playing {
+                            view.start_gif_clock(cx);
                         }
-                        Ok(_) => view.gif_error = Some("GIF has no frames".to_owned()),
-                        Err(error) => view.gif_error = Some(error),
                     }
-                    cx.notify();
-                });
+                    Err(error) => view.gif_error = Some(error),
+                }
             },
-        )
-        .detach();
+        ));
     }
 
     fn image_load_result(
@@ -709,19 +718,23 @@ impl MessageAttachmentPreviewDialog {
     }
 
     fn retry_image(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.current_image_path().as_deref() != Some(path.as_str()) {
+        if !self.visible
+            || self.closing
+            || self.current_image_path().as_deref() != Some(path.as_str())
+        {
+            return;
+        }
+        if is_gif_path(&path) {
+            self.gif_path = None;
+            self.load_gif(path, cx);
+            cx.notify();
             return;
         }
         self.image_loader_generation = self.image_loader_generation.wrapping_add(1);
         let generation = self.image_loader_generation;
         let resource = image_resource(&path);
-        if is_gif_path(&path) {
-            self.gif_loading = true;
-            self.gif_error = None;
-        } else {
-            self.image_loader_enabled = false;
-            self.image_load_failed = false;
-        }
+        self.image_loader_enabled = false;
+        self.image_load_failed = false;
         cx.notify();
         cx.spawn(
             async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -729,22 +742,18 @@ impl MessageAttachmentPreviewDialog {
                     .timer(Duration::from_millis(80))
                     .await;
                 let _ = view.update(cx, |view, cx| {
-                    if view.image_loader_generation != generation
+                    if !view.visible
+                        || view.closing
+                        || view.image_loader_generation != generation
                         || view.current_image_path().as_deref() != Some(path.as_str())
                     {
                         return;
                     }
-                    if is_gif_path(&path) {
-                        view.gif_path = None;
-                        view.gif_loading = false;
-                        view.load_gif(path.clone(), cx);
-                    } else {
-                        if let Some(resource) = &resource {
-                            cx.remove_asset::<gpui::ImgResourceLoader>(resource);
-                        }
-                        view.image_loader_enabled = true;
-                        cx.notify();
+                    if let Some(resource) = &resource {
+                        cx.remove_asset::<gpui::ImgResourceLoader>(resource);
                     }
+                    view.image_loader_enabled = true;
+                    cx.notify();
                 });
             },
         )
@@ -752,54 +761,35 @@ impl MessageAttachmentPreviewDialog {
     }
 
     fn toggle_gif_playback(&mut self, cx: &mut Context<Self>) {
-        if self.gif_frames.len() < 2 {
+        if !self.visible || self.closing || self.gif_frames.len() < 2 {
             return;
         }
         self.gif_playing = !self.gif_playing;
         if self.gif_playing {
-            let delays = self.gif_frames.iter().map(|frame| frame.delay).collect();
-            self.start_gif_clock(self.gif_generation, delays, cx);
+            self.start_gif_clock(cx);
+        } else {
+            self.gif_clock = None;
         }
         cx.notify();
     }
 
-    fn start_gif_clock(&mut self, generation: u64, delays: Vec<Duration>, cx: &mut Context<Self>) {
-        if delays.len() < 2 {
-            return;
-        }
-        self.gif_clock_generation = self.gif_clock_generation.wrapping_add(1);
-        let clock_generation = self.gif_clock_generation;
-        let start_index = self.gif_frame_index;
-        cx.spawn(
+    fn start_gif_clock(&mut self, cx: &mut Context<Self>) {
+        let mut delay = self.gif_frames[self.gif_frame_index].delay;
+        self.gif_clock = Some(cx.spawn(
             async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let mut next_index = start_index;
                 loop {
-                    let delay = delays[next_index % delays.len()].max(Duration::from_millis(10));
                     cx.background_executor().timer(delay).await;
-                    let keep_playing = view
-                        .update(cx, |view, cx| {
-                            if !view.visible
-                                || view.gif_generation != generation
-                                || view.gif_clock_generation != clock_generation
-                                || !view.gif_playing
-                                || view.gif_frames.is_empty()
-                            {
-                                return false;
-                            }
-                            view.gif_frame_index =
-                                (view.gif_frame_index + 1) % view.gif_frames.len();
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep_playing {
+                    let Ok(next_delay) = view.update(cx, |view, cx| {
+                        view.gif_frame_index = (view.gif_frame_index + 1) % view.gif_frames.len();
+                        cx.notify();
+                        view.gif_frames[view.gif_frame_index].delay
+                    }) else {
                         break;
-                    }
-                    next_index = (next_index + 1) % delays.len();
+                    };
+                    delay = next_delay;
                 }
             },
-        )
-        .detach();
+        ));
     }
 
     fn toggle_audio_playback(&mut self, cx: &mut Context<Self>) {
@@ -1038,6 +1028,18 @@ impl Focusable for MessageAttachmentPreviewDialog {
 
 impl Render for MessageAttachmentPreviewDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_close.is_none() {
+            let window_id = window.window_handle().window_id();
+            let dialog = cx.weak_entity();
+            self.window_close = Some(cx.on_window_closed(move |cx, closed_id| {
+                if closed_id == window_id {
+                    let _ = dialog.update(cx, |dialog, cx| {
+                        dialog.window_close = None;
+                        dialog.dismiss(cx);
+                    });
+                }
+            }));
+        }
         if !self.visible {
             return div().into_any_element();
         }
@@ -1172,7 +1174,10 @@ impl Render for MessageAttachmentPreviewDialog {
             let zoom = self.zoom;
             let pan_x = self.pan_x;
             let pan_y = self.pan_y;
-            let gif_frame = self.gif_frames.get(self.gif_frame_index).cloned();
+            let gif_image = self
+                .gif_frames
+                .get(self.gif_frame_index)
+                .map(|frame| frame.image.clone());
             let gif_loading = self.gif_loading && self.gif_path.as_deref() == Some(&active_path);
             let gif_error =
                 self.gif_error.is_some() && self.gif_path.as_deref() == Some(&active_path);
@@ -1247,8 +1252,8 @@ impl Render for MessageAttachmentPreviewDialog {
                         .text_color(rgb(theme.muted))
                         .child(tr(locale, "message-content.gifLoading", "Carregando GIF…"))
                         .into_any_element()
-                } else if let Some(frame) = gif_frame {
-                    img(frame.image)
+                } else if let Some(image) = gif_image {
+                    img(image)
                         .size_full()
                         .object_fit(ObjectFit::Contain)
                         .into_any_element()
@@ -1742,7 +1747,6 @@ impl Render for MessageAttachmentPreviewDialog {
             } else {
                 tr(locale, "message-content.pdfEmpty", "PDF sem páginas.")
             };
-            let pdf_pages = self.pdf_pages.clone();
             let pdf_error = self.pdf_error.is_some();
             let pdf_loading = self.pdf_loading;
             let zoom_factor = self.zoom;
@@ -1858,9 +1862,9 @@ impl Render for MessageAttachmentPreviewDialog {
                                     )),
                             )
                         })
-                        .children(pdf_pages.into_iter().map(|page| {
+                        .children(self.pdf_pages.iter().map(|page| {
                             div().flex().justify_center().w_full().child(
-                                img(page.image)
+                                img(page.image.clone())
                                     .w(px(page.width as f32 * zoom_factor))
                                     .h(px(page.height as f32 * zoom_factor)),
                             )
@@ -2223,54 +2227,6 @@ impl Render for MessageAttachmentPreviewDialog {
     }
 }
 
-fn render_pdf_pages(source: &str) -> Result<Vec<PdfPage>, String> {
-    let path = resolve_media_path(source)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let pdf = hayro::hayro_syntax::Pdf::new(bytes)
-        .map_err(|error| format!("Could not parse PDF: {error}"))?;
-    let cache = hayro::RenderCache::new();
-    let mut rendered_pages = Vec::with_capacity(pdf.pages().len());
-
-    for page in pdf.pages().iter() {
-        let (width, height) = page.render_dimensions();
-        let max_dimension = width.max(height).max(1.0);
-        let scale = (1800.0 / max_dimension).min(2.0);
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &hayro::hayro_interpret::InterpreterSettings::default(),
-            &hayro::RenderSettings::default(),
-            &hayro::PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            },
-        );
-        let pixel_width = u32::from(pixmap.width());
-        let pixel_height = u32::from(pixmap.height());
-        if pixel_width == 0 || pixel_height == 0 {
-            continue;
-        }
-        let mut bgra = pixmap.data_as_u8_slice().to_vec();
-        for pixel in bgra.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let buffer = image::RgbaImage::from_raw(pixel_width, pixel_height, bgra)
-            .ok_or_else(|| "Hayro returned an invalid page buffer".to_owned())?;
-        rendered_pages.push(PdfPage {
-            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)])),
-            width: pixel_width,
-            height: pixel_height,
-        });
-    }
-
-    if rendered_pages.is_empty() {
-        return Err("PDF has no renderable pages".to_owned());
-    }
-    Ok(rendered_pages)
-}
-
 struct DecodedVideo {
     frames: Vec<VideoFrame>,
     duration_ms: u64,
@@ -2279,9 +2235,8 @@ struct DecodedVideo {
 }
 
 /// Decode local H.264 MP4 attachments on a blocking worker. The file demuxer
-/// is pure Rust and the selected decoder is the existing OpenH264 backend.
+/// reads the container; the local media engine owns native H.264 decoding.
 fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
-    use openh264::{OpenH264API, decoder::Decoder, formats::YUVSource};
     use std::io::BufReader;
 
     let path = resolve_media_path(source)?;
@@ -2326,24 +2281,46 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
         .sample_count(video_track_id)
         .map_err(|error| format!("Could not inspect MP4 samples: {error}"))?;
     let nal_length_size = usize::from(avc_config.length_size_minus_one & 0x03) + 1;
-    let sps = avc_config
+    let mut parameter_sets = avc_config
         .sequence_parameter_sets
         .iter()
         .map(|unit| unit.bytes.clone())
         .collect::<Vec<_>>();
-    let pps = avc_config
-        .picture_parameter_sets
+    parameter_sets.extend(
+        avc_config
+            .picture_parameter_sets
+            .iter()
+            .map(|unit| unit.bytes.clone())
+            .collect::<Vec<_>>(),
+    );
+    if !parameter_sets
         .iter()
-        .map(|unit| unit.bytes.clone())
-        .collect::<Vec<_>>();
-    if sps.is_empty() || pps.is_empty() {
+        .any(|unit| unit.first().is_some_and(|header| header & 0x1f == 7))
+        || !parameter_sets
+            .iter()
+            .any(|unit| unit.first().is_some_and(|header| header & 0x1f == 8))
+    {
         return Err("The H.264 MP4 track is missing SPS/PPS configuration".to_owned());
     }
 
-    let mut decoder = Decoder::with_api_config(OpenH264API::from_source(), Default::default())
-        .map_err(|error| format!("Could not initialize H.264 decoder: {error}"))?;
+    let stream_config =
+        superiorteams_media_engine::core::codec::EncodedVideoStreamConfig::from_h264_parameter_sets(
+            nal_length_size as u8,
+            parameter_sets,
+        );
+    let stream_config = stream_config
+        .map(Arc::new)
+        .map_err(|error| format!("Could not configure the native H.264 decoder: {error}"))?;
+    let video_io = NativeMediaEngine::for_host().realtime_video_io();
+    let mut decoder = video_io
+        .open_decoder(
+            stream_config,
+            superiorteams_media_engine::core::codec::HardwareAccelerationPolicy::PreferHardware,
+            8,
+        )
+        .map_err(|error| format!("Could not initialize native H.264 decoder: {error}"))?;
     let mut frames = Vec::new();
-    let mut presentation_timestamps = Vec::with_capacity(video_sample_count as usize);
+    let mut last_packet_timestamp_ns: Option<u64> = None;
     let mut last_timestamp_ms = 0;
     for sample_id in 1..=video_sample_count {
         let Some(sample) = mp4
@@ -2355,44 +2332,40 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
         let timestamp_ticks =
             (i128::from(sample.start_time) + i128::from(sample.rendering_offset)).max(0) as u128;
         let timestamp_ms = (timestamp_ticks * 1_000 / u128::from(video_timescale)) as u64;
-        presentation_timestamps.push(timestamp_ms);
         last_timestamp_ms = last_timestamp_ms.max(timestamp_ms);
-        let mut annex_b = Vec::with_capacity(sample.bytes.len().saturating_add(64));
-        if sample.is_sync {
-            append_annex_b_units(&mut annex_b, &sps);
-            append_annex_b_units(&mut annex_b, &pps);
-        }
-        append_length_prefixed_nals(&mut annex_b, &sample.bytes, nal_length_size)?;
-        let Some(decoded) = decoder
-            .decode(&annex_b)
-            .map_err(|error| format!("Could not decode H.264 frame: {error}"))?
-        else {
-            continue;
-        };
-        let (width, height) = decoded.dimensions();
-        if width == 0 || height == 0 {
-            continue;
-        }
-        let mut rgb = vec![0; decoded.rgb8_len()];
-        decoded.write_rgb8(&mut rgb);
-        let rgb = image::RgbImage::from_raw(width as u32, height as u32, rgb)
-            .ok_or_else(|| "H.264 decoder returned an invalid frame buffer".to_owned())?;
-        let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
-        frames.push(VideoFrame {
-            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)])),
-            timestamp_ms,
+        let raw_timestamp_ns = u64::try_from(
+            timestamp_ticks.saturating_mul(1_000_000_000) / u128::from(video_timescale),
+        )
+        .unwrap_or(u64::MAX);
+        let timestamp_ns = last_packet_timestamp_ns.map_or(raw_timestamp_ns, |previous| {
+            raw_timestamp_ns.max(previous.saturating_add(1))
         });
+        last_packet_timestamp_ns = Some(timestamp_ns);
+        let duration_ns = (u128::from(sample.duration) * 1_000_000_000
+            / u128::from(video_timescale))
+        .max(1)
+        .min(u128::from(u64::MAX)) as u64;
+        let packet = superiorteams_media_engine::core::codec::EncodedVideoPacket::new(
+            superiorteams_media_engine::core::codec::EncodedVideoPacketMetadata {
+                sequence: u64::from(sample_id),
+                timestamp_ns,
+                duration_ns,
+                keyframe: Some(sample.is_sync),
+            },
+            sample.bytes.to_vec(),
+        )
+        .map_err(|error| format!("Could not build native video packet: {error}"))?;
+        decoder
+            .decode(&packet)
+            .map_err(|error| format!("Could not decode native H.264 frame: {error}"))?;
+        append_native_video_frames(&video_io, decoder.as_ref(), &mut frames)?;
     }
+    decoder
+        .finish()
+        .map_err(|error| format!("Could not finish native H.264 decoding: {error}"))?;
+    append_native_video_frames(&video_io, decoder.as_ref(), &mut frames)?;
     if frames.is_empty() {
         return Err("The MP4 file contained no decodable H.264 frames".to_owned());
-    }
-    if frames.len() == presentation_timestamps.len() {
-        presentation_timestamps.sort_unstable();
-        for (frame, timestamp_ms) in frames.iter_mut().zip(presentation_timestamps) {
-            frame.timestamp_ms = timestamp_ms;
-        }
-    } else {
-        frames.sort_by_key(|frame| frame.timestamp_ms);
     }
 
     let audio_track_id = mp4
@@ -2420,39 +2393,24 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
     })
 }
 
-fn append_annex_b_units(output: &mut Vec<u8>, units: &[Vec<u8>]) {
-    for unit in units {
-        output.extend_from_slice(&[0, 0, 0, 1]);
-        output.extend_from_slice(unit);
-    }
-}
-
-fn append_length_prefixed_nals(
-    output: &mut Vec<u8>,
-    sample: &[u8],
-    length_size: usize,
+fn append_native_video_frames(
+    video_io: &superiorteams_media_engine::VideoIoService<
+        superiorteams_media_engine::NativePlatformAdapters,
+    >,
+    decoder: &dyn superiorteams_media_engine::RealtimeVideoDecoder,
+    output: &mut Vec<VideoFrame>,
 ) -> Result<(), String> {
-    let mut offset = 0;
-    while offset < sample.len() {
-        let length_end = offset
-            .checked_add(length_size)
-            .filter(|end| *end <= sample.len())
-            .ok_or_else(|| "Truncated H.264 NAL length in MP4 sample".to_owned())?;
-        let mut nal_length = 0usize;
-        for byte in &sample[offset..length_end] {
-            nal_length = nal_length
-                .checked_mul(256)
-                .and_then(|length| length.checked_add(usize::from(*byte)))
-                .ok_or_else(|| "H.264 NAL length overflow".to_owned())?;
-        }
-        offset = length_end;
-        let nal_end = offset
-            .checked_add(nal_length)
-            .filter(|end| nal_length > 0 && *end <= sample.len())
-            .ok_or_else(|| "Invalid H.264 NAL length in MP4 sample".to_owned())?;
-        output.extend_from_slice(&[0, 0, 0, 1]);
-        output.extend_from_slice(&sample[offset..nal_end]);
-        offset = nal_end;
+    while let Some(frame) = decoder.try_next_frame() {
+        let timestamp_ms = frame.metadata().timestamp_ns / 1_000_000;
+        let preview = video_io
+            .copy_for_preview(&frame)
+            .map_err(|error| format!("Could not copy native video frame for preview: {error}"))?;
+        let image = crate::ui::app::native_video_preview_to_render_image(preview)
+            .ok_or_else(|| "Native video frame has an invalid preview layout".to_owned())?;
+        output.push(VideoFrame {
+            image,
+            timestamp_ms,
+        });
     }
     Ok(())
 }
@@ -2593,92 +2551,279 @@ fn create_audio_playback_from_decoded(
     decoded: DecodedAudio,
     start_playing: bool,
 ) -> Result<AudioPlayback, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let position_frames = Arc::new(AtomicU64::new(0));
+    let playing = Arc::new(AtomicBool::new(start_playing));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (commands, command_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let worker_position = position_frames.clone();
+    let worker_playing = playing.clone();
+    let worker_finished = finished.clone();
+    let worker = thread::Builder::new()
+        .name("superior-attachment-audio".into())
+        .spawn(move || {
+            run_attachment_audio_worker(
+                decoded,
+                start_playing,
+                command_rx,
+                ready_tx,
+                worker_position,
+                worker_playing,
+                worker_finished,
+            );
+        })
+        .map_err(|error| format!("Could not start native audio worker: {error}"))?;
+    let (sample_rate, duration_ms) = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(info)) => info,
+        Ok(Err(error)) => {
+            let _ = commands.send(AudioPlaybackCommand::Stop);
+            let _ = worker.join();
+            return Err(error);
+        }
+        Err(error) => {
+            let _ = commands.send(AudioPlaybackCommand::Stop);
+            let _ = worker.join();
+            return Err(format!("Native audio output did not start: {error}"));
+        }
+    };
+    Ok(AudioPlayback {
+        position_frames,
+        playing,
+        finished,
+        commands,
+        worker: Some(worker),
+        duration_ms,
+        sample_rate,
+    })
+}
 
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| "No default audio output device is available".to_owned())?;
-    let supported_config = device
-        .default_output_config()
-        .map_err(|error| format!("Could not configure audio output: {error}"))?;
-    let sample_format = supported_config.sample_format();
-    let stream_config: cpal::StreamConfig = supported_config.into();
-    let output_channels = usize::from(stream_config.channels);
+enum NativeAudioSubmitError {
+    Backpressure,
+    Failed(String),
+}
+
+trait AttachmentAudioOutputSession {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+    fn maximum_frames_per_buffer(&self) -> usize;
+    fn frames_played(&self) -> u64;
+    fn try_submit(&self, samples: &[f32]) -> Result<(), NativeAudioSubmitError>;
+    fn stop(&mut self);
+}
+
+impl<S> AttachmentAudioOutputSession for ManagedMediaSession<S>
+where
+    S: ManagedMediaSessionPort + BufferedAudioPlaybackSessionPort + 'static,
+    for<'a> S::Buffer<'a>: AudioPlaybackBufferPort,
+{
+    fn sample_rate(&self) -> u32 {
+        self.native().playback_format().sample_rate_hz()
+    }
+
+    fn channels(&self) -> u16 {
+        self.native().playback_format().channels()
+    }
+
+    fn maximum_frames_per_buffer(&self) -> usize {
+        self.native().maximum_frames_per_buffer()
+    }
+
+    fn frames_played(&self) -> u64 {
+        self.native().playback_frames_played()
+    }
+
+    fn try_submit(&self, samples: &[f32]) -> Result<(), NativeAudioSubmitError> {
+        let channels = usize::from(self.channels());
+        if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
+            return Err(NativeAudioSubmitError::Failed(
+                "Native audio block has an invalid interleaved layout".into(),
+            ));
+        }
+        let mut buffer = self.native().try_acquire_buffer().map_err(|error| {
+            if S::is_acquire_backpressure(&error) {
+                NativeAudioSubmitError::Backpressure
+            } else {
+                NativeAudioSubmitError::Failed(error.to_string())
+            }
+        })?;
+        let maximum_samples = buffer
+            .maximum_frames_per_channel()
+            .checked_mul(channels)
+            .ok_or_else(|| {
+                NativeAudioSubmitError::Failed("Native audio buffer size overflowed".into())
+            })?;
+        if samples.len() > maximum_samples {
+            return Err(NativeAudioSubmitError::Failed(
+                "Native audio block exceeds the engine buffer capacity".into(),
+            ));
+        }
+        buffer.samples_mut()[..samples.len()].copy_from_slice(samples);
+        buffer.submit(samples.len() / channels).map_err(|error| {
+            if <S::Buffer<'_> as AudioPlaybackBufferPort>::is_submit_backpressure(&error) {
+                NativeAudioSubmitError::Backpressure
+            } else {
+                NativeAudioSubmitError::Failed(error.to_string())
+            }
+        })
+    }
+
+    fn stop(&mut self) {
+        let _ = ManagedMediaSession::stop(self);
+    }
+}
+
+fn open_attachment_audio_output() -> Result<Box<dyn AttachmentAudioOutputSession>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let request = superiorteams_media_engine::MacAudioPlaybackConfig::new(2, 1_024)
+            .map_err(|error| error.to_string())?;
+        let session = NativeMediaEngine::for_host()
+            .audio()
+            .start_playback("attachment-preview", request)
+            .map_err(|error| error.to_string())?;
+        return Ok(Box::new(session));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let session = NativeMediaEngine::for_host()
+            .audio()
+            .start_playback("attachment-preview", None)
+            .map_err(|error| error.to_string())?;
+        return Ok(Box::new(session));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err("Native media engine audio output is unavailable on this platform".into())
+}
+
+fn run_attachment_audio_worker(
+    decoded: DecodedAudio,
+    start_playing: bool,
+    commands: mpsc::Receiver<AudioPlaybackCommand>,
+    ready: mpsc::SyncSender<Result<(u32, u64), String>>,
+    position_frames: Arc<AtomicU64>,
+    playing_state: Arc<AtomicBool>,
+    finished_state: Arc<AtomicBool>,
+) {
+    let (mut output, mut samples) = match open_and_convert_attachment_audio(&decoded) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let mut sample_rate = output.sample_rate();
+    let mut channels = usize::from(output.channels());
+    let mut total_frames = u64::try_from(samples.len() / channels.max(1)).unwrap_or(u64::MAX);
+    let duration_ms = (u128::from(total_frames) * 1_000 / u128::from(sample_rate.max(1))) as u64;
+    if ready.send(Ok((sample_rate, duration_ms))).is_err() {
+        output.stop();
+        return;
+    }
+
+    let mut cursor = 0_u64;
+    let mut session_base_frame = 0_u64;
+    let mut playing = start_playing;
+    playing_state.store(playing, Ordering::Release);
+    loop {
+        let mut stop_requested = false;
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                AudioPlaybackCommand::SetPlaying(value) => {
+                    playing = value;
+                    playing_state.store(value, Ordering::Release);
+                }
+                AudioPlaybackCommand::Seek(position_ms) => {
+                    output.stop();
+                    let reopened = open_and_convert_attachment_audio(&decoded);
+                    match reopened {
+                        Ok((replacement, replacement_samples)) => {
+                            output = replacement;
+                            samples = replacement_samples;
+                            sample_rate = output.sample_rate();
+                            channels = usize::from(output.channels());
+                            total_frames =
+                                u64::try_from(samples.len() / channels.max(1)).unwrap_or(u64::MAX);
+                            let target = (u128::from(position_ms) * u128::from(sample_rate.max(1))
+                                / 1_000)
+                                .min(u128::from(total_frames))
+                                as u64;
+                            session_base_frame = target;
+                            cursor = target;
+                            position_frames.store(target, Ordering::Release);
+                            finished_state.store(target >= total_frames, Ordering::Release);
+                            if target >= total_frames {
+                                playing = false;
+                                playing_state.store(false, Ordering::Release);
+                            }
+                        }
+                        Err(_) => {
+                            playing = false;
+                            playing_state.store(false, Ordering::Release);
+                            finished_state.store(true, Ordering::Release);
+                            stop_requested = true;
+                            break;
+                        }
+                    }
+                }
+                AudioPlaybackCommand::Stop => {
+                    stop_requested = true;
+                    break;
+                }
+            }
+        }
+        if stop_requested {
+            break;
+        }
+
+        let played = session_base_frame
+            .saturating_add(output.frames_played())
+            .min(total_frames);
+        position_frames.store(played, Ordering::Release);
+        if playing {
+            if cursor >= total_frames && played >= cursor {
+                finished_state.store(true, Ordering::Release);
+                playing_state.store(false, Ordering::Release);
+                playing = false;
+            } else if cursor < total_frames && cursor <= played {
+                let maximum_frames = output.maximum_frames_per_buffer().min(960).max(1);
+                let frame_count = (total_frames - cursor).min(maximum_frames as u64) as usize;
+                let sample_start = cursor as usize * channels;
+                let sample_end = sample_start + frame_count * channels;
+                match output.try_submit(&samples[sample_start..sample_end]) {
+                    Ok(()) => cursor += frame_count as u64,
+                    Err(NativeAudioSubmitError::Backpressure) => {}
+                    Err(NativeAudioSubmitError::Failed(detail)) => {
+                        let _ = detail;
+                        finished_state.store(true, Ordering::Release);
+                        playing_state.store(false, Ordering::Release);
+                        playing = false;
+                    }
+                }
+            }
+        }
+        thread::sleep(if playing {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(10)
+        });
+    }
+    output.stop();
+}
+
+fn open_and_convert_attachment_audio(
+    decoded: &DecodedAudio,
+) -> Result<(Box<dyn AttachmentAudioOutputSession>, Vec<f32>), String> {
+    let output = open_attachment_audio_output()?;
     let samples = convert_audio_format(
         &decoded.samples,
         decoded.sample_rate,
         decoded.channels,
-        stream_config.sample_rate,
-        stream_config.channels,
+        output.sample_rate(),
+        output.channels(),
     )?;
-    let samples: Arc<[f32]> = samples.into();
-    let position_samples = Arc::new(AtomicUsize::new(0));
-    let playing = Arc::new(AtomicBool::new(start_playing));
-    let finished = Arc::new(AtomicBool::new(false));
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => build_audio_stream::<f32>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        cpal::SampleFormat::F64 => build_audio_stream::<f64>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        cpal::SampleFormat::I16 => build_audio_stream::<i16>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        cpal::SampleFormat::U16 => build_audio_stream::<u16>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        cpal::SampleFormat::I32 => build_audio_stream::<i32>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        cpal::SampleFormat::U32 => build_audio_stream::<u32>(
-            &device,
-            &stream_config,
-            samples.clone(),
-            position_samples.clone(),
-            playing.clone(),
-            finished.clone(),
-        ),
-        unsupported => Err(format!("Unsupported output sample format: {unsupported}")),
-    }?;
-    stream
-        .play()
-        .map_err(|error| format!("Could not start audio output: {error}"))?;
-
-    Ok(AudioPlayback {
-        _stream: stream,
-        samples,
-        position_samples,
-        playing,
-        finished,
-        sample_rate: stream_config.sample_rate,
-        channels: output_channels,
-    })
+    Ok((output, samples))
 }
 
 fn convert_audio_format(
@@ -2733,46 +2878,6 @@ fn convert_audio_format(
         }
     }
     Ok(target)
-}
-
-fn build_audio_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    samples: Arc<[f32]>,
-    position_samples: Arc<AtomicUsize>,
-    playing: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-) -> Result<cpal::Stream, String>
-where
-    T: cpal::SizedSample + cpal::FromSample<f32>,
-{
-    use cpal::traits::DeviceTrait;
-
-    device
-        .build_output_stream(
-            config,
-            move |output: &mut [T], _| {
-                for target in output {
-                    let sample = if playing.load(Ordering::Acquire) {
-                        let index = position_samples.fetch_add(1, Ordering::AcqRel);
-                        if let Some(sample) = samples.get(index).copied() {
-                            sample
-                        } else {
-                            position_samples.store(samples.len(), Ordering::Release);
-                            playing.store(false, Ordering::Release);
-                            finished.store(true, Ordering::Release);
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    };
-                    *target = T::from_sample(sample);
-                }
-            },
-            |error| eprintln!("[attachment-audio] output stream failed: {error}"),
-            None,
-        )
-        .map_err(|error| format!("Could not open audio output stream: {error}"))
 }
 
 struct DecodedAudio {
@@ -2946,37 +3051,4 @@ fn is_gif_path(source: &str) -> bool {
         .unwrap_or_else(|_| source.split(['?', '#']).next().unwrap_or(source).to_owned());
     path.rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("gif"))
-}
-
-fn decode_gif_frames(source: &str) -> Result<Vec<GifFrame>, String> {
-    use image::AnimationDecoder;
-
-    let path = resolve_media_path(source)?;
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
-        .map_err(|error| format!("Could not decode GIF: {error}"))?;
-    let frames = decoder
-        .into_frames()
-        .collect_frames()
-        .map_err(|error| format!("Could not decode GIF frames: {error}"))?;
-    let mut result = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let (numerator_ms, denominator) = frame.delay().numer_denom_ms();
-        let delay_ms = if denominator == 0 {
-            u64::from(numerator_ms)
-        } else {
-            u64::from(numerator_ms / denominator)
-        }
-        .max(10);
-        let mut bgra = frame.into_buffer();
-        for pixel in bgra.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        result.push(GifFrame {
-            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)])),
-            delay: Duration::from_millis(delay_ms),
-        });
-    }
-    Ok(result)
 }

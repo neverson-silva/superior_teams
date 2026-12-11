@@ -10,6 +10,7 @@ use super::{
 };
 use crate::ui::i18n::Locale;
 use crate::ui::theme::Theme;
+use crate::ui::windowing::{WindowChromePolicy, WindowResizeHandlesView};
 use gpui::{Animation, AnimationExt, Context, Entity, Render, Window, div, prelude::*};
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ pub struct MeetingView {
     prejoin: Entity<MeetingPrejoin>,
     live: Entity<MeetingLive>,
     effects_panel: Entity<MeetingEffectsPanel>,
+    resize_handles: Entity<WindowResizeHandlesView>,
     shared_background: Rc<RefCell<String>>,
     screen_state: Rc<Cell<MeetingScreen>>,
     live_entry_generation: u64,
@@ -64,6 +66,20 @@ impl MeetingView {
             }
             view
         });
+        #[cfg(target_os = "macos")]
+        {
+            let prejoin = prejoin.downgrade();
+            cx.spawn(async move |_, cx| {
+                let action = cx
+                    .background_executor()
+                    .spawn(async { crate::ui::navigation::mac_titlebar_double_click_action() })
+                    .await;
+                let _ = prejoin.update(cx, |view, cx| {
+                    view.set_mac_titlebar_double_click_action(action, cx)
+                });
+            })
+            .detach();
+        }
         let live_handler = handler.clone();
         let live = cx.new(|_| {
             let mut view = MeetingLive::new(theme, locale);
@@ -73,6 +89,9 @@ impl MeetingView {
             view
         });
         let effects_panel = cx.new(|_| MeetingEffectsPanel::new(theme, locale));
+        let resize_handles = cx.new(|_| {
+            WindowResizeHandlesView::new(WindowChromePolicy::current().needs_resize_handles)
+        });
         prejoin.update(cx, {
             let effects_panel = effects_panel.clone();
             move |view, _| view.set_effects_panel(effects_panel)
@@ -87,6 +106,7 @@ impl MeetingView {
             prejoin,
             live,
             effects_panel,
+            resize_handles,
             shared_background: Rc::new(RefCell::new("none".into())),
             screen_state: Rc::new(Cell::new(MeetingScreen::Prejoin)),
             live_entry_generation: 0,
@@ -158,6 +178,38 @@ impl MeetingView {
     }
     pub fn effects_panel(&self) -> Entity<MeetingEffectsPanel> {
         self.effects_panel.clone()
+    }
+
+    pub fn set_theme_locale(&mut self, theme: Theme, locale: Locale, cx: &mut Context<Self>) {
+        if self.prejoin.read(cx).theme == theme && self.prejoin.read(cx).locale == locale {
+            return;
+        }
+        self.prejoin.update(cx, |view, cx| {
+            view.theme = theme;
+            view.locale = locale;
+            cx.notify();
+        });
+        self.live.update(cx, |view, cx| {
+            view.theme = theme;
+            view.locale = locale;
+            cx.notify();
+        });
+        self.effects_panel.update(cx, |view, cx| {
+            view.theme = theme;
+            view.locale = locale;
+            cx.notify();
+        });
+    }
+
+    pub fn set_prejoin_authenticated_user(
+        &self,
+        cx: &mut Context<Self>,
+        name: String,
+        photo: String,
+    ) {
+        self.prejoin.update(cx, move |view, cx| {
+            view.set_authenticated_user(name, &photo, cx);
+        });
     }
 
     fn wire_effects_panel_handler(&mut self, cx: &mut Context<Self>) {
@@ -253,8 +305,7 @@ impl MeetingView {
         speakers: Vec<MediaDevice>,
     ) {
         self.prejoin.update(cx, move |view, cx| {
-            view.set_devices(cameras, microphones, speakers);
-            cx.notify();
+            view.sync_devices(cameras, microphones, speakers, cx);
         });
     }
 
@@ -379,6 +430,7 @@ impl Render for MeetingView {
             .h_full()
             .child(screen)
             .child(self.effects_panel.clone().into_any_element())
+            .child(self.resize_handles.clone())
             .into_any_element()
     }
 }

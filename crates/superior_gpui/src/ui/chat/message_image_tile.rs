@@ -7,7 +7,12 @@ use gpui::{
     AnyElement, App, Context, ImageSource, ObjectFit, RenderOnce, SharedString, Window, div, img,
     prelude::*, px, rgb,
 };
-use std::{path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// What an empty tile shows while it has no decodable source, mirroring the
 /// Empty states for protected media whose source is loading or unavailable.
@@ -341,9 +346,9 @@ impl RenderOnce for CachedMessageImageTile {
                 natural_height = size.height.0.max(0) as u32;
             }
         }
-        let animated = image.filter(|image| image.frame_count() > 1).map(|image| {
-            render_gif_tile(image, self.tile.theme, self.tile.locale, window, cx)
-        });
+        let animated = image
+            .filter(|image| image.frame_count() > 1)
+            .map(|image| render_gif_tile(image, self.tile.theme, self.tile.locale, window, cx));
         let fallback = self.fallback;
         self.tile.render_with_dimensions_and_fallback(
             natural_width,
@@ -389,24 +394,67 @@ fn render_gif_tile(
         }
         (state.frame, state.playing)
     });
-    let picture = gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
-        let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(frame));
-        let _ = window.paint_image(bounds, fitted, gpui::Corners::default(), image, frame, false);
-    }).size_full().into_any_element();
+    let picture = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(frame));
+            let _ = window.paint_image(
+                bounds,
+                fitted,
+                gpui::Corners::default(),
+                image,
+                frame,
+                false,
+            );
+        },
+    )
+    .size_full()
+    .into_any_element();
     let hint = if playing {
         tr(locale, "message-content.pauseAnimation", "Pausar animação")
     } else {
-        tr(locale, "message-content.resumeAnimation", "Retomar animação")
+        tr(
+            locale,
+            "message-content.resumeAnimation",
+            "Retomar animação",
+        )
     };
-    let tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast { "brand" } else if theme.is_dark { "muted" } else { "light" };
-    let button = div().id("gif-thumbnail-toggle")
-        .absolute().bottom(px(0.)).right(px(0.)).size(px(28.)).rounded(px(6.))
-        .bg(gpui::rgba(chat_layout::GIF_PLAYBACK_CONTROL_BACKGROUND)).flex().items_center().justify_center()
-        .tab_index(0).cursor_pointer().opacity(0.)
+    let tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+        "brand"
+    } else if theme.is_dark {
+        "muted"
+    } else {
+        "light"
+    };
+    let button = div()
+        .id("gif-thumbnail-toggle")
+        .absolute()
+        .bottom(px(0.))
+        .right(px(0.))
+        .size(px(28.))
+        .rounded(px(6.))
+        .bg(gpui::rgba(chat_layout::GIF_PLAYBACK_CONTROL_BACKGROUND))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tab_index(0)
+        .cursor_pointer()
+        .opacity(0.)
         .group_hover("gif-image-tile", |style| style.opacity(1.))
         .focus(|style| style.opacity(1.))
-        .child(crate::ui::assets::fluent_icon(if playing { "PauseRegular" } else { "PlayFilled" }, tone, 16.))
-        .tooltip(move |_, cx| cx.new(|_| crate::ui::shared::StyledToolTip::new(theme, hint.clone())).into())
+        .child(crate::ui::assets::fluent_icon(
+            if playing {
+                "PauseRegular"
+            } else {
+                "PlayFilled"
+            },
+            tone,
+            16.,
+        ))
+        .tooltip(move |_, cx| {
+            cx.new(|_| crate::ui::shared::StyledToolTip::new(theme, hint.clone()))
+                .into()
+        })
         .on_click(move |_, _, cx| {
             playback.update(cx, |state, cx| {
                 state.playing = !state.playing;
@@ -414,7 +462,8 @@ fn render_gif_tile(
                 cx.notify();
             });
             cx.stop_propagation();
-        }).into_any_element();
+        })
+        .into_any_element();
     (picture, button)
 }
 

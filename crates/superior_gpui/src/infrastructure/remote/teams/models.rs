@@ -175,6 +175,7 @@ pub(super) enum MessageImageAuth {
     Graph,
     Teams,
     PublicTeamsCdn,
+    Public,
 }
 
 pub(super) struct ResolvedMessageImageUrl {

@@ -3,24 +3,215 @@ use super::*;
 impl StartupData {
     /// Resolves account identity and hydrates the local snapshot before any
     /// optional remote catalog refresh, matching the Tauri startup barrier.
-    pub async fn bootstrap_local(&self) -> Result<StartupBootstrap, AppError> {
+    pub async fn bootstrap_local(
+        &self,
+        startup_generation: u64,
+    ) -> Result<StartupBootstrap, AppError> {
+        let operation = crate::startup_trace::next_operation("local-bootstrap");
+        crate::startup_trace::event(
+            "session_identity_lookup_started",
+            startup_generation,
+            &operation,
+            "source=graph_me",
+        );
         let profile: GraphProfile = self
             .get_json(
                 "/me?$select=id,displayName,mail,userPrincipalName",
                 "User.Read",
             )
             .await?;
+        crate::startup_trace::event(
+            "session_identity_lookup_completed",
+            startup_generation,
+            &operation,
+            "identity_resolved=true",
+        );
         let profile = CurrentUserProfile {
             id: profile.id,
             display_name: profile.display_name,
             mail: profile.mail,
             user_principal_name: profile.user_principal_name,
         };
+        crate::startup_trace::event(
+            "database_initialization_started",
+            startup_generation,
+            &operation,
+            "",
+        );
         let database = open_account_database(&profile.id).await?;
+        crate::startup_trace::event("database_ready", startup_generation, &operation, "");
         database.save_current_user_id(profile.id.clone()).await?;
         database.save_current_user_profile(profile.clone()).await?;
 
-        let mut conversations = database.list_conversations_page(0, 50).await?.items;
+        let cached_conversation_count = database.count_visible_conversations().await?;
+        if crate::startup_trace::enabled() {
+            let (stored, visible, hidden, meeting_prefixed, meeting_unprefixed) =
+                database.conversation_inventory_counts().await?;
+            crate::startup_trace::event(
+                "database_conversation_count",
+                startup_generation,
+                &operation,
+                &format!(
+                    "stored_count={stored} visible_non_channel_count={visible} hidden_count={hidden} meeting_id_prefix_count={meeting_prefixed} meeting_without_prefix_count={meeting_unprefixed} counted_visible_count={cached_conversation_count}"
+                ),
+            );
+        }
+
+        crate::startup_trace::event(
+            "local_query_started",
+            startup_generation,
+            &operation,
+            "entity=conversations offset=0 limit=100 paging=all",
+        );
+        let mut conversations = Vec::with_capacity(cached_conversation_count);
+        let mut offset = 0usize;
+        let mut local_page_count = 0usize;
+        loop {
+            let local_page = database.list_conversations_page(offset, 100).await?;
+            let page_len = local_page.items.len();
+            if page_len == 0 {
+                break;
+            }
+            conversations.extend(local_page.items);
+            offset = offset.saturating_add(page_len);
+            local_page_count += 1;
+            if !local_page.has_more {
+                break;
+            }
+        }
+        crate::startup_trace::event(
+            "local_query_completed",
+            startup_generation,
+            &operation,
+            &format!(
+                "entity=conversations count={} page_count={} has_more=false",
+                conversations.len(),
+                local_page_count
+            ),
+        );
+        if crate::startup_trace::enabled() {
+            let mut one_on_one = 0usize;
+            let mut group = 0usize;
+            let mut meeting = 0usize;
+            let mut pending = 0usize;
+            let mut other = 0usize;
+            for chat in &conversations {
+                match chat.chat_type.trim().to_ascii_lowercase().as_str() {
+                    "oneonone" => one_on_one += 1,
+                    "group" => group += 1,
+                    "meeting" => meeting += 1,
+                    "pending" => pending += 1,
+                    _ => other += 1,
+                }
+            }
+            crate::startup_trace::event(
+                "local_conversation_type_counts",
+                startup_generation,
+                &operation,
+                &format!(
+                    "one_on_one={one_on_one} group={group} meeting={meeting} pending={pending} other={other}"
+                ),
+            );
+        }
+        // Section members can be missing from the regular conversation table
+        // snapshot (for example, chats pinned into an older custom folder).
+        // Hydrate those summaries from SQLite before exposing a cache-first
+        // snapshot; message history is still read only for the selected chat.
+        let chat_sections = database.cached_chat_sections().await?.unwrap_or_default();
+        let section_chat_ids = chat_sections
+            .iter()
+            .filter(|section| {
+                section.kind != crate::domain::chat_section::SectionKind::Conversations
+            })
+            .flat_map(|section| section.chat_ids.iter())
+            .filter(|chat_id| chat_id.as_str() != "48:notes")
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        let section_rows = database
+            .conversations_for_ids(section_chat_ids.into_iter().collect())
+            .await?;
+        let page_count = conversations.len();
+        for chat in section_rows {
+            if !conversations.iter().any(|existing| existing.id == chat.id) {
+                conversations.push(chat);
+            }
+        }
+        // Fotos e presença já persistidas entram no primeiro publish, como
+        // o cache JS do Tauri: a lista abre com imagens, sem esperar a rede.
+        // Leituras locais indexadas (lote IN), sem round-trip por usuário.
+        let all_avatar_ids =
+            crate::infrastructure::remote::teams::chat_avatar_ids_all(&conversations);
+        let mut cached_photos = database
+            .cached_profile_photos(all_avatar_ids)
+            .await
+            .unwrap_or_default();
+        // GetMe do splash: se o banco não tem a foto do usuário logado, busca
+        // agora com timeout curto e persiste. Não falha o bootstrap.
+        let current_photo_key =
+            crate::infrastructure::remote::teams::profile_photo_key(&profile.id);
+        let current_photo_missing = cached_photos
+            .get(&current_photo_key)
+            .and_then(|photo| photo.as_ref())
+            .is_none();
+        if current_photo_missing {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), self.current_user_photo())
+                .await
+            {
+                Ok(Ok(Some(photo))) => {
+                    eprintln!("[chat-avatar] bootstrap splash photo resolved");
+                    let _ = database
+                        .save_profile_photos(
+                            [(current_photo_key.clone(), Some(photo.clone()))]
+                                .into_iter()
+                                .collect(),
+                        )
+                        .await;
+                    cached_photos.insert(current_photo_key, Some(photo));
+                }
+                Ok(Ok(None)) => {
+                    eprintln!("[chat-avatar] bootstrap splash photo absent remotely");
+                }
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "[chat-avatar] bootstrap splash photo failed: {}",
+                        error.code
+                    );
+                }
+                Err(_) => {
+                    eprintln!("[chat-avatar] bootstrap splash photo timed out");
+                }
+            }
+        }
+        let presence_ids =
+            crate::infrastructure::remote::teams::chat_presence_ids_with_current_user(
+                &conversations,
+                Some(profile.id.as_str()),
+            );
+        let cached_presence = database
+            .cached_presence(presence_ids, 300_000)
+            .await
+            .unwrap_or_default();
+        let section_json = serde_json::to_string(&chat_sections).unwrap_or_else(|_| "[]".into());
+        let (section_count, favorite_members, conversation_members, custom_members) =
+            crate::startup_trace::section_counts(&section_json);
+        crate::startup_trace::event(
+            "local_sections_loaded",
+            startup_generation,
+            &operation,
+            &format!(
+                "section_count={section_count} favorite_members={favorite_members} conversation_members={conversation_members} custom_members={custom_members}"
+            ),
+        );
+        crate::startup_trace::event(
+            "local_section_rows_loaded",
+            startup_generation,
+            &operation,
+            &format!(
+                "page_count={page_count} hydrated_section_rows={} conversation_count={}",
+                conversations.len().saturating_sub(page_count),
+                conversations.len()
+            ),
+        );
         let saved_chat_id = database.last_selected_chat_id().await?;
         if let Some(saved_id) = saved_chat_id.as_deref()
             && !conversations.iter().any(|chat| chat.id == saved_id)
@@ -28,21 +219,107 @@ impl StartupData {
         {
             conversations.push(saved_chat);
         }
+        let local_snapshot_ready = !conversations.is_empty() || !chat_sections.is_empty();
         let selected_chat_id = choose_startup_chat_id(&conversations, saved_chat_id.as_deref());
         let (initial_messages, initial_messages_has_more_older) = match selected_chat_id.as_ref() {
             Some(chat_id) => {
+                crate::startup_trace::event(
+                    "local_query_started",
+                    startup_generation,
+                    &operation,
+                    "entity=selected_chat_messages limit=50",
+                );
                 let page = database.latest_messages(chat_id.clone(), 50).await?;
+                crate::startup_trace::event(
+                    "local_query_completed",
+                    startup_generation,
+                    &operation,
+                    &format!(
+                        "entity=selected_chat_messages count={} has_more_older={}",
+                        page.items.len(),
+                        page.has_more_older
+                    ),
+                );
                 (page.items, page.has_more_older)
             }
             None => (Vec::new(), false),
         };
+        crate::startup_trace::event(
+            "local_bootstrap_completed",
+            startup_generation,
+            &operation,
+            &format!(
+                "conversation_count={} initial_message_count={} selected_chat={}",
+                conversations.len(),
+                initial_messages.len(),
+                selected_chat_id.is_some()
+            ),
+        );
+        crate::startup_trace::event(
+            "local_snapshot_ready",
+            startup_generation,
+            &operation,
+            &format!(
+                "ready={} conversation_count={} section_count={}",
+                local_snapshot_ready,
+                conversations.len(),
+                chat_sections.len()
+            ),
+        );
+        // `cached_photos` e `cached_presence` já foram resolvidos acima
+        // (incluindo o fetch do splash para a foto do usuário). Aqui só
+        // compõem os JSONs do primeiro publish; sem nova leitura ao banco.
+        let profiles_json =
+            crate::infrastructure::remote::teams::chat_profiles_json_with_current_user(
+                &conversations,
+                &cached_photos,
+                Some(&profile),
+            );
+        let custom_avatar_keys = conversations
+            .iter()
+            .filter(|chat| chat.has_custom_avatar)
+            .map(|chat| format!("chat-avatar:{}", chat.id.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        let cached_custom_avatars = database
+            .cached_profile_photos(custom_avatar_keys)
+            .await
+            .unwrap_or_default();
+        let custom_avatars_json = crate::infrastructure::remote::teams::chat_custom_avatars_json(
+            &conversations,
+            &cached_custom_avatars,
+        );
+        let presence_updates_json =
+            crate::infrastructure::remote::teams::presence_updates_json(&cached_presence);
+        let current_user_key = crate::infrastructure::remote::teams::profile_photo_key(&profile.id);
+        let current_user_photo = cached_photos
+            .get(&current_user_key)
+            .and_then(|photo| photo.clone())
+            .unwrap_or_default();
+        crate::startup_trace::event(
+            "avatar_bootstrap_ready",
+            startup_generation,
+            &operation,
+            &format!(
+                "cached_photos={} current_user_photo_bytes={} presence={} custom_avatars_chats={}",
+                cached_photos.len(),
+                current_user_photo.len(),
+                cached_presence.len(),
+                custom_avatars_json.len()
+            ),
+        );
         Ok(StartupBootstrap {
             database,
             profile,
             conversations,
+            chat_sections,
+            local_snapshot_ready,
             selected_chat_id,
             initial_messages,
             initial_messages_has_more_older,
+            profiles_json,
+            custom_avatars_json,
+            presence_updates_json,
+            current_user_photo,
         })
     }
 

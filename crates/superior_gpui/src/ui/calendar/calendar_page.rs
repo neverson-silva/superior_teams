@@ -7,8 +7,8 @@ use crate::ui::{
 };
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime};
 use gpui::{
-    Animation, AnimationExt, Context, FocusHandle, InteractiveElement, MouseButton, Pixels, Render,
-    ScrollHandle, Window, div, point, prelude::*, px, rgb,
+    Animation, AnimationExt, Context, FocusHandle, InteractiveElement, MouseButton, PathBuilder,
+    Pixels, Render, ScrollHandle, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use std::time::Duration as StdDuration;
 
@@ -193,6 +193,11 @@ pub struct CalendarPage {
     overflow_needs_focus: bool,
     overflow_closing: bool,
     overflow_close_generation: u64,
+    new_menu_open: bool,
+    new_menu_focus: Option<FocusHandle>,
+    new_menu_previous_focus: Option<FocusHandle>,
+    new_menu_needs_focus: bool,
+    new_menu_was_visible: bool,
     timeline_scroll_handle: ScrollHandle,
     timeline_initialized: bool,
     mini_month_offset: i32,
@@ -229,6 +234,11 @@ impl CalendarPage {
             overflow_needs_focus: false,
             overflow_closing: false,
             overflow_close_generation: 0,
+            new_menu_open: false,
+            new_menu_focus: None,
+            new_menu_previous_focus: None,
+            new_menu_needs_focus: false,
+            new_menu_was_visible: false,
             timeline_scroll_handle: ScrollHandle::new(),
             timeline_initialized: false,
             mini_month_offset: 0,
@@ -834,6 +844,127 @@ impl CalendarPage {
             )
     }
 
+    fn new_menu_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let locale = self.locale;
+        let focus = self
+            .new_menu_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let item = |id: &'static str, icon: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .w_full()
+                .h(px(40.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .rounded(px(5.))
+                .text_size(px(14.))
+                .text_color(rgb(t.text))
+                .hover(|style| style.bg(t.color("surface3")))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.new_menu_open = false;
+                    this.emit(CalendarIntent::OpenSchedule, cx);
+                }))
+                .child(fluent_icon(icon, "muted", 20.))
+                .child(tr(locale, label, label))
+        };
+
+        let viewport_width = window.bounds().size.width;
+        let menu_width = px(260.).min((viewport_width - px(24.)).max(px(1.)));
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    this.new_menu_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .track_focus(&focus)
+                    .absolute()
+                    .right(px(16.))
+                    .top(px(50.))
+                    .w(menu_width)
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(t.color("calendarNewMenuBackground"))
+                    .shadow(vec![gpui::BoxShadow {
+                        inset: false,
+                        color: gpui::rgba(0x00000059).into(),
+                        offset: point(px(0.), px(10.)),
+                        blur_radius: px(28.),
+                        spread_radius: px(-6.),
+                    }])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(item(
+                        "calendar-new-event",
+                        "CalendarMonthRegular",
+                        "calendar-create.event",
+                    ))
+                    .child(item(
+                        "calendar-new-channel-meeting",
+                        "TextBulletListRegular",
+                        "calendar-create.channelMeeting",
+                    ))
+                    .child(div().w_full().h(px(1.)).my(px(6.)).bg(rgb(t.line)))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.muted))
+                            .child(tr(
+                                locale,
+                                "calendar-create.organizationTemplates",
+                                "Modelos da organização",
+                            )),
+                    )
+                    .child(item(
+                        "calendar-new-webinar",
+                        "DesktopToolboxRegular",
+                        "calendar-create.webinar",
+                    ))
+                    .child(item(
+                        "calendar-new-general-meeting",
+                        "Speaker2Regular",
+                        "calendar-create.generalMeeting",
+                    ))
+                    .child(item(
+                        "calendar-new-virtual-appointment",
+                        "CalendarClockRegular",
+                        "calendar-create.virtualAppointment",
+                    ))
+                    .child(item(
+                        "calendar-new-live-event",
+                        "ShareScreenStartRegular",
+                        "calendar-create.liveEvent",
+                    ))
+                    .with_animation(
+                        "calendar-new-menu-enter",
+                        Animation::new(StdDuration::from_millis(180))
+                            .with_easing(|progress| 1. - (1. - progress).powi(3)),
+                        |element, progress| {
+                            element
+                                .opacity(progress)
+                                .top(px(50. + 6. * (1. - progress)))
+                        },
+                    ),
+            )
+    }
+
     fn overflow_overlay(
         &mut self,
         day: NaiveDate,
@@ -991,18 +1122,24 @@ impl CalendarPage {
             event_time
         };
         div()
+            .relative()
             .w_full()
             .flex()
             .items_center()
-            .gap_2()
-            .p(px(5.))
-            .mb(px(3.))
+            .when(month_view, |element| element.px(px(8.)))
+            .when(!month_view && !event.all_day, |element| {
+                element.pl(px(14.)).pr(px(6.)).pt(px(4.))
+            })
+            .when(!month_view && event.all_day, |element| {
+                element.pl(px(16.)).pr(px(5.))
+            })
             .rounded_sm()
             .bg(rgb(card_fill))
             .border_1()
             .border_color(rgb(if selected { t.brand_bright } else { t.line }))
             .when(selected, |element| element.border_2())
             .hover(|style| style.bg(rgb(lighten_rgb(card_fill, 1.1))))
+            .cursor_pointer()
             .opacity(if event.cancelled { 0.6 } else { 1. })
             .text_size(px(10.))
             .text_color(rgb(t.text))
@@ -1010,24 +1147,22 @@ impl CalendarPage {
                 "calendar-event-chip-{}-{id}",
                 date.format("%Y%m%d")
             ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                    this.selected_event = Some((id.clone(), title.clone(), date));
-                    this.emit(
-                        CalendarIntent::OpenEvent {
-                            event_id: id.clone(),
-                            title: title.clone(),
-                            date,
-                            anchor_x: event.position.x,
-                            anchor_y: event.position.y,
-                            sidebar_anchor: event_sidebar_anchor,
-                        },
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }),
-            )
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let (anchor_x, anchor_y) = click_anchor(event);
+                this.selected_event = Some((id.clone(), title.clone(), date));
+                this.emit(
+                    CalendarIntent::OpenEvent {
+                        event_id: id.clone(),
+                        title: title.clone(),
+                        date,
+                        anchor_x,
+                        anchor_y,
+                        sidebar_anchor: event_sidebar_anchor,
+                    },
+                    cx,
+                );
+                cx.stop_propagation();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1045,8 +1180,22 @@ impl CalendarPage {
                     cx.stop_propagation();
                 }),
             )
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(calendar_event_stripe(t, tint, content_height, patterned))
+            .child(if month_view {
+                calendar_event_stripe(t, tint, content_height, patterned)
+                    .absolute()
+                    .left(px(1.))
+                    .top(px(0.))
+            } else if event.all_day {
+                calendar_event_stripe(t, tint, (content_height - 6.).max(0.), patterned)
+                    .absolute()
+                    .left(px(11.))
+                    .top(px(3.))
+            } else {
+                calendar_event_stripe(t, tint, (content_height - 10.).max(0.), patterned)
+                    .absolute()
+                    .left(px(5.))
+                    .top(px(5.))
+            })
             .child(if month_view {
                 div()
                     .flex_grow(1.)
@@ -1078,6 +1227,18 @@ impl CalendarPage {
                                 .text_ellipsis(),
                         ),
                     )
+            } else if event.all_day {
+                div()
+                    .flex_grow(1.)
+                    .overflow_hidden()
+                    .text_size(px(11.))
+                    .text_color(rgb(t.text))
+                    .child(calendar_event_title_view(
+                        title_line,
+                        t,
+                        11.,
+                        event.cancelled,
+                    ))
             } else {
                 div()
                     .flex_grow(1.)
@@ -1097,9 +1258,6 @@ impl CalendarPage {
                     } else {
                         div()
                     })
-            })
-            .when(repeated && !month_view, |this| {
-                this.child(fluent_icon("ArrowRepeatAllRegular", "muted", 14.))
             })
     }
 
@@ -1132,16 +1290,146 @@ impl CalendarPage {
         })
     }
 
+    fn day_header(&self, day: NaiveDate, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        let header_selected = day == self.selected_date;
+        keyboard_button(
+            div()
+                .flex_grow(1.)
+                .flex_basis(px(0.))
+                .min_w(px(if self.view == CalendarViewKind::Day {
+                    280.
+                } else {
+                    132.
+                }))
+                .h(px(58.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(1.))
+                .border_b_1()
+                .border_l(px(0.5))
+                .border_color(rgb(t.line))
+                .bg(if header_selected {
+                    t.color("surface2")
+                } else {
+                    t.color("surface1")
+                })
+                .hover(|style| style.bg(t.color("surface2")))
+                .cursor_pointer()
+                .id(format!("calendar-day-header-{}", day.format("%Y%m%d")))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_day(day, cx))),
+            t,
+        )
+        .child(
+            div()
+                .text_size(px(18.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(if header_selected {
+                    t.brand_bright
+                } else {
+                    t.text
+                }))
+                .child(day.day().to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(t.muted))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(if self.view == CalendarViewKind::Day {
+                    self.day_long_title(day)
+                } else {
+                    format!(
+                        "{} {}",
+                        short_weekday(self.locale, day).to_uppercase(),
+                        day.day()
+                    )
+                }),
+        )
+    }
+
+    fn all_day_column(&self, day: NaiveDate, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let events = self
+            .events_for_day(day)
+            .into_iter()
+            .filter(|event| event.all_day)
+            .collect::<Vec<_>>();
+        let visible_count = if events.len() > 3 { 2 } else { 3 };
+        let mut selected_tint = t.color("brandBright");
+        selected_tint.a = 0.035;
+        div()
+            .flex_grow(1.)
+            .flex_basis(px(0.))
+            .min_w(px(if self.view == CalendarViewKind::Day {
+                280.
+            } else {
+                132.
+            }))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(4.))
+            .border_t_1()
+            .border_l_1()
+            .border_color(rgb(t.line))
+            .bg(if day == self.selected_date {
+                selected_tint
+            } else {
+                gpui::rgba(0x00000000)
+            })
+            .children(
+                events
+                    .iter()
+                    .take(visible_count)
+                    .map(|event| self.event_chip(event, day, false, 24., cx).h(px(24.))),
+            )
+            .child(if events.len() > 3 {
+                let overflow_day = day;
+                keyboard_button(
+                    div()
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(t.color("calendarOverflowBackground"))
+                        .hover(|style| style.bg(t.color("calendarOverflowHoverBackground")))
+                        .text_size(px(9.))
+                        .text_color(rgb(t.brand_bright))
+                        .cursor_pointer()
+                        .id(format!(
+                            "calendar-all-day-overflow-{}",
+                            day.format("%Y%m%d")
+                        ))
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                let (x, y) = click_anchor(event);
+                                let rail_width = if window.bounds().size.width < px(900.) {
+                                    px(56.)
+                                } else {
+                                    px(66.)
+                                };
+                                this.open_overflow(overflow_day, x - rail_width, y - px(45.), cx);
+                            },
+                        )),
+                    t,
+                )
+                .child(format!("+{}", events.len() - 3))
+                .into_any_element()
+            } else {
+                div().into_any_element()
+            })
+    }
+
     fn day_column(&self, day: NaiveDate, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let events = self.events_for_day(day);
-        let all_day_events = events
-            .iter()
-            .copied()
-            .filter(|event| event.all_day)
-            .collect::<Vec<_>>();
-        let all_day_height = self.all_day_row_height();
-        let shown_all_day_count = if all_day_events.len() > 3 { 2 } else { 3 };
         let mut timeline = div().relative().w_full().h(px(24. * 96.)).flex().flex_col();
         // Qt half-hour slots only track hover (hoveredHour); clicking an empty
         // slot does not open the schedule dialog. Selected-day columns get a
@@ -1262,7 +1550,7 @@ impl CalendarPage {
             );
         }
 
-        let mut column = div()
+        div()
             .flex_grow(1.)
             .flex_basis(px(0.))
             .min_w(px(if self.view == CalendarViewKind::Day {
@@ -1270,170 +1558,33 @@ impl CalendarPage {
             } else {
                 132.
             }))
+            .h_full()
             .flex()
             .flex_col()
-            .border_l_1()
+            .border_l(px(0.5))
             .border_color(rgb(t.line))
-            // Qt week/day header button (CalendarPage.qml:830-842): 58 px,
-            // date number 18 px + "ddd d" label (day view: long day title),
-            // highlighted by the selected day, not by today.
-            .child({
-                let header_selected = day == self.selected_date;
-                keyboard_button(
-                    div()
-                        .w_full()
-                        .h(px(58.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(1.))
-                        .border_b_1()
-                        .border_color(rgb(t.line))
-                        .bg(if header_selected {
-                            t.color("surface2")
-                        } else {
-                            t.color("surface1")
-                        })
-                        .hover(|style| style.bg(t.color("surface2")))
-                        .cursor_pointer()
-                        .id(format!("calendar-day-header-{}", day.format("%Y%m%d")))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_day(day, cx))),
-                    t,
-                )
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(if header_selected {
-                            t.brand_bright
-                        } else {
-                            t.text
-                        }))
-                        .child(day.day().to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(rgb(t.muted))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(if self.view == CalendarViewKind::Day {
-                            self.day_long_title(day)
-                        } else {
-                            format!(
-                                "{} {}",
-                                short_weekday(self.locale, day).to_uppercase(),
-                                day.day()
-                            )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .w_full()
-                    .h(all_day_height)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .p(px(4.))
-                    .border_t_1()
-                    .border_color(rgb(t.line))
-                    .children(
-                        all_day_events
-                            .iter()
-                            .take(shown_all_day_count)
-                            .map(|event| self.event_chip(event, day, false, 24., cx).h(px(24.))),
-                    )
-                    .child(if all_day_events.len() > 3 {
-                        keyboard_button(
-                            div()
-                                .h(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .bg(t.color("calendarOverflowBackground"))
-                                .hover(|style| style.bg(t.color("calendarOverflowHoverBackground")))
-                                .text_size(px(9.))
-                                .text_color(rgb(t.brand_bright))
-                                .cursor_pointer()
-                                .id(format!(
-                                    "calendar-all-day-overflow-{}",
-                                    day.format("%Y%m%d")
-                                ))
-                                .on_click(cx.listener(
-                                    move |this, event: &gpui::ClickEvent, window, cx| {
-                                        let (x, y) = click_anchor(event);
-                                        let rail_width = if window.bounds().size.width < px(900.) {
-                                            px(56.)
-                                        } else {
-                                            px(66.)
-                                        };
-                                        this.open_overflow(day, x - rail_width, y - px(45.), cx);
-                                    },
-                                )),
-                            t,
-                        )
-                        .child(format!("+{}", all_day_events.len() - 3))
-                        .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }),
-            )
-            .child(timeline);
-        column
+            .child(timeline)
     }
 
     fn time_rail(&self) -> gpui::Div {
         let t = self.theme;
-        let all_day_height = self.all_day_row_height();
         div()
             .w(px(56.))
             .flex_none()
-            .flex()
-            .flex_col()
-            .child(
+            .relative()
+            .h(px(24. * 96.))
+            .children((0..24).map(|hour| {
                 div()
-                    .w_full()
-                    .h(px(58.))
-                    .border_b_1()
-                    .border_color(rgb(t.line)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(all_day_height)
-                    .px(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_center()
-                    .text_size(px(10.))
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(hour as f32 * 96. - 7.))
+                    .w(px(48.))
+                    .h(px(16.))
+                    .text_right()
+                    .text_size(px(12.))
                     .text_color(rgb(t.muted))
-                    .when(all_day_height > px(0.), |cell| {
-                        cell.child(tr(self.locale, "calendar-screen.allDayRow", "Dia todo"))
-                    }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(24. * 96.))
-                    .children((0..24).map(|hour| {
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(hour as f32 * 96. - 7.))
-                            .w(px(48.))
-                            .h(px(16.))
-                            .text_right()
-                            .text_size(px(12.))
-                            .text_color(rgb(t.muted))
-                            .child(format!("{hour:02}:00"))
-                    })),
-            )
+                    .child(format!("{hour:02}:00"))
+            }))
     }
 
     fn month_grid(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -1444,8 +1595,11 @@ impl CalendarPage {
         let row_count = (self.weekday_index(month_start) as u32
             + days_in_month(month_start.year(), month_start.month()))
         .div_ceil(7);
+        // The window bounds include the application chrome, this page's 58 px
+        // toolbar and the 28 px weekday header. The previous 180 px estimate
+        // also included the now-removed 14 px outer padding on both axes.
         let cell_height =
-            (window.bounds().size.height - px(180.)).to_f64() as f32 / row_count.max(1) as f32;
+            (window.bounds().size.height - px(152.)).to_f64() as f32 / row_count.max(1) as f32;
         let cell_height = cell_height.max(0.);
         let month_visible_capacity = |event_count: usize| {
             let threshold = ((cell_height - 30.).max(0.) / 34.).floor() as usize;
@@ -1457,21 +1611,29 @@ impl CalendarPage {
         };
         let mut grid = div()
             .w_full()
+            .flex_grow(1.)
+            .flex_basis(px(0.))
+            .min_h(px(0.))
             .flex()
-            .flex_col()
-            .border_1()
-            .border_color(rgb(t.line));
+            .flex_col();
         grid = grid.child(
             div()
                 .w_full()
+                .h(px(28.))
+                .flex_none()
                 .flex()
-                .border_b_1()
+                .bg(t.color("calendarChromeBackground"))
+                .border_b(px(0.5))
                 .border_color(rgb(t.line))
                 .children(weekdays.iter().map(|day| {
                     div()
                         .flex_grow(1.)
-                        .p(px(8.))
-                        .border_l_1()
+                        .flex_basis(px(0.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_l(px(0.5))
                         .border_color(rgb(t.line))
                         .text_center()
                         .text_size(px(10.))
@@ -1488,8 +1650,8 @@ impl CalendarPage {
                     .w_full()
                     .flex()
                     .flex_grow(1.)
-                    .border_b_1()
-                    .border_color(rgb(t.line))
+                    .flex_basis(px(0.))
+                    .min_h(px(0.))
                     .children(dates.into_iter().map(|day| {
                         let same_month =
                             day.month() == month_start.month() && day.year() == month_start.year();
@@ -1498,14 +1660,22 @@ impl CalendarPage {
                         let visible_count = month_visible_capacity(events.len());
                         div()
                             .flex_grow(1.)
-                            .min_h(px(82.))
-                            .w(px(100.))
+                            .flex_basis(px(0.))
+                            .min_h(px(0.))
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .p(px(5.))
-                            .border_l_1()
+                            .gap(px(2.))
+                            .px(px(4.))
+                            .pb(px(4.))
+                            .border_t(px(0.5))
+                            .border_l(px(0.5))
                             .border_color(rgb(t.line))
+                            .when(
+                                day == grid_start + Duration::days((row * 7 + 6) as i64),
+                                |cell| cell.border_r(px(0.5)),
+                            )
+                            .when(row + 1 == row_count, |cell| cell.border_b(px(0.5)))
+                            .overflow_hidden()
                             .bg(if is_selected {
                                 t.color("surface2")
                             } else {
@@ -1623,49 +1793,71 @@ impl CalendarPage {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(div().flex().children(weekdays.iter().map(|day| {
+                .gap(px(4.))
+                .child(
                     div()
-                        .flex_grow(1.)
-                        .text_center()
-                        .text_size(px(9.))
-                        .text_color(rgb(t.muted))
-                        .child(*day)
-                })));
+                        .flex()
+                        .gap(px(2.))
+                        .children(weekdays.iter().map(|day| {
+                            div()
+                                .flex_grow(1.)
+                                .text_center()
+                                .text_size(px(9.))
+                                .text_color(rgb(t.muted))
+                                .child(*day)
+                        })),
+                );
         for row in 0..row_count {
             let days: Vec<NaiveDate> = (0..7)
                 .map(|col| start + Duration::days((row * 7 + col) as i64))
                 .collect();
-            rows = rows.child(div().flex().children(days.into_iter().map(|day| {
-                let selected = day == self.selected_date;
-                keyboard_button(
-                    div()
-                        .flex_grow(1.)
-                        .p(px(4.))
-                        .rounded_full()
-                        .text_center()
-                        .text_size(px(10.))
-                        .text_color(rgb(if selected {
-                            t.brand_bright
-                        } else if day.month() == mini_date.month() && day.year() == mini_date.year()
-                        {
-                            t.text
-                        } else {
-                            t.muted2
-                        }))
-                        .bg(if selected {
-                            t.color("surface3")
-                        } else {
-                            gpui::rgba(0x00000000)
-                        })
-                        .hover(|style| style.bg(t.color("surface3")))
-                        .cursor_pointer()
-                        .id(format!("calendar-mini-day-{}", day.format("%Y%m%d")))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_day(day, cx))),
-                    t,
-                )
-                .child(day.day().to_string())
-            })));
+            rows = rows.child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .children(days.into_iter().map(|day| {
+                        let selected = day == self.selected_date;
+                        keyboard_button(
+                            div()
+                                .flex_grow(1.)
+                                .h(px(25.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .id(format!("calendar-mini-day-{}", day.format("%Y%m%d")))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.select_day(day, cx)),
+                                ),
+                            t,
+                        )
+                        .child(
+                            div()
+                                .size(px(25.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_center()
+                                .text_size(px(10.))
+                                .text_color(rgb(if selected {
+                                    t.brand_bright
+                                } else if day.month() == mini_date.month()
+                                    && day.year() == mini_date.year()
+                                {
+                                    t.text
+                                } else {
+                                    t.muted2
+                                }))
+                                .bg(if selected {
+                                    t.color("surface3")
+                                } else {
+                                    gpui::rgba(0x00000000)
+                                })
+                                .child(day.day().to_string()),
+                        )
+                    })),
+            );
         }
         rows
     }
@@ -1715,8 +1907,30 @@ impl Render for CalendarPage {
             }
             self.overflow_was_visible = false;
         }
+        if self.new_menu_open {
+            let focus = self
+                .new_menu_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            if self.new_menu_needs_focus {
+                self.new_menu_previous_focus = window.focused(cx);
+                window.focus(&focus, cx);
+                self.new_menu_needs_focus = false;
+            }
+            self.new_menu_was_visible = true;
+        } else if self.new_menu_was_visible {
+            if let (Some(focus), Some(previous)) =
+                (&self.new_menu_focus, self.new_menu_previous_focus.take())
+            {
+                if focus.contains_focused(window, cx) {
+                    window.focus(&previous, cx);
+                }
+            }
+            self.new_menu_was_visible = false;
+        }
         self.ensure_clock_timer(cx);
         let t = self.theme;
+        let locale = self.locale;
         let chrome_tone = if t.variant == crate::ui::theme::ThemeVariant::HighContrast {
             "brand"
         } else if t.is_dark {
@@ -1724,6 +1938,22 @@ impl Render for CalendarPage {
         } else {
             "light"
         };
+        let quick_meeting_hover_tone = if t.variant == crate::ui::theme::ThemeVariant::HighContrast
+        {
+            "brand"
+        } else if t.is_dark {
+            "light"
+        } else {
+            "dark"
+        };
+        let new_button_icon_tone =
+            if t.variant == crate::ui::theme::ThemeVariant::HighContrast && t.is_dark {
+                "black"
+            } else {
+                "white"
+            };
+        let new_button_divider_width = 1. / window.scale_factor().max(1.);
+        let new_button_width = 95. + 24. + new_button_divider_width;
         let title = self.page_title();
         let current = self.display_date;
         let mini_month = add_months(self.today_date, self.month_offset + self.mini_month_offset)
@@ -1749,19 +1979,29 @@ impl Render for CalendarPage {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(t.background))
+            .bg(t.color("calendarCanvasBackground"))
             .text_color(rgb(t.text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.new_menu_open {
+                        this.new_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .w_full()
                     .h(px(58.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
                     .px(px(16.))
                     .border_b_1()
                     .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    .bg(t.color("calendarChromeBackground"))
                     .child(fluent_icon("CalendarMonthRegular", "brand", 21.))
                     .child(
                         div()
@@ -1774,6 +2014,7 @@ impl Render for CalendarPage {
                         div()
                             .w(px(133.))
                             .h(px(34.))
+                            .flex_none()
                             .p(px(2.))
                             .flex()
                             .items_center()
@@ -1861,6 +2102,7 @@ impl Render for CalendarPage {
                     .child(
                         div()
                             .h(px(32.))
+                            .flex_none()
                             .px(px(2.))
                             .flex()
                             .items_center()
@@ -1894,6 +2136,7 @@ impl Render for CalendarPage {
                             div()
                                 .id("calendar-refresh")
                                 .size(px(32.))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1908,59 +2151,229 @@ impl Render for CalendarPage {
                     )
                     .child(
                         keyboard_button(
-                            div()
-                                .h(px(32.))
-                                .px(px(9.))
-                                .rounded(px(8.))
-                                .bg(gpui::rgba(0x00000000))
-                                .hover(|style| {
-                                    style
-                                        .bg(t.color("surface2"))
-                                        .text_color(rgb(t.text))
-                                })
-                                .text_size(px(12.))
-                                .text_color(rgb(t.muted))
-                                .cursor_pointer()
-                                .id("calendar-open-quick-meeting")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.emit(CalendarIntent::OpenQuickMeeting, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(fluent_icon("VideoRegular", "muted", 18.))
-                                        .child(tr(
-                                            self.locale,
-                                            "calendar-screen.startNow",
-                                            "Reunir agora",
-                                        )),
-                                ),
-                            t,
-                        ),
+                                div()
+                                    .h(px(32.))
+                                    .px(px(9.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .bg(gpui::rgba(0x00000000))
+                                    .hover(|style| {
+                                        style
+                                            .bg(t.color("calendarQuickMeetingHoverBackground"))
+                                            .text_color(rgb(t.text))
+                                    })
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.muted))
+                                    .group("calendar-quick-meeting")
+                                    .cursor_pointer()
+                                    .id("calendar-open-quick-meeting")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emit(CalendarIntent::OpenQuickMeeting, cx)
+                                    }))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| {
+                                            crate::ui::shared::StyledToolTip::new(
+                                                t,
+                                                tr(
+                                                    locale,
+                                                    "calendar-screen.startNowTooltip",
+                                                    "Iniciar uma reunião instantânea do Teams.",
+                                                ),
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .size(px(18.))
+                                                    .child(fluent_icon(
+                                                        "VideoRegular",
+                                                        "muted",
+                                                        18.,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .opacity(0.)
+                                                            .group_hover(
+                                                                "calendar-quick-meeting",
+                                                                |style| style.opacity(1.),
+                                                            )
+                                                            .child(fluent_icon(
+                                                                "VideoRegular",
+                                                                quick_meeting_hover_tone,
+                                                                18.,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(tr(
+                                                self.locale,
+                                                "calendar-screen.startNow",
+                                                "Reunir agora",
+                                            ))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .size(px(14.))
+                                                    .child(fluent_icon(
+                                                        "ChevronDownRegular",
+                                                        "muted",
+                                                        14.,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .opacity(0.)
+                                                            .group_hover(
+                                                                "calendar-quick-meeting",
+                                                                |style| style.opacity(1.),
+                                                            )
+                                                            .child(fluent_icon(
+                                                                "ChevronDownRegular",
+                                                                quick_meeting_hover_tone,
+                                                                14.,
+                                                            )),
+                                                    ),
+                                            ),
+                                    ),
+                                t,
+                            ),
                     )
                     .child(
-                        keyboard_button(
+                        div()
+                        .id("calendar-new-split-button")
+                        .relative()
+                        .w(px(new_button_width))
+                        .h(px(25.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.5))
+                        .overflow_hidden()
+                        .bg(t.color("calendarNewButtonBackground"))
+                        .child(
                             div()
-                                .h(px(32.))
-                                .px(px(12.))
-                                .rounded(px(8.))
-                                .bg(rgb(t.brand))
-                                .hover(|style| style.bg(t.color("brandHover")))
-                                .text_color(rgb(0xffffff))
-                                .text_size(px(12.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .cursor_pointer()
                                 .id("calendar-open-schedule")
+                                .w(px(95.))
+                                .h_full()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .text_color(t.color("textOnAccent"))
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .hover(|style| {
+                                    style.bg(t.color("calendarNewButtonHoverBackground"))
+                                })
+                                .active(|style| {
+                                    style.bg(t.color("calendarNewButtonPressedBackground"))
+                                })
+                                .tab_index(0)
+                                .focus_visible(|style| {
+                                    style
+                                        .border_1()
+                                        .border_color(t.color("calendarNewButtonFocusBorder"))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.new_menu_open = false;
                                     this.emit(CalendarIntent::OpenSchedule, cx)
                                 }))
-                                .child(format!(
-                                    "＋ {}",
-                                    tr(self.locale, "calendar-screen.newMeeting", "Nova reunião")
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        crate::ui::shared::StyledToolTip::new(
+                                            t,
+                                            tr(
+                                                locale,
+                                                "calendar-screen.newMeeting",
+                                                "Nova reunião",
+                                            ),
+                                        )
+                                    })
+                                    .into()
+                                })
+                                .child(fluent_icon("CalendarAddRegular", new_button_icon_tone, 14.))
+                                .child(tr(self.locale, "calendar-create.new", "Novo")),
+                        )
+                        .child(
+                            div()
+                                .w(px(new_button_divider_width))
+                                .h_full()
+                                .flex_none()
+                                .bg(t.color("calendarNewButtonDivider")),
+                        )
+                        .child(
+                            div()
+                                .id("calendar-open-new-menu")
+                                .w(px(24.))
+                                .h_full()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(self.new_menu_open, |style| {
+                                    style.bg(t.color("calendarNewButtonOpenBackground"))
+                                })
+                                .hover(|style| {
+                                    style.bg(t.color("calendarNewButtonHoverBackground"))
+                                })
+                                .active(|style| {
+                                    style.bg(t.color("calendarNewButtonPressedBackground"))
+                                })
+                                .tab_index(0)
+                                .focus_visible(|style| {
+                                    style
+                                        .border_1()
+                                        .border_color(t.color("calendarNewButtonFocusBorder"))
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.new_menu_open = !this.new_menu_open;
+                                    this.new_menu_needs_focus = this.new_menu_open;
+                                    cx.notify();
+                                }))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        crate::ui::shared::StyledToolTip::new(
+                                            t,
+                                            tr(
+                                                locale,
+                                                "calendar-screen.newMeeting",
+                                                "Nova reunião",
+                                            ),
+                                        )
+                                    })
+                                    .into()
+                                })
+                                .child(fluent_icon(
+                                    if self.new_menu_open {
+                                        "ChevronUpRegular"
+                                    } else {
+                                        "ChevronDownRegular"
+                                    },
+                                    new_button_icon_tone,
+                                    12.,
                                 )),
-                            t,
                         ),
                     ),
             )
@@ -1968,6 +2381,8 @@ impl Render for CalendarPage {
                 div()
                     .w_full()
                     .flex_grow(1.)
+                    .flex_basis(px(0.))
+                    .min_h(px(0.))
                     .flex()
                     .overflow_hidden()
                     .child(
@@ -1978,7 +2393,6 @@ impl Render for CalendarPage {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .p(px(14.))
                             .child(match view {
                                 CalendarViewKind::Month => {
                                     self.month_grid(window, cx).into_any_element()
@@ -1995,35 +2409,183 @@ impl Render for CalendarPage {
                                     let days = (0..count)
                                         .map(|offset| start + Duration::days(offset as i64))
                                         .collect::<Vec<_>>();
+                                    let header_days = days.clone();
+                                    let all_day_days = days.clone();
+                                    let minimum_width = 56.
+                                        + count as f32
+                                            * if view == CalendarViewKind::Day { 280. } else { 132. };
+                                    let all_day_height = self.all_day_row_height();
                                     div()
                                         .w_full()
                                         .h_full()
-                                        .flex()
                                         .id("calendar-timeline")
                                         .overflow_x_scroll()
+                                        .overflow_y_hidden()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(minimum_width))
+                                                .h_full()
+                                                .flex()
+                                                .flex_col()
+                                                .border_1()
+                                                .border_color(rgb(t.line))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(58.))
+                                                        .flex_none()
+                                                        .flex()
+                                                        .child(
+                                                            div()
+                                                                .w(px(56.))
+                                                                .flex_none()
+                                                                .h_full()
+                                                                .border_b_1()
+                                                                .border_color(rgb(t.line)),
+                                                        )
+                                                        .children(header_days.into_iter().map(
+                                                            |day| self.day_header(day, cx),
+                                                        )),
+                                                )
+                                                .when(all_day_height > px(0.), |content| {
+                                                    content.child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(all_day_height)
+                                                            .flex_none()
+                                                            .flex()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(56.))
+                                                                    .flex_none()
+                                                                    .h_full()
+                                                                    .px(px(4.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_center()
+                                                                    .text_size(px(10.))
+                                                                    .text_color(rgb(t.muted))
+                                                                    .child(tr(
+                                                                        self.locale,
+                                                                        "calendar-screen.allDayRow",
+                                                                        "Dia todo",
+                                                                    )),
+                                                            )
+                                                            .children(all_day_days.into_iter().map(
+                                                                |day| self.all_day_column(day, cx),
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex_grow(1.)
+                                                        .min_h(px(0.))
+                                                        .id("calendar-week-scroll")
                                         .overflow_y_scroll()
                                         .track_scroll(&self.timeline_scroll_handle)
-                                        .border_1()
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(24. * 96.))
+                                                                .flex()
+                                                                .border_t_1()
                                         .border_color(rgb(t.line))
                                         .child(self.time_rail())
-                                        .children(
-                                            days.into_iter().map(|day| self.day_column(day, cx)),
+                                                                .children(days.into_iter().map(
+                                                                    |day| self.day_column(day, cx),
+                                                                )),
+                                                        ),
+                                                ),
                                         )
                                         .into_any_element()
                                 }
-                                CalendarViewKind::Day => div()
+                                CalendarViewKind::Day => {
+                                    let minimum_width = 56. + 280.;
+                                    let all_day_height = self.all_day_row_height();
+                                    div()
                                     .w_full()
                                     .h_full()
-                                    .flex()
                                     .id("calendar-day-timeline")
                                     .overflow_x_scroll()
+                                        .overflow_y_hidden()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(minimum_width))
+                                                .h_full()
+                                                .flex()
+                                                .flex_col()
+                                                .border_1()
+                                                .border_color(rgb(t.line))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(58.))
+                                                        .flex_none()
+                                                        .flex()
+                                                        .child(
+                                                            div()
+                                                                .w(px(56.))
+                                                                .flex_none()
+                                                                .h_full()
+                                                                .border_b_1()
+                                                                .border_color(rgb(t.line)),
+                                                        )
+                                                        .child(self.day_header(selected, cx)),
+                                                )
+                                                .when(all_day_height > px(0.), |content| {
+                                                    content.child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(all_day_height)
+                                                            .flex_none()
+                                                            .flex()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(56.))
+                                                                    .flex_none()
+                                                                    .h_full()
+                                                                    .px(px(4.))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_center()
+                                                                    .text_size(px(10.))
+                                                                    .text_color(rgb(t.muted))
+                                                                    .child(tr(
+                                                                        self.locale,
+                                                                        "calendar-screen.allDayRow",
+                                                                        "Dia todo",
+                                                                    )),
+                                                            )
+                                                            .child(self.all_day_column(selected, cx)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex_grow(1.)
+                                                        .min_h(px(0.))
+                                                        .id("calendar-day-scroll")
                                     .overflow_y_scroll()
                                     .track_scroll(&self.timeline_scroll_handle)
-                                    .border_1()
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h(px(24. * 96.))
+                                                                .flex()
+                                                                .border_t_1()
                                     .border_color(rgb(t.line))
                                     .child(self.time_rail())
-                                    .child(self.day_column(selected, cx))
-                                    .into_any_element(),
+                                                                .child(self.day_column(selected, cx)),
+                                                        ),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                }
                             }),
                     )
                     .child(
@@ -2036,7 +2598,7 @@ impl Render for CalendarPage {
                             .p(px(13.))
                             .border_l_1()
                             .border_color(rgb(t.line))
-                            .bg(rgb(t.surface))
+                            .bg(t.color("calendarChromeBackground"))
                             .child(
                                 div()
                                     .flex()
@@ -2056,12 +2618,14 @@ impl Render for CalendarPage {
                                     .child(
                                         div()
                                             .flex()
-                                            .gap_1()
+                                            .gap(px(0.))
                                             .child(
                                                 keyboard_button(
                                                     div()
-                                                        .p(px(4.))
-                                                        .rounded_sm()
+                                                        .size(px(28.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
                                                         .hover(|style| {
                                                             style.bg(t.color("surface3"))
                                                         })
@@ -2071,15 +2635,21 @@ impl Render for CalendarPage {
                                                             this.mini_month_offset -= 1;
                                                             cx.notify();
                                                         }))
-                                                        .child("‹"),
+                                                        .child(fluent_icon(
+                                                            "ChevronLeftRegular",
+                                                            if t.variant == crate::ui::theme::ThemeVariant::HighContrast { "brand" } else if t.is_dark { "muted" } else { "light" },
+                                                            16.,
+                                                        )),
                                                     t,
                                                 ),
                                             )
                                             .child(
                                                 keyboard_button(
                                                     div()
-                                                        .p(px(4.))
-                                                        .rounded_sm()
+                                                        .size(px(28.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
                                                         .hover(|style| {
                                                             style.bg(t.color("surface3"))
                                                         })
@@ -2089,7 +2659,11 @@ impl Render for CalendarPage {
                                                             this.mini_month_offset += 1;
                                                             cx.notify();
                                                         }))
-                                                        .child("›"),
+                                                        .child(fluent_icon(
+                                                            "ChevronRightRegular",
+                                                            if t.variant == crate::ui::theme::ThemeVariant::HighContrast { "brand" } else if t.is_dark { "muted" } else { "light" },
+                                                            16.,
+                                                        )),
                                                     t,
                                                 ),
                                             ),
@@ -2097,16 +2671,17 @@ impl Render for CalendarPage {
                             )
                             .child(self.mini_calendar(cx))
                             .child(div().h(px(1.)).w_full().bg(rgb(t.line)))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(t.muted))
-                                    .child(
+                            .child(div().w_full().h(px(12.)).child(
+                                crate::ui::chat::sidebar_label::label_with_weight(
                                         tr(self.locale, "calendar-screen.dayAgenda", "AGENDA DO DIA")
-                                            .to_uppercase(),
+                                        .to_uppercase()
+                                        .into(),
+                                    t.muted,
+                                    10.,
+                                    1.,
+                                    gpui::FontWeight::BOLD,
                                     ),
-                            )
+                            ))
                             .child(
                                 div()
                                     .text_size(px(14.))
@@ -2192,16 +2767,17 @@ impl Render for CalendarPage {
                                     .into_any_element()
                             })
                             .child(div().h(px(1.)).w_full().flex_none().bg(rgb(t.line)))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(t.muted))
-                                    .child(
+                            .child(div().w_full().h(px(12.)).child(
+                                crate::ui::chat::sidebar_label::label_with_weight(
                                         tr(self.locale, "calendar-screen.upcoming", "PRÓXIMOS EVENTOS")
-                                            .to_uppercase(),
+                                        .to_uppercase()
+                                        .into(),
+                                    t.muted,
+                                    10.,
+                                    1.,
+                                    gpui::FontWeight::BOLD,
                                     ),
-                            )
+                            ))
                             .child(
                                 div()
                                     .flex_grow(1.)
@@ -2225,6 +2801,9 @@ impl Render for CalendarPage {
             // the toolbar and sidebar instead of being clipped to the grid.
             .when_some(self.overflow_day, |this, day| {
                 this.child(self.overflow_overlay(day, window, cx))
+            })
+            .when(self.new_menu_open, |this| {
+                this.child(self.new_menu_overlay(window, cx))
             })
     }
 }
@@ -2320,6 +2899,7 @@ impl CalendarPage {
                         },
                         cx,
                     );
+                    cx.stop_propagation();
                 }),
             )
             .child(calendar_event_stripe(t, tint, 60., patterned))
@@ -2452,6 +3032,7 @@ impl CalendarPage {
                         },
                         cx,
                     );
+                    cx.stop_propagation();
                 }),
             )
             .child(calendar_event_stripe(t, tint, 16., patterned))
@@ -2814,24 +3395,37 @@ fn calendar_event_patterned(event: &CalendarEvent) -> bool {
 }
 
 fn calendar_event_stripe(theme: Theme, tint: u32, height: f32, patterned: bool) -> gpui::Div {
-    let stripe_count = (height / 8.).ceil() as usize;
+    let height = height.max(0.);
     div()
         .relative()
         .w(px(4.))
         .h(px(height))
         .rounded_sm()
         .when(patterned, |element| {
-            element
-                .overflow_hidden()
-                .children((0..stripe_count).map(|index| {
-                    div()
-                        .absolute()
-                        .left(px(if index % 2 == 0 { 0. } else { 2. }))
-                        .top(px(index as f32 * 4.))
-                        .w(px(2.))
-                        .h(px(5.))
-                        .bg(rgb(tint))
-                }))
+            element.overflow_hidden().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let mut stripes = PathBuilder::stroke(px(2.));
+                        let mut top = 0.;
+                        while top < height {
+                            stripes.move_to(point(
+                                bounds.origin.x,
+                                bounds.origin.y + px((top + 7.).min(height)),
+                            ));
+                            stripes.line_to(point(
+                                bounds.origin.x + px(4.),
+                                bounds.origin.y + px(top),
+                            ));
+                            top += 8.;
+                        }
+                        if let Ok(path) = stripes.build() {
+                            window.paint_path(path, rgb(tint));
+                        }
+                    },
+                )
+                .size_full(),
+            )
         })
         .when(!patterned, |element| element.bg(rgb(tint)))
         .when(

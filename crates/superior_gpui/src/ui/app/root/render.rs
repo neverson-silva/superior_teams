@@ -18,6 +18,13 @@ impl Render for AppRoot {
                     save_window_preferences(window.bounds(), window.is_maximized())
                 }));
         }
+        if self.window_display_subscription.is_none() {
+            self.main_window_display_id = window.display(cx).map(|display| display.id());
+            self.window_display_subscription =
+                Some(cx.observe_window_display(window, |this, window, cx| {
+                    this.main_window_display_id = window.display(cx).map(|display| display.id());
+                }));
+        }
         if self.chat_activation_subscription.is_none() {
             self.main_window_active = window.is_window_active();
             self.chat_activation_subscription =
@@ -94,6 +101,16 @@ impl Render for AppRoot {
                 };
                 let viewport_width = window.viewport_size().width;
                 let viewport_height = window.viewport_size().height;
+                let search_flyout_open = self.search_flyout.read(cx).open;
+                let flyout_width = (viewport_width / px(1.) - 24.0).min(620.0);
+                let flyout_height = (viewport_height / px(1.) - 72.0).min(410.0);
+                let search_flyout_bounds = Bounds::new(
+                    point(
+                        px(((viewport_width / px(1.) - flyout_width) / 2.0).max(8.0)),
+                        px(38.),
+                    ),
+                    size(px(flyout_width), px(flyout_height)),
+                );
                 let conversation_search_open =
                     conversation_search_overlay.is_some() && !application_modal_active;
                 let conversation_search_bounds = Bounds::new(
@@ -107,9 +124,12 @@ impl Render for AppRoot {
                         },
                     ),
                 );
+                // Menu principal (316 px, 10 px da borda direita) e submenu
+                // (316 px, 334 px da borda direita) compartilham a mesma área
+                // de captura para fechar ao clicar fora.
                 let profile_popup_bounds = Bounds::new(
-                    point(viewport_width - px(320.), px(45.)),
-                    size(px(290.), px(340.)),
+                    point(viewport_width - px(650.), px(44.)),
+                    size(px(640.), px(720.)),
                 );
                 let profile_button_offset = if self.top_bar.read(cx).uses_client_side_fallback {
                     166.
@@ -125,13 +145,20 @@ impl Render for AppRoot {
                     .flex()
                     .flex_col()
                     .size_full()
+                    .font(crate::ui::theme::application_ui_font())
                     .bg(rgb(self.theme.background))
                     .text_color(rgb(self.theme.text));
                 if (self.account_profile_open && !application_modal_active)
                     || conversation_search_open
+                    || search_flyout_open
                 {
                     root = root.capture_any_mouse_down(cx.listener(
                         move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            if search_flyout_open && !search_flyout_bounds.contains(&event.position)
+                            {
+                                this.search_flyout
+                                    .update(cx, |view, cx| view.set_open(false, cx));
+                            }
                             if conversation_search_open
                                 && !conversation_search_bounds.contains(&event.position)
                             {
@@ -144,6 +171,8 @@ impl Render for AppRoot {
                                 && !profile_button_bounds.contains(&event.position)
                             {
                                 this.account_profile_open = false;
+                                this.account_action_page = None;
+                                this.account_menu.update(cx, |view, cx| view.close(cx));
                                 cx.notify();
                             }
                         },
@@ -161,7 +190,7 @@ impl Render for AppRoot {
                     )
                     .child(self.search_flyout.clone())
                     .when(self.account_profile_open, |element| {
-                        element.child(self.account_profile_popover(cx))
+                        element.child(self.account_menu.clone())
                     })
                     .when(self.service_info_message.is_some(), |element| {
                         element.child(self.service_info_popover(cx))
@@ -242,6 +271,20 @@ impl Render for AppRoot {
                         }),
                     )
             })
+            .when(
+                self.account_profile_open && !application_modal_active,
+                |element| {
+                    element.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.account_profile_open = false;
+                            this.account_action_page = None;
+                            this.account_menu.update(cx, |view, cx| view.close(cx));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .when(application_modal_active, |element| {
                 element
                     .capture_key_down(|_, _, cx| cx.stop_propagation())
@@ -269,95 +312,5 @@ impl AppRoot {
 
     pub(super) fn settings_view(&self, _cx: &mut Context<Self>) -> gpui::AnyElement {
         self.settings.clone().into_any_element()
-    }
-
-    pub(super) fn account_profile_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = self.theme;
-        div()
-            .id("account-profile-popover")
-            .absolute()
-            .top(px(45.))
-            .right(px(30.))
-            .w(px(290.))
-            .h(px(340.))
-            .p(px(20.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(theme.line))
-            .bg(rgb(theme.surface))
-            .shadow_lg()
-            .child(
-                div()
-                    .id("account-profile-avatar")
-                    .size(px(66.))
-                    .rounded_full()
-                    .bg(rgb(0x52a788))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(19.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
-                    .child("NB"),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("Neverson Bento"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(theme.success))
-                    .child(tr(self.locale, "presence.status.online", "Disponível")),
-            )
-            .child(div().w_full().h(px(1.)).bg(rgb(theme.line)))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.muted))
-                    .child("neverson@example.test"),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("account-profile-close")
-                    .w_full()
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme.surface2))
-                    .text_center()
-                    .text_size(px(11.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.account_profile_open = false;
-                        cx.notify();
-                    }))
-                    .child(tr(self.locale, "chat-sections.close", "Fechar")),
-            )
-            .child(
-                div()
-                    .id("account-profile-sign-out")
-                    .w_full()
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme.surface2))
-                    .text_center()
-                    .text_size(px(11.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.account_profile_open = false;
-                        this.open_authentication_window(cx);
-                        cx.notify();
-                    }))
-                    .child("Sair da conta"),
-            )
-            .into_any_element()
     }
 }

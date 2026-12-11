@@ -13,6 +13,7 @@ use super::{
     ChatAction, ChatMessage, ChatView, message_content_view, message_delivery_status,
     normalize_message_sender,
 };
+use crate::domain::message::reaction_unicode;
 use crate::ui::{
     assets::fluent_icon,
     theme::{ThemeVariant, chat_layout},
@@ -35,6 +36,23 @@ fn hash(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+fn parse_reaction_groups(value: &str) -> Vec<(String, u32)> {
+    let parts = value.split_whitespace().collect::<Vec<_>>();
+    let mut groups = Vec::new();
+    let mut index = 0;
+
+    while index < parts.len() {
+        let reaction = parts[index];
+        let count = parts
+            .get(index + 1)
+            .and_then(|value| value.parse::<u32>().ok());
+        groups.push((reaction.to_owned(), count.unwrap_or(1)));
+        index += if count.is_some() { 2 } else { 1 };
+    }
+
+    groups
 }
 
 impl RowStamp {
@@ -463,13 +481,47 @@ impl ChatView {
                     .as_ref()
                     .filter(|reaction| !reaction.is_empty()),
                 |element, reaction| {
+                    let chips = parse_reaction_groups(reaction);
                     element.child(
                         div()
                             .pl(px(7.))
                             .pt(px(2.))
-                            .text_size(px(11.))
-                            .text_color(rgb(theme.muted))
-                            .child(reaction.clone()),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .children(chips.into_iter().enumerate().map(
+                                |(chip_index, (reaction, count))| {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "message-{index}-reaction-chip-{chip_index}"
+                                        )))
+                                        .h(px(24.))
+                                        .min_w(px(34.))
+                                        .px(px(7.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(rgb(theme.line))
+                                        .bg(rgb(theme.surface2))
+                                        .text_color(rgb(theme.muted))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .line_height(px(16.))
+                                                .child(reaction_unicode(&reaction).to_owned()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .line_height(px(12.))
+                                                .child(count.to_string()),
+                                        )
+                                },
+                            )),
                     )
                 },
             );

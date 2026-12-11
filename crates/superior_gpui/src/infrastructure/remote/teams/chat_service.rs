@@ -186,7 +186,7 @@ impl StartupData {
         cursor: Option<&str>,
     ) -> Result<RemoteChatPage, AppError> {
         let url = match cursor.and_then(|value| value.strip_prefix(CHAT_LIST_CURSOR_PREFIX)) {
-            Some(value) => normalize_chat_service_url(value, CHAT_SERVICE_ROOT)?,
+            Some(value) => normalize_chat_service_catalog_url(value, CHAT_SERVICE_ROOT)?,
             None => {
                 let mut url = Url::parse(CHAT_SERVICE_ROOT).map_err(|_| {
                     AppError::new("teams_chat_url", "O endereço do Teams é inválido.")
@@ -223,12 +223,45 @@ impl StartupData {
             .collect::<Vec<_>>();
         self.fill_chat_service_conversation_names(&mut conversations)
             .await;
-        let next_link = body
+        let raw_backward_link = body
             .pointer("/_metadata/backwardLink")
             .and_then(Value::as_str)
-            .filter(|link| !link.trim().is_empty() && !records.is_empty())
-            .and_then(|link| normalize_chat_service_url(link, url.as_str()).ok())
+            .filter(|link| !link.trim().is_empty() && !records.is_empty());
+        let mut cursor_rejection_reason = None;
+        let next_link = raw_backward_link
+            .and_then(
+                |link| match normalize_chat_service_catalog_url(link, url.as_str()) {
+                    Ok(link) => Some(link),
+                    Err(_) => {
+                        cursor_rejection_reason = Some(
+                            chat_service_catalog_cursor_rejection_reason(link, url.as_str()),
+                        );
+                        None
+                    }
+                },
+            )
             .map(|link| format!("{CHAT_LIST_CURSOR_PREFIX}{link}"));
+        if crate::startup_trace::enabled() {
+            crate::startup_trace::event(
+                "remote_catalog_source_page",
+                crate::startup_trace::generation(),
+                &crate::startup_trace::next_operation("chat-service-catalog"),
+                &format!(
+                    "source=chat_service raw_count={} mapped_count={} backward_link_present={} cursor_present={} cursor_rejection_reason={} cursor_path_shape={} root_cursor_present={} root_next_link_present={} metadata_present={}",
+                    records.len(),
+                    conversations.len(),
+                    raw_backward_link.is_some(),
+                    next_link.is_some(),
+                    cursor_rejection_reason.unwrap_or("none"),
+                    raw_backward_link
+                        .map(|link| chat_service_cursor_path_shape(link, url.as_str()))
+                        .unwrap_or_else(|| "none".into()),
+                    body.get("backwardLink").is_some() || body.get("nextLink").is_some(),
+                    body.get("nextLink").is_some(),
+                    body.get("_metadata").is_some()
+                ),
+            );
+        }
         Ok(RemoteChatPage {
             conversations,
             next_link,

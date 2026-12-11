@@ -157,6 +157,19 @@ impl CalendarEventContextMenu {
         self.is_private = event.is_private;
         self.has_join = !event.join_url.is_empty();
     }
+
+    pub fn dismiss_immediately(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.close_generation = self.close_generation.wrapping_add(1);
+        self.visible = false;
+        self.closing = false;
+        self.needs_focus = false;
+        self.submenu = CalendarSubmenu::None;
+        cx.notify();
+    }
+
     fn emit(&mut self, action: CalendarMenuAction, cx: &mut Context<Self>) {
         self.last_action = Some(action.clone());
         if let Some(handler) = &self.action_handler {
@@ -215,6 +228,7 @@ impl CalendarEventContextMenu {
             .h(px(40.))
             .flex()
             .items_center()
+            .gap(px(if icon.is_empty() { 0. } else { 12. }))
             .px(px(12.))
             .rounded(px(3.))
             .text_size(px(13.))
@@ -408,7 +422,7 @@ impl Render for CalendarEventContextMenu {
                             .rounded(px(7.))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .bg(t.color("chatMenuBackground"))
+                            .bg(rgb(0x292929))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 self.menu_row(
@@ -628,7 +642,7 @@ impl Render for CalendarEventContextMenu {
                             .rounded(px(7.))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .bg(t.color("chatMenuBackground"))
+                            .bg(rgb(0x292929))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children(subitems.into_iter().enumerate().filter_map(
                                 |(index, (label, action))| {

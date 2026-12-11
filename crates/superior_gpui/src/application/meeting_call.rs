@@ -1,24 +1,33 @@
-//! Teams call-session orchestration for the native Qt application.
+//! Teams call-session orchestration for the native GPUI application.
 //!
-//! This module owns live-call signaling and the `rtc` transport. Device
-//! capture, encoding and playback are separate ports and are attached to this
-//! session through the media track boundary.
+//! This module owns live-call signaling and coordinates `webrtc` with the
+//! platform media ports exposed by `native-media-engine`.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use superiorteams_media_engine::core::codec::{
+    EncodedVideoPacket, EncodedVideoPacketMetadata, EncodedVideoStreamConfig,
+    HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
+};
+use superiorteams_media_engine::{
+    NativeMediaEngine, RealtimeVideoDecoder, VideoCaptureRequest, VideoCaptureSession,
+    VideoPreviewFrame, VideoSourceId, VideoSourceInfo, VoiceCapture, VoicePacket,
+    VoicePlayback, VoiceProcessingSettings,
+};
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::{Notify, mpsc, watch},
@@ -29,10 +38,9 @@ use crate::{
     auth::AuthService,
     errors::AppError,
     infrastructure::remote::{
-        h264_decoder::H264Decoder,
         meeting_protocol::{self, CallbackLinks, Conversation, MeetingParticipant, MeetingTarget},
         meeting_realtime::{MeetingCallback, MeetingRealtime},
-        meeting_rtc::{Codec, ConnectionState, H264Track, RtcPeer, TurnGrant},
+        meeting_rtc::{Codec, ConnectionState, OutboundTrack, RtcPeer, TurnGrant},
         meeting_sdp::{OfferPlan, SignaledOffer, to_browser_answer, to_teams_offer},
     },
 };
@@ -61,10 +69,419 @@ struct ScreenAccessUnit {
     rtp_timestamp: u32,
 }
 
+enum VoiceIoCommand {
+    SetMicrophone(bool, tokio::sync::oneshot::Sender<Result<(), String>>),
+    PlayOpus(Vec<u8>),
+    Stop,
+}
+
+enum VoiceIoEvent {
+    Captured(VoicePacket),
+    Issue(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalVideoKind {
+    Camera,
+    Screen,
+}
+
+struct LocalVideoWorker {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+enum LocalVideoEvent {
+    Packet {
+        kind: LocalVideoKind,
+        data: Bytes,
+        duration: Duration,
+    },
+}
+
+struct LocalVideoFailure {
+    kind: LocalVideoKind,
+    detail: String,
+}
+
+impl LocalVideoWorker {
+    fn start(
+        kind: LocalVideoKind,
+        source: VideoSourceId,
+        events: mpsc::Sender<LocalVideoEvent>,
+        failures: mpsc::UnboundedSender<LocalVideoFailure>,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (ready_tx, ready_rx) = sync_channel(1);
+        let worker = thread::Builder::new()
+            .name(match kind {
+                LocalVideoKind::Camera => "superior-media-camera".into(),
+                LocalVideoKind::Screen => "superior-media-screen".into(),
+            })
+            .spawn(move || {
+                let setup = open_local_video_pipeline(source);
+                let (mut capture, first_frame, mut encoder) = match setup {
+                    Ok(pipeline) => pipeline,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    let _ = capture.stop();
+                    let _ = encoder.finish();
+                    return;
+                }
+
+                let mut frame = Some(first_frame);
+                while !worker_stop.load(Ordering::Acquire) {
+                    if let Some(next) = frame.take() {
+                        if let Err(error) = encoder.encode(&next) {
+                            let _ = failures.send(LocalVideoFailure {
+                                kind,
+                                detail: error.to_string(),
+                            });
+                            break;
+                        }
+                    } else {
+                        match capture.try_next_frame() {
+                            Ok(Some(next)) => {
+                                if let Err(error) = encoder.encode(&next) {
+                                    let _ = failures.send(LocalVideoFailure {
+                                        kind,
+                                        detail: error.to_string(),
+                                    });
+                                    break;
+                                }
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(2)),
+                            Err(error) => {
+                                let _ = failures.send(LocalVideoFailure {
+                                    kind,
+                                    detail: error.to_string(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+
+                    while let Some(packet) = encoder.try_next_packet() {
+                        let mut payload = bytes::BytesMut::with_capacity(packet.payload_len());
+                        for segment in packet.segments() {
+                            payload.extend_from_slice(segment);
+                        }
+                        let Some(stream_config) = encoder.stream_config() else {
+                            let _ = failures.send(LocalVideoFailure {
+                                kind,
+                                detail: String::from(
+                                    "video encoder did not publish its H.264 stream configuration",
+                                ),
+                            });
+                            worker_stop.store(true, Ordering::Release);
+                            break;
+                        };
+                        let payload = match length_prefixed_h264_to_annex_b(
+                            &payload,
+                            stream_config.nal_unit_length_bytes(),
+                        ) {
+                            Ok(payload) => payload,
+                            Err(detail) => {
+                                let _ = failures.send(LocalVideoFailure { kind, detail });
+                                worker_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                        };
+                        let duration = Duration::from_nanos(packet.metadata.duration_ns.max(1));
+                        match events.try_send(LocalVideoEvent::Packet {
+                            kind,
+                            data: payload,
+                            duration,
+                        }) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                worker_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let _ = encoder.finish();
+                let _ = capture.stop();
+            })
+            .map_err(|error| error.to_string())?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                thread: Some(worker),
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(error) => {
+                stop.store(true, Ordering::Release);
+                let _ = worker.join();
+                Err(format!("video capture startup did not complete: {error}"))
+            }
+        }
+    }
+
+    async fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+        }
+    }
+}
+
+fn open_local_video_pipeline(
+    source: VideoSourceId,
+) -> Result<
+    (
+        Box<dyn VideoCaptureSession>,
+        superiorteams_media_engine::core::frame::VideoFrame,
+        Box<dyn superiorteams_media_engine::RealtimeVideoEncoder>,
+    ),
+    String,
+> {
+    let video = NativeMediaEngine::for_host().realtime_video_io();
+    let mut capture = video
+        .start_capture(VideoCaptureRequest {
+            source,
+            frames_per_second: 30,
+            queue_capacity: 2,
+        })
+        .map_err(|error| error.to_string())?;
+    let startup_deadline = StdInstant::now() + Duration::from_secs(5);
+    let first_frame = loop {
+        if let Some(frame) = capture
+            .try_next_frame()
+            .map_err(|error| error.to_string())?
+        {
+            break frame;
+        }
+        if StdInstant::now() >= startup_deadline {
+            let _ = capture.stop();
+            return Err(String::from("video source did not provide a frame in time"));
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    let format = &first_frame.metadata().format;
+    let width = format.width;
+    let height = format.height;
+    let config = match VideoEncoderConfig::new(
+        VideoCodec::H264,
+        VideoCodecProfile::H264Baseline,
+        width,
+        height,
+        30,
+        1,
+        if width >= 1920 || height >= 1080 {
+            2_500_000
+        } else {
+            1_200_000
+        },
+        60,
+        HardwareAccelerationPolicy::PreferHardware,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = capture.stop();
+            return Err(error.to_string());
+        }
+    };
+    let encoder = match video.open_encoder(config, &first_frame, 3, 4 * 1024 * 1024) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            let _ = capture.stop();
+            return Err(error.to_string());
+        }
+    };
+    Ok((capture, first_frame, encoder))
+}
+
+fn length_prefixed_h264_to_annex_b(data: &[u8], length_bytes: u8) -> Result<Bytes, String> {
+    let prefix_len = usize::from(length_bytes);
+    if !(1..=4).contains(&prefix_len) {
+        return Err(String::from(
+            "encoder returned an invalid H.264 NAL length size",
+        ));
+    }
+    let mut annex_b = bytes::BytesMut::with_capacity(data.len() + 32);
+    let mut cursor = 0;
+    while cursor < data.len() {
+        if data.len() - cursor < prefix_len {
+            return Err(String::from("truncated H.264 NAL length prefix"));
+        }
+        let mut nalu_len = 0_usize;
+        for byte in &data[cursor..cursor + prefix_len] {
+            nalu_len = nalu_len
+                .checked_mul(256)
+                .and_then(|length| length.checked_add(usize::from(*byte)))
+                .ok_or_else(|| String::from("H.264 NAL length overflow"))?;
+        }
+        cursor += prefix_len;
+        let end = cursor
+            .checked_add(nalu_len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| String::from("truncated H.264 NAL unit"))?;
+        if nalu_len == 0 {
+            return Err(String::from("encoder returned an empty H.264 NAL unit"));
+        }
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&data[cursor..end]);
+        cursor = end;
+    }
+    if annex_b.is_empty() {
+        return Err(String::from("encoder returned an empty H.264 access unit"));
+    }
+    Ok(annex_b.freeze())
+}
+
+async fn start_local_video_worker(
+    kind: LocalVideoKind,
+    source: VideoSourceId,
+    events: mpsc::Sender<LocalVideoEvent>,
+    failures: mpsc::UnboundedSender<LocalVideoFailure>,
+) -> Result<LocalVideoWorker, String> {
+    tokio::task::spawn_blocking(move || LocalVideoWorker::start(kind, source, events, failures))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub fn discover_screen_share_sources() -> Result<Vec<VideoSourceInfo>, String> {
+    let sources = NativeMediaEngine::for_host()
+        .realtime_video_io()
+        .discover_screen_sources()
+        .map_err(|error| error.to_string())?;
+    Ok(sources
+        .into_iter()
+        .filter(|source| {
+            source.available && source.kind != superiorteams_media_engine::VideoSourceKind::Camera
+        })
+        .collect())
+}
+
+struct VoiceIoWorker {
+    commands: std::sync::mpsc::SyncSender<VoiceIoCommand>,
+    events: mpsc::Receiver<VoiceIoEvent>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VoiceIoWorker {
+    fn start(microphone_id: Option<String>, speaker_id: Option<String>) -> Self {
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let worker = thread::Builder::new()
+            .name("superior-media-voice".into())
+            .spawn(move || {
+                let engine = NativeMediaEngine::for_host();
+                let mut microphone: Option<Box<dyn VoiceCapture>> = None;
+                let mut playback: Option<Box<dyn VoicePlayback>> =
+                    match engine.audio().open_voice_playback(speaker_id.as_deref()) {
+                        Ok(playback) => Some(playback),
+                        Err(error) => {
+                            let _ = event_tx.try_send(VoiceIoEvent::Issue(error.to_string()));
+                            None
+                        }
+                    };
+
+                loop {
+                    match command_rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok(VoiceIoCommand::Stop) => break,
+                        Ok(VoiceIoCommand::SetMicrophone(enabled, reply)) => {
+                            let result = if enabled {
+                                if microphone.is_some() {
+                                    Ok(())
+                                } else {
+                                    engine
+                                        .audio()
+                                        .open_voice_capture(
+                                            microphone_id.as_deref(),
+                                            VoiceProcessingSettings::default(),
+                                        )
+                                        .map(|capture| microphone = Some(capture))
+                                        .map_err(|error| error.to_string())
+                                }
+                            } else {
+                                microphone.take();
+                                Ok(())
+                            };
+                            if let Err(error) = &result {
+                                let _ = event_tx.try_send(VoiceIoEvent::Issue(error.clone()));
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Ok(VoiceIoCommand::PlayOpus(packet)) => {
+                            if let Some(playback) = playback.as_mut()
+                                && let Err(error) = playback.play_opus(&packet)
+                            {
+                                let _ = event_tx.try_send(VoiceIoEvent::Issue(error.to_string()));
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    if let Some(capture) = microphone.as_mut() {
+                        match capture.next_opus() {
+                            Ok(Some(packet)) => {
+                                let _ = event_tx.try_send(VoiceIoEvent::Captured(packet));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                microphone.take();
+                                let _ = event_tx.try_send(VoiceIoEvent::Issue(error.to_string()));
+                            }
+                        }
+                    }
+                }
+                microphone.take();
+                playback.take();
+            });
+        Self {
+            commands: command_tx,
+            events: event_rx,
+            thread: worker.ok(),
+        }
+    }
+
+    async fn set_microphone(&self, enabled: bool) -> Result<(), String> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(VoiceIoCommand::SetMicrophone(enabled, reply))
+            .map_err(|error| error.to_string())?;
+        result.await.map_err(|error| error.to_string())?
+    }
+
+    fn play_opus(&self, packet: Vec<u8>) {
+        let _ = self.commands.try_send(VoiceIoCommand::PlayOpus(packet));
+    }
+
+    async fn stop(mut self) {
+        let _ = self.commands.send(VoiceIoCommand::Stop);
+        if let Some(worker) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+        }
+    }
+}
+
+impl Drop for VoiceIoWorker {
+    fn drop(&mut self) {
+        let _ = self.commands.try_send(VoiceIoCommand::Stop);
+    }
+}
+
 #[derive(Debug)]
 pub enum MeetingCallCommand {
     Leave,
     SetMicrophone(bool),
+    SetCamera(bool),
+    StartScreenShare(VideoSourceId),
+    StopScreenShare,
 }
 
 #[derive(Debug, Clone)]
@@ -73,14 +490,11 @@ pub struct MeetingCallUpdate {
     pub data: Value,
 }
 
-/// Latest decoded screen-share frame. The I420 planes stay outside the UI
-/// element tree and can be converted to the GPUI image representation by a
-/// presentation worker.
+/// Latest native-engine preview frame. Its pixels stay outside the UI element
+/// tree until a presentation worker wraps them in a GPUI image.
 #[derive(Debug, Clone)]
 pub struct MeetingVideoFrame {
-    pub width: u32,
-    pub height: u32,
-    pub planes: Arc<[u8]>,
+    pub preview: VideoPreviewFrame,
     pub timestamp_ms: u64,
 }
 
@@ -144,13 +558,11 @@ impl MeetingCallUpdateSender {
         }
     }
 
-    fn publish_video_frame(&self, frame: crate::infrastructure::remote::h264_decoder::I420Frame) {
+    fn publish_video_frame(&self, preview: VideoPreviewFrame, timestamp_ms: u64) {
         self.video_frames
             .send_replace(Some(Arc::new(MeetingVideoFrame {
-                width: frame.width,
-                height: frame.height,
-                planes: frame.planes.into(),
-                timestamp_ms: frame.timestamp_ms,
+                preview,
+                timestamp_ms,
             })));
     }
 }
@@ -222,6 +634,14 @@ pub struct MeetingCall {
     keep_alive_period: Duration,
     join_deadline: Option<Instant>,
     microphone_enabled: bool,
+    camera_enabled: bool,
+    computer_audio: bool,
+    camera_device_id: Option<String>,
+    microphone_device_id: Option<String>,
+    speaker_device_id: Option<String>,
+    audio_track: OutboundTrack,
+    camera_track: OutboundTrack,
+    screen_track: OutboundTrack,
     endpoint_state_sequence: u32,
     ended: bool,
 }
@@ -233,7 +653,10 @@ impl MeetingCall {
         meeting_data: Option<Value>,
         audio_mode: &str,
         camera_enabled: bool,
+        camera_device_id: Option<String>,
         microphone_enabled: bool,
+        microphone_device_id: Option<String>,
+        speaker_device_id: Option<String>,
     ) -> Result<Self, AppError> {
         if audio_mode != "computer" && audio_mode != "none" {
             return Err(AppError::new(
@@ -286,23 +709,31 @@ impl MeetingCall {
             .and_then(|body| meeting_protocol::conversation_from(&body).map_err(protocol_error))?;
 
         let mut peer = open_rtc_peer(&auth).await?;
-        let _audio_track = peer
+        let audio_track = peer
             .add_track("main-audio", "audio", Codec::Opus)
+            .await
             .map_err(|error| AppError::new("meeting_audio_track", error.to_string()))?;
-        let _camera_track = H264Track::attach(&mut peer, "main-video", "camera")
+        let camera_track = peer
+            .add_track("main-video", "camera", Codec::H264)
+            .await
             .map_err(|error| AppError::new("meeting_camera_track", error.to_string()))?;
         for _ in 2..=10 {
             peer.add_video_receiver()
+                .await
                 .map_err(|error| AppError::new("meeting_video_receiver", error.to_string()))?;
         }
-        let _screen_track = H264Track::attach(&mut peer, "applicationsharing-video", "screen")
+        let screen_track = peer
+            .add_track("applicationsharing-video", "screen", Codec::H264)
+            .await
             .map_err(|error| AppError::new("meeting_share_track", error.to_string()))?;
         let _channel = peer
             .create_channel("main-channel")
+            .await
             .map_err(|error| AppError::new("meeting_data_channel", error.to_string()))?;
 
         let browser_offer = peer
             .create_offer()
+            .await
             .map_err(|error| AppError::new("meeting_offer", error.to_string()))?;
         let plan = OfferPlan {
             screen_share_mids: vec!["11".into()],
@@ -345,10 +776,10 @@ impl MeetingCall {
             };
         }
 
-        // These controls are reflected in the negotiated tracks. The Qt
-        // capture/codec workers attach to the same tracks in the media adapter.
-        let microphone_enabled = microphone_enabled && audio_mode == "computer";
-        let _initial_camera_enabled = camera_enabled;
+        // Media capture and playback use the native media engine. The video
+        // tracks are reserved for the camera and screen-share capture ports.
+        let computer_audio = audio_mode == "computer";
+        let microphone_enabled = microphone_enabled && computer_audio;
         let roster = conversation
             .roster
             .clone()
@@ -370,6 +801,14 @@ impl MeetingCall {
             keep_alive_period: Duration::from_secs(2700),
             join_deadline: Some(Instant::now() + JOIN_TIMEOUT),
             microphone_enabled,
+            camera_enabled,
+            computer_audio,
+            camera_device_id,
+            microphone_device_id,
+            speaker_device_id,
+            audio_track,
+            camera_track,
+            screen_track,
             endpoint_state_sequence: 0,
             ended: false,
         })
@@ -398,6 +837,68 @@ impl MeetingCall {
         let mut screen_decoders: HashMap<u32, ScreenDecoderWorker> = HashMap::new();
         let mut screen_track_sources: HashMap<String, u32> = HashMap::new();
         let mut screen_tracks: HashSet<String> = HashSet::new();
+        let (video_events_tx, mut video_events) = mpsc::channel(4);
+        let (video_failures_tx, mut video_failures) = mpsc::unbounded_channel();
+        let mut camera_worker: Option<LocalVideoWorker> = None;
+        let mut screen_worker: Option<LocalVideoWorker> = None;
+        let mut local_camera_enabled = false;
+        let mut local_screen_active = false;
+        let mut voice_worker = self.computer_audio.then(|| {
+            VoiceIoWorker::start(
+                self.microphone_device_id.clone(),
+                self.speaker_device_id.clone(),
+            )
+        });
+        if self.microphone_enabled {
+            let result = voice_worker
+                .as_ref()
+                .expect("computer audio worker")
+                .set_microphone(true)
+                .await;
+            if let Err(error) = result {
+                self.microphone_enabled = false;
+                let _ = self.set_microphone(false).await;
+                let _ = updates.send(MeetingCallUpdate {
+                    kind: "issue".into(),
+                    data: json!({"code":"meeting_request","detail":error}),
+                });
+            }
+        }
+        if self.camera_enabled {
+            let source = self
+                .camera_device_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| VideoSourceId::Camera(id.to_owned()))
+                .unwrap_or(VideoSourceId::DefaultCamera);
+            match start_local_video_worker(
+                LocalVideoKind::Camera,
+                source,
+                video_events_tx.clone(),
+                video_failures_tx.clone(),
+            )
+            .await
+            {
+                Ok(worker) => {
+                    camera_worker = Some(worker);
+                    local_camera_enabled = true;
+                }
+                Err(detail) => {
+                    let _ = updates.send(MeetingCallUpdate {
+                        kind: "issue".into(),
+                        data: json!({"code":"meeting_camera","detail":detail}),
+                    });
+                }
+            }
+        }
+        self.camera_enabled = local_camera_enabled;
+        let _ = updates.send(MeetingCallUpdate {
+            kind: "mediaState".into(),
+            data: json!({
+                "microphoneEnabled": self.microphone_enabled,
+                "cameraEnabled": local_camera_enabled,
+            }),
+        });
         let loop_result = async {
             let mut screen_source_ids = screen_sources_from_roster(&self.roster);
             loop {
@@ -407,10 +908,19 @@ impl MeetingCall {
                 command = commands.recv() => match command {
                     Some(MeetingCallCommand::Leave) | None => break,
                     Some(MeetingCallCommand::SetMicrophone(enabled)) => {
-                        if let Err(error) = self.set_microphone(enabled).await {
+                        let media_result = match voice_worker.as_ref() {
+                            Some(worker) => worker.set_microphone(enabled).await,
+                            None if enabled => Err(String::from("computer audio is unavailable for this meeting")),
+                            None => Ok(()),
+                        };
+                        let result = match media_result {
+                            Ok(()) => self.set_microphone(enabled).await,
+                            Err(error) => Err(AppError::new("meeting_microphone", error)),
+                        };
+                        if let Err(error) = result {
                             let _ = updates.send(MeetingCallUpdate {
                                 kind: "issue".into(),
-                                data: json!({"code":error.code}),
+                                data: json!({"code":error.code,"detail":error.message}),
                             });
                         } else {
                             let _ = updates.send(MeetingCallUpdate {
@@ -418,6 +928,172 @@ impl MeetingCall {
                                 data: json!({"microphoneEnabled":self.microphone_enabled}),
                             });
                         }
+                    }
+                    Some(MeetingCallCommand::SetCamera(enabled)) => {
+                        let result = if enabled && !local_camera_enabled {
+                            let source = self
+                                .camera_device_id
+                                .as_deref()
+                                .filter(|id| !id.is_empty())
+                                .map(|id| VideoSourceId::Camera(id.to_owned()))
+                                .unwrap_or(VideoSourceId::DefaultCamera);
+                            match start_local_video_worker(
+                                LocalVideoKind::Camera,
+                                source,
+                                video_events_tx.clone(),
+                                video_failures_tx.clone(),
+                            )
+                            .await
+                            {
+                                Ok(worker) => {
+                                    camera_worker = Some(worker);
+                                    local_camera_enabled = true;
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else if !enabled && local_camera_enabled {
+                            if let Some(worker) = camera_worker.take() {
+                                worker.stop().await;
+                            }
+                            local_camera_enabled = false;
+                            Ok(())
+                        } else {
+                            Ok(())
+                        };
+                        self.camera_enabled = local_camera_enabled;
+                        if let Err(detail) = result {
+                            let _ = updates.send(MeetingCallUpdate {
+                                kind: "issue".into(),
+                                data: json!({"code":"meeting_camera","detail":detail}),
+                            });
+                        }
+                        let _ = updates.send(MeetingCallUpdate {
+                            kind: "mediaState".into(),
+                            data: json!({
+                                "microphoneEnabled": self.microphone_enabled,
+                                "cameraEnabled": local_camera_enabled,
+                            }),
+                        });
+                    }
+                    Some(MeetingCallCommand::StopScreenShare) => {
+                        if let Some(worker) = screen_worker.take() {
+                            worker.stop().await;
+                        }
+                        local_screen_active = false;
+                        let _ = updates.send(MeetingCallUpdate {
+                            kind: "screenShare".into(),
+                            data: json!({"active": !screen_decoders.is_empty()}),
+                        });
+                    }
+                    Some(MeetingCallCommand::StartScreenShare(source)) => {
+                        if let Some(worker) = screen_worker.take() {
+                            worker.stop().await;
+                        }
+                        local_screen_active = false;
+                        let result = start_local_video_worker(
+                            LocalVideoKind::Screen,
+                            source,
+                            video_events_tx.clone(),
+                            video_failures_tx.clone(),
+                        )
+                        .await
+                        .map(|worker| {
+                            screen_worker = Some(worker);
+                            local_screen_active = true;
+                        });
+                        if let Err(detail) = result {
+                            let _ = updates.send(MeetingCallUpdate {
+                                kind: "issue".into(),
+                                data: json!({"code":"meeting_screen_share","detail":detail}),
+                            });
+                        }
+                        let _ = updates.send(MeetingCallUpdate {
+                            kind: "screenShare".into(),
+                            data: json!({"active": local_screen_active || !screen_decoders.is_empty()}),
+                        });
+                    }
+                },
+                voice_event = async {
+                    match voice_worker.as_mut() {
+                        Some(worker) => worker.events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match voice_event {
+                        Some(VoiceIoEvent::Captured(packet)) if self.microphone_enabled => {
+                            if let Err(error) = self.audio_track.write_sample(
+                                Bytes::from(packet.payload),
+                                Instant::now().into(),
+                                Duration::from_millis(20),
+                            ).await {
+                                let _ = updates.send(MeetingCallUpdate {
+                                    kind: "issue".into(),
+                                    data: json!({"code":"meeting_transport","detail":error.to_string()}),
+                                });
+                            }
+                        }
+                        Some(VoiceIoEvent::Issue(error)) => {
+                            let _ = updates.send(MeetingCallUpdate {
+                                kind: "issue".into(),
+                                data: json!({"code":"meeting_request","detail":error}),
+                            });
+                        }
+                        _ => {}
+                    }
+                },
+                video_event = video_events.recv() => {
+                    match video_event {
+                        Some(LocalVideoEvent::Packet { kind, data, duration }) => {
+                            let track = match kind {
+                                LocalVideoKind::Camera => &self.camera_track,
+                                LocalVideoKind::Screen => &self.screen_track,
+                            };
+                            if let Err(error) = track
+                                .write_sample(data, StdInstant::now(), duration)
+                                .await
+                            {
+                                let _ = updates.send(MeetingCallUpdate {
+                                    kind: "issue".into(),
+                                    data: json!({"code":"meeting_transport","detail":error.to_string()}),
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                },
+                video_failure = video_failures.recv() => {
+                    if let Some(LocalVideoFailure { kind, detail }) = video_failure {
+                        match kind {
+                            LocalVideoKind::Camera => {
+                                if let Some(worker) = camera_worker.take() {
+                                    worker.stop().await;
+                                }
+                                local_camera_enabled = false;
+                                self.camera_enabled = false;
+                                let _ = updates.send(MeetingCallUpdate {
+                                    kind: "mediaState".into(),
+                                    data: json!({"microphoneEnabled":self.microphone_enabled,"cameraEnabled":false}),
+                                });
+                            }
+                            LocalVideoKind::Screen => {
+                                if let Some(worker) = screen_worker.take() {
+                                    worker.stop().await;
+                                }
+                                local_screen_active = false;
+                                let _ = updates.send(MeetingCallUpdate {
+                                    kind: "screenShare".into(),
+                                    data: json!({"active":!screen_decoders.is_empty()}),
+                                });
+                            }
+                        }
+                        let _ = updates.send(MeetingCallUpdate {
+                            kind: "issue".into(),
+                            data: json!({
+                                "code": if kind == LocalVideoKind::Camera { "meeting_camera" } else { "meeting_screen_share" },
+                                "detail": detail
+                            }),
+                        });
                     }
                 },
                 transport = async { self.peer.as_mut().expect("live RTC peer").next_event().await } => {
@@ -440,9 +1116,8 @@ impl MeetingCall {
                             });
                             let _ = updates.send(MeetingCallUpdate {
                                 kind: "network".into(),
-                                // No quality metric is substituted: this rtc
-                                // build exposes connection state, but no
-                                // verified RTT/loss statistics API yet.
+                                // No quality metric is substituted until the
+                                // Teams route exposes verified RTT/loss values.
                                 data: json!({"connectionState":value,"rttMs":null,"packetLoss":null,"bitrateKbps":null}),
                             });
                             if terminal { break; }
@@ -515,7 +1190,7 @@ impl MeetingCall {
                                 if screen_decoders.is_empty() {
                                     let _ = updates.send(MeetingCallUpdate {
                                         kind: "screenShare".into(),
-                                        data: json!({"active":false}),
+                                        data: json!({"active":local_screen_active}),
                                     });
                                 }
                             }
@@ -525,6 +1200,9 @@ impl MeetingCall {
                             });
                         }
                         crate::infrastructure::remote::meeting_rtc::Event::Media { track_id, packet } => {
+                            if let Some(worker) = voice_worker.as_ref() {
+                                worker.play_opus(packet.payload.to_vec());
+                            }
                             let _ = updates.send(MeetingCallUpdate {
                                 kind: "remoteAudioPacket".into(),
                                 data: json!({"trackId":track_id,"byteCount":packet.payload.len(),"timestamp":packet.timestamp}),
@@ -538,7 +1216,7 @@ impl MeetingCall {
                         return Err(AppError::new("meeting_signaling_closed", "O canal de sinalização da chamada foi encerrado."));
                     };
                     let in_lobby = callback.body.pointer("/callAcceptance/callState").and_then(Value::as_str) == Some("inLobby");
-                    self.handle_callback(callback, &updates)?;
+                    self.handle_callback(callback, &updates).await?;
                     screen_source_ids = screen_sources_from_roster(&self.roster);
                     let stale_sources = screen_decoders
                         .keys()
@@ -565,7 +1243,7 @@ impl MeetingCall {
                         screen_track_sources.retain(|_, active_source| *active_source != source_id);
                     }
                     if screen_decoders.is_empty() {
-                        let _ = updates.send(MeetingCallUpdate { kind: "screenShare".into(), data: json!({"active":false}) });
+                        let _ = updates.send(MeetingCallUpdate { kind: "screenShare".into(), data: json!({"active":local_screen_active}) });
                     }
                     if in_lobby {
                         self.join_deadline = None;
@@ -594,6 +1272,15 @@ impl MeetingCall {
             drop(sender);
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
+        if let Some(worker) = camera_worker.take() {
+            worker.stop().await;
+        }
+        if let Some(worker) = screen_worker.take() {
+            worker.stop().await;
+        }
+        if let Some(worker) = voice_worker.take() {
+            worker.stop().await;
+        }
 
         let _ = updates.send(MeetingCallUpdate {
             kind: "state".into(),
@@ -618,7 +1305,7 @@ impl MeetingCall {
         loop_result
     }
 
-    fn handle_callback(
+    async fn handle_callback(
         &mut self,
         callback: MeetingCallback,
         updates: &MeetingCallUpdateSender,
@@ -633,7 +1320,7 @@ impl MeetingCall {
                     .as_str()
                     .unwrap_or_default();
                 if !sdp.is_empty() {
-                    self.apply_answer(sdp)?;
+                    self.apply_answer(sdp).await?;
                     let _ = updates.send(MeetingCallUpdate {
                         kind: "state".into(),
                         data: json!({"value":"connecting"}),
@@ -649,7 +1336,7 @@ impl MeetingCall {
                 let answer = &callback.body["mediaAnswer"];
                 let sdp = answer["mediaContent"]["blob"].as_str().unwrap_or_default();
                 if !sdp.is_empty() {
-                    self.apply_answer(sdp)?;
+                    self.apply_answer(sdp).await?;
                 }
                 self.update_call_leg(answer);
             }
@@ -758,7 +1445,7 @@ impl MeetingCall {
         Ok(())
     }
 
-    fn apply_answer(&mut self, sdp: &str) -> Result<(), AppError> {
+    async fn apply_answer(&mut self, sdp: &str) -> Result<(), AppError> {
         self.remote_h264_parameter_sets = h264_parameter_sets(sdp);
         let Some(offer) = self.offer.as_ref() else {
             return Ok(());
@@ -766,9 +1453,10 @@ impl MeetingCall {
         let answer = to_browser_answer(sdp, offer, &self.browser_offer)
             .map_err(|error| AppError::new("meeting_answer", error.to_string()))?;
         self.peer
-            .as_mut()
+            .as_ref()
             .expect("live RTC peer")
             .set_remote_answer(answer)
+            .await
             .map_err(|error| AppError::new("meeting_answer", error.to_string()))?;
         self.offer = None;
         Ok(())
@@ -854,17 +1542,29 @@ fn h264_parameter_sets(sdp: &str) -> Vec<u8> {
 }
 
 fn with_h264_parameter_sets(access_unit: &[u8], parameter_sets: &[u8]) -> Vec<u8> {
-    let has_sps = access_unit
-        .windows(5)
-        .any(|nal| nal.starts_with(&[0, 0, 0, 1]) && nal[4] & 0x1f == 7)
-        || access_unit
-            .windows(4)
-            .any(|nal| nal.starts_with(&[0, 0, 1]) && nal[3] & 0x1f == 7);
-    if has_sps || parameter_sets.is_empty() {
+    let access_units = annex_b_units(access_unit);
+    let config_units = annex_b_units(parameter_sets);
+    let mut missing = Vec::new();
+    for nal_type in [7, 8] {
+        if !access_units
+            .iter()
+            .any(|nal| nal.first().is_some_and(|header| header & 0x1f == nal_type))
+        {
+            missing.extend(
+                config_units
+                    .iter()
+                    .filter(|nal| nal.first().is_some_and(|header| header & 0x1f == nal_type)),
+            );
+        }
+    }
+    if missing.is_empty() {
         return access_unit.to_vec();
     }
-    let mut combined = Vec::with_capacity(parameter_sets.len() + access_unit.len());
-    combined.extend_from_slice(parameter_sets);
+    let mut combined = Vec::with_capacity(access_unit.len() + parameter_sets.len());
+    for nal in missing {
+        combined.extend_from_slice(&[0, 0, 0, 1]);
+        combined.extend_from_slice(nal);
+    }
     combined.extend_from_slice(access_unit);
     combined
 }
@@ -874,88 +1574,163 @@ fn screen_decoder_worker(
     parameter_sets: Vec<u8>,
     updates: MeetingCallUpdateSender,
 ) {
-    let mut decoder = match H264Decoder::new() {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            let _ = updates.send(MeetingCallUpdate {
-                kind: "issue".into(),
-                data: json!({"code":"meeting_request"}),
-            });
-            return;
-        }
-    };
-    let mut latest_parameter_sets = parameter_sets.clone();
+    const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
+    let video_io = NativeMediaEngine::for_host().realtime_video_io();
+    let mut latest_parameter_sets = parameter_sets_from_annex_b(&parameter_sets);
+    let mut configured_parameter_sets = Vec::new();
+    let mut decoder: Option<Box<dyn RealtimeVideoDecoder>> = None;
     let mut last_rtp_timestamp = None;
     let mut extended_rtp_timestamp = 0_u64;
+    let mut last_packet_timestamp_ns: Option<u64> = None;
+    let mut sequence = 0_u64;
     let mut announced = false;
-    while let Ok(packet) = packets.recv() {
+
+    while let Ok(access_unit) = packets.recv() {
         if let Some(previous) = last_rtp_timestamp {
-            let forward = packet.rtp_timestamp.wrapping_sub(previous);
+            let forward = access_unit.rtp_timestamp.wrapping_sub(previous);
             if forward < (1_u32 << 31) {
                 extended_rtp_timestamp = extended_rtp_timestamp.saturating_add(u64::from(forward));
             }
         } else {
-            extended_rtp_timestamp = u64::from(packet.rtp_timestamp);
+            extended_rtp_timestamp = u64::from(access_unit.rtp_timestamp);
         }
-        last_rtp_timestamp = Some(packet.rtp_timestamp);
-        let timestamp_ns = extended_rtp_timestamp.saturating_mul(1_000_000_000) / 90_000;
-        let decode_input = with_h264_parameter_sets(&packet.annex_b, &latest_parameter_sets);
-        let in_band_parameter_sets = parameter_sets_from_annex_b(&decode_input);
-        if !in_band_parameter_sets.is_empty() {
-            let mut merged = parameter_sets_from_annex_b(&latest_parameter_sets);
-            for nal in in_band_parameter_sets {
-                if !merged.iter().any(|existing| existing == &nal) {
-                    merged.push(nal);
+        last_rtp_timestamp = Some(access_unit.rtp_timestamp);
+        let incoming_timestamp_ns = extended_rtp_timestamp.saturating_mul(1_000_000_000) / 90_000;
+        let timestamp_ns = last_packet_timestamp_ns.map_or(incoming_timestamp_ns, |previous| {
+            incoming_timestamp_ns.max(previous.saturating_add(1))
+        });
+        last_packet_timestamp_ns = Some(timestamp_ns);
+
+        let parameter_sets_annex_b = parameter_sets_as_annex_b(&latest_parameter_sets);
+        let decode_input = with_h264_parameter_sets(&access_unit.annex_b, &parameter_sets_annex_b);
+        for nal in parameter_sets_from_annex_b(&decode_input) {
+            let Some(nal_type) = nal.first().map(|header| header & 0x1f) else {
+                continue;
+            };
+            if let Some(existing) = latest_parameter_sets.iter_mut().find(|existing| {
+                existing
+                    .first()
+                    .is_some_and(|header| header & 0x1f == nal_type)
+            }) {
+                *existing = nal;
+            } else {
+                latest_parameter_sets.push(nal);
+            }
+        }
+
+        if decoder.is_none() || configured_parameter_sets != latest_parameter_sets {
+            let stream_config = EncodedVideoStreamConfig::from_h264_parameter_sets(
+                4,
+                latest_parameter_sets.clone(),
+            );
+            decoder = match stream_config
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+                .and_then(|config| {
+                    video_io
+                        .open_decoder(config, HardwareAccelerationPolicy::PreferHardware, 1)
+                        .map_err(|error| error.to_string())
+                }) {
+                Ok(decoder) => {
+                    configured_parameter_sets = latest_parameter_sets.clone();
+                    Some(decoder)
+                }
+                Err(_) => {
+                    let _ = updates.send(MeetingCallUpdate {
+                        kind: "issue".into(),
+                        data: json!({"code":"meeting_request"}),
+                    });
+                    continue;
+                }
+            };
+        }
+
+        let length_prefixed = match annex_b_to_length_prefixed(&decode_input, MAX_ACCESS_UNIT_BYTES)
+        {
+            Ok(packet) => packet,
+            Err(_) => continue,
+        };
+        sequence = sequence.saturating_add(1);
+        let keyframe = annex_b_units(&decode_input)
+            .iter()
+            .any(|nal| nal.first().is_some_and(|header| header & 0x1f == 5));
+        let packet = match EncodedVideoPacket::new(
+            EncodedVideoPacketMetadata {
+                sequence,
+                timestamp_ns,
+                duration_ns: 1_000_000_000 / 30,
+                keyframe: Some(keyframe),
+            },
+            length_prefixed,
+        ) {
+            Ok(packet) => packet,
+            Err(_) => continue,
+        };
+        let Some(active_decoder) = decoder.as_mut() else {
+            continue;
+        };
+        if active_decoder.decode(&packet).is_err() {
+            let _ = updates.send(MeetingCallUpdate {
+                kind: "issue".into(),
+                data: json!({"code":"meeting_request"}),
+            });
+            let _ = active_decoder.finish();
+            decoder = None;
+            configured_parameter_sets.clear();
+            continue;
+        }
+        while let Some(frame) = active_decoder.try_next_frame() {
+            let timestamp_ms = frame.metadata().timestamp_ns / 1_000_000;
+            match video_io.copy_for_preview(&frame) {
+                Ok(preview) => {
+                    updates.publish_video_frame(preview, timestamp_ms);
+                    if !announced {
+                        announced = true;
+                        let _ = updates.send(MeetingCallUpdate {
+                            kind: "screenShare".into(),
+                            data: json!({"active":true}),
+                        });
+                    }
+                }
+                Err(_) => {
+                    let _ = updates.send(MeetingCallUpdate {
+                        kind: "issue".into(),
+                        data: json!({"code":"meeting_request"}),
+                    });
                 }
             }
-            latest_parameter_sets = parameter_sets_as_annex_b(&merged);
-        }
-
-        match decoder.decode(&decode_input) {
-            Ok(Some(mut frame)) => {
-                frame.timestamp_ms = timestamp_ns / 1_000_000;
-                submit_i420_frame(frame, &updates, &mut announced);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = updates.send(MeetingCallUpdate {
-                    kind: "issue".into(),
-                    data: json!({"code":"meeting_request"}),
-                });
-                decoder = match H264Decoder::new() {
-                    Ok(decoder) => decoder,
-                    Err(_) => break,
-                };
-            }
         }
     }
-}
-
-fn submit_i420_frame(
-    frame: crate::infrastructure::remote::h264_decoder::I420Frame,
-    updates: &MeetingCallUpdateSender,
-    announced: &mut bool,
-) {
-    updates.publish_video_frame(frame);
-    if !*announced {
-        *announced = true;
-        let _ = updates.send(MeetingCallUpdate {
-            kind: "screenShare".into(),
-            data: json!({"active":true}),
-        });
+    if let Some(mut decoder) = decoder {
+        let _ = decoder.finish();
     }
 }
 
-fn parameter_sets_as_annex_b(parameter_sets: &[Vec<u8>]) -> Vec<u8> {
-    let mut result = Vec::new();
-    for nal in parameter_sets {
-        result.extend_from_slice(&[0, 0, 0, 1]);
-        result.extend_from_slice(nal);
+fn annex_b_to_length_prefixed(bytes: &[u8], maximum: usize) -> Result<Vec<u8>, String> {
+    let units = annex_b_units(bytes);
+    if units.is_empty() {
+        return Err("H.264 access unit contained no NAL units".into());
     }
-    result
+    let total_size = units
+        .iter()
+        .try_fold(0_usize, |total, nal| {
+            total.checked_add(4)?.checked_add(nal.len())
+        })
+        .ok_or_else(|| "H.264 packet size overflowed".to_owned())?;
+    if total_size > maximum {
+        return Err("H.264 access unit exceeds the configured size limit".into());
+    }
+    let mut output = Vec::with_capacity(total_size);
+    for nal in units {
+        let length = u32::try_from(nal.len())
+            .map_err(|_| "H.264 NAL unit exceeds the native packet limit".to_owned())?;
+        output.extend_from_slice(&length.to_be_bytes());
+        output.extend_from_slice(nal);
+    }
+    Ok(output)
 }
 
-fn parameter_sets_from_annex_b(bytes: &[u8]) -> Vec<Vec<u8>> {
+fn annex_b_units(bytes: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut index = 0;
     while index + 3 <= bytes.len() {
@@ -973,7 +1748,7 @@ fn parameter_sets_from_annex_b(bytes: &[u8]) -> Vec<Vec<u8>> {
             index += 1;
         }
     }
-    let mut parameter_sets = Vec::new();
+    let mut units = Vec::with_capacity(starts.len());
     for (ordinal, (_, start)) in starts.iter().copied().enumerate() {
         let mut end = starts
             .get(ordinal + 1)
@@ -981,13 +1756,31 @@ fn parameter_sets_from_annex_b(bytes: &[u8]) -> Vec<Vec<u8>> {
         while end > start && bytes[end - 1] == 0 {
             end -= 1;
         }
-        if end > start && bytes[start..end][0] & 0x1f == 7
-            || end > start && bytes[start..end][0] & 0x1f == 8
-        {
-            parameter_sets.push(bytes[start..end].to_vec());
+        if end > start {
+            units.push(&bytes[start..end]);
         }
     }
-    parameter_sets
+    units
+}
+
+fn parameter_sets_as_annex_b(parameter_sets: &[Vec<u8>]) -> Vec<u8> {
+    let mut result = Vec::new();
+    for nal in parameter_sets {
+        result.extend_from_slice(&[0, 0, 0, 1]);
+        result.extend_from_slice(nal);
+    }
+    result
+}
+
+fn parameter_sets_from_annex_b(bytes: &[u8]) -> Vec<Vec<u8>> {
+    annex_b_units(bytes)
+        .into_iter()
+        .filter(|nal| {
+            nal.first()
+                .is_some_and(|header| matches!(header & 0x1f, 7 | 8))
+        })
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 /// Mirrors the Tauri roster contract: Teams publishes the SSRC under each
@@ -1114,24 +1907,18 @@ struct GraphIdentity {
 
 async fn open_rtc_peer(auth: &AuthService) -> Result<RtcPeer, AppError> {
     let relay = fetch_relay_grant(auth).await?;
-    let server = lookup_host((DEFAULT_RELAY_HOST, 3478))
-        .await
-        .map_err(|error| AppError::new("meeting_relay", error.to_string()))?
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| {
-            AppError::new("meeting_relay", "Teams TURN não retornou um endereço IPv4.")
-        })?;
     let route = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
     route
-        .connect(server)
+        .connect(relay.server)
         .await
         .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
     let mut local = route
         .local_addr()
         .map_err(|error| AppError::new("meeting_relay", error.to_string()))?;
     local.set_port(0);
+    drop(route);
     timeout(Duration::from_secs(15), RtcPeer::bind_relay(local, relay))
         .await
         .map_err(|_| {
@@ -1150,8 +1937,6 @@ struct RelayGrantResponse {
 
 #[derive(Deserialize)]
 struct RelayCredential {
-    #[serde(default)]
-    realm: String,
     username: String,
     password: String,
 }
@@ -1195,7 +1980,6 @@ async fn fetch_relay_grant(auth: &AuthService) -> Result<TurnGrant, AppError> {
         server,
         username: credentials.username,
         password: credentials.password,
-        realm: credentials.realm,
     })
 }
 

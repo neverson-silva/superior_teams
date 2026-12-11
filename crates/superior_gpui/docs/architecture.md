@@ -1,8 +1,6 @@
 # Arquitetura do Superior Teams GPUI
 
-Proposta de arquitetura com pesquisa realizada em 9 de dezembro de 2026.
-
-O [documento da versão superior_qt](../../superior_qt/ui/ja_existe_qt.md) é a referência de requisitos, com a comparação de multimídia na seção 28. A versão `superior_qt` continua sendo a referência de comportamento, contratos e experiência do produto. Para distinguir a arquitetura pretendida da implementação existente, consulte o [manifesto](../../superior_qt/ui/Cargo.toml), o [lockfile](../../superior_qt/ui/Cargo.lock) e o [controlador de reuniões](../../superior_qt/ui/src/application/meeting_call.rs).
+Proposta de arquitetura do crate GPUI, com pesquisa realizada em 9 de dezembro de 2026. O `native-media-engine` é a base hexagonal para as portas e adaptadores de áudio, vídeo e compartilhamento. `superior_qt` e `superior_tauri` são implementações independentes e não são fontes para decisões deste crate.
 
 ## Visão geral de capacidades
 
@@ -10,15 +8,15 @@ Todas as escolhas abaixo são propostas de implementação. A presença de uma A
 
 | Capacidade | Implementação inicial | Ampliação prevista |
 | --- | --- | --- |
-| Captura de câmera | AVFoundation, Media Foundation e V4L2 com bindings Rust | `nokhwa` mantém o preview portátil de referência |
-| Microfone e alto-falantes | CPAL | Recuperação de dispositivos e troca de saída durante a chamada |
-| Captura de monitor e janela | ScreenCaptureKit, Windows Graphics Capture, portal ScreenCast e PipeWire | Importação de superfícies, áudio compartilhado e fallback X11 |
+| Captura de câmera | `native-media-engine` VideoIoService e adaptadores de plataforma | Reenumerar dispositivos após hot-plug e manter preview via engine |
+| Microfone e alto-falantes | `native-media-engine` CallAudioPort e AudioService | Adaptadores de plataforma e troca de dispositivo durante a chamada |
+| Captura de monitor e janela | `native-media-engine` VideoIoService com adaptadores de plataforma | Importação de superfícies, áudio compartilhado e fallback X11 |
 | Frames e preview | Superfícies nativas com apresentação GPUI | `RenderImage` para compatibilidade quando o renderer não importar a superfície |
 | Foto e gravação | Frame de câmera para foto, muxer para gravação quando requerida | Captura fotográfica em resolução própria e mais formatos de container |
 | Áudio de arquivos e vídeo de anexos | Symphonia para áudio e decoders especializados para vídeo | Demux e mux opcionais com libavformat |
-| Codecs de chamada | H.264 em VideoToolbox, Media Foundation ou VA-API e Opus via `libopus` | OpenH264 para H.264 em software, `ruopus` como candidato Rust |
+| Codecs de chamada | H.264 e Opus pelas portas de codec/áudio do `native-media-engine` | Aceleração e fallback dependem dos adaptadores disponíveis em cada alvo |
 | Efeitos de áudio e vídeo | WebRTC APM para voz e `wgpu` para composição | Sonora como candidato Rust, ONNX para efeitos de fundo e mixer estéreo para reprodução |
-| Comunicação em tempo real | `rtc` e a sinalização Teams existente | Validar as capacidades adicionais na revisão selecionada |
+| Comunicação em tempo real | `webrtc` assíncrono e a sinalização Teams existente | O core Sans-I/O `rtc` fica encapsulado pelo driver |
 
 ## 1. Objetivo arquitetural
 
@@ -45,7 +43,7 @@ A aplicação deve utilizar uma arquitetura inteiramente nativa, sem depender de
 
 Preserve o core OAuth, o isolamento de conta, o cache de access tokens em memória e o armazenamento do refresh token pelo `keyring`. Faça o login interativo no navegador do sistema com Authorization Code + PKCE e callback loopback quando o registro Microsoft autorizar o redirect. Valide `state`, encerre o listener após uso ou timeout e mantenha o código de autorização fora dos logs. [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252) · [Desktop no Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) · [keyring](https://docs.rs/keyring/3.6.3/keyring/)
 
-O baseline captura `nativeclient` em uma janela transitória e registra `AADSTS50011` em uma tentativa anterior com loopback. Confirme a URI permitida para o registro e tenant reais antes de escolher o callback. Se o registro atual só suportar o fluxo incorporado, a migração do login interativo fica condicionada a um registro que permita o fluxo externo ou a outro fluxo oficial aceito pelo tenant e pelos serviços que o aplicativo usa. A revalidação inclui aquisição de tokens para as audiências atuais, cancelamento, primeiro login e restauração de sessão. [Histórico da migração](../../superior_qt/docs/auth-sync-chat-migration.md) · [Redirects no Entra](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+O fluxo de autenticação deve ser confirmado contra o registro Microsoft e o tenant reais antes de escolher o callback. Se o registro atual só suportar o fluxo incorporado, a migração do login interativo fica condicionada a um registro que permita o fluxo externo ou a outro fluxo oficial aceito pelo tenant e pelos serviços que o aplicativo usa. A revalidação inclui aquisição de tokens para as audiências atuais, cancelamento, primeiro login e restauração de sessão. [Redirects no Entra](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
 
 ### Metas de implementação
 
@@ -86,12 +84,10 @@ As funções de renderização compõem elementos a partir de estado pronto. Red
 | Área | Primeira escolha | Alternativa ou limite |
 | --- | --- | --- |
 | Interface e janelas | GPUI e componentes Rust do aplicativo | Fixar a versão ou revisão após validar a interface e o vídeo nos três sistemas. [GPUI](https://gpui.rs/examples/) |
-| Core e persistência | Rust, Tokio, Serde, Reqwest, Tokio Tungstenite e Turso Embedded | Preservar o banco local e as migrations do baseline antes de considerar outro driver. [Manifesto](../../superior_qt/ui/Cargo.toml) |
-| Entrada e saída de áudio | CPAL, `ringbuf` e `rubato` | Bindings nativos para recursos que o backend selecionado não expuser. [CPAL](https://github.com/RustAudio/cpal) · [ringbuf](https://docs.rs/ringbuf/) · [rubato](https://docs.rs/rubato/) |
-| Câmera | AVFoundation via `objc2-av-foundation`, Media Foundation via `windows` e V4L2 via `v4l` | `nokhwa` para baseline portátil e fallback em CPU. [AVFoundation](https://docs.rs/objc2-av-foundation/) · [windows](https://github.com/microsoft/windows-rs) · [v4l](https://docs.rs/v4l/) · [nokhwa](https://github.com/l1npengtul/nokhwa) |
-| Compartilhamento de tela e janela | ScreenCaptureKit, Windows Graphics Capture e portal ScreenCast + PipeWire | Cada sistema possui seu seletor e seu ciclo de vida. [ScreenCaptureKit](https://docs.rs/objc2-screen-capture-kit/latest/objc2_screen_capture_kit/) · [WGC](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture) · [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) |
-| Transporte de reunião | `rtc` Sans-I/O com o adaptador Teams existente | Avaliar `webrtc` assíncrono quando houver equivalência demonstrada. [rtc](https://docs.rs/rtc/) · [webrtc](https://docs.rs/webrtc/) |
-| Codecs da primeira reunião | H.264 com aceleração por plataforma e Opus via `opus` (`libopus`) | OpenH264 como referência e fallback para perfis compatíveis. `ruopus` é o candidato Rust após comparação com `libopus`. [openh264](https://docs.rs/openh264/) · [opus](https://docs.rs/opus/) · [ruopus](https://docs.rs/ruopus/) |
+| Core e persistência | Rust, Tokio, Serde, Reqwest, Tokio Tungstenite e Turso Embedded | Preservar o banco local e as migrations deste crate. |
+| Áudio, câmera e compartilhamento | `native-media-engine` por portas hexagonais e adaptadores de plataforma | O GPUI coordena serviços do engine sem depender de uma implementação de UI externa. |
+| Transporte de reunião | `webrtc` assíncrono com a sinalização e a transformação SDP Teams existentes | O crate `rtc` é o core Sans-I/O usado internamente pelo `webrtc`. [rtc](https://docs.rs/rtc/) · [webrtc](https://docs.rs/webrtc/) |
+| Codecs da primeira reunião | H.264 pelo `native-media-engine` e Opus pelo CallAudioPort do engine | A aceleração e o fallback dependem dos adaptadores disponíveis em cada alvo. [openh264](https://docs.rs/openh264/) |
 | Processamento de áudio | WebRTC APM via `webrtc-audio-processing` como referência de qualidade para AEC3, NS e AGC2 | Sonora é a opção Rust a promover após validação de qualidade e estabilidade por alvo. [WebRTC APM](https://docs.rs/crate/webrtc-audio-processing/latest) · [Sonora](https://github.com/dignifiedquire/sonora) |
 | Efeitos e composição de vídeo | `wgpu` + WGSL para composição e conversão. Para segmentação acelerada, `ort` com provider comprovado por alvo | `tract` é a referência Rust em CPU para modelos suportados. Use inferência em baixa resolução e mantenha a composição na GPU onde houver interop. [wgpu](https://github.com/gfx-rs/wgpu) · [ort](https://docs.rs/ort/) · [tract](https://github.com/sonos/tract) |
 | Observabilidade | `tracing` e contadores da aplicação | Painel da reunião alimentado por snapshots agregados. [tracing](https://docs.rs/tracing/) |
@@ -120,19 +116,17 @@ Características:
 
 ### 3.2. webrtc
 
-Também deve ser avaliada a biblioteca `webrtc`, do mesmo ecossistema.
+O crate GPUI usa a biblioteca `webrtc`, do mesmo ecossistema.
 
 Repositório:
 
 https://github.com/webrtc-rs/webrtc
 
-Nas versões baseadas no novo rtc, ela oferece uma camada assíncrona de mais alto nível sobre a implementação Sans-I/O.
-
-É necessário verificar a versão selecionada e sua arquitetura efetiva antes de definir a dependência.
+Na versão selecionada, ela oferece a interface assíncrona `PeerConnection`, um driver de rede em background, ICE/TURN e tracks locais/remotas sobre o core Sans-I/O.
 
 #### Referência para o primeiro porte
 
-Os lockfiles GPUI e Qt resolvem `rtc` 0.21.3. Preserve inicialmente as fronteiras do peer atual, incluindo o loop de sockets e timers. A camada assíncrona da geração atual de `webrtc` pode ser avaliada depois de reproduzir a negociação e os eventos do Teams. `str0m` é uma alternativa Sans-I/O para investigar se uma limitação concreta do primeiro caminho aparecer. [Lockfile GPUI](../Cargo.lock) · [rtc](https://docs.rs/rtc/) · [webrtc](https://docs.rs/webrtc/) · [str0m](https://github.com/algesten/str0m)
+GPUI fixa `webrtc` 0.21.3 com runtime Tokio. O adaptador de reunião conserva os contratos específicos do Teams: credenciais TURN temporárias, coleta ICE antes do envio da oferta, transformação SDP, callbacks e ciclos de vida de tracks. O `webrtc` dirige sockets, timers, RTP/RTCP, canais de dados e TURN; o GPUI não implementa esse transporte manualmente. A dependência direta de `rtc` permanece apenas para tipos de amostra e configuração de codec que a API pública do `webrtc` ainda não reexporta. [Manifesto GPUI](../Cargo.toml) · [rtc](https://docs.rs/rtc/) · [webrtc](https://docs.rs/webrtc/)
 
 ### 3.3. Qual utilizar?
 
@@ -142,8 +136,8 @@ Os lockfiles GPUI e Qt resolvem `rtc` 0.21.3. Preserve inicialmente as fronteira
 | WebView | Não | Não |
 | Chromium | Não | Não |
 | Nível de abstração | Mais baixo | Mais alto |
-| Arquitetura Sans-I/O | Sim | Depende da versão |
-| Controle do transporte | Maior | Mais abstraído |
+| Arquitetura Sans-I/O | Core | Camada assíncrona sobre o core |
+| Controle do transporte | Maior | Driver gerencia sockets, ICE e timers |
 | Integração com Tokio | Requer integração | Mais direta |
 | Complexidade de implementação | Maior | Menor |
 | Flexibilidade | Maior | Alta |
@@ -162,9 +156,7 @@ A escolha deve considerar:
 - Suporte a controle de congestionamento.
 - Manutenção futura.
 
-IMPORTANTE:
-
-O rtc implementa a pilha de protocolos WebRTC.
+O `rtc` é o core de protocolo Sans-I/O usado pelo `webrtc`. Nesta aplicação, o driver assíncrono de `webrtc` é a API de transporte e ciclo de vida da conexão.
 
 Isso não significa que ele fornece automaticamente:
 
@@ -178,7 +170,7 @@ Isso não significa que ele fornece automaticamente:
 - Segmentação de pessoas.
 - Efeitos de vídeo.
 
-Essas responsabilidades são cobertas por CPAL, bibliotecas de captura, codecs especializados, processadores de voz, inferência ONNX e composição em `wgpu`. A divisão de responsabilidades aparece nas matrizes seguintes.
+Essas responsabilidades pertencem a `native-media-engine` e seus adaptadores hexagonais, além de codecs e processadores especializados. A divisão de responsabilidades aparece nas matrizes seguintes.
 
 ---
 
@@ -330,31 +322,19 @@ Sonora é a implementação Rust candidata a assumir o mesmo contrato. Compare e
 
 | Funcionalidade | Tecnologia |
 |---|---|
-| WebRTC PeerConnection | rtc / webrtc |
-| SDP Offer / Answer | rtc / webrtc |
-| ICE | rtc |
-| STUN | rtc |
-| TURN | rtc |
-| DTLS | rtc |
-| SRTP | rtc |
-| SRTCP | rtc |
-| RTP | rtc |
-| RTCP | rtc |
-| SCTP | rtc |
-| Data Channels | rtc |
-| NACK | rtc |
-| TWCC | rtc |
-| Estimativa de largura de banda | rtc, conforme versão |
-| Controle de congestionamento | rtc + controle do encoder |
-| Jitter buffer | rtc ou componente complementar, conforme versão |
-| Estatísticas de conexão | rtc |
-| Simulcast | rtc + pipeline de encoding |
-| Adaptação dinâmica de bitrate | RTC e controles do encoder selecionado |
-| Renegociação de conexão | rtc |
-| Packetização RTP | rtc |
-| Depacketização RTP | rtc |
-| Recuperação de pacotes | rtc + interceptors |
-| Solicitação de keyframes | rtc + encoder |
+| WebRTC PeerConnection | `webrtc` |
+| SDP Offer / Answer | `webrtc` + transformação Teams |
+| ICE, STUN e TURN | Driver `webrtc` + credenciais Teams |
+| DTLS, SRTP e SRTCP | `webrtc` |
+| RTP, RTCP e SCTP | `webrtc` |
+| Data Channels | API `webrtc` |
+| NACK, TWCC e interceptors | Core `rtc`, dirigido pelo `webrtc` |
+| Estatísticas de conexão | `webrtc`, conforme as estatísticas expostas |
+| Simulcast e adaptação de bitrate | `webrtc` + pipeline de encoding do media engine |
+| Renegociação de conexão | API `webrtc` + coordenador da reunião |
+| Packetização RTP | Tracks locais `webrtc` |
+| Depacketização RTP | Tracks remotas `webrtc` + decoder do media engine |
+| Captura, codificação e reprodução | Portas e adaptadores `native-media-engine` |
 | Sinalização | WebSocket / protocolo existente |
 | Reconexão de reuniões | Camada de orquestração |
 | Gerenciamento de participantes | Meeting Controller |
@@ -363,8 +343,8 @@ Sonora é a implementação Rust candidata a assumir o mesmo contrato. Compare e
 | Compartilhamento de tela | Adaptador de captura da plataforma + rtc |
 | Compartilhamento de janela | Adaptador de captura da plataforma + rtc |
 
-A cobertura de cada funcionalidade deve ser validada na versão exata
-do rtc ou webrtc selecionada.
+A cobertura de cada funcionalidade deve ser validada na versão exata do
+`webrtc` e dos adaptadores `native-media-engine` selecionados.
 
 Não assumir que a simples presença de uma API significa que todo o
 comportamento está implementado ou está pronto para produção.
@@ -409,7 +389,7 @@ Use `libopus` via `opus` como referência de interoperabilidade e H.264 de hardw
 | Atalhos de teclado | GPUI |
 | Acessibilidade | Árvore de acessibilidade, foco e ações GPUI; validar por SO |
 
-A interface deve manter o comportamento e a linguagem visual da versão `superior_qt` do próprio Superior Teams.
+A interface GPUI segue os requisitos e critérios definidos neste documento e no próprio crate.
 
 A ausência de WebView não autoriza simplificar a experiência visual
 ou os comportamentos da interface.
@@ -422,7 +402,7 @@ ou os comportamentos da interface.
 | Interação e acessibilidade | Ações e atalhos com contexto, foco restaurado ao fechar diálogos, navegação por teclado, papel e nome acessíveis. Valide leitores de tela na revisão GPUI escolhida. [GPUI](https://gpui.rs/examples/) |
 | Temas, idiomas e janelas | Portar tokens semânticos e preferências da referência. Manter escuro, claro, clássico, alto contraste e automático, e catálogos `pt-BR`, `es`, `en-US`, `fr`. Compartilhar preferências entre splash, janela principal, pré-ingresso e reunião. |
 | Imagem, SVG e GIF | Assets GPUI e `image` para formatos raster e GIF. Use o suporte SVG da revisão GPUI ou `resvg` para rasterização complementar. Limite cache e pause animações fora da área visível. [image](https://docs.rs/image/) · [resvg](https://docs.rs/resvg/) |
-| Conteúdo rico, código e PDF | Adaptar o modelo Rust de mensagens para texto estilizado em GPUI e reaproveitar o realce de sintaxe existente. Avaliar `hayro` para rasterizar páginas de PDF em workers, com limite por zoom e documento. Abrir externamente quando faltar cobertura. [Conteúdo de mensagens](../../superior_qt/docs/chat-content-parity.md) · [hayro](https://docs.rs/hayro/) |
+| Conteúdo rico, código e PDF | Adaptar o modelo Rust de mensagens para texto estilizado em GPUI e reaproveitar o realce de sintaxe deste crate. Avaliar `hayro` para rasterizar páginas de PDF em workers, com limite por zoom e documento. Abrir externamente quando faltar cobertura. [hayro](https://docs.rs/hayro/) |
 | Janelas auxiliares, área de transferência e notificações | APIs GPUI e adaptadores nativos onde necessário. Validar drag and drop, diálogos e janelas independentes por sistema. Picture-in-Picture fica condicionado ao suporte de janela do sistema e da revisão do GPUI. |
 
 ---
@@ -1736,7 +1716,7 @@ Não estabelecer metas absolutas de CPU e memória sem definir:
 
 Registrar resultados comparáveis entre macOS, Windows e Linux.
 
-Compare com a versão `superior_qt` nas mesmas condições:
+Compare os alvos GPUI nas mesmas condições:
 
 - Mesmos dispositivos.
 - Mesma resolução.
@@ -1869,27 +1849,21 @@ A árvore descreve responsabilidades. Crie módulos conforme os recursos ganhare
 
 ---
 
-## 28. Comparação multimídia com o plano Qt
+## 28. Mídia no GPUI
 
-O [plano multimídia Qt](../../superior_qt/ui/ja_existe_qt.md) descreve uma arquitetura proposta. A tabela compara as responsabilidades, APIs e formatos de mídia desse plano com as escolhas para GPUI.
+O GPUI usa `native-media-engine` como limite hexagonal para inventário, permissões, captura e reprodução. Os adaptadores do engine encapsulam APIs de cada plataforma; aplicação e interface consomem seus serviços sem depender de outra implementação de UI.
 
-| Capacidade no plano Qt | Escolha para o GPUI | Alternativa e critério de adoção |
-| --- | --- | --- |
-| `QMediaDevices` | CPAL para entrada e saída de áudio. Catálogo da API de câmera de cada SO | Conservar `nokhwa` na enumeração portátil. Provar identificadores estáveis quando disponíveis, hotplug e mudanças do dispositivo padrão |
-| `QCamera` | AVFoundation, Media Foundation e V4L2 por bindings Rust. Uma sessão por fonte | `nokhwa` serve ao preview com buffers em CPU. Adote o backend nativo na chamada para preservar timestamps, formato e superfícies |
-| `QAudioSource` e `QAudioSink` | CPAL + `ringbuf` para PCM e `rubato` para reamostragem e drift | Bindings do SO para rotas, notificações e loopback fora da cobertura do CPAL |
-| `QScreenCapture` e `QWindowCapture` | ScreenCaptureKit, Windows Graphics Capture e portal ScreenCast + PipeWire | Fallback por fonte e ambiente conforme a seção 14. Valide áudio do sistema à parte do vídeo da tela |
-| `QVideoFrame`, `QVideoSink` e `VideoOutput` | Frame com propriedade explícita e superfície nativa entregue ao GPUI quando compatível | `RenderImage` cobre o caminho portátil e implica upload de pixels |
-| `QMediaPlayer` e gravação de mídia | Symphonia + CPAL para áudio. Para vídeo, demux por container, decoder H.264 e apresentação GPUI | `ffmpeg-next` para formatos, busca e muxing conforme a seção 18. `hound` para PCM em WAV |
-| FFmpeg para todos os codecs de vídeo | VideoToolbox e Media Foundation diretamente. No Linux, VA-API via `libavcodec` com binding Rust | OpenH264 em software para os perfis suportados. APIs adicionais conforme negociação e disponibilidade de hardware |
-| `libopus` e `libswresample` | Manter `libopus` via `opus` como referência. Usar `rubato` para PCM | Promover `ruopus` após validar interoperabilidade e recuperação de áudio sob perda |
-| WebRTC APM e Sonora | APM como referência e Sonora como opção Rust | Exigir alinhamento da referência de reprodução, qualidade de voz e empacotamento comprovado por SO |
-| ONNX Runtime, `wgpu` e integração com Qt Quick | `wgpu` e WGSL para conversão, escala, cor, máscara e composição. `ort` para inferência acelerada onde viável | `tract` em CPU para referência e fallback. Medir transferência de tensores e máscara, e conectar a saída ao renderer GPUI por plataforma |
-| `rtc` ou `webrtc` para transporte | Manter `rtc` e o adaptador Teams já existentes | Confirmar cada direção e modalidade em reunião real antes de ampliar negociação ou transportes |
+| Responsabilidade | Dono no GPUI |
+| --- | --- |
+| Inventário, seleção e permissões | Serviços e portas de dispositivos do `native-media-engine` |
+| Microfone, Opus e reprodução remota | Portas de áudio de chamada e adaptadores do `native-media-engine` |
+| Câmera, preview e captura local | Portas de vídeo e adaptadores do `native-media-engine` |
+| Compartilhamento de tela/janela | `VideoIoService`, enumeração de fontes e adaptadores de captura do `native-media-engine` |
+| Tracks, RTP, ICE/TURN, DTLS/SRTP e canais de dados | `webrtc` assíncrono |
+| Sinalização e contratos de SDP Teams | Adaptador Teams do crate GPUI |
+| Apresentação de frames | GPUI, consumindo snapshots fora de `Render` |
 
-### 28.1. Ponto de partida no GPUI
-
-O manifesto fixa GPUI 0.2.2, CPAL 0.17.3 e `nokhwa` 0.10.11. O código implementa enumeração e teste de entrada e saída de áudio, preview de câmera convertido em CPU e recepção de tela H.264 por OpenH264. A sessão declara tracks de áudio, câmera e tela e encaminha unidades H.264 de tela para o decoder. Declare paridade somente para as direções e fontes exercitadas. [Manifesto GPUI](../Cargo.toml) · [Dispositivos](../src/infrastructure/local/media_devices.rs) · [Sessão](../src/application/meeting_call.rs) · [Decoder H.264](../src/infrastructure/remote/h264_decoder.rs)
+O GPUI fixa `webrtc` 0.21.3 com runtime Tokio. O driver cuida do transporte; a aplicação coordena tracks e os contratos Teams. `rtc` é o core Sans-I/O interno dessa camada e não é dirigido diretamente pelo aplicativo.
 
 ---
 
@@ -1897,7 +1871,7 @@ O manifesto fixa GPUI 0.2.2, CPAL 0.17.3 e `nokhwa` 0.10.11. O código implement
 
 ### Etapa 1 — Auditoria e preparação
 
-- Mapear o comportamento e os contratos na versão `superior_qt`.
+- Mapear os fluxos e contratos ativos no crate GPUI e nas interfaces do `native-media-engine`.
 - Conferir o código ativo quando a documentação descrever recursos ainda em planejamento.
 - Identificar capacidades já presentes no GPUI e medir o caminho CPU como referência.
 - Fixar a revisão do GPUI após a prova de janela, acessibilidade e apresentação de vídeo por alvo.
@@ -2254,7 +2228,7 @@ Validar:
 
 ### 32.5. Testes visuais
 
-Compare a implementação GPUI com o comportamento e a aparência do `superior_qt`.
+Compare a implementação GPUI com os critérios de interface e comportamento definidos para este crate.
 
 Validar:
 
@@ -2739,7 +2713,7 @@ Uma reunião pode comprovar recebimento de tela sem comprovar envio. Uma captura
 - [ ] Medir CPU→GPU, GPU→CPU, GPU→GPU e cópias internas na CPU por fronteira, com e sem efeitos.
 - [ ] Registrar dispositivo, formato, fallback e p50/p95 de latência junto às medições de cópias.
 - [ ] Validar estabilidade de reuniões longas.
-- [ ] Comparar desempenho com `superior_qt` em condições equivalentes.
+- [ ] Comparar desempenho entre alvos GPUI em condições equivalentes.
 - [ ] Documentar resultados dos benchmarks.
 
 ### 37.9. Multiplataforma
@@ -2905,7 +2879,7 @@ operacional quando necessário.
 
 ### Não comprometer a fidelidade visual
 
-A versão GPUI deve manter a fidelidade visual e funcional ao `superior_qt`.
+A versão GPUI deve cumprir os critérios visuais e funcionais definidos para o próprio produto.
 
 A mudança tecnológica não autoriza:
 
@@ -3021,7 +2995,7 @@ Uma aplicação desktop:
 - Com suporte a compartilhamento de tela.
 - Com suporte a efeitos de fundo.
 - Com visualização nativa de documentos.
-- Com interface visualmente fiel à versão `superior_qt` do Superior Teams.
+- Com interface consistente com o sistema visual próprio do GPUI.
 - Com gerenciamento eficiente de dispositivos.
 - Com mecanismos de reconexão.
 - Com infraestrutura de observabilidade.

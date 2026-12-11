@@ -432,12 +432,18 @@ pub(super) fn join_meeting(
     meeting_data_json: String,
     audio_mode: String,
     camera_enabled: bool,
+    camera_device_id: Option<String>,
     microphone_enabled: bool,
+    microphone_device_id: Option<String>,
+    speaker_device_id: Option<String>,
     request_id: String,
 ) {
     let join_url = join_url.to_string();
     let meeting_data_text = meeting_data_json.to_string();
     let audio_mode = audio_mode.to_string();
+    let camera_device_id = camera_device_id.clone();
+    let microphone_device_id = microphone_device_id.clone();
+    let speaker_device_id = speaker_device_id.clone();
     let request_id = request_id.to_string();
     let meeting_data = if meeting_data_text.trim().is_empty() {
         None
@@ -474,6 +480,8 @@ pub(super) fn join_meeting(
     this.as_mut()
         .set_meeting_call_microphone_enabled(microphone_enabled && audio_mode == "computer");
     this.as_mut()
+        .set_meeting_call_camera_enabled(camera_enabled);
+    this.as_mut()
         .set_meeting_call_roster_json(String::from("{\"participants\":{}}"));
     this.as_mut().set_meeting_call_screen_share_active(false);
     this.as_mut().set_meeting_call_video_frame(None);
@@ -509,7 +517,7 @@ pub(super) fn join_meeting(
                     continue;
                 };
                 let image = tokio::task::spawn_blocking(move || {
-                    crate::ui::app::i420_to_render_image(frame)
+                    crate::ui::app::meeting_video_to_render_image(frame)
                 })
                 .await
                 .ok()
@@ -547,6 +555,7 @@ pub(super) fn join_meeting(
                                 ));
                                 if matches!(state, "ended" | "failed" | "idle") {
                                     object.as_mut().set_meeting_call_screen_share_active(false);
+                                    object.as_mut().set_meeting_call_camera_enabled(false);
                                     object.as_mut().set_meeting_call_video_frame(None);
                                 }
                             }
@@ -560,9 +569,14 @@ pub(super) fn join_meeting(
                                         .unwrap_or_else(|_| "{}".into()),
                                 ))
                             }
-                            "mediaState" => object.as_mut().set_meeting_call_microphone_enabled(
-                                update.data["microphoneEnabled"].as_bool().unwrap_or(false),
-                            ),
+                            "mediaState" => {
+                                object.as_mut().set_meeting_call_microphone_enabled(
+                                    update.data["microphoneEnabled"].as_bool().unwrap_or(false),
+                                );
+                                object.as_mut().set_meeting_call_camera_enabled(
+                                    update.data["cameraEnabled"].as_bool().unwrap_or(false),
+                                );
+                            }
                             "screenShare" => {
                                 let active = update.data["active"].as_bool().unwrap_or(false);
                                 object.as_mut().set_meeting_call_screen_share_active(active);
@@ -580,7 +594,7 @@ pub(super) fn join_meeting(
                     }
                     let _ = applied_tx.send(());
                 });
-                // Keep at most one Qt event queued by this dispatcher. If the
+                // Keep at most one GPUI update queued by this dispatcher. If the
                 // UI thread stalls, the bounded channel coalesces snapshots.
                 let _ = applied_rx.await;
             }
@@ -592,7 +606,10 @@ pub(super) fn join_meeting(
             meeting_data,
             &audio_mode,
             camera_enabled,
+            camera_device_id,
             microphone_enabled,
+            microphone_device_id,
+            speaker_device_id,
         )
         .await;
         let result = match joined {
@@ -612,6 +629,9 @@ pub(super) fn join_meeting(
                 slot.take();
             }
             object.as_mut().set_meeting_call_busy(false);
+            object.as_mut().set_meeting_call_camera_enabled(false);
+            object.as_mut().set_meeting_call_screen_share_active(false);
+            object.as_mut().set_meeting_call_video_frame(None);
             match result {
                 Ok(()) => {
                     object
@@ -653,6 +673,22 @@ pub(super) fn set_meeting_microphone_enabled(
     let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
     if let Some(command) = command {
         let _ = command.send(MeetingCallCommand::SetMicrophone(enabled));
+    }
+}
+
+pub(super) fn set_meeting_camera_enabled(this: Pin<&mut backend_model::AppBackend>, enabled: bool) {
+    let commands = this.rust().meeting_call_commands.clone();
+    let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
+    if let Some(command) = command {
+        let _ = command.send(MeetingCallCommand::SetCamera(enabled));
+    }
+}
+
+pub(super) fn toggle_meeting_screen_share(this: Pin<&mut backend_model::AppBackend>) {
+    let commands = this.rust().meeting_call_commands.clone();
+    let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
+    if let Some(command) = command {
+        let _ = command.send(MeetingCallCommand::ToggleScreenShare);
     }
 }
 
@@ -704,22 +740,23 @@ pub(super) fn start_meeting_camera_preview(
                         return;
                     }
                 };
+            let frame_interval = std::time::Duration::from_millis(33);
             while capture_generation.load(Ordering::Acquire) == expected {
-                match capture.next_rgba() {
-                    Ok(frame) => {
-                        let update = crate::ui::app::video_preview_to_render_image(frame)
-                            .ok_or_else(|| "A câmera retornou um quadro inválido.".to_owned());
+                let frame_started = std::time::Instant::now();
+                match capture.next_preview_frame() {
+                    Ok(Some(frame)) => {
+                        let update = crate::ui::app::native_video_preview_to_render_image(frame);
                         let update = match update {
-                            Ok(image) => CameraPreviewUpdate {
+                            Some(image) => CameraPreviewUpdate {
                                 image: Some(image),
                                 state: String::from("ready"),
                                 issue: String::new(),
                                 finished: false,
                             },
-                            Err(issue) => CameraPreviewUpdate {
+                            None => CameraPreviewUpdate {
                                 image: None,
                                 state: String::from("error"),
-                                issue,
+                                issue: String::from("A câmera retornou um quadro inválido."),
                                 finished: true,
                             },
                         };
@@ -728,6 +765,7 @@ pub(super) fn start_meeting_camera_preview(
                             break;
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         let _ = frame_sender.blocking_send(CameraPreviewUpdate {
                             image: None,
@@ -738,8 +776,14 @@ pub(super) fn start_meeting_camera_preview(
                         break;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(33));
+                // The engine session is polled without blocking. Keep the UI
+                // preview bounded to roughly 30 updates per second.
+                let elapsed = frame_started.elapsed();
+                if elapsed < frame_interval {
+                    std::thread::sleep(frame_interval - elapsed);
+                }
             }
+            let _ = capture.stop();
         });
 
         while let Some(update) = frame_receiver.recv().await {

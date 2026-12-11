@@ -6,7 +6,7 @@ impl Database {
         user_ids: Vec<String>,
         max_age_ms: u64,
     ) -> Result<Vec<CachedPresence>, AppError> {
-        self.run(move |connection| {
+        self.run_named("cached_presence", move |connection| {
             let account_id = connection.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'",
                 (),
@@ -44,7 +44,7 @@ impl Database {
     }
 
     pub async fn save_presence(&self, snapshots: Vec<CachedPresence>) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("save_presence", move |connection| {
             let transaction = connection.transaction()?;
             let account_id = transaction.query_row(
                 "SELECT value FROM app_metadata WHERE key='current_user_id'", (), |row| row.get::<_, String>(0),

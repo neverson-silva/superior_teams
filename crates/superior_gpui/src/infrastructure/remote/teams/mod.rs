@@ -26,7 +26,8 @@ use crate::{
         chat_section::{ChatSection, SectionChange, SectionKind},
         meeting::InstantMeeting,
         message::{
-            ChatMember, ChatUnreadState, Conversation, ConversationParticipant, Message, same_user,
+            ChatMember, ChatUnreadState, Conversation, ConversationParticipant, Message,
+            MessageReaction, ReactionPerson, same_user,
         },
         message_content::{
             ImageSource, MAX_MESSAGE_IMAGE_BYTES, MessageBlock, MessageContent, OutgoingBlock,
@@ -74,8 +75,8 @@ const MESSAGE_IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CHAT_FILE_CHUNK_BYTES: usize = 327_680 * 4;
 const MAX_CHAT_FILE_BYTES: u64 = 250 * 1024 * 1024;
 const CHAT_FILES_FOLDER: &str = "Microsoft Teams Chat Files";
-static CHAT_AVATAR_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-static CHAT_PROFILE_PHOTO_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+static CHAT_AVATAR_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static CHAT_PROFILE_PHOTO_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 static MESSAGE_IMAGE_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
 #[derive(Clone, Default)]
@@ -107,9 +108,18 @@ pub struct StartupBootstrap {
     pub database: Database,
     pub profile: CurrentUserProfile,
     pub conversations: Vec<Conversation>,
+    pub chat_sections: Vec<ChatSection>,
+    pub local_snapshot_ready: bool,
     pub selected_chat_id: Option<String>,
     pub initial_messages: Vec<Message>,
     pub initial_messages_has_more_older: bool,
+    /// Perfis já hidratados com as fotos persistidas no banco. O primeiro
+    /// frame da lista usa este mapa (como o cache JS do Tauri), em vez de
+    /// esperar o refresh remoto do catálogo.
+    pub profiles_json: String,
+    pub custom_avatars_json: String,
+    pub presence_updates_json: String,
+    pub current_user_photo: String,
 }
 
 use self::calendar_mapping::*;
@@ -119,9 +129,10 @@ use catalog_mapping::*;
 use file_upload::*;
 
 pub use avatars::{
-    chat_avatar_ids, chat_avatar_ids_with_current_user, chat_custom_avatars_json,
+    chat_avatar_ids, chat_avatar_ids_all, chat_avatar_ids_with_current_user,
+    chat_custom_avatars_json, chat_presence_ids, chat_presence_ids_with_current_user,
     chat_profiles_for_members_json, chat_profiles_json, chat_profiles_json_with_current_user,
-    conversations_json, is_meeting_conversation, presence_updates_json,
+    conversations_json, is_meeting_conversation, presence_updates_json, profile_photo_key,
 };
 #[cfg(test)]
 use chat_sections::plan_chat_section_change;

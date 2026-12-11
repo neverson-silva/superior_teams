@@ -4,7 +4,7 @@ pub(crate) mod message_media;
 pub(crate) mod turso_adapter;
 
 pub(crate) fn app_dirs() -> Option<directories::ProjectDirs> {
-    // Match Qt's account-scoped database and media cache. Startup resolves the
-    // signed-in profile first, then opens only that account's hashed database.
-    directories::ProjectDirs::from("com", "superiorteams", "app")
+    // Keep GPUI's embedded Turso database and media cache separate from Qt's:
+    // Turso holds an exclusive file lock while the owning process is running.
+    directories::ProjectDirs::from("com", "superiorteams", "app.gpui-dev")
 }

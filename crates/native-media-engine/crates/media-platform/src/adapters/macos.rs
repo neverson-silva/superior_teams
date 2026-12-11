@@ -34,6 +34,7 @@ use crate::{
 use crate::{
     MacAudioPlayback, MacAudioPlaybackBuffer, MacAudioPlaybackBufferUnavailable,
     MacAudioPlaybackConfig, MacAudioPlaybackError, MacAudioPlaybackMetrics,
+    MacAudioPlaybackSubmitError,
 };
 use crate::{
     MacScreenCapture, MacScreenCaptureConfig, MacScreenCaptureError, MacScreenCaptureMetrics,
@@ -47,7 +48,7 @@ use superiorteams_media_application::ports::audio::{
     AudioCaptureSessionPort, MicrophoneCapturePort, SystemAudioCapturePort,
 };
 use superiorteams_media_application::ports::audio::{
-    AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
+    AudioPlaybackBufferPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
 };
 use superiorteams_media_application::ports::camera_video::{
     CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
@@ -327,6 +328,34 @@ impl BufferedAudioPlaybackSessionPort for MacAudioPlayback {
 
     fn try_acquire_buffer(&self) -> Result<Self::Buffer<'_>, Self::AcquireError> {
         MacAudioPlayback::try_acquire_buffer(self)
+    }
+
+    fn is_acquire_backpressure(error: &Self::AcquireError) -> bool {
+        matches!(error, MacAudioPlaybackBufferUnavailable::PoolEmpty)
+    }
+
+    fn playback_frames_played(&self) -> u64 {
+        MacAudioPlayback::metrics(self).frames_from_queue
+    }
+}
+
+impl AudioPlaybackBufferPort for MacAudioPlaybackBuffer {
+    type SubmitError = MacAudioPlaybackSubmitError;
+
+    fn samples_mut(&mut self) -> &mut [f32] {
+        MacAudioPlaybackBuffer::samples_mut(self)
+    }
+
+    fn maximum_frames_per_channel(&self) -> usize {
+        MacAudioPlaybackBuffer::maximum_frames_per_channel(self)
+    }
+
+    fn submit(self, frames_per_channel: usize) -> Result<(), Self::SubmitError> {
+        MacAudioPlaybackBuffer::submit(self, frames_per_channel).map(|_| ())
+    }
+
+    fn is_submit_backpressure(error: &Self::SubmitError) -> bool {
+        matches!(error, MacAudioPlaybackSubmitError::QueueFull)
     }
 }
 

@@ -6,9 +6,10 @@ pub mod ports;
 pub mod services;
 
 pub use ports::audio::{
-    AudioCaptureSessionPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
-    InterleavedAudioPlaybackSessionPort, MicrophoneCapturePort, SystemAudioCapturePort,
-    TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
+    AudioCaptureSessionPort, AudioPlaybackBufferPort, AudioPlaybackPort,
+    BufferedAudioPlaybackSessionPort, InterleavedAudioPlaybackSessionPort, MicrophoneCapturePort,
+    SystemAudioCapturePort, TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile,
+    TonePlaybackSessionPort,
 };
 pub use ports::call_audio::{NoiseSuppression, VoiceProcessingSettings};
 pub use ports::camera_video::{

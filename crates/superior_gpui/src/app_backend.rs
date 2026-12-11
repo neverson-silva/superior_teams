@@ -26,17 +26,20 @@ use crate::{
     },
     domain::calendar::CalendarRange,
     domain::chat_section::SectionChange,
+    domain::message::Conversation,
+    domain::user::CurrentUserProfile,
     errors::AppError,
     infrastructure::local::database::Database,
     startup_data::{StartupData, conversations_json, messages_json},
 };
 
 static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
-static CHAT_AVATAR_ROSTER_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+static CHAT_AVATAR_ROSTER_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static CALENDAR_TIME_ZONES: OnceLock<
     tokio::sync::Mutex<HashMap<String, (chrono_tz::Tz, std::time::Instant)>>,
 > = OnceLock::new();
 const STARTUP_CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const STARTUP_CATALOG_MAX_RETRIES: usize = 4;
 const SIGN_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const REALTIME_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
 const VISIBLE_CHAT_SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(75);
@@ -140,6 +143,95 @@ where
     })?
 }
 
+async fn retry_startup_catalog_request<T, F, Fut>(
+    mut request: F,
+    deadline: tokio::time::Instant,
+) -> Result<T, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let mut retries = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::new(
+                "startup_sync_timeout",
+                "A sincronização inicial do catálogo excedeu 45 segundos.",
+            ));
+        }
+        let result = tokio::time::timeout(remaining, request()).await;
+        let error = match result {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error,
+            Err(_) => AppError::new(
+                "timeout",
+                "A solicitação do catálogo de conversas excedeu o limite de tempo.",
+            ),
+        };
+        let retryable = matches!(
+            error.code.as_str(),
+            "connection_lost"
+                | "graph_throttled"
+                | "teams_rate_limited"
+                | "teams_chat_request"
+                | "timeout"
+                | "startup_sync_timeout"
+        );
+        if !retryable || retries >= STARTUP_CATALOG_MAX_RETRIES {
+            return Err(error);
+        }
+
+        retries += 1;
+        eprintln!(
+            "[chat-catalog] startup request retry={} code={}",
+            retries, error.code
+        );
+        let backoff = std::time::Duration::from_millis(250 * (1 << (retries - 1)));
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(error);
+        }
+        tokio::time::sleep(backoff.min(remaining)).await;
+    }
+}
+
+pub(crate) fn shared_empty_str() -> Arc<str> {
+    static VALUE: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(VALUE.get_or_init(|| Arc::from("")))
+}
+
+pub(crate) fn shared_empty_array_json() -> Arc<str> {
+    static VALUE: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(VALUE.get_or_init(|| Arc::from("[]")))
+}
+
+pub(crate) fn shared_empty_object_json() -> Arc<str> {
+    static VALUE: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(VALUE.get_or_init(|| Arc::from("{}")))
+}
+
+pub(crate) fn arc_str_from_string(value: String) -> Arc<str> {
+    match value.as_str() {
+        "" => shared_empty_str(),
+        "[]" => shared_empty_array_json(),
+        "{}" => shared_empty_object_json(),
+        _ => Arc::from(value),
+    }
+}
+
+fn set_shared_str_field(target: &mut Arc<str>, value: String) {
+    if target.as_ref() != value.as_str() {
+        *target = arc_str_from_string(value);
+    }
+}
+
+fn set_string_field(target: &mut String, value: String) {
+    if target.as_str() != value.as_str() {
+        *target = value;
+    }
+}
+
 pub fn set_tokio_handle(handle: Handle) -> Result<(), &'static str> {
     TOKIO_HANDLE
         .set(handle)
@@ -150,62 +242,67 @@ pub struct AppBackendRust {
     pub(crate) auth: AuthService,
     pub(crate) auth_state: i32,
     pub(crate) auth_error_code: i32,
-    pub(crate) auth_url: String,
+    pub(crate) auth_url: Arc<str>,
     pub(crate) busy: bool,
     pub(crate) startup_ready: bool,
     pub(crate) startup_stage: i32,
     pub(crate) initialized: bool,
-    pub(crate) conversations_json: String,
-    pub(crate) chat_sections_json: String,
+    pub(crate) conversations_json: Arc<str>,
+    pub(crate) chat_sections_json: Arc<str>,
     pub(crate) chat_sections_saving: bool,
-    pub(crate) chat_sections_issue: String,
+    pub(crate) chat_sections_issue: Arc<str>,
     pub(crate) chat_custom_avatars_json: String,
     pub(crate) chat_avatar_members_json: String,
-    pub(crate) chat_sync_updates_json: String,
+    pub(crate) chat_sync_updates_json: Arc<str>,
     pub(crate) chat_profiles_json: String,
-    pub(crate) current_user_photo: String,
+    pub(crate) current_user_photo: Arc<str>,
     pub(crate) chat_presence_updates_json: String,
-    pub(crate) chat_user_profile_json: String,
-    pub(crate) chat_user_profile_issue: String,
+    pub(crate) account_presence_json: String,
+    pub(crate) account_action_issue: Arc<str>,
+    pub(crate) account_action_busy: bool,
+    pub(crate) account_action_revision: i32,
+    pub(crate) chat_user_profile_json: Arc<str>,
+    pub(crate) chat_user_profile_issue: Arc<str>,
     pub(crate) selected_chat_id: String,
-    pub(crate) next_conversations_json: String,
-    pub(crate) messages_json: String,
+    pub(crate) next_conversations_json: Arc<str>,
+    pub(crate) messages_json: Arc<str>,
     pub(crate) message_media_json: String,
-    pub(crate) message_send_result_json: String,
-    pub(crate) older_messages_json: String,
-    pub(crate) newer_messages_json: String,
-    pub(crate) chat_members_json: String,
-    pub(crate) chat_unread_states_json: String,
+    pub(crate) message_send_result_json: Arc<str>,
+    pub(crate) older_messages_json: Arc<str>,
+    pub(crate) newer_messages_json: Arc<str>,
+    pub(crate) chat_members_json: Arc<str>,
+    pub(crate) chat_unread_states_json: Arc<str>,
     pub(crate) chat_unread_issue: String,
-    pub(crate) profile_json: String,
-    pub(crate) calendar_events_json: String,
-    pub(crate) calendar_today_key: String,
-    pub(crate) calendar_now: String,
-    pub(crate) calendar_attendees_json: String,
-    pub(crate) calendar_availability_json: String,
-    pub(crate) calendar_search_json: String,
-    pub(crate) calendar_categories_json: String,
-    pub(crate) calendar_activity_json: String,
+    pub(crate) profile_json: Arc<str>,
+    pub(crate) calendar_events_json: Arc<str>,
+    pub(crate) calendar_today_key: Arc<str>,
+    pub(crate) calendar_now: Arc<str>,
+    pub(crate) calendar_attendees_json: Arc<str>,
+    pub(crate) calendar_availability_json: Arc<str>,
+    pub(crate) calendar_search_json: Arc<str>,
+    pub(crate) calendar_categories_json: Arc<str>,
+    pub(crate) calendar_activity_json: Arc<str>,
     pub(crate) calendar_issue: String,
     pub(crate) calendar_busy: bool,
     pub(crate) calendar_action_revision: i32,
-    pub(crate) meeting_result_json: String,
+    pub(crate) meeting_result_json: Arc<str>,
     pub(crate) meeting_request_id: String,
-    pub(crate) meeting_issue: String,
+    pub(crate) meeting_issue: Arc<str>,
     pub(crate) meeting_busy: bool,
-    pub(crate) meeting_call_state: String,
-    pub(crate) meeting_call_issue: String,
+    pub(crate) meeting_call_state: Arc<str>,
+    pub(crate) meeting_call_issue: Arc<str>,
     pub(crate) meeting_call_request_id: String,
-    pub(crate) meeting_call_roster_json: String,
-    pub(crate) meeting_call_network_json: String,
+    pub(crate) meeting_call_roster_json: Arc<str>,
+    pub(crate) meeting_call_network_json: Arc<str>,
     pub(crate) meeting_call_busy: bool,
     pub(crate) meeting_call_screen_share_active: bool,
     pub(crate) meeting_call_microphone_enabled: bool,
+    pub(crate) meeting_call_camera_enabled: bool,
     pub(crate) meeting_call_video_frame: Option<Arc<gpui::RenderImage>>,
-    pub(crate) meeting_camera_preview_state: String,
-    pub(crate) meeting_camera_preview_issue: String,
+    pub(crate) meeting_camera_preview_state: Arc<str>,
+    pub(crate) meeting_camera_preview_issue: Arc<str>,
     pub(crate) meeting_camera_preview_image: Option<Arc<gpui::RenderImage>>,
-    pub(crate) startup_error: String,
+    pub(crate) startup_error: Arc<str>,
     pub(crate) message_sending: bool,
     pub(crate) message_issue: String,
     pub(crate) message_send_success_revision: i32,
@@ -218,9 +315,11 @@ pub struct AppBackendRust {
     pub(crate) loading_newer_messages: bool,
     pub(crate) database: Arc<tokio::sync::Mutex<Option<Database>>>,
     pub(crate) message_engine: Arc<tokio::sync::Mutex<Option<MessageEngine<StartupData>>>>,
+    message_query_slot: Arc<tokio::sync::Semaphore>,
     pub(crate) chat_sections_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) current_user_id: Arc<tokio::sync::Mutex<Option<String>>>,
     pub(crate) selection_generation: Arc<AtomicU64>,
+    message_page_generation: Arc<AtomicU64>,
     pub(crate) selected_chat_id_state: Arc<std::sync::RwLock<String>>,
     pub(crate) visible_chat_sync_in_flight: Arc<AtomicBool>,
     pub(crate) visible_chat_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
@@ -248,66 +347,71 @@ impl Default for AppBackendRust {
             auth: AuthService::new(),
             auth_state: AUTH_CHECKING,
             auth_error_code: 0,
-            auth_url: String::from(""),
+            auth_url: shared_empty_str(),
             busy: false,
             startup_ready: false,
             startup_stage: 0,
             initialized: false,
-            conversations_json: String::from("[]"),
-            chat_sections_json: String::from("[]"),
+            conversations_json: shared_empty_array_json(),
+            chat_sections_json: shared_empty_array_json(),
             chat_sections_saving: false,
-            chat_sections_issue: String::from(""),
+            chat_sections_issue: shared_empty_str(),
             chat_custom_avatars_json: String::from("{}"),
             chat_avatar_members_json: String::from("{}"),
-            chat_sync_updates_json: String::from("[]"),
+            chat_sync_updates_json: shared_empty_array_json(),
             chat_profiles_json: String::from("{}"),
-            current_user_photo: String::from(""),
+            current_user_photo: shared_empty_str(),
             chat_presence_updates_json: String::from("{}"),
-            chat_user_profile_json: String::from("{}"),
-            chat_user_profile_issue: String::from(""),
+            account_presence_json: String::from("{}"),
+            account_action_issue: shared_empty_str(),
+            account_action_busy: false,
+            account_action_revision: 0,
+            chat_user_profile_json: shared_empty_object_json(),
+            chat_user_profile_issue: shared_empty_str(),
             selected_chat_id: String::from(""),
-            next_conversations_json: String::from("[]"),
-            messages_json: String::from("[]"),
+            next_conversations_json: shared_empty_array_json(),
+            messages_json: shared_empty_array_json(),
             message_media_json: String::from("{}"),
-            older_messages_json: String::from("[]"),
-            newer_messages_json: String::from("[]"),
-            chat_members_json: String::from("[]"),
-            chat_unread_states_json: String::from("[]"),
+            older_messages_json: shared_empty_array_json(),
+            newer_messages_json: shared_empty_array_json(),
+            chat_members_json: shared_empty_array_json(),
+            chat_unread_states_json: shared_empty_array_json(),
             chat_unread_issue: String::from(""),
-            profile_json: String::from("{}"),
-            calendar_events_json: String::from("[]"),
-            calendar_today_key: String::from(""),
-            calendar_now: String::from(""),
-            calendar_attendees_json: String::from("[]"),
-            calendar_availability_json: String::from("{}"),
-            calendar_search_json: String::from("[]"),
-            calendar_categories_json: String::from("[]"),
-            calendar_activity_json: String::from("{}"),
+            profile_json: shared_empty_object_json(),
+            calendar_events_json: shared_empty_array_json(),
+            calendar_today_key: shared_empty_str(),
+            calendar_now: shared_empty_str(),
+            calendar_attendees_json: shared_empty_array_json(),
+            calendar_availability_json: shared_empty_object_json(),
+            calendar_search_json: shared_empty_array_json(),
+            calendar_categories_json: shared_empty_array_json(),
+            calendar_activity_json: shared_empty_object_json(),
             calendar_issue: String::from(""),
             calendar_busy: false,
             calendar_action_revision: 0,
-            meeting_result_json: String::from(""),
+            meeting_result_json: shared_empty_str(),
             meeting_request_id: String::from(""),
-            meeting_issue: String::from(""),
+            meeting_issue: shared_empty_str(),
             meeting_busy: false,
-            meeting_call_state: String::from("idle"),
-            meeting_call_issue: String::from(""),
+            meeting_call_state: Arc::from("idle"),
+            meeting_call_issue: shared_empty_str(),
             meeting_call_request_id: String::from(""),
-            meeting_call_roster_json: String::from("{\"participants\":{}}"),
-            meeting_call_network_json: String::from(
+            meeting_call_roster_json: Arc::from("{\"participants\":{}}"),
+            meeting_call_network_json: Arc::from(
                 "{\"connectionState\":\"unknown\",\"rttMs\":null,\"packetLoss\":null,\"bitrateKbps\":null}",
             ),
             meeting_call_busy: false,
             meeting_call_screen_share_active: false,
             meeting_call_microphone_enabled: false,
+            meeting_call_camera_enabled: false,
             meeting_call_video_frame: None,
-            meeting_camera_preview_state: String::from("off"),
-            meeting_camera_preview_issue: String::from(""),
+            meeting_camera_preview_state: Arc::from("off"),
+            meeting_camera_preview_issue: shared_empty_str(),
             meeting_camera_preview_image: None,
-            startup_error: String::from(""),
+            startup_error: shared_empty_str(),
             message_sending: false,
             message_issue: String::from(""),
-            message_send_result_json: String::from(""),
+            message_send_result_json: shared_empty_str(),
             message_send_success_revision: 0,
             sync_ready: false,
             has_more_chats: false,
@@ -318,9 +422,11 @@ impl Default for AppBackendRust {
             loading_newer_messages: false,
             database: Arc::new(tokio::sync::Mutex::new(None)),
             message_engine: Arc::new(tokio::sync::Mutex::new(None)),
+            message_query_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             chat_sections_write: Arc::default(),
             current_user_id: Arc::new(tokio::sync::Mutex::new(None)),
             selection_generation: Arc::new(AtomicU64::new(0)),
+            message_page_generation: Arc::new(AtomicU64::new(0)),
             selected_chat_id_state: Arc::new(std::sync::RwLock::new(String::new())),
             visible_chat_sync_in_flight: Arc::new(AtomicBool::new(false)),
             visible_chat_sync_abort: Arc::new(std::sync::Mutex::new(None)),
@@ -347,7 +453,7 @@ pub mod backend_model {
     use std::{pin::Pin, sync::Arc};
     use tokio::sync::mpsc::UnboundedSender;
 
-    use super::AppBackendRust;
+    use super::{AppBackendRust, set_shared_str_field, set_string_field};
 
     pub type BackendMutation = Box<dyn FnOnce(&mut AppBackend) + Send + 'static>;
 
@@ -412,12 +518,12 @@ pub mod backend_model {
             self.get_mut().rust.auth_error_code = value;
         }
 
-        pub fn auth_url(&self) -> &String {
+        pub fn auth_url(&self) -> &str {
             &self.rust.auth_url
         }
 
         pub fn set_auth_url(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.auth_url = value;
+            set_shared_str_field(&mut self.get_mut().rust.auth_url, value);
         }
 
         pub fn busy(&self) -> &bool {
@@ -444,20 +550,20 @@ pub mod backend_model {
             self.get_mut().rust.startup_stage = value;
         }
 
-        pub fn conversations_json(&self) -> &String {
+        pub fn conversations_json(&self) -> &str {
             &self.rust.conversations_json
         }
 
         pub fn set_conversations_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.conversations_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.conversations_json, value);
         }
 
-        pub fn chat_sections_json(&self) -> &String {
+        pub fn chat_sections_json(&self) -> &str {
             &self.rust.chat_sections_json
         }
 
         pub fn set_chat_sections_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_sections_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_sections_json, value);
         }
 
         pub fn chat_sections_saving(&self) -> &bool {
@@ -468,12 +574,12 @@ pub mod backend_model {
             self.get_mut().rust.chat_sections_saving = value;
         }
 
-        pub fn chat_sections_issue(&self) -> &String {
+        pub fn chat_sections_issue(&self) -> &str {
             &self.rust.chat_sections_issue
         }
 
         pub fn set_chat_sections_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_sections_issue = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_sections_issue, value);
         }
 
         pub fn chat_custom_avatars_json(&self) -> &String {
@@ -492,12 +598,12 @@ pub mod backend_model {
             self.get_mut().rust.chat_avatar_members_json = value;
         }
 
-        pub fn chat_sync_updates_json(&self) -> &String {
+        pub fn chat_sync_updates_json(&self) -> &str {
             &self.rust.chat_sync_updates_json
         }
 
         pub fn set_chat_sync_updates_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_sync_updates_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_sync_updates_json, value);
         }
 
         pub fn chat_profiles_json(&self) -> &String {
@@ -508,12 +614,12 @@ pub mod backend_model {
             self.get_mut().rust.chat_profiles_json = value;
         }
 
-        pub fn current_user_photo(&self) -> &String {
+        pub fn current_user_photo(&self) -> &str {
             &self.rust.current_user_photo
         }
 
         pub fn set_current_user_photo(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.current_user_photo = value;
+            set_shared_str_field(&mut self.get_mut().rust.current_user_photo, value);
         }
 
         pub fn chat_presence_updates_json(&self) -> &String {
@@ -524,20 +630,52 @@ pub mod backend_model {
             self.get_mut().rust.chat_presence_updates_json = value;
         }
 
-        pub fn chat_user_profile_json(&self) -> &String {
+        pub fn account_presence_json(&self) -> &String {
+            &self.rust.account_presence_json
+        }
+
+        pub fn set_account_presence_json(self: Pin<&mut Self>, value: String) {
+            set_string_field(&mut self.get_mut().rust.account_presence_json, value);
+        }
+
+        pub fn account_action_issue(&self) -> &str {
+            &self.rust.account_action_issue
+        }
+
+        pub fn set_account_action_issue(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.account_action_issue, value);
+        }
+
+        pub fn account_action_busy(&self) -> &bool {
+            &self.rust.account_action_busy
+        }
+
+        pub fn set_account_action_busy(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.account_action_busy = value;
+        }
+
+        pub fn account_action_revision(&self) -> i32 {
+            self.rust.account_action_revision
+        }
+
+        pub fn set_account_action_revision(self: Pin<&mut Self>, value: i32) {
+            self.get_mut().rust.account_action_revision = value;
+        }
+
+        pub fn chat_user_profile_json(&self) -> &str {
             &self.rust.chat_user_profile_json
         }
 
         pub fn set_chat_user_profile_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_user_profile_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_user_profile_json, value);
         }
 
-        pub fn chat_user_profile_issue(&self) -> &String {
+        pub fn chat_user_profile_issue(&self) -> &str {
             &self.rust.chat_user_profile_issue
         }
 
         pub fn set_chat_user_profile_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_user_profile_issue = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_user_profile_issue, value);
         }
 
         pub fn selected_chat_id(&self) -> &String {
@@ -545,23 +683,23 @@ pub mod backend_model {
         }
 
         pub fn set_selected_chat_id(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.selected_chat_id = value;
+            set_string_field(&mut self.get_mut().rust.selected_chat_id, value);
         }
 
-        pub fn next_conversations_json(&self) -> &String {
+        pub fn next_conversations_json(&self) -> &str {
             &self.rust.next_conversations_json
         }
 
         pub fn set_next_conversations_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.next_conversations_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.next_conversations_json, value);
         }
 
-        pub fn messages_json(&self) -> &String {
+        pub fn messages_json(&self) -> &str {
             &self.rust.messages_json
         }
 
         pub fn set_messages_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.messages_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.messages_json, value);
         }
 
         pub fn message_media_json(&self) -> &String {
@@ -569,39 +707,39 @@ pub mod backend_model {
         }
 
         pub fn set_message_media_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.message_media_json = value;
+            set_string_field(&mut self.get_mut().rust.message_media_json, value);
         }
 
-        pub fn older_messages_json(&self) -> &String {
+        pub fn older_messages_json(&self) -> &str {
             &self.rust.older_messages_json
         }
 
         pub fn set_older_messages_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.older_messages_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.older_messages_json, value);
         }
 
-        pub fn newer_messages_json(&self) -> &String {
+        pub fn newer_messages_json(&self) -> &str {
             &self.rust.newer_messages_json
         }
 
         pub fn set_newer_messages_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.newer_messages_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.newer_messages_json, value);
         }
 
-        pub fn chat_members_json(&self) -> &String {
+        pub fn chat_members_json(&self) -> &str {
             &self.rust.chat_members_json
         }
 
         pub fn set_chat_members_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_members_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_members_json, value);
         }
 
-        pub fn chat_unread_states_json(&self) -> &String {
+        pub fn chat_unread_states_json(&self) -> &str {
             &self.rust.chat_unread_states_json
         }
 
         pub fn set_chat_unread_states_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_unread_states_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.chat_unread_states_json, value);
         }
 
         pub fn chat_unread_issue(&self) -> &String {
@@ -609,79 +747,79 @@ pub mod backend_model {
         }
 
         pub fn set_chat_unread_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_unread_issue = value;
+            set_string_field(&mut self.get_mut().rust.chat_unread_issue, value);
         }
 
-        pub fn profile_json(&self) -> &String {
+        pub fn profile_json(&self) -> &str {
             &self.rust.profile_json
         }
 
         pub fn set_profile_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.profile_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.profile_json, value);
         }
 
-        pub fn calendar_events_json(&self) -> &String {
+        pub fn calendar_events_json(&self) -> &str {
             &self.rust.calendar_events_json
         }
 
         pub fn set_calendar_events_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_events_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_events_json, value);
         }
 
-        pub fn calendar_today_key(&self) -> &String {
+        pub fn calendar_today_key(&self) -> &str {
             &self.rust.calendar_today_key
         }
 
         pub fn set_calendar_today_key(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_today_key = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_today_key, value);
         }
 
-        pub fn calendar_now(&self) -> &String {
+        pub fn calendar_now(&self) -> &str {
             &self.rust.calendar_now
         }
 
         pub fn set_calendar_now(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_now = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_now, value);
         }
 
-        pub fn calendar_attendees_json(&self) -> &String {
+        pub fn calendar_attendees_json(&self) -> &str {
             &self.rust.calendar_attendees_json
         }
 
         pub fn set_calendar_attendees_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_attendees_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_attendees_json, value);
         }
 
-        pub fn calendar_availability_json(&self) -> &String {
+        pub fn calendar_availability_json(&self) -> &str {
             &self.rust.calendar_availability_json
         }
 
         pub fn set_calendar_availability_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_availability_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_availability_json, value);
         }
 
-        pub fn calendar_search_json(&self) -> &String {
+        pub fn calendar_search_json(&self) -> &str {
             &self.rust.calendar_search_json
         }
 
         pub fn set_calendar_search_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_search_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_search_json, value);
         }
 
-        pub fn calendar_categories_json(&self) -> &String {
+        pub fn calendar_categories_json(&self) -> &str {
             &self.rust.calendar_categories_json
         }
 
         pub fn set_calendar_categories_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_categories_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_categories_json, value);
         }
 
-        pub fn calendar_activity_json(&self) -> &String {
+        pub fn calendar_activity_json(&self) -> &str {
             &self.rust.calendar_activity_json
         }
 
         pub fn set_calendar_activity_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_activity_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.calendar_activity_json, value);
         }
 
         pub fn calendar_issue(&self) -> &String {
@@ -689,7 +827,7 @@ pub mod backend_model {
         }
 
         pub fn set_calendar_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.calendar_issue = value;
+            set_string_field(&mut self.get_mut().rust.calendar_issue, value);
         }
 
         pub fn calendar_busy(&self) -> &bool {
@@ -708,12 +846,12 @@ pub mod backend_model {
             self.get_mut().rust.calendar_action_revision = value;
         }
 
-        pub fn meeting_result_json(&self) -> &String {
+        pub fn meeting_result_json(&self) -> &str {
             &self.rust.meeting_result_json
         }
 
         pub fn set_meeting_result_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_result_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_result_json, value);
         }
 
         pub fn meeting_request_id(&self) -> &String {
@@ -724,12 +862,12 @@ pub mod backend_model {
             self.get_mut().rust.meeting_request_id = value;
         }
 
-        pub fn meeting_issue(&self) -> &String {
+        pub fn meeting_issue(&self) -> &str {
             &self.rust.meeting_issue
         }
 
         pub fn set_meeting_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_issue = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_issue, value);
         }
 
         pub fn meeting_busy(&self) -> &bool {
@@ -740,20 +878,20 @@ pub mod backend_model {
             self.get_mut().rust.meeting_busy = value;
         }
 
-        pub fn meeting_call_state(&self) -> &String {
+        pub fn meeting_call_state(&self) -> &str {
             &self.rust.meeting_call_state
         }
 
         pub fn set_meeting_call_state(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_call_state = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_call_state, value);
         }
 
-        pub fn meeting_call_issue(&self) -> &String {
+        pub fn meeting_call_issue(&self) -> &str {
             &self.rust.meeting_call_issue
         }
 
         pub fn set_meeting_call_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_call_issue = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_call_issue, value);
         }
 
         pub fn meeting_call_request_id(&self) -> &String {
@@ -764,20 +902,20 @@ pub mod backend_model {
             self.get_mut().rust.meeting_call_request_id = value;
         }
 
-        pub fn meeting_call_roster_json(&self) -> &String {
+        pub fn meeting_call_roster_json(&self) -> &str {
             &self.rust.meeting_call_roster_json
         }
 
         pub fn set_meeting_call_roster_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_call_roster_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_call_roster_json, value);
         }
 
-        pub fn meeting_call_network_json(&self) -> &String {
+        pub fn meeting_call_network_json(&self) -> &str {
             &self.rust.meeting_call_network_json
         }
 
         pub fn set_meeting_call_network_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_call_network_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_call_network_json, value);
         }
 
         pub fn meeting_call_busy(&self) -> &bool {
@@ -804,6 +942,14 @@ pub mod backend_model {
             self.get_mut().rust.meeting_call_microphone_enabled = value;
         }
 
+        pub fn meeting_call_camera_enabled(&self) -> &bool {
+            &self.rust.meeting_call_camera_enabled
+        }
+
+        pub fn set_meeting_call_camera_enabled(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.meeting_call_camera_enabled = value;
+        }
+
         pub fn meeting_call_video_frame(&self) -> Option<Arc<gpui::RenderImage>> {
             self.rust.meeting_call_video_frame.clone()
         }
@@ -815,20 +961,20 @@ pub mod backend_model {
             self.get_mut().rust.meeting_call_video_frame = value;
         }
 
-        pub fn meeting_camera_preview_state(&self) -> &String {
+        pub fn meeting_camera_preview_state(&self) -> &str {
             &self.rust.meeting_camera_preview_state
         }
 
         pub fn set_meeting_camera_preview_state(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_camera_preview_state = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_camera_preview_state, value);
         }
 
-        pub fn meeting_camera_preview_issue(&self) -> &String {
+        pub fn meeting_camera_preview_issue(&self) -> &str {
             &self.rust.meeting_camera_preview_issue
         }
 
         pub fn set_meeting_camera_preview_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.meeting_camera_preview_issue = value;
+            set_shared_str_field(&mut self.get_mut().rust.meeting_camera_preview_issue, value);
         }
 
         pub fn meeting_camera_preview_image(&self) -> Option<Arc<gpui::RenderImage>> {
@@ -842,12 +988,12 @@ pub mod backend_model {
             self.get_mut().rust.meeting_camera_preview_image = value;
         }
 
-        pub fn startup_error(&self) -> &String {
+        pub fn startup_error(&self) -> &str {
             &self.rust.startup_error
         }
 
         pub fn set_startup_error(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.startup_error = value;
+            set_shared_str_field(&mut self.get_mut().rust.startup_error, value);
         }
 
         pub fn message_sending(&self) -> &bool {
@@ -863,15 +1009,15 @@ pub mod backend_model {
         }
 
         pub fn set_message_issue(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.message_issue = value;
+            set_string_field(&mut self.get_mut().rust.message_issue, value);
         }
 
-        pub fn message_send_result_json(&self) -> &String {
+        pub fn message_send_result_json(&self) -> &str {
             &self.rust.message_send_result_json
         }
 
         pub fn set_message_send_result_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.message_send_result_json = value;
+            set_shared_str_field(&mut self.get_mut().rust.message_send_result_json, value);
         }
 
         pub fn message_send_success_revision(&self) -> &i32 {
@@ -950,9 +1096,10 @@ async fn prepare_local_startup(
     database_slot: &Arc<tokio::sync::Mutex<Option<Database>>>,
     engine_slot: &Arc<tokio::sync::Mutex<Option<MessageEngine<StartupData>>>>,
     user_id_slot: &Arc<tokio::sync::Mutex<Option<String>>>,
+    startup_generation: u64,
 ) -> Result<crate::startup_data::StartupBootstrap, AuthError> {
     let bootstrap = startup_data
-        .bootstrap_local()
+        .bootstrap_local(startup_generation)
         .await
         .map_err(startup_auth_error)?;
     *database_slot.lock().await = Some(bootstrap.database.clone());
@@ -977,6 +1124,190 @@ fn startup_auth_error(error: AppError) -> AuthError {
     }
 }
 
+fn start_presence_refresh(
+    auth: AuthService,
+    engine: MessageEngine<StartupData>,
+    ui_dispatcher: backend_model::UiDispatcher,
+    startup_generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    presence_ids: Vec<String>,
+    current_presence_user_id: Option<String>,
+    operation: String,
+) {
+    if presence_ids.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut snapshots =
+            match crate::infrastructure::remote::teams_presence::lookup(&auth, &presence_ids).await
+            {
+                Ok(snapshots) => {
+                    let known = snapshots
+                        .iter()
+                        .filter(|snapshot| {
+                            !matches!(
+                                snapshot.availability.trim().to_ascii_lowercase().as_str(),
+                                "" | "unknown" | "presenceunknown"
+                            )
+                        })
+                        .count();
+                    eprintln!(
+                        "[teams-presence] lookup requested={} received={} known={} unknown={}",
+                        presence_ids.len(),
+                        snapshots.len(),
+                        known,
+                        snapshots.len().saturating_sub(known)
+                    );
+                    snapshots
+                }
+                Err(error) => {
+                    eprintln!("[teams-presence] snapshot failed: {error}");
+                    Vec::new()
+                }
+            };
+        if let Some(user_id) = current_presence_user_id.as_deref() {
+            match crate::infrastructure::remote::teams_presence::current_user_presence(
+                &auth, user_id,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    eprintln!(
+                        "[teams-presence] current account snapshot known={}",
+                        !matches!(
+                            snapshot.availability.trim().to_ascii_lowercase().as_str(),
+                            "" | "unknown" | "presenceunknown"
+                        )
+                    );
+                    let normalized_id = user_id
+                        .trim()
+                        .strip_prefix("8:orgid:")
+                        .unwrap_or(user_id.trim())
+                        .to_ascii_lowercase();
+                    snapshots
+                        .retain(|existing| !existing.user_id.eq_ignore_ascii_case(&normalized_id));
+                    snapshots.push(snapshot);
+                }
+                Err(error) => {
+                    eprintln!("[teams-presence] current account status failed: {error}")
+                }
+            }
+        }
+        if snapshots.is_empty() || startup_generation.load(Ordering::Acquire) != expected_generation
+        {
+            return;
+        }
+        let known = snapshots
+            .iter()
+            .filter(|snapshot| {
+                !matches!(
+                    snapshot.availability.trim().to_ascii_lowercase().as_str(),
+                    "" | "unknown" | "presenceunknown"
+                )
+            })
+            .count();
+        eprintln!(
+            "[teams-presence] publishing snapshots={} known={} unknown={}",
+            snapshots.len(),
+            known,
+            snapshots.len().saturating_sub(known)
+        );
+        crate::startup_trace::event(
+            "remote_sync_completed",
+            expected_generation,
+            &operation,
+            &format!(
+                "entity=presence requested={} received={} known={} unknown={}",
+                presence_ids.len(),
+                snapshots.len(),
+                known,
+                snapshots.len().saturating_sub(known)
+            ),
+        );
+        if let Err(error) = engine.save_presence(snapshots.clone()).await {
+            eprintln!("[teams-presence] cache write failed: {}", error.code);
+            return;
+        }
+        if startup_generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let payload = crate::startup_data::presence_updates_json(&snapshots);
+        let generation = startup_generation.clone();
+        let rows = snapshots.len();
+        let operation_for_ui = operation.clone();
+        let _ = ui_dispatcher.queue(move |mut object| {
+            if generation.load(Ordering::Acquire) == expected_generation {
+                object
+                    .as_mut()
+                    .set_chat_presence_updates_json(String::from(payload));
+                crate::startup_trace::event(
+                    "state_updated",
+                    expected_generation,
+                    &operation_for_ui,
+                    &format!("source=remote_presence snapshot_count={rows}"),
+                );
+            }
+        });
+    });
+}
+
+/// Re-lê do banco as fotos já persistidas e republica perfis + foto do
+/// usuário atual. Cada onda de hidratação chama isto para que as linhas
+/// ganhem as imagens progressivamente, como o flush em lotes do Tauri.
+/// Retorna se a foto do usuário atual continua ausente.
+#[allow(clippy::too_many_arguments)]
+async fn republish_avatar_photos_from_cache(
+    engine: MessageEngine<StartupData>,
+    conversations: Vec<Conversation>,
+    current_user_profile: Option<CurrentUserProfile>,
+    current_photo_user_id: Option<String>,
+    ui_dispatcher: backend_model::UiDispatcher,
+    startup_generation: Arc<AtomicU64>,
+    expected_generation: u64,
+) -> bool {
+    let ids = crate::startup_data::chat_avatar_ids_with_current_user(
+        &conversations,
+        current_user_profile
+            .as_ref()
+            .map(|profile| profile.id.as_str()),
+    );
+    let photos = engine.cached_profile_photos(ids).await.unwrap_or_default();
+    let profiles_json = crate::startup_data::chat_profiles_json_with_current_user(
+        &conversations,
+        &photos,
+        current_user_profile.as_ref(),
+    );
+    let normalized_current_user_id = current_photo_user_id.as_deref().map(|id| {
+        id.trim()
+            .strip_prefix("8:orgid:")
+            .unwrap_or(id)
+            .to_ascii_lowercase()
+    });
+    let current_photo_missing = normalized_current_user_id
+        .as_ref()
+        .and_then(|id| photos.get(id))
+        .and_then(Option::as_ref)
+        .is_none();
+    let current_user_photo = normalized_current_user_id
+        .as_ref()
+        .and_then(|id| photos.get(id))
+        .and_then(Option::as_deref)
+        .unwrap_or_default()
+        .to_owned();
+    let _ = ui_dispatcher.queue(move |mut object| {
+        if startup_generation.load(Ordering::Acquire) == expected_generation {
+            object
+                .as_mut()
+                .set_chat_profiles_json(String::from(profiles_json));
+            object
+                .as_mut()
+                .set_current_user_photo(String::from(current_user_photo));
+        }
+    });
+    current_photo_missing
+}
+
 async fn refresh_catalog_in_background(
     auth: AuthService,
     engine: MessageEngine<StartupData>,
@@ -991,6 +1322,7 @@ async fn refresh_catalog_in_background(
     background_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     realtime_stop: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
 ) {
+    let startup_operation = crate::startup_trace::next_operation("catalog-startup");
     // Warm the current calendar grid while the splash is still covering the
     // first account frame. The task publishes the local snapshot immediately,
     // then revalidates it against Graph and persists the refreshed range.
@@ -1013,6 +1345,22 @@ async fn refresh_catalog_in_background(
     });
 
     let cached_sections = engine.cached_chat_sections().await.ok().flatten();
+    if crate::startup_trace::enabled() {
+        let sections_json = cached_sections
+            .as_ref()
+            .and_then(|sections| serde_json::to_string(sections).ok())
+            .unwrap_or_else(|| "[]".into());
+        let (section_count, favorite_members, conversation_members, custom_members) =
+            crate::startup_trace::section_counts(&sections_json);
+        crate::startup_trace::event(
+            "local_sections_loaded",
+            expected_generation,
+            &startup_operation,
+            &format!(
+                "section_count={section_count} favorite_members={favorite_members} conversation_members={conversation_members} custom_members={custom_members}"
+            ),
+        );
+    }
     if let Some(sections) = cached_sections.as_ref() {
         let payload = serde_json::to_string(sections).unwrap_or_else(|_| "[]".into());
         let generation = startup_generation.clone();
@@ -1024,7 +1372,20 @@ async fn refresh_catalog_in_background(
             }
         });
     }
+    // Fetch the remote folder snapshot while the first catalog request is in
+    // flight. The cache snapshot has already been published and remains the
+    // offline fallback; the remote result will be joined with the catalog
+    // before startup is declared ready.
+    let remote_section_data = startup_data.clone();
+    let remote_sections_task =
+        tokio::spawn(async move { remote_section_data.chat_sections().await });
     let selected_chat_id = engine.last_selected_chat_id().await.ok().flatten();
+    crate::startup_trace::event(
+        "selected_chat_restored",
+        expected_generation,
+        &startup_operation,
+        &format!("selected={}", selected_chat_id.is_some()),
+    );
     eprintln!(
         "[chat-selection] restored_last_selected={}",
         selected_chat_id.as_deref().unwrap_or_default(),
@@ -1033,17 +1394,172 @@ async fn refresh_catalog_in_background(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         selected_chat_id.clone().unwrap_or_default();
-    let (mut conversations, has_more, warning) =
-        match with_startup_deadline(engine.refresh_chats(), STARTUP_CATALOG_DEADLINE).await {
-            Ok(page) => (page.items, page.has_more, None),
-            Err(error) => {
-                let cached = engine.list_cached_chats().await.ok();
-                let (items, more) = cached
-                    .map(|page| (page.items, page.has_more))
-                    .unwrap_or_default();
-                (items, more, Some(error.ui_issue_json()))
+
+    // Presence is part of the local chat-list projection. Hydrate it from the
+    // account database before starting the multi-page remote catalog pass;
+    // otherwise known cached statuses wait behind every catalog page.
+    let current_user_profile = engine.cached_current_user_profile().await.ok().flatten();
+    let photo_account_id = engine.local_account_id().await.ok().flatten();
+    let current_user_id = current_user_profile
+        .as_ref()
+        .map(|profile| profile.id.clone())
+        .or_else(|| photo_account_id.clone());
+    let current_user_photo_id = current_user_id.as_deref().map(|id| {
+        id.trim()
+            .strip_prefix("8:orgid:")
+            .unwrap_or(id.trim())
+            .to_ascii_lowercase()
+    });
+    let local_cached_conversations = engine.list_all_cached_chats().await.unwrap_or_default();
+    let local_presence_ids = crate::startup_data::chat_presence_ids_with_current_user(
+        &local_cached_conversations,
+        current_user_id.as_deref(),
+    );
+    let local_cached_presence = engine
+        .cached_presence(local_presence_ids.clone())
+        .await
+        .unwrap_or_default();
+    let local_known_presence_count = local_cached_presence
+        .iter()
+        .filter(|snapshot| {
+            !matches!(
+                snapshot.availability.trim().to_ascii_lowercase().as_str(),
+                "" | "unknown" | "presenceunknown"
+            )
+        })
+        .count();
+    crate::startup_trace::event(
+        "local_presence_hydrated",
+        expected_generation,
+        &startup_operation,
+        &format!(
+            "conversation_count={} requested={} snapshots={} known={}",
+            local_cached_conversations.len(),
+            local_presence_ids.len(),
+            local_cached_presence.len(),
+            local_known_presence_count
+        ),
+    );
+    eprintln!(
+        "[teams-presence] local cache conversations={} requested={} snapshots={} known={}",
+        local_cached_conversations.len(),
+        local_presence_ids.len(),
+        local_cached_presence.len(),
+        local_known_presence_count
+    );
+    if !local_cached_presence.is_empty() {
+        let payload = crate::startup_data::presence_updates_json(&local_cached_presence);
+        let generation = startup_generation.clone();
+        let _ = ui_dispatcher.queue(move |mut object| {
+            if generation.load(Ordering::Acquire) == expected_generation {
+                object
+                    .as_mut()
+                    .set_chat_presence_updates_json(String::from(payload));
             }
-        };
+        });
+    }
+    let startup_local_presence_ids = local_presence_ids.iter().cloned().collect::<HashSet<_>>();
+    if !local_presence_ids.is_empty() {
+        let presence_operation = crate::startup_trace::next_operation("presence-local-cache");
+        crate::startup_trace::event(
+            "remote_sync_started",
+            expected_generation,
+            &presence_operation,
+            &format!("entity=presence requested={}", local_presence_ids.len()),
+        );
+        start_presence_refresh(
+            auth.clone(),
+            engine.clone(),
+            ui_dispatcher.clone(),
+            startup_generation.clone(),
+            expected_generation,
+            local_presence_ids.clone(),
+            current_user_id.clone(),
+            presence_operation,
+        );
+    }
+    let catalog_refresh_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
+    crate::startup_trace::event(
+        "remote_sync_started",
+        expected_generation,
+        &startup_operation,
+        "entity=chat_catalog page=first",
+    );
+    let (mut conversations, mut has_more, warning) = match retry_startup_catalog_request(
+        || engine.refresh_chats(),
+        catalog_refresh_deadline,
+    )
+    .await
+    {
+        Ok(page) => {
+            let first_page_count = page.items.len();
+            let page_has_more = page.has_more;
+            // Expose this bounded page as soon as it is persisted. The local
+            // snapshot stays in place and the UI's append projection merges
+            // rows by chat ID, so the later catalog pages never replace the
+            // cache or any live row updates.
+            let page_rows = conversations_json(&page.items);
+            let page_generation = startup_generation.clone();
+            let page_dispatcher = ui_dispatcher.clone();
+            let _ = page_dispatcher.queue(move |mut object| {
+                if page_generation.load(Ordering::Acquire) == expected_generation {
+                    object
+                        .as_mut()
+                        .set_next_conversations_json(String::from(page_rows));
+                }
+            });
+            crate::startup_trace::event(
+                "chat_list_delta_published",
+                expected_generation,
+                &crate::startup_trace::next_operation("catalog-page-ui"),
+                &format!("source=startup_catalog_page page=1 delta_count={first_page_count}"),
+            );
+            // `refresh_chats` upserts the remote page into SQLite. The
+            // local cache can contain older but still valid chats outside
+            // that page, so use the persisted catalog projection as the
+            // base snapshot and apply remote pages over it.
+            let cached = engine
+                .list_all_cached_chats()
+                .await
+                .unwrap_or_else(|_| page.items);
+            crate::startup_trace::event(
+                "remote_sync_completed",
+                expected_generation,
+                &startup_operation,
+                &format!(
+                    "entity=chat_catalog page=first count={} has_more={} hydrated_cache_count={}",
+                    first_page_count,
+                    page_has_more,
+                    cached.len()
+                ),
+            );
+            eprintln!(
+                "[chat-catalog] startup first page rows={} cache_rows={} has_more={}",
+                first_page_count,
+                cached.len(),
+                page_has_more
+            );
+            (cached, page_has_more, None)
+        }
+        Err(error) => {
+            let cached = engine.list_all_cached_chats().await.unwrap_or_default();
+            crate::startup_trace::event(
+                "remote_sync_completed",
+                expected_generation,
+                &startup_operation,
+                &format!(
+                    "entity=chat_catalog page=first result=error cached_count={}",
+                    cached.len()
+                ),
+            );
+            eprintln!(
+                "[chat-catalog] startup refresh failed code={} cached_rows={}",
+                error.code,
+                cached.len()
+            );
+            (cached, false, Some(error.ui_issue_json()))
+        }
+    };
     if let Some(selected_id) = selected_chat_id.as_deref()
         && !conversations.iter().any(|chat| chat.id == selected_id)
         && let Ok(Some(selected)) = engine.cached_chat(selected_id.to_owned()).await
@@ -1056,28 +1572,133 @@ async fn refresh_catalog_in_background(
     {
         conversations.push(selected);
     }
-    let current_user_profile = engine.cached_current_user_profile().await.ok().flatten();
-    let photo_account_id = engine.local_account_id().await.ok().flatten();
-    let current_user_id = current_user_profile
-        .as_ref()
-        .map(|profile| profile.id.as_str())
-        .or(photo_account_id.as_deref());
-    let current_user_photo_id = current_user_id.map(|id| {
-        id.trim()
-            .strip_prefix("8:orgid:")
-            .unwrap_or(id.trim())
-            .to_ascii_lowercase()
-    });
-    let avatar_ids =
-        crate::startup_data::chat_avatar_ids_with_current_user(&conversations, current_user_id);
+    // The local snapshot is already available. Keep reconciling the remote
+    // catalog page by page and append each bounded result, so a slow first
+    // sync does not leave the sidebar stuck on only the rows from old cache.
+    if has_more {
+        let mut known_chat_ids = conversations
+            .iter()
+            .map(|chat| chat.id.clone())
+            .collect::<HashSet<_>>();
+        let mut pages_loaded = 1usize;
+        let catalog_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
+        let catalog_result = async {
+            loop {
+                let page_operation = crate::startup_trace::next_operation("catalog-page");
+                let page =
+                    retry_startup_catalog_request(|| engine.load_more_chats(), catalog_deadline)
+                        .await?;
+                pages_loaded += 1;
+                crate::startup_trace::event(
+                    "remote_sync_completed",
+                    expected_generation,
+                    &page_operation,
+                    &format!(
+                        "entity=chat_catalog page={} count={} has_more={}",
+                        pages_loaded,
+                        page.items.len(),
+                        page.has_more
+                    ),
+                );
+                let page_count = page.items.len();
+                let page_rows = conversations_json(&page.items);
+                let page_generation = startup_generation.clone();
+                let page_dispatcher = ui_dispatcher.clone();
+                let _ = page_dispatcher.queue(move |mut object| {
+                    if page_generation.load(Ordering::Acquire) == expected_generation {
+                        object
+                            .as_mut()
+                            .set_next_conversations_json(String::from(page_rows));
+                    }
+                });
+                crate::startup_trace::event(
+                    "chat_list_delta_published",
+                    expected_generation,
+                    &crate::startup_trace::next_operation("catalog-page-ui"),
+                    &format!(
+                        "source=startup_catalog_page page={pages_loaded} delta_count={page_count}"
+                    ),
+                );
+                for chat in page.items {
+                    if known_chat_ids.insert(chat.id.clone()) {
+                        conversations.push(chat);
+                    }
+                }
+                if !page.has_more {
+                    break Ok::<(), AppError>(());
+                }
+            }
+        }
+        .await;
+        match catalog_result {
+            Ok(()) => {
+                has_more = false;
+                eprintln!(
+                    "[chat-catalog] startup preload complete pages={pages_loaded} rows={}",
+                    conversations.len()
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "[chat-catalog] startup preload stopped code={} rows={} has_more=true",
+                    error.code,
+                    conversations.len()
+                );
+            }
+        }
+    }
+    let avatar_ids = crate::startup_data::chat_avatar_ids_with_current_user(
+        &conversations,
+        current_user_id.as_deref(),
+    );
+    let presence_ids = crate::startup_data::chat_presence_ids_with_current_user(
+        &conversations,
+        current_user_id.as_deref(),
+    );
+    // O Tauri resolve qualquer avatar visível direto do banco; o teto de 64
+    // vale apenas para a hidratação remota. Ler todas as fotos já persistidas
+    // faz a primeira renderização da lista trazer as imagens em vez de
+    // iniciais, sem nenhuma dependência de rede.
+    let all_avatar_ids = crate::startup_data::chat_avatar_ids_all(&conversations);
     let cached_photos = engine
-        .cached_profile_photos(avatar_ids.clone())
+        .cached_profile_photos(all_avatar_ids.clone())
         .await
         .unwrap_or_default();
+    let chats_with_members = conversations
+        .iter()
+        .filter(|chat| !chat.avatar_members.is_empty())
+        .count();
+    let chats_with_custom_avatar = conversations
+        .iter()
+        .filter(|chat| chat.has_custom_avatar)
+        .count();
+    crate::startup_trace::event(
+        "avatar_cache_lookup",
+        expected_generation,
+        &startup_operation,
+        &format!(
+            "avatar_ids={} remote_batch={} cached_rows={} chats={} chats_with_members={} chats_custom={}",
+            all_avatar_ids.len(),
+            avatar_ids.len(),
+            cached_photos.len(),
+            conversations.len(),
+            chats_with_members,
+            chats_with_custom_avatar
+        ),
+    );
     let cached_presence = engine
-        .cached_presence(avatar_ids.clone())
+        .cached_presence(presence_ids.clone())
         .await
         .unwrap_or_default();
+    let cached_known_presence_count = cached_presence
+        .iter()
+        .filter(|snapshot| {
+            !matches!(
+                snapshot.availability.trim().to_ascii_lowercase().as_str(),
+                "" | "unknown" | "presenceunknown"
+            )
+        })
+        .count();
     let profiles_json = crate::startup_data::chat_profiles_json_with_current_user(
         &conversations,
         &cached_photos,
@@ -1089,7 +1710,6 @@ async fn refresh_catalog_in_background(
         .and_then(Option::as_deref)
         .unwrap_or_default()
         .to_owned();
-    let presence_json = crate::startup_data::presence_updates_json(&cached_presence);
     let missing_photo_ids = avatar_ids
         .iter()
         // A missing current-user photo is retried every startup. This mirrors
@@ -1117,6 +1737,30 @@ async fn refresh_catalog_in_background(
         avatar_ids.clone()
     };
     let conversations_json = conversations_json(&conversations);
+    crate::startup_trace::event(
+        "normalization_completed",
+        expected_generation,
+        &startup_operation,
+        &format!(
+            "normalized_conversation_count={} profile_count={} presence_count={} cached_known_presence_count={} presence_requested_count={}",
+            conversations.len(),
+            cached_photos.len(),
+            cached_presence.len(),
+            cached_known_presence_count,
+            presence_ids.len()
+        ),
+    );
+    eprintln!(
+        "[chat-catalog] startup publication rows={} has_more={}",
+        conversations.len(),
+        has_more
+    );
+    crate::startup_trace::event(
+        "state_hydration_started",
+        expected_generation,
+        &startup_operation,
+        &format!("conversation_count={}", conversations.len()),
+    );
     let custom_avatar_ids = conversations
         .iter()
         .filter(|chat| chat.has_custom_avatar && chat.avatar_photo_ref.is_some())
@@ -1154,11 +1798,15 @@ async fn refresh_catalog_in_background(
     let section_engine = engine.clone();
     let section_startup_data = startup_data.clone();
     let section_base_conversations = conversations.clone();
-    tokio::spawn(async move {
-        let sections = match section_startup_data.chat_sections().await {
-            Ok(sections) => sections,
-            Err(error) => {
+    let section_hydration_task = tokio::spawn(async move {
+        let sections = match remote_sections_task.await {
+            Ok(Ok(sections)) => sections,
+            Ok(Err(error)) => {
                 eprintln!("[chat-sections] refresh failed code={}", error.code);
+                return;
+            }
+            Err(error) => {
+                eprintln!("[chat-sections] refresh task failed: {error}");
                 return;
             }
         };
@@ -1173,6 +1821,18 @@ async fn refresh_catalog_in_background(
                     }
                     counts
                 });
+        crate::startup_trace::event(
+            "section_hydration_completed",
+            expected_generation,
+            &crate::startup_trace::next_operation("sections"),
+            &format!(
+                "section_count={} favorite_sections={} conversation_sections={} custom_sections={}",
+                sections.len(),
+                section_counts.0,
+                section_counts.1,
+                section_counts.2
+            ),
+        );
         eprintln!(
             "[chat-sections] favorites={} conversations={} custom={}",
             section_counts.0, section_counts.1, section_counts.2
@@ -1213,6 +1873,7 @@ async fn refresh_catalog_in_background(
             .into_iter()
             .filter(|id| !known.contains(id))
             .collect::<Vec<_>>();
+        let assigned_missing_count = missing.len();
         let favorites_has_self_chat = sections.iter().any(|section| {
             section.kind == crate::domain::chat_section::SectionKind::Favorites
                 && section.chat_ids.iter().any(|id| id == "48:notes")
@@ -1228,6 +1889,7 @@ async fn refresh_catalog_in_background(
             custom_chat_count,
             favorites_has_self_chat
         );
+        let base_conversation_count = section_base_conversations.len();
         let mut all = section_base_conversations;
         for batch in missing.chunks(6) {
             if section_generation.load(Ordering::Acquire) != expected_generation {
@@ -1286,6 +1948,25 @@ async fn refresh_catalog_in_background(
             .collect::<Vec<_>>();
         let custom_json = crate::startup_data::chat_custom_avatars_json(&all, &custom_cache);
         let rows_json = crate::startup_data::conversations_json(&all);
+        crate::startup_trace::event(
+            "section_conversation_count",
+            expected_generation,
+            &crate::startup_trace::next_operation("section-projection"),
+            &format!(
+                "base_count={} assigned_missing={} final_count={}",
+                base_conversation_count,
+                assigned_missing_count,
+                all.len()
+            ),
+        );
+        crate::startup_trace::row_update(
+            "state_updated",
+            expected_generation,
+            &crate::startup_trace::next_operation("section-publish"),
+            "remote_sections_hydration",
+            &String::new(),
+            &rows_json,
+        );
         let publish_generation = section_generation.clone();
         let _ = section_thread.queue(move |mut object| {
             if publish_generation.load(Ordering::Acquire) == expected_generation {
@@ -1363,6 +2044,7 @@ async fn refresh_catalog_in_background(
         }
     });
     let startup_generation_for_catalog = startup_generation.clone();
+    let startup_operation_for_catalog = startup_operation.clone();
     let _ = ui_dispatcher.queue(move |mut object| {
         if startup_generation_for_catalog.load(Ordering::Acquire) != expected_generation {
             return;
@@ -1379,14 +2061,20 @@ async fn refresh_catalog_in_background(
         object
             .as_mut()
             .set_chat_custom_avatars_json(String::from(custom_avatars_json));
-        object
-            .as_mut()
-            .set_chat_presence_updates_json(String::from(presence_json));
         object.as_mut().set_has_more_chats(has_more);
         object
             .as_mut()
             .set_startup_error(String::from(warning.unwrap_or_default()));
         object.as_mut().set_startup_stage(3);
+        crate::startup_trace::event(
+            "state_hydration_completed",
+            expected_generation,
+            &startup_operation_for_catalog,
+            &format!(
+                "conversation_count={}",
+                crate::startup_trace::row_count(object.conversations_json())
+            ),
+        );
     });
 
     if let Some(previous) = background_sync_abort
@@ -1408,6 +2096,40 @@ async fn refresh_catalog_in_background(
         .lock()
         .expect("background chat sync abort lock") = Some(background_task.abort_handle());
 
+    // Grupos chegam do catálogo sem `members`. O Tauri resolve o roster na
+    // primeira vez que a linha aparece e persiste; aqui o preenchimento roda
+    // em background, com concorrência limitada, para que as execuções
+    // seguintes leiam tudo do banco. Não publica na UI: a linha visível usa o
+    // caminho lazy existente, que passa a acertar o banco.
+    {
+        let fill_ids = conversations
+            .iter()
+            .filter(|chat| chat.avatar_members.is_empty())
+            .map(|chat| chat.id.clone())
+            .collect::<Vec<_>>();
+        if !fill_ids.is_empty() {
+            let fill_engine = engine.clone();
+            let fill_generation = startup_generation.clone();
+            let fill_expected = expected_generation;
+            tokio::spawn(async move {
+                use futures_util::StreamExt;
+                futures_util::stream::iter(fill_ids)
+                    .for_each_concurrent(6, |chat_id| {
+                        let engine = fill_engine.clone();
+                        let generation = fill_generation.clone();
+                        async move {
+                            if generation.load(Ordering::Acquire) != fill_expected {
+                                return;
+                            }
+                            let _ = engine.chat_avatar_members(chat_id).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        }
+                    })
+                    .await;
+            });
+        }
+    }
+
     let presence_auth = auth.clone();
     let realtime_connected = start_realtime_listener(
         auth,
@@ -1417,7 +2139,7 @@ async fn refresh_catalog_in_background(
         expected_generation,
         selected_chat_id_state.clone(),
         selection_generation.clone(),
-        avatar_ids.clone(),
+        presence_ids.clone(),
         realtime_stop,
     )
     .await;
@@ -1428,74 +2150,32 @@ async fn refresh_catalog_in_background(
         eprintln!("[teams-realtime] startup deadline elapsed; continuing with local chat cache");
     }
 
-    if !avatar_ids.is_empty() {
-        let presence_engine = engine.clone();
-        let presence_qt = ui_dispatcher.clone();
-        let presence_generation = startup_generation.clone();
-        let presence_ids = avatar_ids.clone();
-        let current_presence_user_id = current_user_id.map(str::to_owned);
-        tokio::spawn(async move {
-            let mut snapshots = match crate::infrastructure::remote::teams_presence::lookup(
-                &presence_auth,
-                &presence_ids,
-            )
-            .await
-            {
-                Ok(snapshots) => snapshots,
-                Err(error) => {
-                    eprintln!("[teams-presence] snapshot failed: {error}");
-                    Vec::new()
-                }
-            };
-            if let Some(user_id) = current_presence_user_id.as_deref() {
-                match crate::infrastructure::remote::teams_presence::current_user_presence(
-                    &presence_auth,
-                    user_id,
-                )
-                .await
-                {
-                    Ok(snapshot) => {
-                        eprintln!(
-                            "[teams-presence] current account snapshot known={}",
-                            !matches!(
-                                snapshot.availability.trim().to_ascii_lowercase().as_str(),
-                                "" | "unknown" | "presenceunknown"
-                            )
-                        );
-                        let normalized_id = user_id
-                            .trim()
-                            .strip_prefix("8:orgid:")
-                            .unwrap_or(user_id.trim())
-                            .to_ascii_lowercase();
-                        snapshots.retain(|existing| {
-                            !existing.user_id.eq_ignore_ascii_case(&normalized_id)
-                        });
-                        snapshots.push(snapshot);
-                    }
-                    Err(error) => {
-                        eprintln!("[teams-presence] current account status failed: {error}")
-                    }
-                }
-            }
-            if snapshots.is_empty()
-                || presence_generation.load(Ordering::Acquire) != expected_generation
-            {
-                return;
-            }
-            if let Err(error) = presence_engine.save_presence(snapshots.clone()).await {
-                eprintln!("[teams-presence] cache write failed: {}", error.code);
-                return;
-            }
-            let payload = crate::startup_data::presence_updates_json(&snapshots);
-            let generation = presence_generation.clone();
-            let _ = presence_qt.queue(move |mut object| {
-                if generation.load(Ordering::Acquire) == expected_generation {
-                    object
-                        .as_mut()
-                        .set_chat_presence_updates_json(String::from(payload));
-                }
-            });
-        });
+    let additional_presence_ids = presence_ids
+        .iter()
+        .filter(|id| !startup_local_presence_ids.contains(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !additional_presence_ids.is_empty() {
+        let presence_operation = crate::startup_trace::next_operation("presence-catalog-delta");
+        crate::startup_trace::event(
+            "remote_sync_started",
+            expected_generation,
+            &presence_operation,
+            &format!(
+                "entity=presence requested={}",
+                additional_presence_ids.len()
+            ),
+        );
+        start_presence_refresh(
+            presence_auth,
+            engine.clone(),
+            ui_dispatcher.clone(),
+            startup_generation.clone(),
+            expected_generation,
+            additional_presence_ids,
+            None,
+            presence_operation,
+        );
     }
 
     if custom_avatar_ids.iter().any(|id| {
@@ -1535,12 +2215,45 @@ async fn refresh_catalog_in_background(
         });
     }
 
-    // Resolve and persist the first page's profile photos as part of startup
-    // hydration. This keeps the account's own Qt database authoritative; the
-    // splash must not depend on data copied from another app's database.
-    if !photo_ids_to_hydrate.is_empty() {
-        let photo_hydration = startup_data
-            .chat_avatar_photos_for_account(photo_ids_to_hydrate, photo_account_id.clone());
+    // Hidratação em ondas: a primeira (usuário atual + 15 primeiras do
+    // catálogo) limita o splash como antes; as demais rodam em background
+    // sem travar o startup, publicando progressivamente. Parciais nunca são
+    // descartadas: cada onda salva o que resolveu, como o flush do Tauri.
+    // A ordem do catálogo prioriza as linhas visíveis na primeira dobra.
+    let hydrate_set: std::collections::HashSet<String> = photo_ids_to_hydrate.into_iter().collect();
+    let mut priority_wave: Vec<String> = Vec::new();
+    if let Some(id) = current_user_photo_id
+        .as_deref()
+        .filter(|id| hydrate_set.contains(*id))
+    {
+        priority_wave.push(id.to_owned());
+    }
+    for id in crate::startup_data::chat_avatar_ids_all(&conversations) {
+        if priority_wave.len() >= 16 {
+            break;
+        }
+        if hydrate_set.contains(&id) && !priority_wave.contains(&id) {
+            priority_wave.push(id);
+        }
+    }
+    let mut background_ids: Vec<String> = hydrate_set
+        .into_iter()
+        .filter(|id| !priority_wave.contains(id))
+        .collect();
+    background_ids.sort_unstable();
+    crate::startup_trace::event(
+        "avatar_hydration_waves",
+        expected_generation,
+        &startup_operation,
+        &format!(
+            "priority={} background={}",
+            priority_wave.len(),
+            background_ids.len()
+        ),
+    );
+    if !priority_wave.is_empty() {
+        let photo_hydration =
+            startup_data.chat_avatar_photos_for_account(priority_wave, photo_account_id.clone());
         match tokio::time::timeout(std::time::Duration::from_secs(8), photo_hydration).await {
             Ok(Ok(fetched)) if !fetched.is_empty() => {
                 let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
@@ -1550,7 +2263,7 @@ async fn refresh_catalog_in_background(
                 );
                 if startup_generation_for_photo_task.load(Ordering::Acquire) == expected_generation
                 {
-                    if let Some(account_id) = photo_account_id {
+                    if let Some(account_id) = photo_account_id.clone() {
                         match engine_for_photo_refresh
                             .save_account_profile_photos(account_id.clone(), fetched)
                             .await
@@ -1586,119 +2299,108 @@ async fn refresh_catalog_in_background(
             }
             Err(_) => eprintln!("[chat-avatar] startup photo hydration timed out"),
         }
-        if startup_generation_for_photo_task.load(Ordering::Acquire) == expected_generation {
-            let ids = crate::startup_data::chat_avatar_ids_with_current_user(
-                &conversations_for_photo_refresh,
-                current_user_profile_for_photo_refresh
-                    .as_ref()
-                    .map(|profile| profile.id.as_str()),
-            );
-            let photos = engine_for_photo_refresh
-                .cached_profile_photos(ids)
-                .await
-                .unwrap_or_default();
-            let profiles_json = crate::startup_data::chat_profiles_json_with_current_user(
-                &conversations_for_photo_refresh,
-                &photos,
-                current_user_profile_for_photo_refresh.as_ref(),
-            );
-            let normalized_current_user_id = current_photo_user_id.as_deref().map(|id| {
-                id.trim()
-                    .strip_prefix("8:orgid:")
-                    .unwrap_or(id)
-                    .to_ascii_lowercase()
-            });
-            let current_photo_missing = normalized_current_user_id
-                .as_ref()
-                .and_then(|id| photos.get(id))
-                .and_then(Option::as_ref)
-                .is_none();
-            let current_user_photo = normalized_current_user_id
-                .as_ref()
-                .and_then(|id| photos.get(id))
-                .and_then(Option::as_deref)
-                .unwrap_or_default()
-                .to_owned();
-            let _ = ui_dispatcher_for_photo_refresh.queue(move |mut object| {
-                if startup_generation_for_photo_refresh.load(Ordering::Acquire)
-                    == expected_generation
-                {
-                    object
-                        .as_mut()
-                        .set_chat_profiles_json(String::from(profiles_json));
-                    object
-                        .as_mut()
-                        .set_current_user_photo(String::from(current_user_photo));
-                }
-            });
-
-            if current_photo_missing
-                && let (Some(user_id), Some(account_id)) =
-                    (current_photo_user_id, current_photo_account_id)
-            {
-                tokio::spawn(async move {
-                    for delay_seconds in [2u64, 5, 15] {
-                        tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
-                        if current_photo_generation.load(Ordering::Acquire) != expected_generation {
-                            return;
-                        }
-                        let result = current_photo_startup_data
-                            .chat_avatar_photos_for_account(
-                                vec![user_id.clone()],
-                                Some(user_id.clone()),
-                            )
-                            .await;
-                        let Ok(fetched) = result else { continue };
-                        if !fetched.values().any(Option::is_some) {
-                            eprintln!("[chat-avatar] current user photo retry returned no image");
-                            continue;
-                        }
-                        eprintln!("[chat-avatar] current user photo retry resolved an image");
-                        if let Err(error) = current_photo_engine
-                            .save_account_profile_photos(account_id.clone(), fetched)
-                            .await
-                        {
-                            eprintln!(
-                                "[chat-avatar] could not persist current user photo: {}",
-                                error.message
-                            );
-                            return;
-                        }
-                        let ids = crate::startup_data::chat_avatar_ids_with_current_user(
-                            &conversations_for_photo_refresh,
-                            Some(&user_id),
-                        );
-                        let photos = current_photo_engine
-                            .cached_profile_photos(ids)
-                            .await
-                            .unwrap_or_default();
-                        let profiles_json =
-                            crate::startup_data::chat_profiles_json_with_current_user(
-                                &conversations_for_photo_refresh,
-                                &photos,
-                                current_user_profile_for_photo_refresh.as_ref(),
-                            );
-                        let current_user_photo = photos
-                            .get(&user_id)
-                            .and_then(Option::as_deref)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let generation = current_photo_generation.clone();
-                        let _ = current_photo_thread.queue(move |mut object| {
-                            if generation.load(Ordering::Acquire) == expected_generation {
-                                object
-                                    .as_mut()
-                                    .set_chat_profiles_json(String::from(profiles_json));
-                                object
-                                    .as_mut()
-                                    .set_current_user_photo(String::from(current_user_photo));
-                            }
-                        });
+        let current_photo_missing = republish_avatar_photos_from_cache(
+            engine_for_photo_refresh.clone(),
+            conversations_for_photo_refresh.clone(),
+            current_user_profile_for_photo_refresh.clone(),
+            current_photo_user_id.clone(),
+            ui_dispatcher_for_photo_refresh.clone(),
+            startup_generation_for_photo_task.clone(),
+            expected_generation,
+        )
+        .await;
+        if current_photo_missing
+            && let (Some(user_id), Some(account_id)) =
+                (current_photo_user_id, current_photo_account_id)
+        {
+            tokio::spawn(async move {
+                for delay_seconds in [2u64, 5, 15] {
+                    tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
+                    if current_photo_generation.load(Ordering::Acquire) != expected_generation {
                         return;
                     }
-                });
-            }
+                    let result = current_photo_startup_data
+                        .chat_avatar_photos_for_account(
+                            vec![user_id.clone()],
+                            Some(user_id.clone()),
+                        )
+                        .await;
+                    let Ok(fetched) = result else { continue };
+                    if !fetched.values().any(Option::is_some) {
+                        eprintln!("[chat-avatar] current user photo retry returned no image");
+                        continue;
+                    }
+                    eprintln!("[chat-avatar] current user photo retry resolved an image");
+                    if let Err(error) = current_photo_engine
+                        .save_account_profile_photos(account_id.clone(), fetched)
+                        .await
+                    {
+                        eprintln!(
+                            "[chat-avatar] could not persist current user photo: {}",
+                            error.message
+                        );
+                        return;
+                    }
+                    republish_avatar_photos_from_cache(
+                        current_photo_engine,
+                        conversations_for_photo_refresh,
+                        current_user_profile_for_photo_refresh,
+                        Some(user_id),
+                        current_photo_thread,
+                        current_photo_generation,
+                        expected_generation,
+                    )
+                    .await;
+                    return;
+                }
+            });
         }
+    }
+    if !background_ids.is_empty() {
+        let background_engine = engine.clone();
+        let background_startup_data = startup_data.clone();
+        let background_conversations = conversations.clone();
+        let background_profile = current_user_profile.clone();
+        let background_dispatcher = ui_dispatcher.clone();
+        let background_generation = startup_generation.clone();
+        let background_photo_account = photo_account_id.clone();
+        tokio::spawn(async move {
+            for chunk in background_ids.chunks(16) {
+                if background_generation.load(Ordering::Acquire) != expected_generation {
+                    return;
+                }
+                let fetch = background_startup_data.chat_avatar_photos_for_account(
+                    chunk.to_vec(),
+                    background_photo_account.clone(),
+                );
+                match tokio::time::timeout(std::time::Duration::from_secs(10), fetch).await {
+                    Ok(Ok(fetched)) if !fetched.is_empty() => {
+                        if let Some(account_id) = background_photo_account.clone() {
+                            let _ = background_engine
+                                .save_account_profile_photos(account_id, fetched)
+                                .await;
+                        }
+                        republish_avatar_photos_from_cache(
+                            background_engine.clone(),
+                            background_conversations.clone(),
+                            background_profile.clone(),
+                            None,
+                            background_dispatcher.clone(),
+                            background_generation.clone(),
+                            expected_generation,
+                        )
+                        .await;
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("[chat-avatar] background photo wave failed: {}", error.code);
+                    }
+                    Err(_) => {
+                        eprintln!("[chat-avatar] background photo wave timed out");
+                    }
+                }
+            }
+        });
     }
 
     // Give the calendar prefetch a short startup window. Existing cached data
@@ -1713,12 +2415,46 @@ async fn refresh_catalog_in_background(
         }
     }
 
+    // The remote section snapshot can contain member chats absent from the
+    // first catalog page. Join its bounded metadata/detail hydration before
+    // exposing the first main-window frame so the sidebar never starts with a
+    // partial Favorites or custom-section model. Local cached rows were
+    // already included in the cache-first bootstrap above.
+    match section_hydration_task.await {
+        Ok(()) => crate::startup_trace::event(
+            "section_hydration_ready",
+            expected_generation,
+            &startup_operation,
+            "completed=true",
+        ),
+        Err(error) => {
+            eprintln!("[chat-sections] hydration task failed: {error}");
+            crate::startup_trace::event(
+                "section_hydration_ready",
+                expected_generation,
+                &startup_operation,
+                "completed=false",
+            );
+        }
+    }
+
     // The first chat list frame is revealed after initial chat, avatar, and
     // calendar cache hydration have had a chance to publish their snapshots.
     let startup_generation_for_ready = startup_generation.clone();
     let _ = ui_dispatcher.queue(move |mut object| {
         if startup_generation_for_ready.load(Ordering::Acquire) == expected_generation {
+            let was_ready = *object.startup_ready();
             object.as_mut().set_startup_ready(true);
+            crate::startup_trace::event(
+                if was_ready {
+                    "startup_reconciliation_ready"
+                } else {
+                    "startup_ready"
+                },
+                expected_generation,
+                "startup-contract",
+                "",
+            );
         }
     });
 }
@@ -2214,6 +2950,13 @@ async fn recover_after_realtime_loss(
     expected_generation: u64,
     ui_dispatcher: &backend_model::UiDispatcher,
 ) {
+    let recovery_operation = crate::startup_trace::next_operation("realtime-loss-recovery");
+    crate::startup_trace::event(
+        "realtime_loss_recovery_started",
+        expected_generation,
+        &recovery_operation,
+        "",
+    );
     let selected = selected_chat_id_state
         .read()
         .map(|value| value.clone())
@@ -2225,12 +2968,58 @@ async fn recover_after_realtime_loss(
         (!selected.is_empty()).then_some(selected.as_str()),
     )
     .await;
-    if let Ok(page) = engine.list_cached_chats().await {
-        let rows = conversations_json(&page.items);
+    // Realtime recovery has only a partial reconciliation result. Publish it
+    // as row deltas; replacing the catalog with list_cached_chats() would
+    // truncate a previously hydrated list to its first database page.
+    let mut reconciled_rows = Vec::new();
+    let mut known_chat_ids = HashSet::new();
+    if outcome.catalog_page_synced
+        && let Ok(page) = engine.list_cached_chats().await
+    {
+        for chat in page.items {
+            if known_chat_ids.insert(chat.id.clone()) {
+                reconciled_rows.push(chat);
+            }
+        }
+    }
+    for chat_id in &outcome.changed_chat_ids {
+        if !known_chat_ids.insert(chat_id.clone())
+            || engine.chat_is_hidden(chat_id.clone()).await.unwrap_or(true)
+        {
+            continue;
+        }
+        if let Ok(Some(chat)) = engine.cached_chat(chat_id.clone()).await {
+            reconciled_rows.push(chat);
+        }
+    }
+    crate::startup_trace::event(
+        "realtime_loss_recovery_prepared",
+        expected_generation,
+        &recovery_operation,
+        &format!(
+            "catalog_page_synced={} changed_chat_count={} row_delta_count={}",
+            outcome.catalog_page_synced,
+            outcome.changed_chat_ids.len(),
+            reconciled_rows.len()
+        ),
+    );
+    if !reconciled_rows.is_empty() {
+        let rows = conversations_json(&reconciled_rows);
         let generation = startup_generation.clone();
+        let operation = recovery_operation.clone();
         let _ = ui_dispatcher.queue(move |mut object| {
             if generation.load(Ordering::Acquire) == expected_generation {
-                object.as_mut().set_conversations_json(String::from(rows));
+                crate::startup_trace::row_update(
+                    "chat_list_delta_published",
+                    expected_generation,
+                    &operation,
+                    "realtime_loss_recovery",
+                    object.chat_sync_updates_json(),
+                    &rows,
+                );
+                object
+                    .as_mut()
+                    .set_chat_sync_updates_json(String::from(rows));
             }
         });
     }
@@ -2263,6 +3052,12 @@ async fn recover_after_realtime_loss(
             }
         });
     }
+    crate::startup_trace::event(
+        "realtime_loss_recovery_completed",
+        expected_generation,
+        &recovery_operation,
+        "",
+    );
     if let Some(error) = outcome.issue {
         eprintln!("[teams-realtime] loss recovery failed code={}", error.code);
     }
@@ -2386,6 +3181,52 @@ fn start_background_chat_sync(
 }
 
 impl backend_model::AppBackend {
+    pub(crate) fn invalidate_message_pages(mut self: Pin<&mut Self>) {
+        self.rust()
+            .message_page_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.as_mut().set_older_messages_json("[]".into());
+        self.as_mut().set_newer_messages_json("[]".into());
+        self.as_mut().set_loading_older_messages(false);
+        self.as_mut().set_loading_newer_messages(false);
+        self.as_mut().set_has_more_older_messages(false);
+        self.as_mut().set_has_more_newer_messages(false);
+    }
+
+    pub(crate) fn spawn_message_query<T, F, Fut>(
+        &self,
+        query: F,
+    ) -> Option<tokio::task::JoinHandle<Result<T, AppError>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(MessageEngine<StartupData>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+    {
+        let runtime = TOKIO_HANDLE.get()?;
+        let engine_slot = self.rust().message_engine.clone();
+        let message_query_slot = self.rust().message_query_slot.clone();
+        Some(runtime.spawn(async move {
+            let slot = message_query_slot
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::new("local_store", "A consulta local foi interrompida."))?;
+            let engine = engine_slot.lock().await.clone().ok_or_else(|| {
+                AppError::new(
+                    "auth_required",
+                    "A conta não está disponível para pesquisa.",
+                )
+            })?;
+            // The caller can cancel admission or discard the result. The
+            // running query holds the slot until the blocking store is done.
+            tokio::spawn(async move {
+                let _slot = slot;
+                query(engine).await
+            })
+            .await
+            .map_err(|_| AppError::new("local_store", "A consulta local foi interrompida."))?
+        }))
+    }
+
     pub fn create_client_message_id(self: Pin<&mut Self>) -> String {
         String::from(format!("local:{}", uuid::Uuid::new_v4()))
     }
@@ -2412,6 +3253,22 @@ impl backend_model::AppBackend {
 
     pub fn sign_out(mut self: Pin<&mut Self>) {
         backend_auth::sign_out(self);
+    }
+
+    pub fn set_account_presence(mut self: Pin<&mut Self>, availability: String, duration: String) {
+        backend_account::set_presence(self, availability, duration);
+    }
+
+    pub fn set_account_status_message(mut self: Pin<&mut Self>, message: String, duration: String) {
+        backend_account::set_status_message(self, message, duration);
+    }
+
+    pub fn set_account_work_location(
+        mut self: Pin<&mut Self>,
+        location: String,
+        ends_at: Option<String>,
+    ) {
+        backend_account::set_work_location(self, location, ends_at);
     }
 
     pub fn select_chat(mut self: Pin<&mut Self>, chat_id: String) {
@@ -2462,6 +3319,10 @@ impl backend_model::AppBackend {
 
     pub fn load_more_chats(mut self: Pin<&mut Self>) {
         backend_chats::load_more_chats(self);
+    }
+
+    pub fn set_chat_muted(mut self: Pin<&mut Self>, chat_id: String, muted: bool) {
+        backend_chats::set_chat_muted(self, chat_id, muted);
     }
 
     pub fn change_chat_sections(mut self: Pin<&mut Self>, change_json: String) {
@@ -2600,7 +3461,10 @@ impl backend_model::AppBackend {
         meeting_data_json: String,
         audio_mode: String,
         camera_enabled: bool,
+        camera_device_id: Option<String>,
         microphone_enabled: bool,
+        microphone_device_id: Option<String>,
+        speaker_device_id: Option<String>,
         request_id: String,
     ) {
         backend_calendar::join_meeting(
@@ -2609,7 +3473,10 @@ impl backend_model::AppBackend {
             meeting_data_json,
             audio_mode,
             camera_enabled,
+            camera_device_id,
             microphone_enabled,
+            microphone_device_id,
+            speaker_device_id,
             request_id,
         );
     }
@@ -2622,6 +3489,14 @@ impl backend_model::AppBackend {
         backend_calendar::set_meeting_microphone_enabled(self, enabled);
     }
 
+    pub fn set_meeting_camera_enabled(self: Pin<&mut Self>, enabled: bool) {
+        backend_calendar::set_meeting_camera_enabled(self, enabled);
+    }
+
+    pub fn toggle_meeting_screen_share(self: Pin<&mut Self>) {
+        backend_calendar::toggle_meeting_screen_share(self);
+    }
+
     pub fn start_meeting_camera_preview(self: Pin<&mut Self>, camera_id: Option<String>) {
         backend_calendar::start_meeting_camera_preview(self, camera_id);
     }
@@ -2631,6 +3506,8 @@ impl backend_model::AppBackend {
     }
 }
 
+#[path = "app_backend_parts/backend_account.rs"]
+mod backend_account;
 #[path = "app_backend_parts/backend_auth.rs"]
 mod backend_auth;
 #[path = "app_backend_parts/backend_calendar.rs"]
@@ -2887,6 +3764,7 @@ mod tests {
             is_active_meeting: None,
             chat_type: "oneOnOne".into(),
             is_unread: Some(true),
+            muted: true,
             avatar_members: vec![],
             has_custom_avatar: false,
             avatar_photo_ref: None,
@@ -2900,6 +3778,7 @@ mod tests {
         assert_eq!(result.as_array().unwrap().len(), 2);
         assert_eq!(result[0]["preview"], "new message");
         assert_eq!(result[0]["unread"], "1");
+        assert_eq!(result[0]["muted"], true);
         assert_eq!(result[1]["chatId"], "chat-2");
         assert_eq!(result[1]["preview"], "keep");
     }

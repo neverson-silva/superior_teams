@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use gpui::{
-    Anchor, AnchoredPositionMode, Animation, AnimationExt, AnyElement, Div, ImageSource,
-    InteractiveElement, ObjectFit, Rgba, SharedString, Stateful, anchored, div, img, point,
-    prelude::*, px, rgb,
+    Animation, AnimationExt, AnyElement, Div, FillOptions, FillRule, ImageSource,
+    InteractiveElement, ObjectFit, PathBuilder, PathStyle, Rgba, SharedString, Stateful, canvas,
+    div, img, point, prelude::*, px, rgb,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -118,7 +118,13 @@ pub(super) fn render_row_with_members(
                     photo: None,
                 })
                 .collect::<Vec<_>>();
-            render_member_mosaic(theme, &faces)
+            render_member_mosaic(
+                theme,
+                &faces,
+                selected,
+                title,
+                theme.color("chatListBackground"),
+            )
         } else {
             div()
                 .relative()
@@ -204,10 +210,6 @@ pub(super) fn render_row_with_avatar_data(
         profile_photo,
         custom_avatar,
         false,
-        false,
-        0,
-        None,
-        |_, _, _| {},
         |_, _, _| {},
         on_menu,
     )
@@ -238,19 +240,15 @@ pub(super) fn render_row_with_profile_hover(
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
     custom_avatar: Option<&str>,
-    profile_hover_open: bool,
-    profile_hover_closing: bool,
-    profile_hover_animation_generation: u64,
-    profile_hover_card: Option<AnyElement>,
+    has_profile_hover: bool,
     on_profile_avatar_hover: impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static,
-    on_profile_card_hover: impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static,
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let title = localize_preview(title, locale);
     let preview = localize_preview(preview, locale);
     let typing_preview = localize_typing_preview(typing_preview, locale);
-    // Qt `ChatListItem.qml:120-267`: the meeting overlay is painted above the
-    // muted overlay, which hides every photo and the presence badge.
+    // Keep the chat's own image visible when it is muted. The mute state is
+    // shown beside the title so it remains clear without hiding group photos.
     let avatar = if meeting {
         div()
             .relative()
@@ -266,29 +264,22 @@ pub(super) fn render_row_with_profile_hover(
                 16.,
             ))
             .into_any_element()
-    } else if muted {
-        div()
-            .relative()
-            .size(px(AVATAR_SIZE))
-            .rounded_full()
-            .bg(rgb(theme.color_rgb("surface3")))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(crate::ui::assets::fluent_icon(
-                "AlertOffRegular",
-                if theme.is_dark { "muted" } else { "light" },
-                17.,
-            ))
-            .into_any_element()
-    } else if group && let Some(source) = custom_avatar.filter(|source| !source.is_empty()) {
-        photo_avatar(source, initials, tint, true)
-    // Qt hides the mosaic when a group declares a custom avatar, including
-    // while its image source is still loading.
-    } else if group && !has_custom_avatar && !members.is_empty() {
-        render_member_mosaic(theme, members)
     } else if group {
-        photo_avatar("", initials, tint, true)
+        match project_group_avatar(has_custom_avatar, custom_avatar, !members.is_empty()) {
+            GroupAvatarProjection::CustomPhoto(source) => {
+                photo_avatar(source, initials, tint, true)
+            }
+            // Qt hides the mosaic when a group declares a custom avatar,
+            // including while its image source is still loading.
+            GroupAvatarProjection::MemberMosaic => render_member_mosaic(
+                theme,
+                members,
+                selected,
+                chat_id,
+                theme.color("chatListBackground"),
+            ),
+            GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
+        }
     } else {
         div()
             .relative()
@@ -304,12 +295,14 @@ pub(super) fn render_row_with_profile_hover(
                     .absolute()
                     .right_0()
                     .bottom_0()
-                    .child(super::presence_badge::badge(
-                        theme,
-                        presence,
-                        PRESENCE_BADGE_SIZE,
-                        theme.color_rgb("surface1"),
-                    )),
+                    .when(!muted, |element| {
+                        element.child(super::presence_badge::badge(
+                            theme,
+                            presence,
+                            PRESENCE_BADGE_SIZE,
+                            theme.color_rgb("surface1"),
+                        ))
+                    }),
             )
             .into_any_element()
     };
@@ -319,38 +312,6 @@ pub(super) fn render_row_with_profile_hover(
         .flex_none()
         .size(px(AVATAR_SIZE));
     avatar_wrapper = avatar_wrapper.child(avatar);
-    let has_profile_hover = profile_hover_card.is_some();
-    if profile_hover_open {
-        if let Some(card) = profile_hover_card {
-            let card_container = div()
-                .id(SharedString::from(format!("chat-profile-hover-{chat_id}")))
-                .child(card)
-                .on_hover(on_profile_card_hover);
-            let card_container = if profile_hover_closing {
-                card_container.with_animation(
-                    ("profile-hover-exit", profile_hover_animation_generation),
-                    Animation::new(Duration::from_millis(130))
-                        .with_easing(|progress| progress * progress),
-                    |element, progress| element.opacity(1. - progress).mt(px(3. * progress)),
-                )
-            } else {
-                card_container.with_animation(
-                    ("profile-hover-enter", profile_hover_animation_generation),
-                    Animation::new(Duration::from_millis(250))
-                        .with_easing(cubic_bezier_easing(0.2, 0.65, 0.3, 1.0)),
-                    |element, progress| element.opacity(progress).mt(px(12. * (1. - progress))),
-                )
-            };
-            avatar_wrapper = avatar_wrapper.child(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Local)
-                    .position(point(px(AVATAR_SIZE), px(0.)))
-                    .offset(point(px(8.), px(0.)))
-                    .anchor(Anchor::TopLeft)
-                    .child(card_container),
-            );
-        }
-    }
     if has_profile_hover {
         avatar_wrapper = avatar_wrapper.on_hover(on_profile_avatar_hover);
     }
@@ -375,6 +336,58 @@ pub(super) fn render_row_with_profile_hover(
     )
 }
 
+/// Avatar used by the conversation header. Keep it in sync with the chat list:
+/// direct chats show the peer's photo, configured groups show their photo, and
+/// other groups use the participant photo mosaic when the roster is available.
+pub(super) fn render_conversation_avatar(
+    theme: Theme,
+    initials: &str,
+    tint: u32,
+    group: bool,
+    has_custom_avatar: bool,
+    members: &[ChatAvatarMember],
+    profile_photo: Option<&str>,
+    custom_avatar: Option<&str>,
+    chat_id: &str,
+) -> AnyElement {
+    if group {
+        match project_group_avatar(has_custom_avatar, custom_avatar, !members.is_empty()) {
+            GroupAvatarProjection::CustomPhoto(source) => {
+                photo_avatar(source, initials, tint, true)
+            }
+            GroupAvatarProjection::MemberMosaic => {
+                render_member_mosaic(theme, members, false, chat_id, theme.color("surface1"))
+            }
+            GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
+        }
+    } else {
+        photo_avatar(profile_photo.unwrap_or_default(), initials, tint, false)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupAvatarProjection<'a> {
+    CustomPhoto(&'a str),
+    MemberMosaic,
+    Fallback,
+}
+
+fn project_group_avatar(
+    has_custom_avatar: bool,
+    custom_avatar: Option<&str>,
+    has_members: bool,
+) -> GroupAvatarProjection<'_> {
+    if let Some(source) = custom_avatar.filter(|source| !source.is_empty()) {
+        GroupAvatarProjection::CustomPhoto(source)
+    } else if has_custom_avatar {
+        GroupAvatarProjection::Fallback
+    } else if has_members {
+        GroupAvatarProjection::MemberMosaic
+    } else {
+        GroupAvatarProjection::Fallback
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_row(
     stable_id: &str,
@@ -387,7 +400,7 @@ fn build_row(
     time: &str,
     unread: &str,
     selected: bool,
-    _muted: bool,
+    muted: bool,
     draft: bool,
     active_meeting: bool,
     typing_preview: &str,
@@ -568,21 +581,36 @@ fn build_row(
                     let tooltip_title = title.to_owned();
                     div()
                         .id("chat-list-item-title-tooltip")
-                        .truncate()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
                         .h(px(18.))
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .text_color(rgb(if has_unread {
-                            theme.color_rgb("chatItemUnreadText")
-                        } else {
-                            theme.color_rgb("chatItemPrimaryText")
-                        }))
-                        .font_weight(if has_unread {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .text_color(rgb(if has_unread {
+                                    theme.color_rgb("chatItemUnreadText")
+                                } else {
+                                    theme.color_rgb("chatItemPrimaryText")
+                                }))
+                                .font_weight(if has_unread {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .child(title.to_owned()),
+                        )
+                        .when(muted, |element| {
+                            element.child(crate::ui::assets::fluent_icon(
+                                "AlertOffRegular",
+                                if theme.is_dark { "muted" } else { "light" },
+                                13.,
+                            ))
                         })
-                        .child(title.to_owned())
                         .tooltip(move |_, cx| {
                             cx.new(|_| StyledToolTip::new(theme, tooltip_title.clone()))
                                 .into()
@@ -664,6 +692,19 @@ fn localize_preview(value: &str, locale: Locale) -> String {
     }
     result.push_str(rest);
     result
+}
+
+#[cfg(test)]
+mod preview_i18n_tests {
+    use super::*;
+
+    #[test]
+    fn normalized_plural_preview_resolves_its_count() {
+        assert_eq!(
+            localize_preview("⟪i18n:chat-preview.images|count=2⟫", Locale::PtBr),
+            "Enviou 2 imagens"
+        );
+    }
 }
 
 fn localize_plural(value: &str, count: i64) -> String {
@@ -765,30 +806,16 @@ fn sine_ease(progress: f32) -> f32 {
     (1.0 - (std::f32::consts::PI * progress.clamp(0.0, 1.0)).cos()) * 0.5
 }
 
-fn cubic_bezier_easing(x1: f32, y1: f32, x2: f32, y2: f32) -> impl Fn(f32) -> f32 {
-    move |x| {
-        let x = x.clamp(0.0, 1.0);
-        let mut t = x;
-        for _ in 0..8 {
-            let inverse = 1.0 - t;
-            let sample = 3.0 * inverse * inverse * t * x1 + 3.0 * inverse * t * t * x2 + t * t * t;
-            let slope = 3.0 * inverse * inverse * x1
-                + 6.0 * inverse * t * (x2 - x1)
-                + 3.0 * t * t * (1.0 - x2);
-            if slope.abs() < 0.0001 {
-                break;
-            }
-            t = (t - (sample - x) / slope).clamp(0.0, 1.0);
-        }
-        let inverse = 1.0 - t;
-        3.0 * inverse * inverse * t * y1 + 3.0 * inverse * t * t * y2 + t * t * t
-    }
-}
-
-fn render_member_mosaic(theme: Theme, members: &[ChatAvatarMember]) -> AnyElement {
+fn render_member_mosaic(
+    theme: Theme,
+    members: &[ChatAvatarMember],
+    selected: bool,
+    stable_id: &str,
+    surface_color: Rgba,
+) -> AnyElement {
     // Qt `ChatListItem.qml:131-190`: up to three columns, otherwise a 2x2
-    // grid, separated by 1 px and masked to a circle. GPUI clips content to
-    // rectangles, so the circle is reproduced with outer tile corner radii.
+    // grid, separated by 1 px and masked to a circle. GPUI clips children to
+    // rectangles, so paint the exact circular mask over the rectangular tiles.
     let count = members.len().min(4);
     let horizontal = count <= 3;
     let item_width = if horizontal {
@@ -801,12 +828,12 @@ fn render_member_mosaic(theme: Theme, members: &[ChatAvatarMember]) -> AnyElemen
     } else {
         (AVATAR_SIZE - 1.) / 2.
     };
-    div()
+    let tiles = div()
+        .absolute()
+        .inset_0()
         .flex()
         .flex_wrap()
-        .flex_none()
-        .size(px(AVATAR_SIZE))
-        .rounded_full()
+        .size_full()
         // Qt binds this backdrop to `theme.stroke`, which Theme.qml does not
         // define, so QML keeps the Rectangle default (white).
         .bg(rgb(0xffffff))
@@ -835,8 +862,86 @@ fn render_member_mosaic(theme: Theme, members: &[ChatAvatarMember]) -> AnyElemen
                 item_height,
                 corners,
             )
-        }))
-        .into_any_element()
+        }));
+
+    let mut avatar = div()
+        .relative()
+        .flex_none()
+        .size(px(AVATAR_SIZE))
+        .child(tiles)
+        // Rows are transparent when unselected, so restore the exact chat-list
+        // surface in the four corners outside the circle.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(circular_mosaic_mask(surface_color)),
+        );
+
+    if selected {
+        let selection_mask = div()
+            .absolute()
+            .inset_0()
+            .child(circular_mosaic_mask(
+                theme.color("chatItemSelectedBackground"),
+            ))
+            .with_animation(
+                SharedString::from(format!("chat-row-selection-mask-{stable_id}-selected")),
+                Animation::new(Duration::from_millis(200)),
+                |element, progress| element.opacity(progress),
+            );
+        avatar = avatar.child(selection_mask);
+    }
+
+    avatar.into_any_element()
+}
+
+fn circular_mosaic_mask(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let left = bounds.origin.x;
+            let top = bounds.origin.y;
+            let right = left + bounds.size.width;
+            let bottom = top + bounds.size.height;
+            let center_x = left + bounds.size.width / 2.;
+            let radius = bounds.size.width.min(bounds.size.height) / 2.;
+
+            // Even-odd fill paints the rectangular corners while leaving the
+            // circle transparent. Two half-circle arcs keep the mask smooth.
+            let mut path = PathBuilder::fill();
+            path.style = PathStyle::Fill(FillOptions {
+                fill_rule: FillRule::EvenOdd,
+            });
+            path.move_to(point(left, top));
+            path.line_to(point(right, top));
+            path.line_to(point(right, bottom));
+            path.line_to(point(left, bottom));
+            path.close();
+
+            path.move_to(point(center_x, top));
+            path.arc_to(
+                point(radius, radius),
+                px(0.),
+                false,
+                true,
+                point(center_x, bottom),
+            );
+            path.arc_to(
+                point(radius, radius),
+                px(0.),
+                false,
+                true,
+                point(center_x, top),
+            );
+            path.close();
+
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full()
 }
 
 #[derive(Clone, Copy)]
@@ -955,28 +1060,51 @@ pub(in crate::ui) fn avatar_image_source(source: &str) -> Option<ImageSource> {
     )))
 }
 
-/// Bounded cache so each data URL is base64-decoded once; GPUI's asset cache
-/// then decodes the encoded bytes off the render path, keyed by image id.
+// The cache stores compressed bytes. GPUI manages the asynchronous pixel decode.
+const AVATAR_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const AVATAR_IMAGE_CACHE_ENTRIES: usize = 1_200;
+
+#[derive(Default)]
+struct AvatarImageCache {
+    images: HashMap<u64, Option<Arc<gpui::Image>>>,
+    order: VecDeque<u64>,
+    bytes: usize,
+}
+
+static AVATAR_IMAGES: OnceLock<Mutex<AvatarImageCache>> = OnceLock::new();
+
+pub(in crate::ui) fn clear_avatar_images() {
+    if let Some(cache) = AVATAR_IMAGES.get() {
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) = AvatarImageCache::default();
+    }
+}
+
 fn decoded_data_image(source: &str) -> Option<Arc<gpui::Image>> {
-    const CACHE_LIMIT: usize = 512;
-    static CACHE: OnceLock<Mutex<HashMap<u64, Option<Arc<gpui::Image>>>>> = OnceLock::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     let key = hasher.finish();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-    {
+    let cache = AVATAR_IMAGES.get_or_init(|| Mutex::new(AvatarImageCache::default()));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(cached) = cache.images.get(&key) {
         return cached.clone();
     }
     let decoded = decode_data_image(source).map(Arc::new);
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
+    let bytes = decoded.as_ref().map_or(0, |image| image.bytes.len());
+    if bytes <= AVATAR_IMAGE_CACHE_BYTES {
+        while cache.bytes + bytes > AVATAR_IMAGE_CACHE_BYTES
+            || cache.images.len() >= AVATAR_IMAGE_CACHE_ENTRIES
+        {
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(Some(image)) = cache.images.remove(&oldest) {
+                cache.bytes -= image.bytes.len();
+            }
+        }
+        cache.images.insert(key, decoded.clone());
+        cache.order.push_back(key);
+        cache.bytes += bytes;
     }
-    cache.insert(key, decoded.clone());
     decoded
 }
 
@@ -1015,5 +1143,26 @@ fn member_initials(name: &str) -> String {
             .chain(last.chars().take(1))
             .collect::<String>()
             .to_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod avatar_projection_tests {
+    use super::*;
+
+    #[test]
+    fn pending_custom_group_avatar_uses_stable_fallback_instead_of_member_mosaic() {
+        assert_eq!(
+            project_group_avatar(true, None, true),
+            GroupAvatarProjection::Fallback
+        );
+    }
+
+    #[test]
+    fn group_without_custom_avatar_can_use_member_mosaic() {
+        assert_eq!(
+            project_group_avatar(false, None, true),
+            GroupAvatarProjection::MemberMosaic
+        );
     }
 }

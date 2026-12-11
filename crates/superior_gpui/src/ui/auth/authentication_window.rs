@@ -236,6 +236,7 @@ impl Render for AuthenticationWindow {
 
         div()
             .size_full()
+            .font(crate::ui::theme::application_ui_font())
             .flex()
             .items_center()
             .justify_center()

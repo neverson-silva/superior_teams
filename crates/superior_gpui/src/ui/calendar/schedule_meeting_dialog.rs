@@ -6,7 +6,7 @@ use crate::ui::{
     teams::{TeamTextArea, TeamTextField},
     theme::Theme,
 };
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gpui::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement, MouseButton, Render, Window, div,
     prelude::*, px, rgb,
@@ -439,6 +439,7 @@ impl ScheduleMeetingDialog {
         let label = label.into();
         let focused = input.read(cx).is_focused(window);
         let focus_input = input.clone();
+        let label_size = if name == "title" { 12. } else { 10. };
         div()
             .flex()
             .flex_col()
@@ -446,8 +447,15 @@ impl ScheduleMeetingDialog {
             .when(!label.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(rgb(t.muted))
+                        .text_size(px(label_size))
+                        .text_color(rgb(if name == "title" {
+                            t.color_rgb("appText")
+                        } else {
+                            t.color_rgb("muted")
+                        }))
+                        .when(name == "title", |label| {
+                            label.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
                         .child(label),
                 )
             })
@@ -582,12 +590,17 @@ impl Focusable for ScheduleMeetingDialog {
 }
 
 fn availability_time(item: &Value, edge: &str) -> String {
-    item.get(edge)
+    let Some(value) = item
+        .get(edge)
         .and_then(|value| value.get("dateTime"))
         .and_then(Value::as_str)
-        .and_then(|value| value.get(11..16))
-        .unwrap_or_default()
-        .to_owned()
+    else {
+        return String::new();
+    };
+
+    DateTime::parse_from_rfc3339(value)
+        .map(|date| date.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_else(|_| value.get(11..16).unwrap_or_default().to_owned())
 }
 
 impl Render for ScheduleMeetingDialog {
@@ -919,11 +932,14 @@ impl Render for ScheduleMeetingDialog {
                     )
                     .child(self.reminder_picker(cx))
                     .child(if self.is_editing() {
-                        div().text_size(px(11.)).text_color(rgb(t.muted)).child(tr(
-                            self.locale,
-                            "schedule-meeting.keepAttendees",
-                            "Os convidados existentes serão mantidos.",
-                        ))
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(t.color_rgb("muted")))
+                            .child(tr(
+                                self.locale,
+                                "schedule-meeting.keepAttendees",
+                                "Os convidados existentes serão mantidos.",
+                            ))
                     } else {
                         div()
                     })
@@ -932,11 +948,16 @@ impl Render for ScheduleMeetingDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(tr(
-                                self.locale,
-                                "schedule-meeting.guests",
-                                "Convidados (opcional)",
-                            )))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.color_rgb("muted")))
+                                    .child(tr(
+                                        self.locale,
+                                        "schedule-meeting.guests",
+                                        "Convidados (opcional)",
+                                    )),
+                            )
                             .when(self.saving, |this| this.opacity(0.55))
                             .on_mouse_up(
                                 MouseButton::Left,
@@ -958,13 +979,16 @@ impl Render for ScheduleMeetingDialog {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(
-                                if self.availability_summary.is_empty() {
-                                    "".to_owned()
-                                } else {
-                                    self.availability_summary.clone()
-                                },
-                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.color_rgb("muted")))
+                                    .child(if self.availability_summary.is_empty() {
+                                        "".to_owned()
+                                    } else {
+                                        self.availability_summary.clone()
+                                    }),
+                            )
                             .child(
                                 div()
                                     .px(px(9.))
@@ -1033,7 +1057,7 @@ impl Render for ScheduleMeetingDialog {
                             && !self.guests.trim().is_empty()
                             && !self.valid_guest_list()
                         {
-                            div().text_size(px(11.)).text_color(rgb(t.danger)).child(tr(
+                            div().text_size(px(10.)).text_color(rgb(t.danger)).child(tr(
                                 self.locale,
                                 "schedule-meeting.guestsValidation",
                                 "Confira os e-mails dos convidados (até 100).",
@@ -1043,7 +1067,7 @@ impl Render for ScheduleMeetingDialog {
                         },
                     )
                     .child(if !self.title_draft.trim().is_empty() && !valid {
-                        div().text_size(px(11.)).text_color(rgb(t.danger)).child(tr(
+                        div().text_size(px(10.)).text_color(rgb(t.danger)).child(tr(
                             self.locale,
                             "schedule-meeting.invalidNew",
                             "Confira a data e os horários da reunião.",
@@ -1055,7 +1079,7 @@ impl Render for ScheduleMeetingDialog {
                         div()
                     } else {
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(10.))
                             .text_color(rgb(t.danger))
                             .child(self.save_issue.clone())
                     })

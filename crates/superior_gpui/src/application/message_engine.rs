@@ -115,6 +115,7 @@ mod message_pages;
 mod read_state;
 #[path = "message_engine/search.rs"]
 mod search;
+pub use search::{CONVERSATION_SEARCH_PAGE_SIZE, GLOBAL_SEARCH_PAGE_SIZE};
 #[path = "message_engine/sending.rs"]
 mod sending;
 #[path = "message_engine/sync.rs"]
@@ -428,6 +429,7 @@ mod sync_integration_tests {
                 is_active_meeting: None,
                 chat_type: "oneOnOne".into(),
                 is_unread: Some(false),
+                muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
                 avatar_photo_ref: None,

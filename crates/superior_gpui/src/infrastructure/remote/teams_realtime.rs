@@ -981,6 +981,7 @@ mod tests {
                 is_active_meeting: None,
                 chat_type: "oneOnOne".into(),
                 is_unread: Some(false),
+                muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
                 avatar_photo_ref: None,

@@ -26,6 +26,9 @@ pub struct Conversation {
     pub is_active_meeting: Option<bool>,
     pub chat_type: String,
     pub is_unread: Option<bool>,
+    /// Device-local chat-list preference, stored in the account database.
+    #[serde(default)]
+    pub muted: bool,
     #[serde(default)]
     pub avatar_members: Vec<ConversationParticipant>,
     #[serde(default)]
@@ -169,22 +172,7 @@ impl Message {
                 self.body.clone()
             };
         }
-        let content_preview = self.content.preview();
-        let body = if !content_preview.trim().is_empty() {
-            content_preview
-        } else if self
-            .content
-            .blocks
-            .iter()
-            .any(|block| matches!(block, super::message_content::MessageBlock::Quote { .. }))
-        {
-            "⟪i18n:chat-preview.reply⟫".to_owned()
-        } else if !self.body.trim().is_empty() {
-            self.body.clone()
-        } else {
-            String::new()
-        };
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = self.content.sidebar_preview_body(&self.body);
         if body.is_empty() {
             return String::new();
         }
@@ -316,7 +304,7 @@ pub struct ConversationMessageSearchPage {
     pub has_more_history: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationMessageSearchFilters {
     pub sender: Option<String>,

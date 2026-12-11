@@ -1,12 +1,76 @@
 use super::*;
 
 impl Database {
+    pub async fn set_conversation_muted(
+        &self,
+        chat_id: String,
+        muted: bool,
+    ) -> Result<(), AppError> {
+        if chat_id.trim().is_empty() || chat_id.len() > 512 || chat_id.chars().any(char::is_control)
+        {
+            return Err(AppError::new(
+                "chat_mute_invalid",
+                "O identificador da conversa está inválido.",
+            ));
+        }
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO conversation_preferences(chat_id,is_muted) VALUES(?1,?2)
+                 ON CONFLICT(chat_id) DO UPDATE SET is_muted=excluded.is_muted",
+                params![chat_id, i64::from(muted)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn count_visible_conversations(&self) -> Result<usize, AppError> {
+        self.run(|connection| {
+            let count = connection.query_row(
+                "SELECT COUNT(*) FROM conversations
+                 WHERE is_hidden=0 AND chat_type NOT IN ('channel','pending')",
+                (),
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+        .await
+    }
+
+    /// Aggregate-only startup diagnostics; no chat identifiers or content leave SQLite.
+    pub async fn conversation_inventory_counts(
+        &self,
+    ) -> Result<(usize, usize, usize, usize, usize), AppError> {
+        self.run(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*),
+                        SUM(CASE WHEN is_hidden=0 AND chat_type NOT IN ('channel','pending') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN is_hidden!=0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN lower(trim(chat_type))='meeting' AND lower(substr(id,1,11))='19:meeting_' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN lower(trim(chat_type))='meeting' AND lower(substr(id,1,11))!='19:meeting_' THEN 1 ELSE 0 END)
+                 FROM conversations",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as usize,
+                        row.get::<_, i64>(1)?.max(0) as usize,
+                        row.get::<_, i64>(2)?.max(0) as usize,
+                        row.get::<_, i64>(3)?.max(0) as usize,
+                        row.get::<_, i64>(4)?.max(0) as usize,
+                    ))
+                },
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     pub async fn list_conversations_page(
         &self,
         offset: usize,
         limit: usize,
     ) -> Result<ConversationPage, AppError> {
-        self.run(move |connection| {
+        self.run_named("list_conversations_page", move |connection| {
             let limit = limit.clamp(1, 100) as i64;
             let offset = offset.min(i64::MAX as usize) as i64;
             let sql = conversation_select_sql(
@@ -155,7 +219,7 @@ impl Database {
         chat_id: String,
         messages: Vec<Message>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("save_incremental_chat_messages", move |connection| {
             let transaction = connection.transaction()?;
             ensure_conversation_parent(&transaction, &chat_id)?;
             advance_sidebar_activity(&transaction, &chat_id, &messages)?;
@@ -193,15 +257,23 @@ impl Database {
         messages: Vec<Message>,
         older_next_link: Option<String>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        // CPU (normalização/serialização) fora do lock; inserts em lotes
+        // curtos para não bloquear leituras; metadados derivados por último.
+        let prepared: Vec<_> = messages
+            .into_iter()
+            .map(|mut message| {
+                message.chat_id.clone_from(&chat_id);
+                prepare_message_insert(message)
+            })
+            .collect();
+        let sidebar_messages: Vec<Message> =
+            prepared.iter().map(|row| row.message.clone()).collect();
+        insert_prepared_chunks(self, "save_recent_chat_message_page", prepared).await?;
+        let preserve_cursor = sidebar_messages.is_empty() && older_next_link.is_none();
+        self.run_named("save_recent_chat_message_page", move |connection| {
             let transaction = connection.transaction()?;
             ensure_conversation_parent(&transaction, &chat_id)?;
-            let preserve_cursor = messages.is_empty() && older_next_link.is_none();
-            advance_sidebar_activity(&transaction, &chat_id, &messages)?;
-            for mut message in messages {
-                message.chat_id.clone_from(&chat_id);
-                insert_graph_message(&transaction, &message)?;
-            }
+            advance_sidebar_activity(&transaction, &chat_id, &sidebar_messages)?;
             let latest_message = transaction
                 .query_row(
                     "SELECT id,chat_id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent
@@ -283,6 +355,7 @@ impl Database {
         self.run(|connection| {
             let transaction = connection.transaction()?;
             transaction.execute("DELETE FROM conversations", ())?;
+            transaction.execute("DELETE FROM conversation_preferences", ())?;
             transaction.execute("DELETE FROM media_resources", ())?;
             transaction.execute("DELETE FROM media_blobs", ())?;
             transaction.execute("DELETE FROM calendar_search_entries", ())?;
@@ -345,149 +418,191 @@ impl Database {
         &self,
         conversations: Vec<Conversation>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
-            let transaction = connection.transaction()?;
-            let current_cleared: Option<String> = transaction
-                .query_row(
-                    "SELECT value FROM app_metadata WHERE key=?1",
-                    [LOCALLY_CLEARED_CHAT_HISTORIES_KEY],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let mut cleared_histories: HashMap<String, i64> = current_cleared
-                .and_then(|value| serde_json::from_str(&value).ok())
-                .unwrap_or_default();
-            let mut cleared_histories_changed = false;
-            for mut conversation in conversations {
-                if let Some(cleared_until_ms) = cleared_histories.get(&conversation.id).copied() {
-                    let newest_message_ms = conversation
-                        .last_message_at
-                        .as_deref()
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                        .map(|value| value.timestamp_millis());
-                    if newest_message_ms.is_none_or(|value| value <= cleared_until_ms) {
-                        transaction.execute(
-                            "DELETE FROM conversations WHERE id=?1",
-                            [conversation.id.as_str()],
-                        )?;
-                        continue;
-                    }
-                    cleared_histories.remove(&conversation.id);
-                    cleared_histories_changed = true;
-                }
-                let sidebar_activity_at = conversation.effective_activity_at
-                    .as_deref()
-                    .and_then(sidebar_activity_timestamp);
-                if conversation.chat_type == "meeting"
-                    && conversation.last_message_at.is_none()
-                    && conversation.preview.trim().is_empty()
-                {
-                    transaction.execute(
-                        "UPDATE conversations
-                         SET preview='',last_message_at=NULL
-                         WHERE id=?1
-                           AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id=conversations.id)",
-                        [conversation.id.as_str()],
-                    )?;
-                }
-                let previous_last_message_at: Option<String> = transaction
+        // Mapa de históricos limpos lido uma vez; as escritas abaixo acontecem
+        // em lotes curtos para não bloquear leituras interativas no mutex.
+        let current_cleared: Option<String> = self
+            .run_named("save_conversations", move |connection| {
+                connection
                     .query_row(
-                        "SELECT last_message_at FROM conversations WHERE id=?1",
-                        [conversation.id.as_str()],
+                        "SELECT value FROM app_metadata WHERE key=?1",
+                        [LOCALLY_CLEARED_CHAT_HISTORIES_KEY],
                         |row| row.get(0),
                     )
-                    .optional()?
-                    .flatten();
-                merge_conversation_preview(&transaction, &mut conversation)?;
-                let has_newer_activity = match (
-                    conversation.last_message_at.as_deref(),
-                    previous_last_message_at.as_deref(),
-                ) {
-                    (Some(current), Some(previous)) => {
-                        compare_message_times(current, previous) == Ordering::Greater
+                    .optional()
+                    .map_err(AppError::from)
+            })
+            .await?;
+        let mut cleared_histories: HashMap<String, i64> = current_cleared
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        let mut cleared_histories_changed = false;
+        for chunk in conversations.chunks(super::CONVERSATION_SAVE_CHUNK_SIZE) {
+            let chunk = chunk.to_vec();
+            let (chunk_changed, chunk_cleared) = self
+                .run_named("save_conversations", move |connection| {
+                    let transaction = connection.transaction()?;
+                    let mut cleared_histories = cleared_histories;
+                    let mut cleared_histories_changed = false;
+                    for mut conversation in chunk {
+                        if Self::save_one_conversation(
+                            &transaction,
+                            &mut conversation,
+                            &mut cleared_histories,
+                        )? {
+                            cleared_histories_changed = true;
+                        }
                     }
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                let search_title = normalize_search_text(&conversation.title);
-                let search_preview = normalize_search_text(&conversation.preview);
-                if let Some(photo_ref) = conversation.avatar_photo_ref.as_deref() {
-                    transaction.execute(
-                        "DELETE FROM profile_photos WHERE user_id=?1 AND EXISTS(
-                            SELECT 1 FROM conversations
-                            WHERE id=?2 AND avatar_photo_ref IS NOT NULL AND avatar_photo_ref != ?3
-                        )",
-                        params![
-                            format!("chat-avatar:{}", conversation.id.to_ascii_lowercase()),
-                            conversation.id,
-                            photo_ref,
-                        ],
-                    )?;
-                }
-                transaction.execute(
-                    "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
-                     ON CONFLICT(id) DO UPDATE SET
-                     title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
-                         THEN conversations.title ELSE excluded.title END,
-                     search_title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
-                         THEN conversations.search_title ELSE excluded.search_title END,
-                     preview=excluded.preview,
-                     search_preview=excluded.search_preview,
-                     last_message_at=excluded.last_message_at, chat_type=excluded.chat_type,
-                     is_unread=CASE
-                         WHEN conversations.is_unread_override=0 AND ?14=1
-                         THEN excluded.is_unread
-                         WHEN conversations.is_unread_override IS NOT NULL
-                             AND (excluded.is_unread IS NULL
-                                  OR conversations.is_unread_override != excluded.is_unread)
-                         THEN conversations.is_unread_override
-                         ELSE excluded.is_unread END,
-                     is_unread_override=CASE
-                         WHEN conversations.is_unread_override=0 AND ?14=1
-                         THEN NULL
-                         WHEN excluded.is_unread IS NOT NULL
-                             AND conversations.is_unread_override=excluded.is_unread
-                         THEN NULL ELSE conversations.is_unread_override END,
-                     avatar_members_json=CASE WHEN excluded.avatar_members_json='[]' THEN conversations.avatar_members_json ELSE excluded.avatar_members_json END,
-                     has_custom_avatar=CASE WHEN excluded.has_custom_avatar=1 THEN 1 ELSE conversations.has_custom_avatar END,
-                     avatar_photo_ref=COALESCE(excluded.avatar_photo_ref,conversations.avatar_photo_ref),
-                     catalog_order=COALESCE(excluded.catalog_order,conversations.catalog_order),
-                     sidebar_activity_at=CASE
-                         WHEN conversations.sidebar_activity_at IS NULL OR excluded.sidebar_activity_at > conversations.sidebar_activity_at
-                         THEN excluded.sidebar_activity_at ELSE conversations.sidebar_activity_at END",
-                    params![
-                        conversation.id,
-                        conversation.title,
-                        search_title,
-                        conversation.preview,
-                        search_preview,
-                        conversation.last_message_at,
-                        conversation.chat_type,
-                        conversation.is_unread.map(i64::from),
-                        serde_json::to_string(&conversation.avatar_members).unwrap_or_else(|_| "[]".into()),
-                        i64::from(conversation.has_custom_avatar),
-                        conversation.avatar_photo_ref,
-                        conversation.catalog_order,
-                        sidebar_activity_at,
-                        i64::from(has_newer_activity),
-                    ],
-                )?;
-            }
-            if cleared_histories_changed {
-                let snapshot = serde_json::to_string(&cleared_histories).map_err(|error| {
-                    AppError::new("chat_history_cache_encode", error.to_string())
-                })?;
-                transaction.execute(
+                    transaction.commit()?;
+                    Ok((cleared_histories_changed, cleared_histories))
+                })
+                .await?;
+            cleared_histories = chunk_cleared;
+            cleared_histories_changed |= chunk_changed;
+        }
+        if cleared_histories_changed {
+            let snapshot = serde_json::to_string(&cleared_histories)
+                .map_err(|error| AppError::new("chat_history_cache_encode", error.to_string()))?;
+            self.run_named("save_conversations", move |connection| {
+                connection.execute(
                     "INSERT INTO app_metadata(key,value) VALUES(?1,?2)
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [LOCALLY_CLEARED_CHAT_HISTORIES_KEY, snapshot.as_str()],
                 )?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+    /// Persiste uma conversa do catálogo. Retorna se o mapa de históricos
+    /// limpos foi alterado. Chamado dentro de transações curtas (lotes) para
+    /// não bloquear leituras interativas no mutex global do banco.
+    fn save_one_conversation(
+        transaction: &Transaction<'_>,
+        conversation: &mut Conversation,
+        cleared_histories: &mut HashMap<String, i64>,
+    ) -> Result<bool, AppError> {
+        let mut cleared_changed = false;
+        if let Some(cleared_until_ms) = cleared_histories.get(&conversation.id).copied() {
+            let newest_message_ms = conversation
+                .last_message_at
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.timestamp_millis());
+            if newest_message_ms.is_none_or(|value| value <= cleared_until_ms) {
+                transaction.execute(
+                    "DELETE FROM conversations WHERE id=?1",
+                    [conversation.id.as_str()],
+                )?;
+                return Ok(false);
             }
-            transaction.commit()?;
-            Ok(())
-        })
-        .await
+            cleared_histories.remove(&conversation.id);
+            cleared_changed = true;
+        }
+        if conversation.chat_type == "meeting"
+            && conversation.last_message_at.is_none()
+            && conversation.preview.trim().is_empty()
+        {
+            transaction.execute(
+                "UPDATE conversations
+             SET preview='',last_message_at=NULL
+             WHERE id=?1
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id=conversations.id)",
+                [conversation.id.as_str()],
+            )?;
+        }
+        let previous_last_message_at: Option<String> = transaction
+            .query_row(
+                "SELECT last_message_at FROM conversations WHERE id=?1",
+                [conversation.id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        merge_conversation_preview(transaction, conversation)?;
+        let has_newer_activity = match (
+            conversation.last_message_at.as_deref(),
+            previous_last_message_at.as_deref(),
+        ) {
+            (Some(current), Some(previous)) => {
+                compare_message_times(current, previous) == Ordering::Greater
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+        // CPU (normalização/serialização) fora do caminho crítico de leitura:
+        // estes valores são derivados apenas da linha já mesclada acima.
+        let search_title = normalize_search_text(&conversation.title);
+        let search_preview = normalize_search_text(&conversation.preview);
+        let avatar_members_json =
+            serde_json::to_string(&conversation.avatar_members).unwrap_or_else(|_| "[]".into());
+        let sidebar_activity_at = conversation
+            .effective_activity_at
+            .as_deref()
+            .and_then(sidebar_activity_timestamp);
+        if let Some(photo_ref) = conversation.avatar_photo_ref.as_deref() {
+            transaction.execute(
+                "DELETE FROM profile_photos WHERE user_id=?1 AND EXISTS(
+                SELECT 1 FROM conversations
+                WHERE id=?2 AND avatar_photo_ref IS NOT NULL AND avatar_photo_ref != ?3
+            )",
+                params![
+                    format!("chat-avatar:{}", conversation.id.to_ascii_lowercase()),
+                    conversation.id,
+                    photo_ref,
+                ],
+            )?;
+        }
+        transaction.execute(
+        "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+         ON CONFLICT(id) DO UPDATE SET
+         title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
+             THEN conversations.title ELSE excluded.title END,
+         search_title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
+             THEN conversations.search_title ELSE excluded.search_title END,
+         preview=excluded.preview,
+         search_preview=excluded.search_preview,
+         last_message_at=excluded.last_message_at, chat_type=excluded.chat_type,
+         is_unread=CASE
+             WHEN conversations.is_unread_override=0 AND ?14=1
+             THEN excluded.is_unread
+             WHEN conversations.is_unread_override IS NOT NULL
+                 AND (excluded.is_unread IS NULL
+                      OR conversations.is_unread_override != excluded.is_unread)
+             THEN conversations.is_unread_override
+             ELSE excluded.is_unread END,
+         is_unread_override=CASE
+             WHEN conversations.is_unread_override=0 AND ?14=1
+             THEN NULL
+             WHEN excluded.is_unread IS NOT NULL
+                 AND conversations.is_unread_override=excluded.is_unread
+             THEN NULL ELSE conversations.is_unread_override END,
+         avatar_members_json=CASE WHEN excluded.avatar_members_json='[]' THEN conversations.avatar_members_json ELSE excluded.avatar_members_json END,
+         has_custom_avatar=CASE WHEN excluded.has_custom_avatar=1 THEN 1 ELSE conversations.has_custom_avatar END,
+         avatar_photo_ref=COALESCE(excluded.avatar_photo_ref,conversations.avatar_photo_ref),
+         catalog_order=COALESCE(excluded.catalog_order,conversations.catalog_order),
+         sidebar_activity_at=CASE
+             WHEN conversations.sidebar_activity_at IS NULL OR excluded.sidebar_activity_at > conversations.sidebar_activity_at
+             THEN excluded.sidebar_activity_at ELSE conversations.sidebar_activity_at END",
+        params![
+            conversation.id,
+            conversation.title,
+            search_title,
+            conversation.preview,
+            search_preview,
+            conversation.last_message_at,
+            conversation.chat_type,
+            conversation.is_unread.map(i64::from),
+            avatar_members_json,
+            i64::from(conversation.has_custom_avatar),
+            conversation.avatar_photo_ref,
+            conversation.catalog_order,
+            sidebar_activity_at,
+            i64::from(has_newer_activity),
+        ],
+    )?;
+        Ok(cleared_changed)
     }
 
     /// Persist the provider's array order for one bounded catalog page. A new
@@ -541,7 +656,7 @@ impl Database {
         &self,
         ids: Vec<String>,
     ) -> Result<Vec<Conversation>, AppError> {
-        self.run(move |connection| {
+        self.run_named("conversations_for_ids", move |connection| {
             let mut conversations = Vec::with_capacity(ids.len());
             for id in ids {
                 let sql = conversation_select_sql(
@@ -564,7 +679,7 @@ impl Database {
         &self,
         conversation: Conversation,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("save_conversation_if_missing", move |connection| {
             connection.execute(
                 "INSERT OR IGNORE INTO conversations(id,title,preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -589,7 +704,7 @@ impl Database {
         &self,
         conversations: Vec<Conversation>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("save_channel_conversations", move |connection| {
             let transaction = connection.transaction()?;
             for conversation in conversations {
                 transaction.execute(
@@ -611,7 +726,7 @@ impl Database {
         preview: String,
         created_at: String,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("update_conversation_preview", move |connection| {
             let effective_preview = connection
                 .query_row(
                     "SELECT id,chat_id,sender_id,sender_name,body,created_at,is_mine,delivery_state,reactions_json,content_json,modified_at,is_important,is_urgent
@@ -634,7 +749,7 @@ impl Database {
     }
 
     pub async fn mark_conversation_read(&self, chat_id: String) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("mark_conversation_read", move |connection| {
             connection.execute(
                 "UPDATE conversations SET is_unread=0,is_unread_override=0 WHERE id=?1",
                 params![chat_id],
@@ -645,7 +760,7 @@ impl Database {
     }
 
     pub async fn mark_conversation_unread(&self, chat_id: String) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("mark_conversation_unread", move |connection| {
             connection.execute(
                 "UPDATE conversations SET is_unread=1,is_unread_override=1 WHERE id=?1",
                 params![chat_id],

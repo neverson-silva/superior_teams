@@ -1,3 +1,23 @@
+/// System-first UI font with explicit cross-platform fallbacks, matching the
+/// app's CSS-style preference order. GPUI's `.SystemUIFont` resolves to the
+/// native system UI face (including Apple's system font on macOS).
+pub fn application_ui_font() -> gpui::Font {
+    let mut font = gpui::font(".SystemUIFont");
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        [
+            "Segoe UI",
+            "Apple Color Emoji",
+            "Segoe UI Emoji",
+            "Segoe UI Web",
+            "sans-serif",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    ));
+    font
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeVariant {
     Dark,

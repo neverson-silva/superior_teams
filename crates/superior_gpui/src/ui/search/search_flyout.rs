@@ -1,6 +1,8 @@
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
-use gpui::{Context, FocusHandle, Render, Styled, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Animation, AnimationExt, Context, FocusHandle, Render, Styled, Window, div, prelude::*, px, rgb,
+};
 
 use crate::ui::{
     assets::fluent_icon,
@@ -17,8 +19,9 @@ pub enum SearchFlyoutIntent {
     SelectPersonSearch(String),
     OpenConversation(String),
     OpenMessage {
+        chat_id: String,
+        message_id: String,
         chat_title: String,
-        message_index: usize,
     },
     ShowAll(SearchCategory),
     PositiveFeedback,
@@ -32,6 +35,7 @@ pub struct SearchFlyoutView {
     pub open: bool,
     pub query: String,
     pub category: SearchCategory,
+    animation_generation: u64,
     pub people: Vec<PersonSearchResult>,
     pub recent_conversations: Vec<ConversationSearchResult>,
     pub message_results: Vec<MessageSearchResult>,
@@ -51,6 +55,7 @@ impl SearchFlyoutView {
             open: false,
             query: String::new(),
             category: SearchCategory::Messages,
+            animation_generation: 0,
             people: Vec::new(),
             recent_conversations: Vec::new(),
             message_results: Vec::new(),
@@ -75,26 +80,40 @@ impl SearchFlyoutView {
     pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query.clone();
         if !query.trim().is_empty() {
-            self.open = true;
+            self.update_open_state(true);
         }
         self.emit(SearchFlyoutIntent::SearchChanged(query));
         cx.notify();
     }
 
     pub fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.open = open;
+        self.update_open_state(open);
         cx.notify();
+    }
+
+    fn update_open_state(&mut self, open: bool) {
+        if open && !self.open {
+            self.animation_generation = self.animation_generation.wrapping_add(1);
+        }
+        self.open = open;
     }
 
     pub fn set_suggestions(
         &mut self,
         people: Vec<PersonSearchResult>,
         conversations: Vec<ConversationSearchResult>,
-        messages: Vec<MessageSearchResult>,
         cx: &mut Context<Self>,
     ) {
         self.people = people;
         self.recent_conversations = conversations;
+        cx.notify();
+    }
+
+    pub(crate) fn set_message_results(
+        &mut self,
+        messages: Vec<MessageSearchResult>,
+        cx: &mut Context<Self>,
+    ) {
         self.message_results = messages;
         cx.notify();
     }
@@ -131,7 +150,7 @@ impl SearchFlyoutView {
     ) {
         self.query = name.clone();
         self.category = SearchCategory::People;
-        self.open = false;
+        self.update_open_state(false);
         self.emit(SearchFlyoutIntent::SearchChanged(name));
         cx.notify();
     }
@@ -143,29 +162,31 @@ impl SearchFlyoutView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open = false;
+        self.update_open_state(false);
         self.emit(SearchFlyoutIntent::OpenConversation(title));
         cx.notify();
     }
 
     fn choose_message(
         &mut self,
+        chat_id: String,
+        message_id: String,
         chat_title: String,
-        message_index: usize,
         _: &gpui::ClickEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open = false;
+        self.update_open_state(false);
         self.emit(SearchFlyoutIntent::OpenMessage {
+            chat_id,
+            message_id,
             chat_title,
-            message_index,
         });
         cx.notify();
     }
 
     fn show_all(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.open = false;
+        self.update_open_state(false);
         self.emit(SearchFlyoutIntent::ShowAll(self.category));
         cx.notify();
     }
@@ -177,29 +198,19 @@ impl SearchFlyoutView {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape" {
-            self.open = false;
+            self.update_open_state(false);
             self.emit(SearchFlyoutIntent::Dismissed);
             cx.stop_propagation();
             cx.notify();
         }
     }
 
-    /// Qt `AppWindow.qml:3096` matches the concatenated
-    /// `body + " " + author + " " + chatTitle` through
-    /// `globalSearchTextMatches` (`AppWindow.qml:3558`), so a query may span
-    /// field boundaries.
     fn matching_messages(&self) -> Vec<MessageSearchResult> {
-        let query = self.query.trim().to_lowercase();
-        self.message_results
-            .iter()
-            .filter(|message| {
-                !query.is_empty()
-                    && format!("{} {} {}", message.body, message.author, message.chat_title)
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .cloned()
-            .collect()
+        if self.query.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.message_results.clone()
+        }
     }
 
     fn category_chip(
@@ -365,6 +376,7 @@ impl Render for SearchFlyoutView {
                                 .child(
                                     div()
                                         .size(px(36.))
+                                        .flex_none()
                                         .rounded_full()
                                         .flex()
                                         .items_center()
@@ -443,6 +455,7 @@ impl Render for SearchFlyoutView {
                                 .child(
                                     div()
                                         .size(px(28.))
+                                        .flex_none()
                                         .rounded_full()
                                         .flex()
                                         .items_center()
@@ -453,6 +466,7 @@ impl Render for SearchFlyoutView {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w(px(0.))
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.))
@@ -474,6 +488,7 @@ impl Render for SearchFlyoutView {
                                 .child(
                                     div()
                                         .text_size(px(11.))
+                                        .flex_none()
                                         .text_color(rgb(theme.muted))
                                         .child(row.date.clone()),
                                 ),
@@ -506,8 +521,9 @@ impl Render for SearchFlyoutView {
                 if self.category == SearchCategory::Messages {
                     for (index, row) in matching_messages.iter().enumerate() {
                         let theme = self.theme;
+                        let chat_id = row.chat_id.clone();
+                        let message_id = row.message_id.clone();
                         let chat_title = row.chat_title.clone();
-                        let message_index = row.message_index;
                         let content = div()
                             .w_full()
                             .h(px(57.))
@@ -518,6 +534,7 @@ impl Render for SearchFlyoutView {
                             .child(
                                 div()
                                     .size(px(32.))
+                                    .flex_none()
                                     .rounded_full()
                                     .flex()
                                     .items_center()
@@ -528,6 +545,7 @@ impl Render for SearchFlyoutView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
@@ -554,6 +572,7 @@ impl Render for SearchFlyoutView {
                             .child(
                                 div()
                                     .text_size(px(10.))
+                                    .flex_none()
                                     .text_color(rgb(theme.muted))
                                     .child(format!("{} {}", row.date, row.time)),
                             );
@@ -566,8 +585,9 @@ impl Render for SearchFlyoutView {
                                 .hover(|style| style.bg(rgb(theme.surface2)))
                                 .on_click(cx.listener(move |this, event, window, cx| {
                                     this.choose_message(
+                                        chat_id.clone(),
+                                        message_id.clone(),
                                         chat_title.clone(),
-                                        message_index,
                                         event,
                                         window,
                                         cx,
@@ -640,6 +660,16 @@ impl Render for SearchFlyoutView {
                         )),
                 )
             })
+            .with_animation(
+                ("search-flyout", self.animation_generation),
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(|progress| 1.0 - (1.0 - progress).powi(3)),
+                |element, progress| {
+                    element
+                        .opacity(progress)
+                        .top(px(38.0 + 8.0 * (1.0 - progress)))
+                },
+            )
             .into_any_element()
     }
 }

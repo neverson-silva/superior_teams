@@ -79,6 +79,236 @@ pub(super) fn normalize_chat_service_url(value: &str, expected: &str) -> Result<
     Ok(parsed.to_string())
 }
 
+pub(super) fn normalize_chat_service_catalog_url(
+    value: &str,
+    expected: &str,
+) -> Result<String, AppError> {
+    let expected = Url::parse(expected)
+        .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
+    let parsed = Url::parse(value)
+        .or_else(|_| expected.join(value.trim()))
+        .map_err(|_| AppError::new("teams_chat_cursor", "O cursor remoto do Teams é inválido."))?;
+    if !valid_chat_service_origin(&parsed) || parsed.origin() != expected.origin() {
+        return Err(AppError::new(
+            "teams_chat_cursor",
+            "O cursor não pertence à lista de conversas do Teams.",
+        ));
+    }
+
+    let expected_segments = path_segments(&expected);
+    let actual_segments = path_segments(&parsed);
+    let Some(expected_route) = conversation_route_index(&expected_segments) else {
+        return Err(AppError::new(
+            "teams_chat_url",
+            "O endereço da lista de conversas do Teams é inválido.",
+        ));
+    };
+    let Some(actual_route) = conversation_route_index(&actual_segments) else {
+        return Err(AppError::new(
+            "teams_chat_cursor",
+            "O cursor não pertence à lista de conversas do Teams.",
+        ));
+    };
+    let expected_user_index = expected_route + 1;
+    let actual_user_index = actual_route + 1;
+    if expected_segments.len() != actual_segments.len()
+        || !expected_segments
+            .iter()
+            .zip(&actual_segments)
+            .enumerate()
+            .all(|(index, (expected, actual))| {
+                index == expected_user_index || expected.eq_ignore_ascii_case(actual)
+            })
+        || !safe_chat_service_user_segment(&actual_segments[actual_user_index])
+    {
+        return Err(AppError::new(
+            "teams_chat_cursor",
+            "O cursor não pertence à lista de conversas do Teams.",
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+pub(super) fn chat_service_catalog_cursor_rejection_reason(
+    value: &str,
+    expected: &str,
+) -> &'static str {
+    let Ok(expected) = Url::parse(expected) else {
+        return "invalid_expected_url";
+    };
+    let Ok(parsed) = Url::parse(value).or_else(|_| expected.join(value.trim())) else {
+        return "invalid_url";
+    };
+    if !valid_chat_service_origin(&parsed) || parsed.origin() != expected.origin() {
+        return "origin_mismatch";
+    }
+    let expected_segments = path_segments(&expected);
+    let actual_segments = path_segments(&parsed);
+    let Some(expected_route) = conversation_route_index(&expected_segments) else {
+        return "invalid_expected_route";
+    };
+    let Some(actual_route) = conversation_route_index(&actual_segments) else {
+        return "conversation_route_missing";
+    };
+    let expected_user_index = expected_route + 1;
+    let actual_user_index = actual_route + 1;
+    if expected_segments.len() != actual_segments.len()
+        || !expected_segments
+            .iter()
+            .zip(&actual_segments)
+            .enumerate()
+            .all(|(index, (expected, actual))| {
+                index == expected_user_index || expected.eq_ignore_ascii_case(actual)
+            })
+    {
+        return "conversation_route_mismatch";
+    }
+    if !safe_chat_service_user_segment(&actual_segments[actual_user_index]) {
+        return "unsafe_user_segment";
+    }
+    "accepted"
+}
+
+// Catalog cursors are emitted by the authenticated ChatSvc response. ChatSvc
+// may identify the collection owner with an opaque service ID rather than the
+// Graph `/me` ID used by the client. Keep the cursor bound to the same origin
+// and exact collection route, allowing only that owner segment to vary.
+fn safe_chat_service_user_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 256
+        && segment != "."
+        && segment != ".."
+        && !segment
+            .chars()
+            .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+pub(super) fn chat_service_cursor_path_shape(value: &str, expected: &str) -> String {
+    let Ok(expected) = Url::parse(expected) else {
+        return "invalid".into();
+    };
+    let Ok(parsed) = Url::parse(value).or_else(|_| expected.join(value.trim())) else {
+        return "invalid".into();
+    };
+    path_segments(&parsed)
+        .iter()
+        .map(|segment| match segment.as_str() {
+            "api" | "csa" | "chatsvc" | "emea" | "v1" | "teams" | "users" | "me"
+            | "conversations" | "messages" => segment.as_str(),
+            _ => "*",
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(super) fn chat_service_cursor_user_id_shape(value: &str, expected: &str) -> &'static str {
+    let Ok(expected) = Url::parse(expected) else {
+        return "invalid";
+    };
+    let Ok(parsed) = Url::parse(value).or_else(|_| expected.join(value.trim())) else {
+        return "invalid";
+    };
+    let segments = path_segments(&parsed);
+    let Some(route) = conversation_route_index(&segments) else {
+        return "route_missing";
+    };
+    let Some(user_id) = segments.get(route + 1).map(String::as_str) else {
+        return "missing";
+    };
+    if user_id == "me" {
+        return "me_placeholder";
+    }
+    if user_id.starts_with("8:orgid:") {
+        return "orgid";
+    }
+    if uuid::Uuid::parse_str(user_id).is_ok() {
+        return "uuid";
+    }
+    if user_id.contains('@') {
+        return "mri";
+    }
+    "opaque"
+}
+
+fn valid_chat_service_origin(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let valid_host = host == "teams.cloud.microsoft"
+        || host == "teams.microsoft.com"
+        || host.ends_with(".teams.microsoft.com");
+    url.scheme() == "https"
+        && valid_host
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn path_segments(url: &Url) -> Vec<String> {
+    let mut segments = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8_lossy()
+                .to_ascii_lowercase()
+        })
+        .collect::<Vec<_>>();
+    while segments.last().is_some_and(String::is_empty) {
+        segments.pop();
+    }
+    segments
+}
+
+fn conversation_route_index(segments: &[String]) -> Option<usize> {
+    segments.windows(3).position(|parts| {
+        parts[0] == "users" && !parts[1].is_empty() && parts[2] == "conversations"
+    })
+}
+
+pub(super) fn chat_service_cursor_rejection_reason(value: &str, expected: &str) -> &'static str {
+    let Ok(expected) = Url::parse(expected) else {
+        return "invalid_expected_url";
+    };
+    let Ok(parsed) = Url::parse(value).or_else(|_| expected.join(value.trim())) else {
+        return "invalid_url";
+    };
+    if parsed.scheme() != "https" {
+        return "scheme_mismatch";
+    }
+    if parsed.host_str() != Some("teams.cloud.microsoft") {
+        return "host_mismatch";
+    }
+    if parsed.port().is_some() {
+        return "unexpected_port";
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return "embedded_credentials";
+    }
+    if parsed.path().eq_ignore_ascii_case(expected.path()) {
+        return "accepted";
+    }
+    if parsed
+        .path()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(expected.path().trim_end_matches('/'))
+    {
+        return "path_trailing_slash_only";
+    }
+    if parsed
+        .path()
+        .starts_with(&format!("{}/", expected.path().trim_end_matches('/')))
+    {
+        return "path_is_expected_route_child";
+    }
+    if expected
+        .path()
+        .starts_with(&format!("{}/", parsed.path().trim_end_matches('/')))
+    {
+        return "path_is_expected_route_parent";
+    }
+    "path_unrelated"
+}
+
 pub(super) fn chat_service_messages_route(chat_id: &str) -> Result<String, AppError> {
     let mut url = Url::parse(CHAT_SERVICE_ROOT)
         .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
@@ -100,6 +330,12 @@ pub(super) fn direct_chat_peer(chat_id: &str, current_user_id: &str) -> Option<S
     } else {
         None
     }
+}
+
+pub(super) fn is_self_direct_chat(chat_id: &str, current_user_id: &str) -> bool {
+    direct_chat_peer(chat_id, current_user_id)
+        .as_deref()
+        .is_some_and(|peer| same_user(peer, current_user_id))
 }
 
 pub(super) fn direct_chat_ids(chat_id: &str) -> Option<(&str, &str)> {
@@ -185,6 +421,12 @@ pub(super) fn map_chat_service_conversation(
         "group"
     };
     let direct = chat_type == "oneOnOne";
+    // Teams exposes its synthetic `48:notes` self chat through the Favorites
+    // folder. Some ChatSvc pages also include a `19:<me>_<me>@...` direct row;
+    // it is the same signed-in user and must not appear as a second chat.
+    if direct && is_self_direct_chat(&id, current_user_id) {
+        return None;
+    }
     // Keep a useful display name for a named peer even when the provider omits
     // that member's UUID. This is how the Tauri conversation mapper resolves
     // direct chats whose member projection is incomplete.
@@ -279,8 +521,11 @@ pub(super) fn map_chat_service_conversation(
             .collect::<Vec<_>>()
             .join(", "),
     });
+    // ChatSvc usually keeps the configured picture under threadProperties,
+    // while some catalog responses expose it at the conversation root.
     let avatar_photo_ref = properties["picture"]
         .as_str()
+        .or_else(|| value["picture"].as_str())
         .map(str::trim)
         .filter(|picture| {
             !picture.is_empty() && picture.len() <= 4096 && !picture.chars().any(char::is_control)
@@ -296,6 +541,7 @@ pub(super) fn map_chat_service_conversation(
         is_active_meeting: None,
         chat_type: chat_type.to_owned(),
         is_unread: None,
+        muted: false,
         avatar_members: participants,
         has_custom_avatar: avatar_photo_ref.is_some(),
         avatar_photo_ref,
@@ -355,6 +601,177 @@ pub(super) fn chat_service_timestamp(value: Option<&Value>) -> Option<String> {
                 .map(|date| date.with_timezone(&Utc))
         })
         .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn chat_service_value_ci<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+fn chat_service_array(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Array(items) => Some(items.clone()),
+        Value::String(serialized) => serde_json::from_str::<Value>(serialized)
+            .ok()?
+            .as_array()
+            .cloned(),
+        _ => None,
+    }
+}
+
+fn chat_service_reaction_glyph(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (key, tone) = value
+        .rsplit_once("-tone")
+        .map(|(key, tone)| (key, tone.parse::<u8>().ok()))
+        .unwrap_or((value, None));
+    let glyph = match key.to_ascii_lowercase().as_str() {
+        "like" | "yes" | "👍" => "👍",
+        "heart" | "rainbowheart2" | "cactuslove" | "❤️" | "❤" => "❤️",
+        "laugh" | "cwl" | "😂" => "😂",
+        "surprised" | "😮" => "😮",
+        "sad" | "cry" | "😢" => "😢",
+        "angry" | "😠" => "😠",
+        _ => return None,
+    };
+    let tone_marker = match (glyph, tone) {
+        ("👍", Some(1)) => "🏻",
+        ("👍", Some(2)) => "🏼",
+        ("👍", Some(3)) => "🏽",
+        ("👍", Some(4)) => "🏾",
+        ("👍", Some(5)) => "🏿",
+        _ => "",
+    };
+    Some(format!("{glyph}{tone_marker}"))
+}
+
+fn chat_service_person(value: &Value) -> Option<ReactionPerson> {
+    let id = chat_service_value_ci(value, "mri")
+        .or_else(|| chat_service_value_ci(value, "id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let display_name = chat_service_value_ci(value, "displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    Some(ReactionPerson {
+        id,
+        display_name,
+        reacted_at: None,
+    })
+}
+
+fn add_chat_service_reaction(
+    reactions: &mut Vec<MessageReaction>,
+    reaction_type: String,
+    person: Option<ReactionPerson>,
+    count: u32,
+    current_user_id: &str,
+) {
+    if count == 0 {
+        return;
+    }
+    let index = reactions
+        .iter()
+        .position(|reaction| reaction.reaction_type == reaction_type);
+    let index = index.unwrap_or_else(|| {
+        reactions.push(MessageReaction {
+            reaction_type: reaction_type.clone(),
+            count: 0,
+            is_mine: false,
+            custom_content_id: None,
+            display_name: None,
+            people: Vec::new(),
+        });
+        reactions.len() - 1
+    });
+    let reaction = &mut reactions[index];
+    if let Some(person) = person {
+        if reaction
+            .people
+            .iter()
+            .any(|existing| same_user(&existing.id, &person.id))
+        {
+            return;
+        }
+        reaction.is_mine |= same_user(&person.id, current_user_id);
+        reaction.people.push(person);
+    }
+    reaction.count = reaction.count.saturating_add(count);
+}
+
+fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<MessageReaction> {
+    let properties = chat_service_value_ci(value, "properties");
+    let graph_reactions = chat_service_value_ci(value, "reactions")
+        .filter(|reactions| !reactions.is_null())
+        .or_else(|| {
+            properties
+                .and_then(|properties| chat_service_value_ci(properties, "reactions"))
+                .filter(|reactions| !reactions.is_null())
+        });
+    let mut reactions = Vec::new();
+
+    if let Some(items) = graph_reactions.and_then(chat_service_array) {
+        for item in items {
+            let Some(reaction_type) = chat_service_value_ci(&item, "reactionType")
+                .and_then(Value::as_str)
+                .and_then(chat_service_reaction_glyph)
+            else {
+                continue;
+            };
+            let identity = chat_service_value_ci(&item, "user");
+            let identity = identity
+                .and_then(|user| chat_service_value_ci(user, "user"))
+                .or(identity);
+            let mut person = identity.and_then(chat_service_person);
+            if let Some(person) = person.as_mut() {
+                person.reacted_at = chat_service_value_ci(&item, "createdDateTime")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            add_chat_service_reaction(&mut reactions, reaction_type, person, 1, current_user_id);
+        }
+        return reactions;
+    }
+
+    let emotions = properties
+        .and_then(|properties| chat_service_value_ci(properties, "emotions"))
+        .or_else(|| chat_service_value_ci(value, "emotions"));
+    for emotion in emotions.and_then(chat_service_array).unwrap_or_default() {
+        let Some(reaction_type) = chat_service_value_ci(&emotion, "key")
+            .and_then(Value::as_str)
+            .and_then(chat_service_reaction_glyph)
+        else {
+            continue;
+        };
+        let users = chat_service_value_ci(&emotion, "users")
+            .and_then(chat_service_array)
+            .unwrap_or_default();
+        if users.is_empty() {
+            let count = chat_service_value_ci(&emotion, "count")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+                .min(u32::MAX as u64) as u32;
+            add_chat_service_reaction(&mut reactions, reaction_type, None, count, current_user_id);
+        } else {
+            for user in users {
+                add_chat_service_reaction(
+                    &mut reactions,
+                    reaction_type.clone(),
+                    chat_service_person(&user),
+                    1,
+                    current_user_id,
+                );
+            }
+        }
+    }
+    reactions
 }
 
 pub(super) fn map_chat_service_message(
@@ -436,7 +853,7 @@ pub(super) fn map_chat_service_message(
         read_receipt_state: None,
         is_important: value["properties"]["importance"].as_str() == Some("high"),
         is_urgent: value["properties"]["importance"].as_str() == Some("urgent"),
-        reactions: Vec::new(),
+        reactions: chat_service_message_reactions(value, current_user_id),
         content,
         modified_at: chat_service_timestamp(value.get("lasteditedtime")),
     })
@@ -447,6 +864,20 @@ pub(super) fn auth_app_error(error: AuthError) -> AppError {
 }
 
 pub(super) fn account_database_path(account_id: &str) -> Result<PathBuf, AppError> {
+    // Keep first-login startup captures isolated from the user's real account
+    // database. This override is available only while opt-in tracing is on.
+    if crate::startup_trace::enabled()
+        && let Some(root) = std::env::var_os("SUPERIOR_TEAMS_STARTUP_TRACE_DATA_DIR")
+    {
+        let root = PathBuf::from(root);
+        std::fs::create_dir_all(&root).map_err(|_| {
+            AppError::new(
+                "local_store_path",
+                "Não foi possível criar o diretório de dados local.",
+            )
+        })?;
+        return Ok(root.join(account_database_filename(account_id)));
+    }
     let directories = crate::infrastructure::local::app_dirs().ok_or_else(|| {
         AppError::new(
             "local_store_path",

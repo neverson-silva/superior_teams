@@ -65,16 +65,8 @@ impl Database {
     }
 
     pub async fn save_graph_messages(&self, messages: Vec<Message>) -> Result<(), AppError> {
-        self.run(move |connection| {
-            let transaction = connection.transaction()?;
-            for message in messages {
-                ensure_conversation_parent(&transaction, &message.chat_id)?;
-                insert_graph_message(&transaction, &message)?;
-            }
-            transaction.commit()?;
-            Ok(())
-        })
-        .await
+        let prepared: Vec<_> = messages.into_iter().map(prepare_message_insert).collect();
+        insert_prepared_chunks(self, "save_graph_messages", prepared).await
     }
 
     pub async fn save_chat_message_page(
@@ -83,25 +75,25 @@ impl Database {
         messages: Vec<Message>,
         next_link: Option<String>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
-            let transaction = connection.transaction()?;
-            ensure_conversation_parent(&transaction, &chat_id)?;
-            for mut message in messages {
-                // The requested conversation owns the page. Keep the foreign key
-                // aligned with that key even if a provider omits its conversation ID.
+        let prepared: Vec<_> = messages
+            .into_iter()
+            .map(|mut message| {
                 message.chat_id.clone_from(&chat_id);
-                insert_graph_message(&transaction, &message)?;
-            }
-            transaction.execute(
+                prepare_message_insert(message)
+            })
+            .collect();
+        insert_prepared_chunks(self, "save_chat_message_page", prepared).await?;
+        self.run_named("save_chat_message_page", move |connection| {
+            connection.execute(
                 "INSERT INTO conversation_sync(chat_id,older_next_link,last_sync_at,older_pagination_initialized)
                  VALUES(?1,?2,?3,1)
                  ON CONFLICT(chat_id) DO UPDATE SET older_next_link=excluded.older_next_link,
                  last_sync_at=excluded.last_sync_at,older_pagination_initialized=1",
                 params![chat_id, next_link, chrono::Utc::now().to_rfc3339()],
             )?;
-            transaction.commit()?;
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn save_older_chat_message_page(
@@ -110,14 +102,16 @@ impl Database {
         messages: Vec<Message>,
         next_link: Option<String>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
-            let transaction = connection.transaction()?;
-            ensure_conversation_parent(&transaction, &chat_id)?;
-            for mut message in messages {
+        let prepared: Vec<_> = messages
+            .into_iter()
+            .map(|mut message| {
                 message.chat_id.clone_from(&chat_id);
-                insert_graph_message(&transaction, &message)?;
-            }
-            transaction.execute(
+                prepare_message_insert(message)
+            })
+            .collect();
+        insert_prepared_chunks(self, "save_older_chat_message_page", prepared).await?;
+        self.run_named("save_older_chat_message_page", move |connection| {
+            connection.execute(
                 "INSERT INTO conversation_sync(chat_id,older_next_link,older_pagination_initialized)
                  VALUES(?1,?2,1)
                  ON CONFLICT(chat_id) DO UPDATE SET
@@ -125,7 +119,6 @@ impl Database {
                     older_pagination_initialized=1",
                 params![chat_id, next_link],
             )?;
-            transaction.commit()?;
             Ok(())
         })
         .await
@@ -137,7 +130,7 @@ impl Database {
         parent_message_id: String,
         replies: Vec<ChannelReply>,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("save_channel_replies", move |connection| {
             let transaction = connection.transaction()?;
             ensure_channel_thread_parent(&transaction, &channel_history_id, &parent_message_id)?;
             for reply in replies {
@@ -367,7 +360,7 @@ impl Database {
     }
 
     pub async fn apply_message_change(&self, message: Message) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("apply_message_change", move |connection| {
             let transaction = connection.transaction()?;
             if !insert_graph_message(&transaction, &message)? {
                 return Ok(());
@@ -395,7 +388,7 @@ impl Database {
         chat_id: String,
         limit: usize,
     ) -> Result<MessagePage, AppError> {
-        self.run(move |connection| {
+        self.run_named("latest_messages", move |connection| {
             let limit = limit.clamp(1, 100) as i64;
             let sql = format!(
                 "SELECT m.id,m.chat_id,m.sender_id,m.sender_name,m.body,m.created_at,m.is_mine,m.delivery_state,m.reactions_json,m.content_json,m.modified_at,m.is_important,m.is_urgent
@@ -448,7 +441,7 @@ impl Database {
         before_id: String,
         limit: usize,
     ) -> Result<MessagePage, AppError> {
-        self.run(move |connection| {
+        self.run_named("messages_before", move |connection| {
             let limit = limit.clamp(1, 100) as i64;
             let sql = format!(
                 "SELECT m.id,m.chat_id,m.sender_id,m.sender_name,m.body,m.created_at,m.is_mine,m.delivery_state,m.reactions_json,m.content_json,m.modified_at,m.is_important,m.is_urgent
@@ -477,7 +470,7 @@ impl Database {
         after_id: String,
         limit: usize,
     ) -> Result<(Vec<Message>, bool), AppError> {
-        self.run(move |connection| {
+        self.run_named("messages_after", move |connection| {
             let limit = limit.clamp(1, 100) as i64;
             let sql = format!(
                 "SELECT m.id,m.chat_id,m.sender_id,m.sender_name,m.body,m.created_at,m.is_mine,m.delivery_state,m.reactions_json,m.content_json,m.modified_at,m.is_important,m.is_urgent
@@ -546,7 +539,7 @@ impl Database {
     }
 
     pub async fn insert_pending_message(&self, message: Message) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("insert_pending_message", move |connection| {
             let transaction = connection.transaction()?;
             ensure_conversation_parent(&transaction, &message.chat_id)?;
             insert_graph_message(&transaction, &message)?;
@@ -561,7 +554,7 @@ impl Database {
         local_id: String,
         sent: Message,
     ) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("reconcile_sent_message", move |connection| {
             let transaction = connection.transaction()?;
             ensure_conversation_parent(&transaction, &sent.chat_id)?;
             transaction.execute(
@@ -577,7 +570,7 @@ impl Database {
     }
 
     pub async fn mark_message_failed(&self, chat_id: String, id: String) -> Result<(), AppError> {
-        self.run(move |connection| {
+        self.run_named("mark_message_failed", move |connection| {
             connection.execute(
                 "UPDATE messages SET delivery_state='failed' WHERE chat_id=?1 AND id=?2",
                 params![chat_id, id],

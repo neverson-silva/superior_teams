@@ -7,13 +7,23 @@ use std::sync::Arc;
 /// GPUI's text style has no tracking property. Keep GPUI's platform font,
 /// shaping and paint path, adjusting only the advances of its glyph clusters.
 pub(super) fn label(text: SharedString, color: u32, size: f32, tracking: f32) -> impl IntoElement {
+    label_with_weight(text, color, size, tracking, FontWeight::SEMIBOLD)
+}
+
+pub(crate) fn label_with_weight(
+    text: SharedString,
+    color: u32,
+    size: f32,
+    tracking: f32,
+    weight: FontWeight,
+) -> impl IntoElement {
     let size = px(size);
     let tracking = px(tracking);
     canvas(
         move |bounds, window, _| {
             let text_system = window.text_system();
             let mut font = window.text_style().font();
-            font.weight = FontWeight::SEMIBOLD;
+            font.weight = weight;
             let shape = |text: SharedString| {
                 let mut line = text_system.shape_line(
                     text.clone(),

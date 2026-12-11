@@ -42,11 +42,23 @@ pub trait BufferedAudioPlaybackSessionPort: ManagedMediaSessionPort {
     type Buffer<'a>
     where
         Self: 'a;
-    type AcquireError;
+    type AcquireError: std::fmt::Display;
 
     fn playback_format(&self) -> AudioFormat;
     fn maximum_frames_per_buffer(&self) -> usize;
     fn try_acquire_buffer(&self) -> Result<Self::Buffer<'_>, Self::AcquireError>;
+    fn is_acquire_backpressure(error: &Self::AcquireError) -> bool;
+    fn playback_frames_played(&self) -> u64;
+}
+
+/// A writable lease over one bounded native playback buffer.
+pub trait AudioPlaybackBufferPort {
+    type SubmitError: std::fmt::Display;
+
+    fn samples_mut(&mut self) -> &mut [f32];
+    fn maximum_frames_per_channel(&self) -> usize;
+    fn submit(self, frames_per_channel: usize) -> Result<(), Self::SubmitError>;
+    fn is_submit_backpressure(error: &Self::SubmitError) -> bool;
 }
 
 /// Playback using an interleaved block supplied by the caller.

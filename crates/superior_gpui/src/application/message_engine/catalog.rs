@@ -11,6 +11,27 @@ impl<R: MessageRemote> MessageEngine<R> {
         Ok(page)
     }
 
+    pub async fn list_all_cached_chats(&self) -> Result<Vec<Conversation>, AppError> {
+        let mut conversations = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let page = self
+                .database
+                .list_conversations_page(offset, PAGE_SIZE)
+                .await?;
+            let page_len = page.items.len();
+            if page_len == 0 {
+                break;
+            }
+            conversations.extend(page.items);
+            offset = offset.saturating_add(page_len);
+            if !page.has_more {
+                break;
+            }
+        }
+        Ok(conversations)
+    }
+
     pub async fn list_cached_meeting_chats(
         &self,
         offset: usize,
@@ -40,7 +61,9 @@ impl<R: MessageRemote> MessageEngine<R> {
         priority_id: Option<String>,
         limit: usize,
     ) -> Result<(Vec<String>, bool), AppError> {
-        self.database.cached_chat_id_batch(after_id, priority_id, limit).await
+        self.database
+            .cached_chat_id_batch(after_id, priority_id, limit)
+            .await
     }
 
     pub async fn cached_chat(&self, chat_id: String) -> Result<Option<Conversation>, AppError> {
@@ -376,7 +399,17 @@ impl<R: MessageRemote> MessageEngine<R> {
                 // catalog. Keep the same rule here, even if an obsolete local
                 // hidden-chat record exists for this synthetic row.
                 if id == "48:notes" {
-                    chats.push(Conversation {
+                    // This synthetic row has no catalog lastMessagePreview.
+                    // Sync its bounded recent page when needed, then project
+                    // the local latest message so the sidebar can show the
+                    // same preview as an ordinary chat.
+                    if allow_remote && let Err(error) = self.sync_chat_if_due(id.clone()).await {
+                        eprintln!(
+                            "[chat-sections] self-chat preview sync failed code={}",
+                            error.code
+                        );
+                    }
+                    let mut self_chat = Conversation {
                         id: id.clone(),
                         title: "⟪i18n:top-bar.microsoftAccount⟫".into(),
                         preview: String::new(),
@@ -386,11 +419,20 @@ impl<R: MessageRemote> MessageEngine<R> {
                         is_active_meeting: None,
                         chat_type: "oneOnOne".into(),
                         is_unread: None,
+                        muted: false,
                         avatar_members: Vec::new(),
                         has_custom_avatar: false,
                         avatar_photo_ref: None,
                         activity_moves_chat: None,
-                    });
+                    };
+                    if let Ok(page) = self.local_latest_page(id.clone()).await
+                        && let Some(message) = page.items.last()
+                    {
+                        self_chat.preview = message.sidebar_preview();
+                        self_chat.last_message_at = Some(message.created_at.clone());
+                        self_chat.effective_activity_at = Some(message.created_at.clone());
+                    }
+                    chats.push(self_chat);
                     continue;
                 }
                 // Section snapshots can outlive the chat-list catalog. Hidden

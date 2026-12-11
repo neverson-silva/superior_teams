@@ -56,7 +56,8 @@ impl SearchCategory {
 
 #[derive(Clone, Debug, Default)]
 pub struct MessageSearchResult {
-    pub message_index: usize,
+    pub chat_id: String,
+    pub message_id: String,
     pub chat_title: String,
     pub author: String,
     pub body: String,
@@ -135,9 +136,11 @@ pub enum SearchIntent {
         before: String,
     },
     OpenMessage {
+        chat_id: String,
+        message_id: String,
         chat_title: String,
-        message_index: usize,
     },
+    MessagePage(usize),
     OpenPerson {
         display_name: String,
     },
@@ -171,6 +174,9 @@ pub struct GlobalSearchPageView {
     pub after_filter: String,
     pub before_filter: String,
     pub results: SearchResults,
+    message_page_offset: usize,
+    next_message_page: Option<usize>,
+    message_search_issue: Option<gpui::SharedString>,
     pub last_intent: Option<SearchIntent>,
     intent_handler: Option<Rc<dyn Fn(SearchIntent)>>,
     sender_input: Entity<TeamTextField>,
@@ -278,6 +284,9 @@ impl GlobalSearchPageView {
             after_filter: String::new(),
             before_filter: String::new(),
             results: SearchResults::default(),
+            message_page_offset: 0,
+            next_message_page: None,
+            message_search_issue: None,
             last_intent: None,
             intent_handler: None,
             sender_input,
@@ -305,6 +314,29 @@ impl GlobalSearchPageView {
 
     pub fn set_results(&mut self, results: SearchResults, cx: &mut Context<Self>) {
         self.results = results;
+        cx.notify();
+    }
+
+    pub(crate) fn set_message_page(
+        &mut self,
+        items: Vec<MessageSearchResult>,
+        offset: usize,
+        next: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.results.messages = items;
+        self.message_page_offset = offset;
+        self.next_message_page = next;
+        self.message_search_issue = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_message_search_issue(
+        &mut self,
+        issue: gpui::SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.message_search_issue = Some(issue);
         cx.notify();
     }
 
@@ -350,23 +382,6 @@ impl GlobalSearchPageView {
         !query.is_empty() && value.to_lowercase().contains(&query)
     }
 
-    fn matches_message(&self, message: &MessageSearchResult) -> bool {
-        let query_matches = self.matches_text(&message.body)
-            || self.matches_text(&message.author)
-            || self.matches_text(&message.chat_title);
-        let sender = self.sender_filter.trim();
-        let sender_matches = sender.is_empty()
-            || message
-                .author
-                .to_lowercase()
-                .contains(&sender.to_lowercase());
-        let after_matches =
-            self.after_filter.is_empty() || message.date.as_str() >= self.after_filter.as_str();
-        let before_matches =
-            self.before_filter.is_empty() || message.date.as_str() <= self.before_filter.as_str();
-        query_matches && sender_matches && after_matches && before_matches
-    }
-
     fn group_result_count(&self) -> usize {
         self.results
             .conversations
@@ -376,12 +391,7 @@ impl GlobalSearchPageView {
     }
 
     fn counts(&self) -> [usize; 7] {
-        let message_count = self
-            .results
-            .messages
-            .iter()
-            .filter(|row| self.matches_message(row))
-            .count();
+        let message_count = self.results.messages.len();
         let people_count = self
             .results
             .people
@@ -888,7 +898,9 @@ impl Render for GlobalSearchPageView {
                         )
                     })
                     .when(
-                        counts[0] > 0
+                        (counts[0] > 0
+                            || self.message_page_offset > 0
+                            || self.message_search_issue.is_some())
                             && matches!(
                                 self.category,
                                 SearchCategory::All | SearchCategory::Messages
@@ -899,13 +911,7 @@ impl Render for GlobalSearchPageView {
                                 "Mensagens",
                                 8.,
                             ));
-                            for (index, row) in self
-                                .results
-                                .messages
-                                .iter()
-                                .filter(|row| self.matches_message(row))
-                                .enumerate()
-                            {
+                            for (index, row) in self.results.messages.iter().enumerate() {
                                 let theme = self.theme;
                                 let content = div()
                                     .w_full()
@@ -975,7 +981,12 @@ impl Render for GlobalSearchPageView {
                                                                 &row.author,
                                                             )),
                                                     )
-                                                    .child(self.highlighted_body(&row.body)),
+                                                    .child(self.highlighted_body(
+                                                        &localize_backend_text(
+                                                            self.locale,
+                                                            &row.body,
+                                                        ),
+                                                    )),
                                             )
                                             .when(row.has_attachment, |this| {
                                                 this.child(fluent_icon(
@@ -986,10 +997,39 @@ impl Render for GlobalSearchPageView {
                                             }),
                                     );
                                 let intent = SearchIntent::OpenMessage {
+                                    chat_id: row.chat_id.clone(),
+                                    message_id: row.message_id.clone(),
                                     chat_title: row.chat_title.clone(),
-                                    message_index: row.message_index,
                                 };
                                 this = this.child(self.intent_row(intent, content, index, cx));
+                            }
+                            if let Some(issue) = &self.message_search_issue {
+                                this = this.child(
+                                    div().text_color(rgb(self.theme.muted)).child(issue.clone()),
+                                );
+                            }
+                            if self.message_page_offset > 0 {
+                                let previous = self.message_page_offset.saturating_sub(
+                                    crate::application::message_engine::GLOBAL_SEARCH_PAGE_SIZE,
+                                );
+                                this = this.child(self.intent_row(
+                                    SearchIntent::MessagePage(previous),
+                                    div().child(tr(self.locale, "search.global.back", "Voltar")),
+                                    self.results.messages.len(),
+                                    cx,
+                                ));
+                            }
+                            if let Some(next) = self.next_message_page {
+                                this = this.child(self.intent_row(
+                                    SearchIntent::MessagePage(next),
+                                    div().child(tr(
+                                        self.locale,
+                                        "search.global.loadMore",
+                                        "Carregar mais mensagens",
+                                    )),
+                                    self.results.messages.len() + 1,
+                                    cx,
+                                ));
                             }
                             this
                         },

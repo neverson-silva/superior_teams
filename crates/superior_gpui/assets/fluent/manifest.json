@@ -431,7 +431,9 @@
         "CalendarAddRegular-dark.svg",
         "CalendarAddRegular-muted.svg",
         "CalendarAddRegular-light.svg",
-        "CalendarAddRegular-brand.svg"
+        "CalendarAddRegular-brand.svg",
+        "CalendarAddRegular-black.svg",
+        "CalendarAddRegular-white.svg"
       ],
       "usedBy": [
         "features/calendar/CalendarEventContextMenu.tsx"
@@ -755,7 +757,9 @@
         "ChevronDownRegular-dark.svg",
         "ChevronDownRegular-muted.svg",
         "ChevronDownRegular-light.svg",
-        "ChevronDownRegular-brand.svg"
+        "ChevronDownRegular-brand.svg",
+        "ChevronDownRegular-black.svg",
+        "ChevronDownRegular-white.svg"
       ],
       "usedBy": [
         "features/chat/ChatScreen.tsx",
@@ -832,6 +836,18 @@
         "features/chat/UserProfileHoverCard.tsx",
         "features/search/MessageSearch.tsx",
         "features/teams/TeamSidebar.tsx"
+      ]
+    },
+    {
+      "name": "ChevronUpRegular",
+      "source": "@fluentui/react-icons@2.0.347",
+      "viewBox": "0 0 20 20",
+      "variants": [
+        "ChevronUpRegular-black.svg",
+        "ChevronUpRegular-white.svg"
+      ],
+      "usedBy": [
+        "features/calendar/CalendarScreen.tsx"
       ]
     },
     {
@@ -1199,6 +1215,21 @@
       ],
       "usedBy": [
         "features/chat/TeamsFluentIcon.tsx"
+      ]
+    },
+    {
+      "name": "EyeRegular",
+      "source": "@fluentui/react-icons@2.0.347",
+      "viewBox": "0 0 20 20",
+      "variants": [
+        "EyeRegular-dark.svg",
+        "EyeRegular-muted.svg",
+        "EyeRegular-light.svg",
+        "EyeRegular-brand.svg"
+      ],
+      "usedBy": [
+        "features/chat/ChatScreen.tsx",
+        "qml/chat/MessageDeliveryStatus.qml"
       ]
     },
     {
@@ -2705,21 +2736,6 @@
       ],
       "usedBy": [
         "features/chat/TeamsFluentIcon.tsx"
-      ]
-    },
-    {
-      "name": "EyeRegular",
-      "source": "@fluentui/react-icons@2.0.347",
-      "viewBox": "0 0 20 20",
-      "variants": [
-        "EyeRegular-dark.svg",
-        "EyeRegular-muted.svg",
-        "EyeRegular-light.svg",
-        "EyeRegular-brand.svg"
-      ],
-      "usedBy": [
-        "features/chat/ChatScreen.tsx",
-        "qml/chat/MessageDeliveryStatus.qml"
       ]
     }
   ],

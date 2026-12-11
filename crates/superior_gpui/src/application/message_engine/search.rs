@@ -1,6 +1,67 @@
 use super::*;
 
+pub const CONVERSATION_SEARCH_PAGE_SIZE: usize = 20;
+pub const GLOBAL_SEARCH_PAGE_SIZE: usize = 25;
+
 impl<R: MessageRemote> MessageEngine<R> {
+    pub async fn search_cached_conversation_messages(
+        &self,
+        chat_id: String,
+        query: String,
+        offset: usize,
+        filters: ConversationMessageSearchFilters,
+    ) -> Result<ConversationMessageSearchPage, AppError> {
+        let mut items = self
+            .database
+            .search_messages_in_chat(
+                chat_id,
+                query,
+                CONVERSATION_SEARCH_PAGE_SIZE + 1,
+                offset,
+                filters,
+            )
+            .await?;
+        let has_more = items.len() > CONVERSATION_SEARCH_PAGE_SIZE;
+        items.truncate(CONVERSATION_SEARCH_PAGE_SIZE);
+        Ok(ConversationMessageSearchPage {
+            items,
+            next_offset: has_more.then_some(offset.saturating_add(CONVERSATION_SEARCH_PAGE_SIZE)),
+            has_more_history: false,
+        })
+    }
+
+    pub async fn search_cached_global_messages(
+        &self,
+        query: String,
+        offset: usize,
+        filters: ConversationMessageSearchFilters,
+    ) -> Result<
+        (
+            Vec<crate::domain::search::GlobalSearchMessageResult>,
+            Option<usize>,
+        ),
+        AppError,
+    > {
+        let mut rows = self
+            .database
+            .search_global_cached_messages(
+                query,
+                "messages".into(),
+                offset,
+                GLOBAL_SEARCH_PAGE_SIZE + 1,
+                filters.sender,
+                filters.after,
+                filters.before,
+                None,
+            )
+            .await?;
+        let next_offset = (rows.len() > GLOBAL_SEARCH_PAGE_SIZE)
+            .then_some(offset.saturating_add(GLOBAL_SEARCH_PAGE_SIZE))
+            .filter(|offset| *offset <= 10_000);
+        rows.truncate(GLOBAL_SEARCH_PAGE_SIZE);
+        Ok((rows, next_offset))
+    }
+
     pub async fn search_chat_messages(
         &self,
         query: String,
@@ -54,7 +115,7 @@ impl<R: MessageRemote> MessageEngine<R> {
             ));
         }
 
-        const RESULT_PAGE_SIZE: usize = 20;
+        const RESULT_PAGE_SIZE: usize = CONVERSATION_SEARCH_PAGE_SIZE;
         const MAX_OLDER_PAGES_PER_SEARCH: usize = 12;
         // Ask the local database for the requested result page plus one sentinel. OFFSET
         // keeps result pagination independent from the bounded older-history

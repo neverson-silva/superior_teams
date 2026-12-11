@@ -86,7 +86,9 @@ impl WindowRole {
             // GPUI 0.3.0 creates an NSPanel for Floating, which its macOS window
             // enumeration does not report as a main window. Keep these windows
             // listable; native_window still applies their topmost and modal policy.
-            (Self::Splash | Self::Authentication, WindowPlatform::MacOs) => WindowKind::Normal,
+            (Self::Splash | Self::Authentication | Self::MeetingPrejoin, WindowPlatform::MacOs) => {
+                WindowKind::Normal
+            }
             (Self::Main, _) => WindowKind::Normal,
             (Self::Splash, _) => WindowKind::PopUp,
             (
@@ -162,6 +164,16 @@ impl WindowRole {
                         Ok(Ok(())) => {}
                     }
                 }
+            }
+        });
+    }
+
+    /// Reapply the existing owner and modality policy while changing the
+    /// native topmost hint for a window menu action.
+    pub fn set_topmost(self, window: &mut Window, topmost: bool, cx: &mut App) {
+        window.defer(cx, move |window, _cx| {
+            if let Err(error) = native_window::set_topmost(window, topmost) {
+                eprintln!("Could not update topmost state for {self:?}: {error}");
             }
         });
     }

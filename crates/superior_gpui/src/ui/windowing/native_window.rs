@@ -1,6 +1,151 @@
 //! Platform window behavior layered onto windows owned by GPUI 0.3.0.
 
-use gpui::Window;
+use gpui::{DisplayId, Window};
+
+/// Returns whether a GPUI display is an integrated panel when the platform
+/// exposes that distinction. Unknown platforms deliberately return `None` so
+/// callers can choose a conservative restored size.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_builtin_display(display_id: Option<DisplayId>) -> Option<bool> {
+    let display_id = display_id?;
+    let display_id = u64::from(display_id) as u32;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayIsBuiltin(display: u32) -> u32;
+    }
+
+    // GPUI's macOS DisplayId is the CGDirectDisplayID obtained from NSScreen.
+    Some(unsafe { CGDisplayIsBuiltin(display_id) != 0 })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_builtin_display(_: Option<DisplayId>) -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel, NSView};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = HasWindowHandle::window_handle(window).map_err(|err| err.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("expected an AppKit window handle".into());
+    };
+    // SAFETY: GPUI returns its live NSView on AppKit's thread.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let native = view.window().ok_or("GPUI view has no AppKit window")?;
+    native.setLevel(if topmost {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        },
+    };
+
+    let handle = HasWindowHandle::window_handle(window).map_err(|err| err.to_string())?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return Err("expected a Win32 window handle".into());
+    };
+    // SAFETY: This GPUI HWND is live and the call is made on its UI thread.
+    let success = unsafe {
+        SetWindowPos(
+            handle.hwnd.get() as HWND,
+            if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_topmost(window: &Window, topmost: bool) -> Result<(), String> {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask},
+        wrapper::ConnectionExt as _,
+        xcb_ffi::XCBConnection,
+    };
+
+    let display = window.display_handle().map_err(|err| err.to_string())?;
+    let RawDisplayHandle::Xcb(display) = display.as_raw() else {
+        // GPUI 0.3.0 does not expose an xdg_toplevel handle on Wayland.
+        return Ok(());
+    };
+    let handle = HasWindowHandle::window_handle(window).map_err(|err| err.to_string())?;
+    let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+        return Err("expected an XCB window handle".into());
+    };
+    let Some(raw_connection) = display.connection else {
+        return Err("GPUI did not provide its XCB connection".into());
+    };
+    // SAFETY: This wrapper only sends requests through GPUI's borrowed connection.
+    let connection =
+        unsafe { XCBConnection::from_raw_xcb_connection(raw_connection.as_ptr(), false) }
+            .map_err(|err| err.to_string())?;
+    let screen = connection
+        .setup()
+        .roots
+        .get(display.screen as usize)
+        .ok_or("invalid X11 screen")?;
+    let above = connection
+        .intern_atom(false, b"_NET_WM_STATE_ABOVE")
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?
+        .atom;
+    let state = connection
+        .intern_atom(false, b"_NET_WM_STATE")
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| err.to_string())?
+        .atom;
+    let event = ClientMessageEvent::new(
+        32,
+        handle.window.get(),
+        state,
+        [if topmost { 1 } else { 0 }, above, 0, 1, 0],
+    );
+    connection
+        .send_event(
+            false,
+            screen.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )
+        .map_err(|err| err.to_string())?
+        .check()
+        .map_err(|err| err.to_string())?;
+    connection.flush().map_err(|err| err.to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub(super) fn set_topmost(_: &Window, _: bool) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(target_os = "windows")]
 thread_local! {

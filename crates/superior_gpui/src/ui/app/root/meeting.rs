@@ -3,6 +3,13 @@ use super::*;
 impl AppRoot {
     pub(super) fn handle_meeting(&mut self, action: MeetingViewAction, cx: &mut Context<Self>) {
         match action {
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::SetWindowTopmost(enabled)) => {
+                if let Some(handle) = self.meeting_prejoin_window {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        WindowRole::MeetingPrejoin.set_topmost(window, enabled, cx);
+                    });
+                }
+            }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::Join {
                 camera_enabled,
                 microphone_enabled,
@@ -20,12 +27,31 @@ impl AppRoot {
                     view.set_prejoin_join_status(cx, true, String::new())
                 });
                 self.meeting.update(cx, |view, cx| view.show_live(cx));
+                let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+                let (camera_id, microphone_id, speaker_id) = prejoin.read_with(cx, |view, _| {
+                    let camera = view
+                        .camera_devices
+                        .get(view.selected_camera)
+                        .map(|device| device.id.clone());
+                    let microphone = view
+                        .microphone_devices
+                        .get(view.selected_microphone)
+                        .map(|device| device.id.clone());
+                    let speaker = view
+                        .speaker_devices
+                        .get(view.selected_speaker)
+                        .map(|device| device.id.clone());
+                    (camera, microphone, speaker)
+                });
                 Pin::new(&mut self.backend).join_meeting(
                     self.meeting_join_url.clone(),
                     self.meeting_data_json.clone(),
                     mode.into(),
                     camera_enabled,
+                    camera_id,
                     microphone_enabled,
+                    microphone_id,
+                    speaker_id,
                     uuid::Uuid::new_v4().to_string(),
                 );
                 self.close_meeting_prejoin_window(cx);
@@ -58,11 +84,17 @@ impl AppRoot {
                 );
                 if enabled {
                     let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-                    let camera_id = prejoin.read_with(cx, |view, _| {
-                        view.camera_devices
-                            .get(view.selected_camera)
-                            .map(|device| device.id.clone())
+                    let (camera_id, empty_list) = prejoin.read_with(cx, |view, _| {
+                        (
+                            view.camera_devices
+                                .get(view.selected_camera)
+                                .map(|device| device.id.clone()),
+                            view.camera_devices.is_empty(),
+                        )
                     });
+                    if empty_list {
+                        self.refresh_prejoin_devices(cx);
+                    }
                     Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
                 } else {
                     Pin::new(&mut self.backend).stop_meeting_camera_preview();
@@ -80,6 +112,24 @@ impl AppRoot {
                 let camera_on = prejoin.read_with(cx, |view, _| view.camera_on);
                 if camera_on {
                     Pin::new(&mut self.backend).start_meeting_camera_preview(Some(camera_id));
+                }
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::RefreshDevices) => {
+                self.refresh_prejoin_devices(cx);
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::RetryCamera) => {
+                self.refresh_prejoin_devices(cx);
+                let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+                let (camera_on, camera_id) = prejoin.read_with(cx, |view, _| {
+                    (
+                        view.camera_on,
+                        view.camera_devices
+                            .get(view.selected_camera)
+                            .map(|device| device.id.clone()),
+                    )
+                });
+                if camera_on {
+                    Pin::new(&mut self.backend).start_meeting_camera_preview(camera_id);
                 }
             }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::TestAudio(active)) => {
@@ -151,24 +201,116 @@ impl AppRoot {
             MeetingViewAction::Live(MeetingLiveAction::ToggleMicrophone(enabled)) => {
                 Pin::new(&mut self.backend).set_meeting_microphone_enabled(enabled)
             }
+            MeetingViewAction::Live(MeetingLiveAction::ToggleCamera(enabled)) => {
+                Pin::new(&mut self.backend).set_meeting_camera_enabled(enabled)
+            }
             MeetingViewAction::Live(MeetingLiveAction::ShareScreen) => {
-                self.service_notice =
-                    Some(tr(self.locale, "meeting.shareScreen", "Compartilhar tela").to_string())
+                let live = self.meeting.read_with(cx, |view, _| view.live());
+                live.update(cx, |view, cx| {
+                    view.begin_screen_source_picker();
+                    cx.notify();
+                });
+                let live = live.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::application::meeting_call::discover_screen_share_sources()
+                        })
+                        .await;
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_screen_source_picker_result(result);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::StopScreenShare) => {
+                Pin::new(&mut self.backend).stop_meeting_screen_share()
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SelectScreenShareSource { id, kind }) => {
+                let source = match kind {
+                    superiorteams_media_engine::VideoSourceKind::Display => {
+                        id.parse::<u32>().ok().map(superiorteams_media_engine::VideoSourceId::Display)
+                    }
+                    superiorteams_media_engine::VideoSourceKind::Window => {
+                        id.parse::<u32>().ok().map(superiorteams_media_engine::VideoSourceId::Window)
+                    }
+                    superiorteams_media_engine::VideoSourceKind::Camera => None,
+                };
+                if let Some(source) = source {
+                    Pin::new(&mut self.backend).start_meeting_screen_share(source);
+                }
             }
             MeetingViewAction::Live(_) => {}
         }
     }
 
+    pub(super) fn refresh_prejoin_devices(&mut self, cx: &mut Context<Self>) {
+        self.prejoin_devices_generation = self.prejoin_devices_generation.wrapping_add(1);
+        let expected = self.prejoin_devices_generation;
+        cx.spawn(
+            async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let devices = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut camera_devices =
+                            crate::infrastructure::local::media_devices::discover_cameras()
+                                .unwrap_or_default();
+                        camera_devices.sort_by_key(|device| !device.is_default);
+                        let cameras = camera_devices
+                            .into_iter()
+                            .map(|device| MediaDevice {
+                                id: device.id,
+                                description: device.name,
+                            })
+                            .collect::<Vec<_>>();
+                        let (mut microphone_devices, mut speaker_devices) =
+                            crate::infrastructure::local::media_devices::discover_audio_devices()
+                                .unwrap_or_default();
+                        microphone_devices.sort_by_key(|device| !device.is_default);
+                        speaker_devices.sort_by_key(|device| !device.is_default);
+                        let microphones = microphone_devices
+                            .into_iter()
+                            .map(|device| MediaDevice {
+                                id: device.id,
+                                description: device.name,
+                            })
+                            .collect::<Vec<_>>();
+                        let speakers = speaker_devices
+                            .into_iter()
+                            .map(|device| MediaDevice {
+                                id: device.id,
+                                description: device.name,
+                            })
+                            .collect::<Vec<_>>();
+                        (cameras, microphones, speakers)
+                    })
+                    .await;
+                let _ = root.update(&mut *cx, |root, cx| {
+                    if root.prejoin_devices_generation != expected {
+                        return;
+                    }
+                    let (cameras, microphones, speakers) = devices;
+                    root.meeting.update(cx, |view, cx| {
+                        view.set_prejoin_devices(cx, cameras, microphones, speakers);
+                    });
+                });
+            },
+        )
+        .detach();
+    }
+
     pub(super) fn open_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
+        self.refresh_prejoin_devices(cx);
         self.meeting.update(cx, |view, cx| view.show_prejoin(cx));
         let view = self.meeting.read_with(cx, |view, _| view.prejoin());
         let meeting_title = view.read_with(cx, |view, _| view.meeting_title.clone());
-        let title = tr(
-            self.locale,
-            "meeting.prejoinWindowTitle",
-            "Ingresso na reunião · {title}",
-        )
-        .replace("{title}", &meeting_title);
+        let title = format!(
+            "{} | {}",
+            tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
+            meeting_title
+        );
         if let Some(window) = self.meeting_prejoin_window {
             if window
                 .update(cx, |_, window, _| {
@@ -182,14 +324,23 @@ impl AppRoot {
             self.meeting_prejoin_window = None;
         }
 
-        let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1120.), px(728.)), cx));
+        let display_id = self.main_window_display_id;
+        let restore_bounds = Bounds::centered(display_id, size(px(1120.), px(728.)), cx);
+        let is_builtin_display =
+            crate::ui::windowing::is_builtin_display(display_id).unwrap_or(false);
+        let window_bounds = prejoin_window_bounds(is_builtin_display, restore_bounds);
         let mut policy = WindowChromePolicy::current();
         policy.window_title = "Ingresso na reunião";
         let mut options = WindowOptions {
-            window_bounds: Some(bounds),
+            display_id,
+            window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(820.), px(620.))),
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
             ..Default::default()
         };
+        options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
         WindowRole::MeetingPrejoin.configure_options(&mut options);
         policy.configure_window_options(&mut options);
         if let Some(titlebar) = options.titlebar.as_mut() {
@@ -277,5 +428,36 @@ impl AppRoot {
             |root, handle, _| root.live_meeting_window = handle,
             cx,
         );
+    }
+}
+
+fn prejoin_window_bounds(
+    is_builtin_display: bool,
+    restored_bounds: Bounds<gpui::Pixels>,
+) -> WindowBounds {
+    if is_builtin_display {
+        WindowBounds::Maximized(restored_bounds)
+    } else {
+        WindowBounds::Windowed(restored_bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prejoin_window_bounds;
+    use gpui::{Bounds, WindowBounds, point, px, size};
+
+    #[test]
+    fn prejoin_maximizes_on_built_in_display_and_restores_on_external() {
+        let restored = Bounds::new(point(px(0.), px(0.)), size(px(1120.), px(728.)));
+
+        assert!(matches!(
+            prejoin_window_bounds(true, restored),
+            WindowBounds::Maximized(_)
+        ));
+        assert!(matches!(
+            prejoin_window_bounds(false, restored),
+            WindowBounds::Windowed(_)
+        ));
     }
 }

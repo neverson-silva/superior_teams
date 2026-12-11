@@ -411,6 +411,14 @@ impl Database {
             )?;
         }
         crate::infrastructure::local::message_media::migrate(&connection)?;
+        if schema_version < 3 {
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS conversation_preferences (
+                    chat_id TEXT PRIMARY KEY,
+                    is_muted INTEGER NOT NULL DEFAULT 0
+                );",
+            )?;
+        }
         // The idempotent baseline and additive upgrades above must all succeed
         // before recording the schema version. A newer app can then introduce
         // versioned steps without silently opening a database it cannot read.
@@ -422,19 +430,58 @@ impl Database {
         })
     }
 
+    #[track_caller]
     pub(super) async fn run<T, F>(&self, operation: F) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
+    {
+        self.run_named(caller_label(), operation).await
+    }
+
+    pub(super) async fn run_named<T, F>(
+        &self,
+        label: &'static str,
+        operation: F,
+    ) -> Result<T, AppError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, AppError> + Send + 'static,
     {
         let connection = self.connection.clone();
         spawn_blocking(move || {
+            let wait_started = std::time::Instant::now();
             let mut connection = connection
                 .lock()
                 .map_err(|_| AppError::new("local_store", "O histórico local está ocupado."))?;
-            operation(&mut connection)
+            let wait_us = wait_started.elapsed().as_micros() as u64;
+            let exec_started = std::time::Instant::now();
+            let result = operation(&mut connection);
+            let exec_us = exec_started.elapsed().as_micros() as u64;
+            // Conteúdo-livre: apenas tempos e rótulo da operação. Detecta
+            // leituras enfileiradas atrás de escritas de sincronização.
+            if crate::startup_trace::enabled() && wait_us + exec_us > 20_000 {
+                crate::startup_trace::event(
+                    "db.slow_query",
+                    crate::startup_trace::generation(),
+                    "local-store",
+                    &format!("op={label} wait_us={wait_us} exec_us={exec_us}"),
+                );
+            }
+            result
         })
         .await
         .map_err(|_| AppError::new("local_store", "A consulta local foi interrompida."))?
     }
+}
+
+#[track_caller]
+fn caller_label() -> &'static str {
+    let location = std::panic::Location::caller();
+    let file = location.file();
+    let file = file.rsplit('/').next().unwrap_or(file);
+    // Vazamento intencional e limitado: um rótulo por ponto de chamada, para
+    // identificar a query lenta sem registrar conteúdo do banco.
+    let label = format!("{file}:{}", location.line());
+    Box::leak(label.into_boxed_str())
 }

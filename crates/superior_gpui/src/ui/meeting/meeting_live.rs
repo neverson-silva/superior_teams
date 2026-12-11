@@ -7,6 +7,7 @@ use gpui::{
     Animation, AnimationExt, Context, Entity, InteractiveElement, MouseButton, ObjectFit, Render,
     RenderImage, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
+use superiorteams_media_engine::{VideoSourceInfo, VideoSourceKind};
 use std::time::Duration;
 use std::{rc::Rc, sync::Arc};
 
@@ -44,6 +45,8 @@ pub enum MeetingLiveAction {
     ToggleMicrophone(bool),
     ToggleCamera(bool),
     ShareScreen,
+    StopScreenShare,
+    SelectScreenShareSource { id: String, kind: VideoSourceKind },
     OpenPanel(MeetingPanel),
     ClosePanel,
     Leave,
@@ -87,6 +90,10 @@ pub struct MeetingLive {
     pub adjust_brightness: bool,
     pub soft_focus: bool,
     pub more_open: bool,
+    screen_source_picker_open: bool,
+    screen_source_picker_loading: bool,
+    screen_source_picker_issue: String,
+    screen_sources: Vec<VideoSourceInfo>,
     pub reaction: String,
     pub chat_message: String,
     pub visible: bool,
@@ -127,6 +134,10 @@ impl Default for MeetingLive {
             adjust_brightness: false,
             soft_focus: false,
             more_open: false,
+            screen_source_picker_open: false,
+            screen_source_picker_loading: false,
+            screen_source_picker_issue: String::new(),
+            screen_sources: Vec::new(),
             reaction: String::new(),
             chat_message: String::new(),
             visible: true,
@@ -189,6 +200,31 @@ impl MeetingLive {
     pub fn set_remote_screen_image(&mut self, image: Option<Arc<RenderImage>>) {
         self.remote_screen_image = image;
     }
+    pub fn begin_screen_source_picker(&mut self) {
+        self.screen_source_picker_open = true;
+        self.screen_source_picker_loading = true;
+        self.screen_source_picker_issue.clear();
+        self.screen_sources.clear();
+    }
+    pub fn set_screen_source_picker_result(
+        &mut self,
+        result: Result<Vec<VideoSourceInfo>, String>,
+    ) {
+        self.screen_source_picker_loading = false;
+        match result {
+            Ok(sources) => {
+                self.screen_sources = sources;
+                self.screen_source_picker_issue.clear();
+            }
+            Err(issue) => {
+                self.screen_sources.clear();
+                self.screen_source_picker_issue = issue;
+            }
+        }
+    }
+    pub fn close_screen_source_picker(&mut self) {
+        self.screen_source_picker_open = false;
+    }
     pub fn set_active_panel(&mut self, panel: MeetingPanel) {
         self.active_panel = panel;
     }
@@ -229,6 +265,10 @@ impl MeetingLive {
         self.adjust_brightness = false;
         self.soft_focus = false;
         self.more_open = false;
+        self.screen_source_picker_open = false;
+        self.screen_source_picker_loading = false;
+        self.screen_source_picker_issue.clear();
+        self.screen_sources.clear();
         self.reaction.clear();
         self.chat_message.clear();
         self.last_action = None;
@@ -354,8 +394,10 @@ impl Render for MeetingLive {
         div()
             .w_full()
             .h_full()
+            .relative()
             .flex()
             .flex_col()
+            .font(crate::ui::theme::application_ui_font())
             .bg(rgb(t.background))
             .text_color(rgb(t.text))
             .child(
@@ -440,8 +482,8 @@ impl Render for MeetingLive {
                                 "ShareAndroidRegular",
                                 "meeting.share",
                                 "Compartilhar",
-                                false,
-                                false,
+                                self.screen_share_active,
+                                self.call_state == "connected",
                                 cx,
                             ))
                             .child(div().w(px(1.)).h(px(38.)).mx(px(5.)).bg(rgb(t.line)))
@@ -639,6 +681,11 @@ impl Render for MeetingLive {
                     } else {
                         div()
                     })
+                    .child(if self.screen_source_picker_open {
+                        self.screen_source_picker(cx).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(if !self.reaction.is_empty() {
                         div()
                             .absolute()
@@ -664,6 +711,147 @@ impl Render for MeetingLive {
 }
 
 impl MeetingLive {
+    fn screen_source_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let sources = self
+            .screen_sources
+            .iter()
+            .filter(|source| {
+                source.available && matches!(source.kind, VideoSourceKind::Display | VideoSourceKind::Window)
+            })
+            .cloned()
+            .map(|source| self.screen_source_row(source, cx))
+            .collect::<Vec<_>>();
+        let content = if self.screen_source_picker_loading {
+            div()
+                .p(px(16.))
+                .text_color(rgb(t.muted))
+                .child("Procurando telas e janelas disponíveis…")
+                .into_any_element()
+        } else if !self.screen_source_picker_issue.is_empty() {
+            div()
+                .p(px(16.))
+                .text_color(rgb(t.danger))
+                .child(self.screen_source_picker_issue.clone())
+                .into_any_element()
+        } else if sources.is_empty() {
+            div()
+                .p(px(16.))
+                .text_color(rgb(t.muted))
+                .child("Nenhuma tela ou janela disponível")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(sources)
+                .into_any_element()
+        };
+        let stop_button = if self.screen_share_active {
+            div()
+                .w_full()
+                .p(px(10.))
+                .rounded_sm()
+                .bg(rgb(t.surface2))
+                .text_color(rgb(t.text))
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.screen_source_picker_open = false;
+                        this.dispatch(MeetingLiveAction::StopScreenShare, cx);
+                    }),
+                )
+                .child("Parar compartilhamento")
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000099))
+            .on_mouse_up(cx.listener(|this, _, _, cx| {
+                this.screen_source_picker_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(440.))
+                    .max_h(px(560.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(16.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(t.surface))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(16.))
+                            .text_color(rgb(t.text))
+                            .child("Compartilhar tela ou janela")
+                            .child(
+                                div()
+                                    .px(px(8.))
+                                    .cursor_pointer()
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.screen_source_picker_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(stop_button)
+                    .child(content),
+            )
+    }
+
+    fn screen_source_row(
+        &self,
+        source: VideoSourceInfo,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let id = source.id.clone();
+        let kind = source.kind;
+        div()
+            .id(format!("meeting-screen-source-{}", source.id))
+            .w_full()
+            .p(px(10.))
+            .rounded_sm()
+            .bg(rgb(self.theme.surface2))
+            .hover(|style| style.bg(rgb(self.theme.surface3)))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.screen_source_picker_open = false;
+                    this.dispatch(
+                        MeetingLiveAction::SelectScreenShareSource {
+                            id: id.clone(),
+                            kind,
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .child(source.name)
+            .into_any_element()
+    }
+
     fn toolbar_button(
         &self,
         icon: &'static str,

@@ -1,6 +1,6 @@
 use crate::ui::{
     assets::fluent_icon,
-    i18n::{Locale, tr},
+    i18n::{Locale, tr, tr_args},
     shared::StyledToolTip,
     theme::Theme,
 };
@@ -104,6 +104,24 @@ const CALLS: [CallRecord; 8] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallCounts {
+    all: usize,
+    meetings: usize,
+    missed: usize,
+}
+
+fn call_counts() -> CallCounts {
+    CallCounts {
+        all: CALLS.len(),
+        meetings: CALLS.iter().filter(|call| call.meeting).count(),
+        missed: CALLS
+            .iter()
+            .filter(|call| call.status == "Perdidas")
+            .count(),
+    }
+}
+
 struct AgendaRecord {
     hour: &'static str,
     duration: &'static str,
@@ -161,16 +179,16 @@ pub(super) fn render(
     let header = div()
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(10.))
         .h(px(56.))
-        .px(px(12.))
+        .px(px(14.))
         .border_b_1()
         .border_color(rgb(theme.line))
-        .child(icon_tile(theme, "CallRegular", 32.))
+        .child(icon_tile(theme, "CallRegular", 20.))
         .child(
             div()
                 .flex_1()
-                .text_size(px(14.))
+                .text_size(px(16.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(tr(locale, "calls.calls", "Chamadas")),
         )
@@ -193,7 +211,7 @@ pub(super) fn render(
                 .justify_center()
                 .text_size(px(18.))
                 .text_color(rgb(theme.muted))
-                .hover(|s| s.bg(rgb(theme.surface2)))
+                .hover(|s| s.bg(theme.color("surface3")))
                 .cursor_pointer()
                 .child(fluent_icon(
                     "DismissRegular",
@@ -209,66 +227,51 @@ pub(super) fn render(
                 .on_click(on_close),
         );
 
-    let tab_items = [
-        ("calls", "CallRegular", "Chamadas"),
-        ("agenda", "CalendarMonthRegular", "Agenda do dia"),
-    ]
-    .into_iter()
-    .map(|(key, glyph, fallback)| {
-        let key_owned = key.to_owned();
-        let selected = active_tab_id == key;
-        let label: SharedString = if key == "calls" {
-            format!("{}  (195)", tr(locale, "calls.calls", fallback)).into()
-        } else {
-            tr(locale, "calls.todayAgenda", fallback)
-        };
-        let on_tab = on_tab.clone();
-        div()
-            .id(SharedString::from(format!("calls-tab-{key}")))
-            .relative()
-            .flex_1()
-            .h(px(48.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(if selected {
-                theme.brand_bright
+    let tab_items = [("calls", "Chamadas"), ("agenda", "Agenda do dia")]
+        .into_iter()
+        .map(|(key, fallback)| {
+            let key_owned = key.to_owned();
+            let selected = active_tab_id == key;
+            let label: SharedString = if key == "calls" {
+                tr(locale, "calls.calls", fallback)
             } else {
-                theme.muted
-            }))
-            .hover(|s| s.bg(rgb(theme.surface2)))
-            .cursor_pointer()
-            .child(fluent_icon(
-                glyph,
-                if selected {
-                    "brand"
-                } else if theme.is_dark {
-                    "muted"
+                tr(locale, "calls.todayAgenda", fallback)
+            };
+            let on_tab = on_tab.clone();
+            div()
+                .id(SharedString::from(format!("calls-tab-{key}")))
+                .relative()
+                .flex_1()
+                .h(px(46.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if selected {
+                    theme.brand_bright
                 } else {
-                    "light"
-                },
-                15.,
-            ))
-            .child(label)
-            .when(selected, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(16.))
-                        .right(px(16.))
-                        .bottom(px(0.))
-                        .h(px(2.))
-                        .bg(rgb(theme.brand)),
-                )
-            })
-            .on_click(move |_, _, cx| on_tab(key_owned.clone(), cx))
-    });
+                    theme.muted
+                }))
+                .hover(|s| s.bg(theme.color("surface3")))
+                .cursor_pointer()
+                .child(label)
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(16.))
+                            .right(px(16.))
+                            .bottom(px(0.))
+                            .h(px(2.))
+                            .bg(rgb(theme.brand)),
+                    )
+                })
+                .on_click(move |_, _, cx| on_tab(key_owned.clone(), cx))
+        });
     let tabs = div()
         .flex()
-        .h(px(48.))
+        .h(px(46.))
         .border_b_1()
         .border_color(rgb(theme.line))
         .children(tab_items);
@@ -293,21 +296,20 @@ pub(super) fn render(
         .h_full()
         .border_l_1()
         .border_color(rgb(theme.line))
-        .bg(rgb(theme.surface))
+        .bg(theme.color("surface1"))
         .child(header)
         .child(tabs)
         .child(body)
 }
 
-fn icon_tile(theme: Theme, icon_name: &'static str, size: f32) -> impl IntoElement {
+fn icon_tile(_theme: Theme, icon_name: &'static str, size: f32) -> gpui::Div {
     div()
         .size(px(size))
-        .rounded(px(9.))
-        .bg(rgb(theme.color_rgb("brandWash")))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .child(fluent_icon(icon_name, "brand", (size * 0.5).max(14.)))
+        .child(fluent_icon(icon_name, "brand", (size * 0.8).max(16.)))
 }
 
 fn icon_button(
@@ -322,17 +324,25 @@ fn icon_button(
     div()
         .id(id)
         .size(px(32.))
-        .rounded(px(8.))
+        .flex_none()
+        .rounded(px(6.))
         .flex()
         .items_center()
         .justify_center()
         .text_color(rgb(theme.muted))
         .hover(|s| s.bg(rgb(theme.surface2)))
+        .active(|s| s.bg(theme.color("surface3")))
         .cursor_pointer()
         .child(fluent_icon(
             icon_name,
-            if theme.is_dark { "muted" } else { "light" },
-            15.,
+            if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+                "brand"
+            } else if theme.is_dark {
+                "muted"
+            } else {
+                "light"
+            },
+            16.,
         ))
         .tooltip(move |_, cx| {
             cx.new(|_| StyledToolTip::new(theme, tr(locale, tooltip_key, tooltip_fallback)))
@@ -341,12 +351,56 @@ fn icon_button(
         .on_click(move |_, _, _| on_click())
 }
 
-fn card(theme: Theme) -> gpui::Div {
+fn icon_slot(icon_name: &'static str, tone: &'static str, size: f32) -> impl IntoElement {
     div()
-        .rounded(px(12.))
-        .bg(rgb(theme.surface2))
+        .size(px(size + 2.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(fluent_icon(icon_name, tone, size))
+}
+
+fn secondary_button(
+    theme: Theme,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    leading_icon: &'static str,
+    trailing_icon: Option<&'static str>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(36.))
+        .flex_none()
+        .rounded(px(6.))
         .border_1()
         .border_color(rgb(theme.line))
+        .bg(theme.color("surface1"))
+        .hover(|s| s.bg(rgb(theme.surface2)))
+        .active(|s| s.bg(theme.color("surface3")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(theme.brand_bright))
+        .cursor_pointer()
+        .child(icon_slot(leading_icon, "brand", 16.))
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .line_height(px(18.))
+                .child(label.into()),
+        )
+        .when_some(trailing_icon, |element, icon| {
+            element.child(icon_slot(icon, "muted", 14.))
+        })
+        .on_click(on_click)
 }
 
 fn primary_button(
@@ -358,20 +412,30 @@ fn primary_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .h(px(40.))
-        .rounded(px(8.))
+        .w_full()
+        .h(px(32.))
+        .flex_none()
+        .rounded(px(6.))
         .bg(rgb(theme.brand))
-        .hover(|s| s.bg(rgb(theme.brand_bright)))
+        .hover(|s| s.bg(theme.color("brandHover")))
+        .active(|s| s.bg(theme.color("brandPressed")))
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(7.))
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(0xffffff))
+        .text_color(theme.color("textOnAccent"))
         .cursor_pointer()
-        .child(fluent_icon(icon_name, "light", 16.))
-        .child(label.into())
+        .child(icon_slot(icon_name, "light", 15.))
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .line_height(px(18.))
+                .child(label.into()),
+        )
         .on_click(on_click)
 }
 
@@ -386,71 +450,100 @@ where
     F: Fn(String, &mut gpui::App) + 'static,
     C: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    let counts = call_counts();
+    let recent_count = counts.all.to_string();
     let filter_items = [
-        ("all", tr(locale, "calls.all", "Todas"), "195"),
-        ("meetings", tr(locale, "calls.meetings", "Reuniões"), "28"),
-        ("missed", tr(locale, "calls.missed", "Perdidas"), "24"),
+        ("all", tr(locale, "calls.all", "Todas"), counts.all),
+        (
+            "meetings",
+            tr(locale, "calls.meetings", "Reuniões"),
+            counts.meetings,
+        ),
+        (
+            "missed",
+            tr(locale, "calls.missed", "Perdidas"),
+            counts.missed,
+        ),
     ]
     .into_iter()
     .map(|(key, label, count)| {
         let key_owned = key.to_owned();
         let selected = key == active_filter;
+        let text_color = if selected {
+            theme.color("textOnAccent")
+        } else {
+            rgb(theme.muted)
+        };
         let on_filter = on_filter.clone();
         div()
             .id(SharedString::from(format!("calls-filter-{key}")))
             .h(px(28.))
+            .flex_none()
             .px(px(10.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(if selected { theme.brand } else { theme.line }))
-            .bg(rgb(if selected {
-                theme.surface
+            .rounded(px(8.))
+            .bg(if selected {
+                rgb(theme.brand)
             } else {
-                theme.background
-            }))
+                gpui::rgba(0x00000000)
+            })
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.))
-            .text_color(rgb(if selected {
-                theme.brand_bright
-            } else {
-                theme.muted
-            }))
+            .text_size(px(11.))
+            .text_color(text_color)
             .cursor_pointer()
-            .child(format!("{label} {count}"))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if selected { theme.brand } else { theme.line })),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(format!("{label} {count}")),
+            )
             .on_click(move |_, _, cx| on_filter(key_owned.clone(), cx))
     });
 
     let mut children: Vec<gpui::AnyElement> = Vec::new();
     let on_calendar_for_primary = on_calendar.clone();
-    let meetings_card = card(theme)
-        .h(px(144.))
-        .p(px(14.))
+    let meetings_section = div()
+        .w_full()
         .flex()
         .flex_col()
-        .justify_between()
+        .gap(px(9.))
         .child(
             div()
                 .flex()
-                .gap(px(12.))
-                .child(icon_tile(theme, "VideoRegular", 40.))
+                .items_center()
+                .gap(px(10.))
+                .child(icon_tile(theme, "VideoRegular", 22.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(px(13.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(tr(locale, "calls.meetings", "Reuniões")),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .line_height(px(17.))
+                                .min_w(px(0.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
                                 .text_color(rgb(theme.muted))
+                                .whitespace_normal()
                                 .child(tr(
                                     locale,
                                     "meeting.calendarOnly",
@@ -459,26 +552,30 @@ where
                         ),
                 ),
         )
-        .child(primary_button(
+        .child(secondary_button(
             theme,
             "calls-open-calendar-card",
             tr(locale, "meeting.openCalendar", "Abrir calendário"),
             "CalendarMonthRegular",
+            Some("ChevronRightRegular"),
             move |event, window, cx| on_calendar_for_primary(event, window, cx),
         ));
-    children.push(meetings_card.into_any_element());
+    children.push(meetings_section.into_any_element());
 
     children.push(
-        card(theme)
-            .h(px(60.))
-            .px(px(12.))
+        div()
+            .w_full()
+            .h(px(50.))
+            .flex_none()
+            .px(px(2.))
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(icon_tile(theme, "ClockRegular", 32.))
+            .child(icon_tile(theme, "ClockRegular", 20.))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
@@ -492,146 +589,179 @@ where
                         div()
                             .text_size(px(10.))
                             .text_color(rgb(theme.muted))
-                            .child(tr(locale, "calls.recentRecords", "195 registros recentes")),
+                            .child(tr_args(
+                                locale,
+                                "calls.recentRecords",
+                                "{n} registros recentes",
+                                [("n", recent_count.as_str())],
+                            )),
                     ),
             )
             .child(
                 div()
-                    .px(px(8.))
-                    .py(px(7.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(theme.line))
-                    .text_size(px(12.))
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.brand_bright))
-                    .child("27 h 31 min"),
+                    .child("—"),
             )
             .into_any_element(),
     );
 
     children.push(
         div()
+            .w_full()
+            .h(px(1.))
+            .flex_none()
+            .bg(rgb(theme.line))
+            .into_any_element(),
+    );
+
+    children.push(
+        div()
+            .w_full()
             .flex()
-            .items_center()
-            .justify_between()
-            .px(px(2.))
+            .flex_col()
+            .flex_none()
+            .gap(px(8.))
             .child(
                 div()
+                    .w_full()
+                    .flex()
+                    .items_center()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(tr(locale, "calls.recentCalls", "Chamadas recentes")),
             )
             .child(
                 div()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.muted))
-                    .child("Teams"),
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .overflow_hidden()
+                    .children(filter_items),
             )
             .into_any_element(),
     );
 
+    let call_rows = CALLS
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| {
+            let missed = call.status == "Perdidas";
+            if (active_filter == "meetings" && !call.meeting)
+                || (active_filter == "missed" && !missed)
+            {
+                return None;
+            }
+            let row_group = SharedString::from(format!("call-history-row-{index}"));
+            Some(
+                div()
+                    .id(row_group.clone())
+                    .group(row_group.clone())
+                    .relative()
+                    .w_full()
+                    .h(px(super::chat_list_item::CHAT_LIST_ROW_HEIGHT))
+                    .flex_none()
+                    .pl(px(5.))
+                    .pr(px(8.))
+                    .rounded(px(8.))
+                    .bg(theme.color("chatItemBackground"))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().absolute().inset_0().rounded(px(8.)).group_hover(
+                        row_group,
+                        |style| {
+                            style
+                                .border_1()
+                                .border_color(theme.color("chatItemHoverBorder"))
+                        },
+                    ))
+                    .child(icon_slot(
+                        if missed {
+                            "CallMissedRegular"
+                        } else if call.direction == "incoming" {
+                            "CallInboundRegular"
+                        } else {
+                            "CallOutboundRegular"
+                        },
+                        if missed { "danger" } else { "brand" },
+                        19.,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(call.peer),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(call.timestamp),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(if call.duration.is_empty() {
+                                        call.status.to_owned()
+                                    } else {
+                                        format!("{} · {}", call.status, call.duration)
+                                    }),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        })
+        .collect::<Vec<_>>();
     children.push(
         div()
+            .w_full()
             .flex()
-            .gap(px(6.))
-            .children(filter_items)
+            .flex_col()
+            .flex_none()
+            .gap(px(super::chat_list_item::CHAT_LIST_ROW_GAP))
+            .children(call_rows)
             .into_any_element(),
     );
 
-    for (index, call) in CALLS.iter().enumerate() {
-        let missed = call.status == "Perdidas";
-        if (active_filter == "meetings" && !call.meeting) || (active_filter == "missed" && !missed)
-        {
-            continue;
-        }
-        children.push(
-            card(theme)
-                .h(px(58.))
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(36.))
-                        .rounded(px(9.))
-                        .bg(rgb(if missed { theme.danger } else { theme.surface }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if missed {
-                            fluent_icon("CallMissedRegular", "danger", 16.)
-                        } else if call.direction == "incoming" {
-                            fluent_icon("CallInboundRegular", "brand", 16.)
-                        } else {
-                            fluent_icon("CallOutboundRegular", "brand", 16.)
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(12.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(call.peer),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.muted))
-                                        .child(call.timestamp),
-                                ),
-                        )
-                        .child(div().text_size(px(10.)).text_color(rgb(theme.muted)).child(
-                            if call.duration.is_empty() {
-                                call.status.to_owned()
-                            } else {
-                                format!("{} · {}", call.status, call.duration)
-                            },
-                        )),
-                )
-                .into_any_element(),
-        );
-        let _ = index;
-    }
-
+    let on_calendar_schedule = on_calendar.clone();
     children.push(
-        div()
-            .id("calls-schedule-next")
-            .h(px(40.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(theme.line))
-            .bg(rgb(theme.surface2))
-            .hover(|s| s.bg(rgb(theme.background)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .text_size(px(12.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(fluent_icon("CalendarMonthRegular", "light", 16.))
-            .child(tr(
-                locale,
-                "calls.scheduleNext",
-                "Programar próxima chamada",
-            ))
-            .on_click({
-                let on_calendar = on_calendar.clone();
-                move |event, window, cx| on_calendar(event, window, cx)
-            })
-            .into_any_element(),
+        secondary_button(
+            theme,
+            "calls-schedule-next",
+            tr(locale, "calls.scheduleNext", "Programar próxima chamada"),
+            "CalendarAddRegular",
+            None,
+            move |event, window, cx| on_calendar_schedule(event, window, cx),
+        )
+        .into_any_element(),
     );
 
     div()
@@ -640,8 +770,9 @@ where
         .flex_col()
         .flex_1()
         .min_h(px(0.))
-        .gap(px(12.))
-        .p(px(12.))
+        .gap(px(10.))
+        .px(px(14.))
+        .py(px(12.))
         .overflow_y_scroll()
         .children(children)
 }
@@ -686,31 +817,34 @@ where
         now.day(),
         months[now.month0() as usize]
     );
-    let today = card(theme)
-        .h(px(78.))
+    let today = div()
+        .w_full()
+        .h(px(64.))
+        .flex_none()
         .px(px(14.))
-        .mt(px(12.))
-        .mx(px(12.))
         .flex()
         .items_center()
-        .gap(px(12.))
-        .child(icon_tile(theme, "CalendarMonthRegular", 40.))
+        .gap(px(10.))
+        .child(icon_tile(theme, "CalendarMonthRegular", 20.))
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(px(13.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(tr(locale, "calls.today", "Agenda de hoje")),
                 )
                 .child(
                     div()
+                        .min_w(px(0.))
                         .text_size(px(11.))
                         .text_color(rgb(theme.muted))
+                        .truncate()
                         .child(today_label),
                 ),
         )
@@ -725,149 +859,121 @@ where
         ));
 
     let event_cards = AGENDA.iter().map(|event| {
-        let height = if event.has_join { 128. } else { 84. };
         let title = event.title.to_owned();
-        card(theme)
-            .relative()
-            .h(px(height))
-            .p(px(12.))
-            .child(div().absolute().left(px(12.)).top(px(12.)).child(icon_tile(
-                theme,
-                "VideoRegular",
-                32.,
-            )))
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(8.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .hover(|style| style.bg(rgb(theme.surface2)))
+            .flex()
+            .items_stretch()
+            .gap(px(9.))
             .child(
                 div()
-                    .ml(px(42.))
-                    .h(px(20.))
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(event.title),
+                    .w(px(3.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(theme.muted2)),
             )
             .child(
                 div()
-                    .ml(px(42.))
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
-                    .gap(px(5.))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.muted))
-                    .child(fluent_icon("ClockRegular", "muted", 12.))
-                    .child(format!(
-                        "{} – {}{}",
-                        event.hour,
-                        event.duration,
-                        if event.status.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", event.status)
-                        }
-                    )),
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon_slot("CalendarMonthRegular", "muted", 15.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(event.title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(format!(
+                                "{} – {}{}",
+                                event.hour,
+                                event.duration,
+                                if event.status.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", event.status)
+                                }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(rgb(theme.muted))
+                            .child(event.detail),
+                    )
+                    .when(event.has_join, |column| {
+                        column.child(primary_button(
+                            theme,
+                            "calls-join-meeting",
+                            tr(locale, "calls.joinMeeting", "Entrar na reunião"),
+                            "VideoRegular",
+                            {
+                                let title = title.clone();
+                                let on_join = on_join.clone();
+                                move |event, window, cx| on_join(title.clone(), event, window, cx)
+                            },
+                        ))
+                    }),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(54.))
-                    .right(px(12.))
-                    .top(px(58.))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.muted))
-                    .child(event.detail),
-            )
-            .when(event.has_join, |el| {
-                el.child(
-                    div()
-                        .id("calls-join-meeting")
-                        .absolute()
-                        .left(px(12.))
-                        .right(px(12.))
-                        .bottom(px(12.))
-                        .h(px(32.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme.brand))
-                        .hover(|s| s.bg(rgb(theme.brand_bright)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(7.))
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .cursor_pointer()
-                        .child(fluent_icon("VideoRegular", "light", 13.))
-                        .child(tr(locale, "calls.joinMeeting", "Entrar na reunião"))
-                        .on_click({
-                            let title = title.clone();
-                            let on_join = on_join.clone();
-                            move |event, window, cx| on_join(title.clone(), event, window, cx)
-                        }),
-                )
-            })
     });
 
-    let hint = div()
-        .px(px(2.))
-        .py(px(2.))
-        .text_size(px(10.))
-        .line_height(px(15.))
-        .text_color(rgb(theme.muted))
-        .child(tr(
-            locale,
-            "calls.openEventHint",
-            "Abra uma reunião pelo botão de entrada no cartão do evento.",
-        ));
+    let on_calendar_footer = on_calendar.clone();
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.))
         .child(today)
+        .child(div().w_full().h(px(1.)).flex_none().bg(rgb(theme.line)))
         .child(
             div()
                 .id("agenda-events")
+                .w_full()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
-                .gap(px(8.))
-                .p(px(12.))
+                .gap(px(2.))
+                .px(px(10.))
+                .py(px(8.))
                 .overflow_y_scroll()
-                .children(event_cards)
-                .child(hint),
+                .children(event_cards),
         )
-        .child(
-            div().px(px(12.)).pb(px(12.)).child(
-                div()
-                    .id("agenda-open-full-calendar")
-                    .h(px(40.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(theme.line))
-                    .bg(rgb(theme.surface2))
-                    .hover(|s| s.bg(rgb(theme.background)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .child(fluent_icon("CalendarMonthRegular", "brand", 15.))
-                    .child(tr(
-                        locale,
-                        "calls.fullCalendar",
-                        "Abrir calendário completo",
-                    ))
-                    .child(fluent_icon(
-                        "ChevronRightRegular",
-                        if theme.is_dark { "muted" } else { "light" },
-                        14.,
-                    ))
-                    .on_click({
-                        let on_calendar = on_calendar.clone();
-                        move |event, window, cx| on_calendar(event, window, cx)
-                    }),
-            ),
-        )
+        .child(div().w_full().h(px(1.)).flex_none().bg(rgb(theme.line)))
+        .child(div().px(px(14.)).py(px(10.)).child(secondary_button(
+            theme,
+            "agenda-open-full-calendar",
+            tr(locale, "calls.fullCalendar", "Abrir calendário completo"),
+            "CalendarMonthRegular",
+            Some("ChevronRightRegular"),
+            move |event, window, cx| on_calendar_footer(event, window, cx),
+        )))
 }
 
 impl Render for CallsSidebar {
@@ -905,5 +1011,28 @@ impl Render for CallsSidebar {
             },
             |_, _, _, _| {},
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CALLS, call_counts};
+
+    #[test]
+    fn summary_counts_are_derived_from_call_records() {
+        let counts = call_counts();
+
+        assert_eq!(counts.all, CALLS.len());
+        assert_eq!(
+            counts.meetings,
+            CALLS.iter().filter(|call| call.meeting).count()
+        );
+        assert_eq!(
+            counts.missed,
+            CALLS
+                .iter()
+                .filter(|call| call.status == "Perdidas")
+                .count()
+        );
     }
 }

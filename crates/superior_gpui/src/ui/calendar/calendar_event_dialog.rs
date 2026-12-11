@@ -7,9 +7,11 @@ use crate::ui::{
 use chrono::{Datelike, NaiveDate};
 use gpui::{
     Animation, AnimationExt, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    MouseButton, Render, Window, div, point, prelude::*, px, rgb,
+    MouseButton, ObjectFit, Render, Window, div, img, point, prelude::*, px, rgb,
 };
-use std::{rc::Rc, time::Duration};
+use std::{collections::HashMap, rc::Rc, time::Duration};
+
+const EVENT_DESCRIPTION_MAX_CHARS: usize = 180;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AttendeeResponse {
@@ -61,6 +63,7 @@ pub struct CalendarEventDetails {
     pub response: AttendeeResponse,
     pub response_status: String,
     pub attendees: Vec<(String, AttendeeResponse)>,
+    pub attendee_photos: HashMap<String, std::sync::Arc<str>>,
     pub attendees_loading: bool,
     pub attendees_hidden: bool,
     pub attendees_truncated: bool,
@@ -87,6 +90,7 @@ impl Default for CalendarEventDetails {
             response: AttendeeResponse::NoReply,
             response_status: "none".into(),
             attendees: Vec::new(),
+            attendee_photos: HashMap::new(),
             attendees_loading: false,
             attendees_hidden: false,
             attendees_truncated: false,
@@ -187,6 +191,20 @@ impl CalendarEventDialog {
         self.anchor = Some((anchor_x, anchor_y, sidebar));
     }
 
+    pub fn dismiss_immediately(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.close_generation = self.close_generation.wrapping_add(1);
+        self.visible = false;
+        self.closing = false;
+        self.needs_focus = false;
+        self.more_close_generation = self.more_close_generation.wrapping_add(1);
+        self.more_open = false;
+        self.more_closing = false;
+        cx.notify();
+    }
+
     pub fn open_for_calendar_event(&mut self, event: &super::CalendarEvent) {
         let location = if !event.location.is_empty() {
             event.location.clone()
@@ -258,6 +276,19 @@ impl CalendarEventDialog {
 
     fn action(&mut self, action: CalendarEventResponse, cx: &mut Context<Self>) {
         self.last_action = Some(action.clone());
+        match &action {
+            CalendarEventResponse::ToggleParticipants => {
+                self.participants_open = !self.participants_open;
+                cx.notify();
+                return;
+            }
+            CalendarEventResponse::ToggleExpanded => {
+                self.expanded = !self.expanded;
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         if matches!(
             action,
             CalendarEventResponse::OpenTranscript | CalendarEventResponse::OpenAttendance
@@ -466,6 +497,31 @@ impl CalendarEventDialog {
     }
 }
 
+fn attendee_initials(name: &str) -> String {
+    let words = name.split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        [] => "?".into(),
+        [word] => word.chars().take(2).collect::<String>().to_uppercase(),
+        [first, .., last] => first
+            .chars()
+            .take(1)
+            .chain(last.chars().take(1))
+            .collect::<String>()
+            .to_uppercase(),
+    }
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let mut characters = text.chars();
+    let mut truncated = characters.by_ref().take(max_chars).collect::<String>();
+    if characters.next().is_some() {
+        truncated.pop();
+        truncated = truncated.trim_end().to_owned();
+        truncated.push('…');
+    }
+    truncated
+}
+
 fn localized_event_date(value: &str, locale: Locale) -> String {
     let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") else {
         return value.to_owned();
@@ -576,7 +632,7 @@ impl Render for CalendarEventDialog {
                     initial_comment,
                     Some(500),
                     36.,
-                    rgb(t.surface),
+                    rgb(t.color_rgb("surface1")),
                     t.line,
                     true,
                     move |text, app| {
@@ -607,7 +663,7 @@ impl Render for CalendarEventDialog {
         .to_string();
         comment_input.update(cx, |field, field_cx| {
             field.set_theme_locale(t, locale, field_cx);
-            field.set_colors(rgb(t.surface), t.line, field_cx);
+            field.set_colors(rgb(t.color_rgb("surface1")), t.line, field_cx);
             field.configure(true, Some(500), Some(placeholder), field_cx);
             if field.text != comment {
                 field.set_text(comment, field_cx);
@@ -667,22 +723,14 @@ impl Render for CalendarEventDialog {
             }))
             .child(
                 div()
-                    .id("calendar-event-dialog-panel")
+                    .id("calendar-event-dialog-panel-clip")
                     .absolute()
                     .left(left)
                     .top(top)
                     .w(width)
                     .max_h(max_height)
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .gap_3()
-                    .p(px(20.))
                     .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.color_rgb("calendarPopoverBackground")))
-                    .text_color(rgb(t.text))
+                    .overflow_hidden()
                     .shadow(vec![gpui::BoxShadow {
                         inset: false,
                         color: gpui::rgba(0x00000040).into(),
@@ -690,261 +738,359 @@ impl Render for CalendarEventDialog {
                         blur_radius: px(60.),
                         spread_radius: px(-12.),
                     }])
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.more_open {
-                                this.begin_close_more(cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.more_open {
-                                this.begin_close_more(cx);
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
                     .child(
                         div()
-                            .mx(px(12.))
-                            .h(px(4.))
-                            .rounded(px(3.))
-                            .bg(rgb(t.brand_bright)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_grow(1.)
-                                    .text_size(px(19.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(event.title.clone()),
-                            )
-                            .child(
-                                keyboard_button(
-                                    div()
-                                        .id("calendar-event-dialog-expand")
-                                        .size(px(32.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_md()
-                                        .hover(|style| style.bg(t.color("surface3")))
-                                        .tooltip(move |_, cx| {
-                                            let label = tr(
-                                                locale,
-                                                if expanded {
-                                                    "calendar.eventPopover.shrink"
-                                                } else {
-                                                    "calendar.eventPopover.expandShort"
-                                                },
-                                                if expanded { "Reduzir" } else { "Expandir" },
-                                            );
-                                            cx.new(|_| {
-                                                crate::ui::shared::StyledToolTip::new(t, label)
-                                            })
-                                            .into()
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.action(CalendarEventResponse::ToggleExpanded, cx)
-                                        })),
-                                    t,
-                                )
-                                .child(fluent_icon(
-                                    "MaximizeRegular",
-                                    "muted",
-                                    17.,
-                                )),
-                            ),
-                    )
-                    .child(div().text_size(px(13.)).text_color(rgb(t.muted)).child(
-                        if event.all_day {
-                            format!(
-                                "{} · {}",
-                                localized_event_date(&event.date, locale),
-                                tr(self.locale, "calendar.eventPopover.allDay", "Dia todo")
-                            )
-                        } else {
-                            format!(
-                                "{} {}",
-                                localized_event_date(&event.date, locale),
-                                event.time
-                            )
-                        },
-                    ))
-                    .child(if event.repeat_rule != "none" {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(t.muted))
-                            .child(fluent_icon("ArrowClockwiseRegular", "muted", 12.))
-                            .child(tr(self.locale, "calendar.eventPopover.series", "Série"))
-                    } else {
-                        div()
-                    })
-                    .child(
-                        div().flex().gap_2().children(
-                            [
-                                (!event.cancelled && !event.join_url.is_empty()).then(|| {
-                                    keyboard_button(
-                                        div()
-                                            .px(px(10.))
-                                            .py(px(7.))
-                                            .rounded_md()
-                                            .bg(rgb(t.surface))
-                                            .border_1()
-                                            .border_color(rgb(t.line))
-                                            .hover(|style| style.bg(t.color("surface3")))
-                                            .cursor_pointer()
-                                            .id("calendar-event-join")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.action(CalendarEventResponse::Join, cx)
-                                            })),
-                                        t,
-                                    )
-                                    .child(tr(
-                                        self.locale,
-                                        "calendar.eventPopover.join",
-                                        "Participar",
-                                    ))
-                                }),
-                                (!event.chat_target.is_empty()).then(|| {
-                                    keyboard_button(
-                                        div()
-                                            .px(px(10.))
-                                            .py(px(7.))
-                                            .rounded_md()
-                                            .bg(rgb(t.surface))
-                                            .border_1()
-                                            .border_color(rgb(t.line))
-                                            .hover(|style| style.bg(t.color("surface3")))
-                                            .cursor_pointer()
-                                            .id("calendar-event-chat")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.action(CalendarEventResponse::OpenChat, cx)
-                                            })),
-                                        t,
-                                    )
-                                    .child(tr(
-                                        self.locale,
-                                        "calendar.eventPopover.chat",
-                                        "Abrir conversa",
-                                    ))
-                                }),
-                            ]
-                            .into_iter()
-                            .flatten(),
-                        ),
-                    )
-                    .child(
-                        self.detail_row(
-                            "LocationRegular",
-                            &event.location,
-                            tr(
-                                self.locale,
-                                "calendar.eventPopover.noLocation",
-                                "Local não informado",
-                            )
-                            .to_string(),
-                            false,
-                        ),
-                    )
-                    .child(self.detail_row(
-                        "ChatEmptyRegular",
-                        &if event.is_organizer {
-                            tr(
-                                self.locale,
-                                "calendar.eventPopover.organized",
-                                "Você organizou esta reunião.",
-                            )
-                            .to_string()
-                        } else {
-                            format!(
-                                "{} {}",
-                                if event.organizer.is_empty() {
-                                    tr(
-                                        self.locale,
-                                        "calendar.eventPopover.organizer",
-                                        "Organizador",
-                                    )
-                                    .to_string()
-                                } else {
-                                    event.organizer.clone()
-                                },
-                                tr(
-                                    self.locale,
-                                    "calendar.eventPopover.invited",
-                                    "convidou você.",
-                                )
-                            )
-                        },
-                        String::new(),
-                        false,
-                    ))
-                    .child(if self.attendees_summary().is_empty() {
-                        div()
-                    } else {
-                        div()
-                            .px(px(8.))
-                            .pb(px(8.))
-                            .text_size(px(11.))
-                            .text_color(rgb(t.muted))
-                            .child(self.attendees_summary())
-                    })
-                    .child(if event.attendees.is_empty() {
-                        div()
-                    } else {
-                        div()
+                            .id("calendar-event-dialog-panel")
+                            .w_full()
+                            .max_h(max_height)
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .p(px(10.))
-                            .rounded_md()
-                            .bg(rgb(t.surface2))
+                            .overflow_y_scroll()
+                            .gap_0()
+                            .p(px(0.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(0x292929))
+                            .text_color(rgb(t.color_rgb("appText")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.more_open {
+                                        this.begin_close_more(cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.more_open {
+                                        this.begin_close_more(cx);
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_tl(px(12.))
+                                    .rounded_tr(px(12.))
+                                    .bg(rgb(t.brand_bright)),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(16.))
+                                    .pb(px(14.))
+                                    .pl(px(20.))
+                                    .pr(px(16.))
                                     .flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(tr(
-                                        self.locale,
-                                        "calendar.eventPopover.participants",
-                                        "Participantes",
-                                    ))
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_grow(1.)
+                                            .line_height(px(24.))
+                                            .text_size(px(19.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(event.title.clone()),
+                                    )
                                     .child(
                                         keyboard_button(
                                             div()
-                                                .text_color(rgb(t.brand_bright))
-                                                .id("calendar-event-participants-toggle")
+                                                .id("calendar-event-dialog-expand")
+                                                .size(px(32.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_md()
+                                                .hover(|style| style.bg(t.color("surface3")))
+                                                .tooltip(move |_, cx| {
+                                                    let label = tr(
+                                                        locale,
+                                                        if expanded {
+                                                            "calendar.eventPopover.shrink"
+                                                        } else {
+                                                            "calendar.eventPopover.expandShort"
+                                                        },
+                                                        if expanded {
+                                                            "Reduzir"
+                                                        } else {
+                                                            "Expandir"
+                                                        },
+                                                    );
+                                                    cx.new(|_| {
+                                                        crate::ui::shared::StyledToolTip::new(
+                                                            t, label,
+                                                        )
+                                                    })
+                                                    .into()
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.action(
-                                                        CalendarEventResponse::ToggleParticipants,
+                                                        CalendarEventResponse::ToggleExpanded,
                                                         cx,
                                                     )
                                                 })),
                                             t,
                                         )
-                                        .child(format!("({})", event.attendees.len())),
+                                        .child(fluent_icon("MaximizeRegular", "muted", 17.)),
                                     ),
                             )
-                            .child(if self.participants_open {
+                            .child(div().when(
+                                (!event.cancelled && !event.join_url.is_empty())
+                                    || !event.chat_target.is_empty(),
+                                |row| {
+                                    row.mx(px(16.)).mb(px(12.)).flex().gap(px(8.)).children(
+                                        [
+                                            (!event.cancelled && !event.join_url.is_empty()).then(
+                                                || {
+                                                    keyboard_button(
+                                                        div()
+                                                            .h(px(36.))
+                                                            .px(px(12.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.))
+                                                            .rounded(px(6.))
+                                                            .bg(rgb(t.color_rgb("surface1")))
+                                                            .border_1()
+                                                            .border_color(rgb(t.line))
+                                                            .hover(|style| {
+                                                                style.bg(t.color("surface3"))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .id("calendar-event-join")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.action(
+                                                                        CalendarEventResponse::Join,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                        t,
+                                                    )
+                                                    .child(fluent_icon(
+                                                        "VideoRegular",
+                                                        "muted",
+                                                        15.,
+                                                    ))
+                                                    .child(tr(
+                                                        self.locale,
+                                                        "calendar.eventPopover.join",
+                                                        "Participar",
+                                                    ))
+                                                },
+                                            ),
+                                            (!event.chat_target.is_empty()).then(|| {
+                                                keyboard_button(
+                                                    div()
+                                                        .h(px(36.))
+                                                        .px(px(12.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .rounded(px(6.))
+                                                        .bg(rgb(t.color_rgb("surface1")))
+                                                        .border_1()
+                                                        .border_color(rgb(t.line))
+                                                        .hover(|style| {
+                                                            style.bg(t.color("surface3"))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .id("calendar-event-chat")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.action(
+                                                                CalendarEventResponse::OpenChat,
+                                                                cx,
+                                                            )
+                                                        })),
+                                                    t,
+                                                )
+                                                .child(fluent_icon(
+                                                    "ChatEmptyRegular",
+                                                    "muted",
+                                                    15.,
+                                                ))
+                                                .child(tr(
+                                                    self.locale,
+                                                    "calendar.eventPopover.chat",
+                                                    "Abrir conversa",
+                                                ))
+                                            }),
+                                        ]
+                                        .into_iter()
+                                        .flatten(),
+                                    )
+                                },
+                            ))
+                            .child(self.separator())
+                            .child(
                                 div()
+                                    .mx(px(20.))
+                                    .py(px(12.))
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .h(px(17.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(fluent_icon("ClockRegular", "muted", 17.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_grow(1.)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
+                                            .text_size(px(13.))
+                                            .line_height(px(20.))
+                                            .text_color(rgb(t.color_rgb("appText")))
+                                            .child(if event.all_day {
+                                                format!(
+                                                    "{} · {}",
+                                                    localized_event_date(&event.date, locale),
+                                                    tr(
+                                                        self.locale,
+                                                        "calendar.eventPopover.allDay",
+                                                        "Dia todo"
+                                                    )
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} {}",
+                                                    localized_event_date(&event.date, locale),
+                                                    event.time
+                                                )
+                                            })
+                                            .child(if event.repeat_rule != "none" {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .text_color(rgb(t.muted))
+                                                    .child(fluent_icon(
+                                                        "ArrowClockwiseRegular",
+                                                        "muted",
+                                                        12.,
+                                                    ))
+                                                    .child(tr(
+                                                        self.locale,
+                                                        "calendar.eventPopover.series",
+                                                        "Série",
+                                                    ))
+                                            } else {
+                                                div()
+                                            }),
+                                    ),
+                            )
+                            .child(self.separator())
+                            .child(
+                                self.detail_row(
+                                    "LocationRegular",
+                                    &event.location,
+                                    tr(
+                                        self.locale,
+                                        "calendar.eventPopover.noLocation",
+                                        "Local não informado",
+                                    )
+                                    .to_string(),
+                                    String::new(),
+                                    false,
+                                    None,
+                                ),
+                            )
+                            .child(self.separator())
+                            .child(self.detail_row(
+                                "ChatEmptyRegular",
+                                &if event.is_organizer {
+                                    tr(
+                                        self.locale,
+                                        "calendar.eventPopover.organized",
+                                        "Você organizou esta reunião.",
+                                    )
+                                    .to_string()
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        if event.organizer.is_empty() {
+                                            tr(
+                                                self.locale,
+                                                "calendar.eventPopover.organizer",
+                                                "Organizador",
+                                            )
+                                            .to_string()
+                                        } else {
+                                            event.organizer.clone()
+                                        },
+                                        tr(
+                                            self.locale,
+                                            "calendar.eventPopover.invited",
+                                            "convidou você.",
+                                        )
+                                    )
+                                },
+                                String::new(),
+                                self.attendees_summary(),
+                                false,
+                                None,
+                            ))
+                            .child(if event.attendees.is_empty() {
+                                div().into_any_element()
+                            } else {
+                                self.separator().into_any_element()
+                            })
+                            .child(if event.attendees.is_empty() {
+                                div()
+                            } else {
+                                div()
+                                    .mx(px(20.))
+                                    .pt(px(9.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .h(px(16.))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(t.brand_bright))
+                                            .id("calendar-event-participants-toggle")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.action(
+                                                    CalendarEventResponse::ToggleParticipants,
+                                                    cx,
+                                                )
+                                            }))
+                                            .child(format!(
+                                                "{} ({})",
+                                                tr(
+                                                    self.locale,
+                                                    "calendar.eventPopover.participants",
+                                                    "Participantes",
+                                                ),
+                                                event.attendees.len()
+                                            )),
+                                    )
+                                    .child(if self.participants_open {
+                                        div()
                                     .id("calendar-event-participants")
                                     .max_h(px(112.))
                                     .overflow_y_scroll()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(px(4.))
                                     .children(
                                         event
                                             .attendees
@@ -975,352 +1121,411 @@ impl Render for CalendarEventDialog {
                                                 };
                                                 div()
                                                     .flex()
-                                                    .justify_between()
-                                                    .gap_2()
+                                                    .items_center()
+                                                    .h(px(28.))
+                                                    .gap(px(8.))
                                                     .text_size(px(12.))
                                                     .text_color(rgb(t.muted))
+                                                    .child(self.attendee_avatar(name))
                                                     .child(
                                                         div()
                                                             .flex_grow(1.)
+                                                            .min_w(px(0.))
                                                             .truncate()
                                                             .child(name.clone()),
                                                     )
-                                                    .child(response)
+                                                    .child(div().flex_none().child(response))
                                             }),
                                     )
-                            } else {
-                                div().id("calendar-event-participants-hidden")
+                                    } else {
+                                        div().id("calendar-event-participants-hidden")
+                                    })
                             })
-                    })
-                    .child(if event.attendees_loading {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(t.muted))
-                            .child("Carregando participantes…")
-                    } else {
-                        div()
-                    })
-                    .child(if event.attendees_hidden {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(t.muted))
-                            .child("A lista de participantes foi ocultada pelo organizador.")
-                    } else {
-                        div()
-                    })
-                    .child(if event.attendees_truncated {
-                        div().text_size(px(11.)).text_color(rgb(t.muted)).child(tr(
-                            self.locale,
-                            "calendar-dialog.truncatedAttendees",
-                            "Exibindo os primeiros 500 participantes.",
-                        ))
-                    } else {
-                        div()
-                    })
-                    .child(if !event.attendee_issue.is_empty() {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(t.danger))
-                            .child(event.attendee_issue.clone())
-                    } else {
-                        div()
-                    })
-                    .child(self.detail_row(
-                        "CalendarClockRegular",
-                        &event.description,
-                        tr(
-                            self.locale,
-                            "calendar.eventPopover.description",
-                            "Nenhuma descrição foi fornecida para este evento.",
-                        ),
-                        true,
-                    ))
-                    .child(if self.can_respond() {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .pt(px(8.))
-                            .child(
-                                if event.repeat_rule != "none" && !event.series_master_id.is_empty()
-                                {
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(tr(
-                                            self.locale,
-                                            "calendar.eventPopover.replyTo",
-                                            "Responder para",
-                                        ))
-                                        .child(
+                            .child(self.separator())
+                            .child(self.detail_row(
+                                "CalendarClockRegular",
+                                &event.description,
+                                tr(
+                                    self.locale,
+                                    "calendar.eventPopover.description",
+                                    "Nenhuma descrição foi fornecida para este evento.",
+                                ),
+                                String::new(),
+                                true,
+                                Some(EVENT_DESCRIPTION_MAX_CHARS),
+                            ))
+                            .child(if self.can_respond() {
+                                self.separator().into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            .child(if self.can_respond() {
+                                div()
+                                    .mx(px(20.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.))
+                                    .pt(px(12.))
+                                    .pb(px(16.))
+                                    .child(
+                                        if event.repeat_rule != "none"
+                                            && !event.series_master_id.is_empty()
+                                        {
                                             div()
-                                                .px(px(8.))
-                                                .py(px(5.))
-                                                .rounded_sm()
-                                                .bg(rgb(t.surface))
-                                                .on_mouse_up(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.reply_scope_series =
-                                                            !this.reply_scope_series;
-                                                        cx.notify();
-                                                    }),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .flex_grow(1.)
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(t.muted))
+                                                        .child(tr(
+                                                            self.locale,
+                                                            "calendar.eventPopover.replyTo",
+                                                            "Responder para",
+                                                        )),
                                                 )
-                                                .child(if self.reply_scope_series {
-                                                    tr(
-                                                        self.locale,
-                                                        "calendar.eventPopover.wholeSeries",
-                                                        "Toda a série",
-                                                    )
-                                                } else {
-                                                    tr(
-                                                        self.locale,
-                                                        "calendar.eventPopover.occurrence",
-                                                        "Esta ocorrência",
-                                                    )
-                                                }),
-                                        )
-                                } else {
-                                    div()
-                                },
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.send_email = !this.send_email;
-                                            cx.notify();
-                                        }),
+                                                .child(
+                                                    div()
+                                                        .w(px(128.))
+                                                        .h(px(32.))
+                                                        .px(px(8.))
+                                                        .rounded_sm()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.))
+                                                        .text_size(px(12.))
+                                                        .bg(rgb(t.color_rgb("surface1")))
+                                                        .border_1()
+                                                        .border_color(rgb(t.line))
+                                                        .hover(|style| {
+                                                            style.bg(t.color("surface3"))
+                                                        })
+                                                        .on_mouse_up(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.reply_scope_series =
+                                                                    !this.reply_scope_series;
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(if self.reply_scope_series {
+                                                            tr(
+                                                                self.locale,
+                                                                "calendar.eventPopover.wholeSeries",
+                                                                "Toda a série",
+                                                            )
+                                                        } else {
+                                                            tr(
+                                                                self.locale,
+                                                                "calendar.eventPopover.occurrence",
+                                                                "Esta ocorrência",
+                                                            )
+                                                        })
+                                                        .child(fluent_icon(
+                                                            "ChevronDownRegular",
+                                                            "muted",
+                                                            12.,
+                                                        )),
+                                                )
+                                        } else {
+                                            div()
+                                        },
                                     )
-                                    .child(if self.send_email { "☑" } else { "□" })
-                                    .child(tr(
-                                        self.locale,
-                                        "calendar.eventPopover.sendEmail",
-                                        "Enviar resposta ao organizador por e-mail",
-                                    )),
-                            )
-                            .child(comment_input.clone().into_any_element())
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(self.response_button(
-                                        "calendar.eventPopover.accept",
-                                        "Aceitar",
-                                        "CheckmarkRegular",
-                                        "good",
-                                        CalendarEventResponse::SubmitResponse {
-                                            response: AttendeeResponse::Accepted,
-                                            comment: self.comment.clone(),
-                                            send_email: self.send_email,
-                                            event_id: self.reply_target(),
-                                        },
-                                        cx,
-                                    ))
-                                    .child(self.response_button(
-                                        "calendar.eventPopover.decline",
-                                        "Recusar",
-                                        "DismissRegular",
-                                        "danger",
-                                        CalendarEventResponse::SubmitResponse {
-                                            response: AttendeeResponse::Declined,
-                                            comment: self.comment.clone(),
-                                            send_email: self.send_email,
-                                            event_id: self.reply_target(),
-                                        },
-                                        cx,
-                                    ))
-                                    .child(div().flex_grow(1.))
                                     .child(
                                         div()
-                                            .id("calendar-event-dialog-more")
-                                            .track_focus(&self.more_trigger_focus)
-                                            .focus_visible(|style| {
-                                                style.border_2().border_color(rgb(t.brand_bright))
-                                            })
-                                            .size(px(36.))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(rgb(t.line))
-                                            .bg(rgb(t.surface))
-                                            .hover(|style| style.bg(rgb(t.color_rgb("surface3"))))
-                                            .tooltip(move |_, cx| {
-                                                cx.new(|_| {
-                                                    crate::ui::shared::StyledToolTip::new(
-                                                        t,
-                                                        tr(
-                                                            locale,
-                                                            "calendar.eventPopover.more",
-                                                            "Mais opções",
-                                                        ),
-                                                    )
-                                                })
-                                                .into()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_more(cx);
-                                                cx.stop_propagation();
-                                            }))
-                                            .child(fluent_icon(
-                                                "MoreHorizontalRegular",
-                                                "muted",
-                                                17.,
-                                            )),
-                                    ),
-                            )
-                    } else {
-                        div()
-                    })
-                    .child(if self.can_respond() && self.more_open {
-                        div()
-                            .absolute()
-                            .right(px(20.))
-                            .bottom(px(54.))
-                            .w(px(192.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(0.))
-                            .p(px(4.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(t.line))
-                            .bg(t.color("chatMenuBackground"))
-                            .shadow(vec![gpui::BoxShadow {
-                                inset: false,
-                                color: gpui::rgba(0x00000040).into(),
-                                offset: point(px(0.), px(12.)),
-                                blur_radius: px(30.),
-                                spread_radius: px(-6.),
-                            }])
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                self.more_menu_row(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(fluent_icon("SendRegular", "muted", 13.))
-                                        .child(tr(
-                                            self.locale,
-                                            "calendar.eventPopover.maybe",
-                                            "Talvez",
-                                        )),
-                                    CalendarEventResponse::SubmitResponse {
-                                        response: AttendeeResponse::Tentative,
-                                        comment: self.comment.clone(),
-                                        send_email: self.send_email,
-                                        event_id: self.reply_target(),
-                                    },
-                                    false,
-                                    cx,
-                                ),
-                            )
-                            .child(if !event.join_url.is_empty() {
-                                self.more_menu_row(
-                                    tr(
-                                        self.locale,
-                                        "calendar.eventPopover.transcripts",
-                                        "Transcrições",
-                                    ),
-                                    CalendarEventResponse::OpenTranscript,
-                                    false,
-                                    cx,
-                                )
-                                .into_any_element()
+                                            .gap(px(8.))
+                                            .cursor_pointer()
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.send_email = !this.send_email;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(14.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(3.))
+                                                    .border_1()
+                                                    .border_color(rgb(if self.send_email {
+                                                        t.brand_bright
+                                                    } else {
+                                                        t.line
+                                                    }))
+                                                    .bg(rgb(if self.send_email {
+                                                        t.brand
+                                                    } else {
+                                                        t.color_rgb("surface1")
+                                                    }))
+                                                    .child(if self.send_email {
+                                                        fluent_icon(
+                                                            "CheckmarkRegular",
+                                                            "light",
+                                                            10.,
+                                                        )
+                                                        .into_any_element()
+                                                    } else {
+                                                        div().into_any_element()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_grow(1.)
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .text_color(rgb(t.color_rgb("appText")))
+                                                    .child(tr(
+                                                        self.locale,
+                                                        "calendar.eventPopover.sendEmail",
+                                                        "Enviar resposta ao organizador por e-mail",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(comment_input.clone().into_any_element())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(self.response_button(
+                                                "calendar.eventPopover.accept",
+                                                "Aceitar",
+                                                "CheckmarkRegular",
+                                                "good",
+                                                CalendarEventResponse::SubmitResponse {
+                                                    response: AttendeeResponse::Accepted,
+                                                    comment: self.comment.clone(),
+                                                    send_email: self.send_email,
+                                                    event_id: self.reply_target(),
+                                                },
+                                                cx,
+                                            ))
+                                            .child(self.response_button(
+                                                "calendar.eventPopover.decline",
+                                                "Recusar",
+                                                "DismissRegular",
+                                                "danger",
+                                                CalendarEventResponse::SubmitResponse {
+                                                    response: AttendeeResponse::Declined,
+                                                    comment: self.comment.clone(),
+                                                    send_email: self.send_email,
+                                                    event_id: self.reply_target(),
+                                                },
+                                                cx,
+                                            ))
+                                            .child(div().flex_grow(1.))
+                                            .child(
+                                                div()
+                                                    .id("calendar-event-dialog-more")
+                                                    .track_focus(&self.more_trigger_focus)
+                                                    .focus_visible(|style| {
+                                                        style
+                                                            .border_2()
+                                                            .border_color(rgb(t.brand_bright))
+                                                    })
+                                                    .size(px(36.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(6.))
+                                                    .border_1()
+                                                    .border_color(rgb(t.line))
+                                                    .bg(rgb(t.color_rgb("surface1")))
+                                                    .hover(|style| {
+                                                        style.bg(rgb(t.color_rgb("surface3")))
+                                                    })
+                                                    .tooltip(move |_, cx| {
+                                                        cx.new(|_| {
+                                                            crate::ui::shared::StyledToolTip::new(
+                                                                t,
+                                                                tr(
+                                                                    locale,
+                                                                    "calendar.eventPopover.more",
+                                                                    "Mais opções",
+                                                                ),
+                                                            )
+                                                        })
+                                                        .into()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_more(cx);
+                                                        cx.stop_propagation();
+                                                    }))
+                                                    .child(fluent_icon(
+                                                        "MoreHorizontalRegular",
+                                                        "muted",
+                                                        17.,
+                                                    )),
+                                            ),
+                                    )
                             } else {
-                                div().into_any_element()
+                                div()
                             })
-                            .child(if !event.join_url.is_empty() {
-                                self.more_menu_row(
-                                    tr(
-                                        self.locale,
-                                        "calendar.eventPopover.attendance",
-                                        "Relatório de presença",
-                                    ),
-                                    CalendarEventResponse::OpenAttendance,
-                                    false,
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .child(if event.is_organizer {
-                                self.more_menu_row(
-                                    tr(self.locale, "calendar.eventPopover.edit", "Editar"),
-                                    CalendarEventResponse::Edit,
-                                    false,
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .child(if event.is_organizer {
-                                self.more_menu_row(
-                                    tr(self.locale, "calendar.eventPopover.delete", "Excluir"),
-                                    CalendarEventResponse::Delete,
-                                    true,
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .with_animation(
-                                if more_closing {
-                                    "calendar-event-dialog-more-exit"
-                                } else {
-                                    "calendar-event-dialog-more-enter"
-                                },
-                                Animation::new(Duration::from_millis(if more_closing {
-                                    90
-                                } else {
-                                    130
-                                }))
-                                .with_easing(move |delta| {
-                                    if more_closing {
-                                        delta.powi(3)
+                            .child(if self.can_respond() && self.more_open {
+                                div()
+                                    .absolute()
+                                    .right(px(20.))
+                                    .bottom(px(54.))
+                                    .w(px(192.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(0.))
+                                    .p(px(4.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .bg(t.color("chatMenuBackground"))
+                                    .shadow(vec![gpui::BoxShadow {
+                                        inset: false,
+                                        color: gpui::rgba(0x00000040).into(),
+                                        offset: point(px(0.), px(12.)),
+                                        blur_radius: px(30.),
+                                        spread_radius: px(-6.),
+                                    }])
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        self.more_menu_row(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(fluent_icon("SendRegular", "muted", 13.))
+                                                .child(tr(
+                                                    self.locale,
+                                                    "calendar.eventPopover.maybe",
+                                                    "Talvez",
+                                                )),
+                                            CalendarEventResponse::SubmitResponse {
+                                                response: AttendeeResponse::Tentative,
+                                                comment: self.comment.clone(),
+                                                send_email: self.send_email,
+                                                event_id: self.reply_target(),
+                                            },
+                                            false,
+                                            cx,
+                                        ),
+                                    )
+                                    .child(if !event.join_url.is_empty() {
+                                        self.more_menu_row(
+                                            tr(
+                                                self.locale,
+                                                "calendar.eventPopover.transcripts",
+                                                "Transcrições",
+                                            ),
+                                            CalendarEventResponse::OpenTranscript,
+                                            false,
+                                            cx,
+                                        )
+                                        .into_any_element()
                                     } else {
-                                        1.0 - (1.0 - delta).powi(3)
-                                    }
-                                }),
-                                move |element, delta| {
-                                    element.opacity(if more_closing { 1.0 - delta } else { delta })
-                                },
-                            )
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }),
-            )
-            // Qt also scales the complete detail popup. GPUI 0.3.0 exposes
-            // transforms for individual SVG primitives, but not for a subtree
-            // with matching hit testing, so opacity remains the closest safe
-            // transition until the framework exposes a general transform.
-            .with_animation(
-                if closing {
-                    "calendar-event-dialog-exit"
-                } else {
-                    "calendar-event-dialog-enter"
-                },
-                Animation::new(Duration::from_millis(if closing { 100 } else { 150 })).with_easing(
-                    move |delta| {
+                                        div().into_any_element()
+                                    })
+                                    .child(if !event.join_url.is_empty() {
+                                        self.more_menu_row(
+                                            tr(
+                                                self.locale,
+                                                "calendar.eventPopover.attendance",
+                                                "Relatório de presença",
+                                            ),
+                                            CalendarEventResponse::OpenAttendance,
+                                            false,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .child(if event.is_organizer {
+                                        self.more_menu_row(
+                                            tr(self.locale, "calendar.eventPopover.edit", "Editar"),
+                                            CalendarEventResponse::Edit,
+                                            false,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .child(if event.is_organizer {
+                                        self.more_menu_row(
+                                            tr(
+                                                self.locale,
+                                                "calendar.eventPopover.delete",
+                                                "Excluir",
+                                            ),
+                                            CalendarEventResponse::Delete,
+                                            true,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    })
+                                    .with_animation(
+                                        if more_closing {
+                                            "calendar-event-dialog-more-exit"
+                                        } else {
+                                            "calendar-event-dialog-more-enter"
+                                        },
+                                        Animation::new(Duration::from_millis(if more_closing {
+                                            90
+                                        } else {
+                                            130
+                                        }))
+                                        .with_easing(
+                                            move |delta| {
+                                                if more_closing {
+                                                    delta.powi(3)
+                                                } else {
+                                                    1.0 - (1.0 - delta).powi(3)
+                                                }
+                                            },
+                                        ),
+                                        move |element, delta| {
+                                            element.opacity(if more_closing {
+                                                1.0 - delta
+                                            } else {
+                                                delta
+                                            })
+                                        },
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    )
+                    // Qt also scales the complete detail popup. GPUI 0.3.0 exposes
+                    // transforms for individual SVG primitives, but not for a subtree
+                    // with matching hit testing, so opacity remains the closest safe
+                    // transition until the framework exposes a general transform.
+                    .with_animation(
                         if closing {
-                            delta.powi(3)
+                            "calendar-event-dialog-exit"
                         } else {
-                            1.0 - (1.0 - delta).powi(3)
-                        }
-                    },
-                ),
-                move |element, delta| element.opacity(if closing { 1.0 - delta } else { delta }),
+                            "calendar-event-dialog-enter"
+                        },
+                        Animation::new(Duration::from_millis(if closing { 100 } else { 150 }))
+                            .with_easing(move |delta| {
+                                if closing {
+                                    delta.powi(3)
+                                } else {
+                                    1.0 - (1.0 - delta).powi(3)
+                                }
+                            }),
+                        move |element, delta| {
+                            element.opacity(if closing { 1.0 - delta } else { delta })
+                        },
+                    )
+                    .into_any_element(),
             )
             .into_any_element()
     }
@@ -1332,28 +1537,102 @@ impl CalendarEventDialog {
         icon: &str,
         value: &str,
         fallback: impl Into<String>,
+        extra_text: impl Into<String>,
         muted: bool,
+        max_chars: Option<usize>,
     ) -> impl IntoElement {
         let t = self.theme;
         let fallback = fallback.into();
+        let value = if value.is_empty() {
+            fallback
+        } else {
+            value.to_owned()
+        };
+        let value = max_chars
+            .map(|max_chars| truncate_with_ellipsis(&value, max_chars))
+            .unwrap_or(value);
+        let extra_text = extra_text.into();
+        let value_element = div().w_full().min_w(px(0.)).child(value);
+        let value_element = if max_chars.is_some() {
+            value_element.line_clamp(2).text_ellipsis()
+        } else {
+            value_element
+        };
         div()
+            .mx(px(20.))
+            .py(px(12.))
             .flex()
-            .gap_3()
-            .p(px(8.))
-            .border_b_1()
-            .border_color(rgb(t.line))
-            .child(div().w(px(28.)).child(fluent_icon(icon, "muted", 17.)))
+            .gap(px(8.))
+            .child(
+                div()
+                    .w(px(28.))
+                    .h(px(17.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(fluent_icon(icon, "muted", 17.)),
+            )
             .child(
                 div()
                     .flex_grow(1.)
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
                     .text_size(px(13.))
-                    .text_color(rgb(if muted { t.muted } else { t.text }))
-                    .child(if value.is_empty() {
-                        fallback
+                    .line_height(px(20.))
+                    .text_color(rgb(if muted {
+                        t.color_rgb("muted")
                     } else {
-                        value.to_owned()
+                        t.color_rgb("appText")
+                    }))
+                    .child(value_element)
+                    .child(if extra_text.is_empty() {
+                        div()
+                    } else {
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(t.color_rgb("muted")))
+                            .child(extra_text)
                     }),
             )
+    }
+
+    fn attendee_avatar(&self, name: &str) -> impl IntoElement {
+        let photo = self
+            .event
+            .attendee_photos
+            .get(name)
+            .and_then(|source| crate::ui::chat::avatar_image_source(source));
+        div()
+            .relative()
+            .flex_none()
+            .size(px(24.))
+            .rounded_full()
+            .bg(rgb(self.theme.color_rgb("avatarViolet")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(9.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(attendee_initials(name))
+            .when_some(photo, |avatar, source| {
+                avatar.child(
+                    img(source)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(|| div().into_any_element()),
+                )
+            })
+    }
+
+    fn separator(&self) -> impl IntoElement {
+        div().mx(px(20.)).h(px(1.)).bg(rgb(self.theme.line))
     }
 
     fn response_button(
@@ -1373,11 +1652,14 @@ impl CalendarEventDialog {
                 .px(px(12.))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
+                .bg(rgb(t.color_rgb("surface1")))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(t.color_rgb("appText")))
                 .hover(|style| style.bg(rgb(t.color_rgb("surface3"))))
                 .cursor_pointer()
                 .id(format!("calendar-event-response-{key}"))

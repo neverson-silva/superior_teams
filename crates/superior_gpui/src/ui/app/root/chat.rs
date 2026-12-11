@@ -22,16 +22,32 @@ impl AppRoot {
     pub(super) fn handle_chat(&mut self, action: ChatAction, cx: &mut Context<Self>) {
         match action {
             ChatAction::OpenChat { chat_id, .. } => {
+                self.cancel_conversation_message_search();
                 if self.backend.rust().auth_state == AUTHENTICATED && !chat_id.starts_with("local:")
                 {
                     Pin::new(&mut self.backend).select_chat(chat_id)
                 }
             }
+            ChatAction::SearchMessages {
+                chat_id,
+                query,
+                offset,
+                filters,
+                revision,
+            } => self
+                .request_conversation_message_search(chat_id, query, offset, filters, revision, cx),
+            ChatAction::CancelMessageSearch => self.cancel_conversation_message_search(),
+            ChatAction::OpenMessageResult {
+                chat_id,
+                message_id,
+            } => {
+                self.open_message_result(chat_id, message_id, None, cx);
+            }
             ChatAction::StartCall { chat_id, video: _ } => {
-                let title = project_conversations(&self.backend_snapshot().conversations_json)
-                    .into_iter()
-                    .find(|conversation| conversation.chat_id == chat_id)
-                    .map(|conversation| conversation.title)
+                let title = self
+                    .chat_catalog
+                    .find(&chat_id)
+                    .map(|conversation| conversation.title.clone())
                     .unwrap_or_else(|| "Reunião instantânea".into());
                 self.begin_instant_meeting(title, cx);
             }
@@ -185,15 +201,23 @@ impl AppRoot {
                 .to_string();
                 Pin::new(&mut self.backend).change_chat_sections(payload);
             }
+            ChatAction::MuteChat { chat_id, muted } => {
+                Pin::new(&mut self.backend).set_chat_muted(chat_id, muted);
+            }
             ChatAction::SearchConversation { .. } => {}
+            ChatAction::DismissProfileHover { chat_id } => {
+                self.chat
+                    .update(cx, |view, cx| view.dismiss_profile_hover_for(&chat_id, cx));
+            }
             ChatAction::OpenProfile {
                 user_id,
                 display_name,
             } => {
+                self.chat
+                    .update(cx, |view, cx| view.dismiss_profile_hover(cx));
                 self.active_chat_profile_id = user_id.clone();
                 if self.backend.rust().auth_state == AUTHENTICATED {
                     self.profile_dialog.update(cx, |view, cx| {
-                        view.visible = true;
                         view.display_name = display_name.clone();
                         view.initials = initials(&display_name);
                         view.chat_title = display_name.clone();
@@ -205,12 +229,11 @@ impl AppRoot {
                         view.job_title.clear();
                         view.loading = true;
                         view.issue = None;
-                        cx.notify();
+                        view.open(cx);
                     });
                     Pin::new(&mut self.backend).load_chat_user_profile(user_id);
                 } else {
                     self.profile_dialog.update(cx, |view, cx| {
-                        view.visible = true;
                         view.display_name = display_name.clone();
                         view.initials = initials(&display_name);
                         view.chat_title = display_name.clone();
@@ -222,7 +245,7 @@ impl AppRoot {
                         view.email.clear();
                         view.loading = false;
                         view.issue = None;
-                        cx.notify();
+                        view.open(cx);
                     });
                 }
             }
@@ -354,7 +377,6 @@ impl AppRoot {
             ChatAction::AddReaction { .. }
             | ChatAction::MarkRead { .. }
             | ChatAction::MarkUnread { .. }
-            | ChatAction::MuteChat { .. }
             | ChatAction::RemoveHistory { .. }
             | ChatAction::HideChat { .. } => {}
         }
@@ -365,21 +387,15 @@ impl AppRoot {
         title: &str,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let state = self.backend_snapshot();
-        let merged = merge_chat_catalog_json(
-            &state.conversations_json,
-            &self.chat_catalog_extra,
-            &self.chat_sync_row_updates,
-            &self.chat_unread_updates,
-        );
-        let selected = project_conversations(&merged)
-            .into_iter()
-            .find(|row| row.title == title)
-            .map(|row| row.chat_id);
-        let Some(chat_id) = selected else {
-            return None;
+        let (auth_state, selected_chat_id) = {
+            let rust = self.backend.rust();
+            (rust.auth_state, rust.selected_chat_id.clone())
         };
-        if state.auth_state != AUTHENTICATED || chat_id.starts_with("local:") {
+        let chat_id = self
+            .chat_catalog
+            .find_by_title(title)
+            .map(|row| row.chat_id.clone())?;
+        if auth_state != AUTHENTICATED || chat_id.starts_with("local:") {
             return None;
         }
         self.page = NavigationTarget::Chat;
@@ -387,7 +403,7 @@ impl AppRoot {
         self.rail.update(cx, |view, cx| {
             view.set_page(NavigationTarget::Chat, cx);
         });
-        if state.selected_chat_id != chat_id {
+        if selected_chat_id != chat_id {
             self.chat.update(cx, |view, cx| {
                 view.mark_opened_chat_read(&chat_id);
                 cx.notify();
@@ -397,25 +413,14 @@ impl AppRoot {
         Some(chat_id)
     }
 
-    pub(super) fn open_message_result(
-        &mut self,
-        chat_title: &str,
-        message_index: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(chat_id) = self.open_conversation_title(chat_title, cx) {
-            self.chat.update(cx, |view, cx| {
-                view.set_pending_message_index(chat_id, message_index, cx);
-            });
-        }
-    }
-
     pub(super) fn open_detached_chat(
         &mut self,
         chat_id: String,
         title: String,
         cx: &mut Context<Self>,
     ) {
+        let session = self.detached_chat_session_key();
+        self.sync_detached_chat_session(session, cx);
         if self.backend.rust().auth_state == AUTHENTICATED {
             self.open_service_info(
                 "A janela de conversa destacada ainda não está ligada à sessão autenticada.",
@@ -424,8 +429,18 @@ impl AppRoot {
             cx.notify();
             return;
         }
-        if let Some(window) = self.detached_chat_windows.get(&chat_id).copied() {
+        let Some(conversation) = self
+            .chat_catalog
+            .find(&chat_id)
+            .or_else(|| self.chat_catalog.find_by_title(&title))
+            .cloned()
+        else {
+            return;
+        };
+        let chat_id = conversation.chat_id.clone();
+        if let Some(window) = self.detached_chat_windows.get(&chat_id) {
             if window
+                .handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
             {
@@ -434,41 +449,16 @@ impl AppRoot {
             self.detached_chat_windows.remove(&chat_id);
         }
 
-        let state = self.backend_snapshot();
-        let message_media_json = state.message_media_json.clone();
-        let conversation = project_conversations(&state.conversations_json)
-            .into_iter()
-            .find(|conversation| conversation.chat_id == chat_id || conversation.title == title);
-        let Some(conversation) = conversation else {
-            return;
-        };
-        let chat_id = conversation.chat_id;
-        let title = conversation.title;
-        let initials = conversation.initials;
+        let title = conversation.title.clone();
+        let initials = conversation.initials.clone();
         let tint = conversation.tint;
         let group = conversation.group;
-        let chat_history = self.chat.read_with(cx, |view, _| {
-            view.conversation_search_history(&chat_id).to_vec()
-        });
-        let messages = self
-            .detached_chat_messages
-            .get(&chat_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                if state.selected_chat_id == chat_id {
-                    project_messages(&state.messages_json)
-                } else if !chat_history.is_empty() {
-                    chat_history
-                } else {
-                    Vec::new()
-                }
-            });
         let theme = self.theme;
         let locale = self.locale;
+        let weak_root = cx.weak_entity();
         let intent_sender = self.intent_sender.clone();
         let detached_chat_id = chat_id.clone();
         let chat_id_for_view = chat_id.clone();
-        let title_for_view = title.clone();
         let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(840.), px(680.)), cx));
         let mut policy = WindowChromePolicy::current();
         policy.window_title = "Superior Teams — Conversa";
@@ -482,7 +472,7 @@ impl AppRoot {
             WindowOpenKey::DetachedChat(detached_chat_id.clone()),
             options,
             move |window, cx| {
-                let intent_sender = intent_sender.clone();
+                let window_id = window.window_handle().window_id();
                 let chat_id_for_intent = chat_id.clone();
                 let preview_sender = intent_sender.clone();
                 let preview_chat_id = chat_id_for_intent.clone();
@@ -492,44 +482,89 @@ impl AppRoot {
                         MessageAttachmentPreviewDialogIntent::Download { name, path } => {
                             let _ = preview_sender.send(AppIntent::DetachedChat {
                                 chat_id: preview_chat_id.clone(),
-                                intent: ChatConversationWindowIntent::AttachmentDownload {
-                                    name,
-                                    path,
+                                intent: DetachedChatWindowEvent {
+                                    window_id,
+                                    intent: ChatConversationWindowIntent::AttachmentDownload {
+                                        name,
+                                        path,
+                                    },
                                 },
                             });
                         }
                     });
                     dialog
                 });
-                let view = cx.new(|view_cx| {
-                    let mut view = ChatConversationWindow::new(
-                        theme,
-                        locale,
-                        chat_id_for_view,
-                        title_for_view.clone(),
-                    );
+                cx.new(|_| {
+                    let mut view =
+                        ChatConversationWindow::new(theme, locale, chat_id_for_view, title.clone());
                     view.set_preview_dialog(preview_dialog);
-                    view.set_message_media_json(message_media_json, view_cx);
-                    view.set_chat_identity(title_for_view, initials, tint, group);
-                    view.set_initial_content(messages, Vec::new(), Vec::new());
-                    view.set_action_handler(move |intent| {
-                        let _ = intent_sender.send(AppIntent::DetachedChat {
+                    view.set_chat_identity(title, initials, tint, group);
+                    view.set_action_handler(move |intent, cx| {
+                        let message_added =
+                            matches!(&intent, ChatConversationWindowIntent::MessageAdded(_));
+                        let event = AppIntent::DetachedChat {
                             chat_id: chat_id_for_intent.clone(),
-                            intent,
-                        });
+                            intent: DetachedChatWindowEvent { window_id, intent },
+                        };
+                        if message_added {
+                            // Save a local send before the window can close.
+                            let _ = weak_root.update(cx, |root, cx| {
+                                if root.allows_application_intent(&event) {
+                                    root.handle_intent(event, cx);
+                                }
+                            });
+                        } else {
+                            let _ = intent_sender.send(event);
+                        }
                     });
                     view
-                });
-                let closed_view = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    let _ = closed_view.update(cx, |view, _| view.notify_closed());
-                    true
-                });
-                view
+                })
             },
             move |root, handle, cx| {
+                if root.detached_chat_session_key() != session {
+                    if let Some(handle) = handle {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    return;
+                }
                 if let Some(handle) = handle {
-                    root.detached_chat_windows.insert(detached_chat_id, handle);
+                    let messages = root.chat.read_with(cx, |view, _| {
+                        view.active_message_window(&detached_chat_id).to_vec()
+                    });
+                    let media_json = root.backend.rust().message_media_json.clone();
+                    if handle
+                        .update(cx, |view, _, cx| {
+                            view.set_theme_locale(root.theme, root.locale, cx);
+                            view.set_message_media_json(media_json, cx);
+                            view.replace_messages(messages, cx);
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let weak_root = cx.weak_entity();
+                    let window_id = handle.window_id();
+                    let closed_chat_id = detached_chat_id.clone();
+                    let on_close = cx.on_window_closed(move |cx, closed_id| {
+                        if closed_id == window_id {
+                            let _ = weak_root.update(cx, |root, _| {
+                                if root
+                                    .detached_chat_windows
+                                    .get(&closed_chat_id)
+                                    .is_some_and(|entry| entry.handle.window_id() == closed_id)
+                                {
+                                    root.detached_chat_windows.remove(&closed_chat_id);
+                                }
+                            });
+                        }
+                    });
+                    root.detached_chat_windows.insert(
+                        detached_chat_id,
+                        DetachedChatWindow {
+                            handle,
+                            _on_close: on_close,
+                        },
+                    );
                 } else {
                     root.open_service_info(
                         tr(
@@ -549,29 +584,22 @@ impl AppRoot {
     pub(super) fn handle_detached_chat(
         &mut self,
         chat_id: String,
-        intent: ChatConversationWindowIntent,
+        event: DetachedChatWindowEvent,
         cx: &mut Context<Self>,
     ) {
-        match intent {
-            ChatConversationWindowIntent::MessagesChanged {
-                snapshot,
-                added_message,
-                ..
-            } => {
-                self.detached_chat_messages
-                    .insert(chat_id.clone(), snapshot.clone());
+        if self.detached_chat_session != Some(self.detached_chat_session_key())
+            || !self
+                .detached_chat_windows
+                .get(&chat_id)
+                .is_some_and(|entry| entry.handle.window_id() == event.window_id)
+        {
+            return;
+        }
+        match event.intent {
+            ChatConversationWindowIntent::MessageAdded(message) => {
                 self.chat.update(cx, |view, cx| {
-                    view.accept_detached_messages(&chat_id, snapshot.clone(), &added_message, cx);
+                    view.accept_detached_messages(&chat_id, message, cx);
                 });
-                if let Some(window) = self.detached_chat_windows.get(&chat_id).copied() {
-                    let _ = window.update(cx, move |view, _, cx| {
-                        view.set_messages(snapshot);
-                        cx.notify();
-                    });
-                }
-            }
-            ChatConversationWindowIntent::ClosedForChat { .. } => {
-                self.detached_chat_windows.remove(&chat_id);
             }
             ChatConversationWindowIntent::OpenExternalUrl { url } => {
                 self.handle_chat(ChatAction::OpenExternalUrl { url }, cx);
@@ -594,6 +622,31 @@ impl AppRoot {
                 },
                 cx,
             ),
+        }
+    }
+
+    fn detached_chat_session_key(&self) -> (u64, i32) {
+        let backend = self.backend.rust();
+        (
+            backend.startup_generation.load(Ordering::Acquire),
+            backend.auth_state,
+        )
+    }
+
+    pub(super) fn sync_detached_chat_session(
+        &mut self,
+        session: (u64, i32),
+        cx: &mut Context<Self>,
+    ) {
+        if self.detached_chat_session.replace(session) == Some(session) {
+            return;
+        }
+        self.window_open_requests
+            .retain(|key, _| !matches!(key, WindowOpenKey::DetachedChat(_)));
+        for (_, entry) in self.detached_chat_windows.drain() {
+            let DetachedChatWindow { handle, _on_close } = entry;
+            drop(_on_close);
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 }

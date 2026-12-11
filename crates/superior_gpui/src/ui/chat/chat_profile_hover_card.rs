@@ -3,7 +3,6 @@ use crate::ui::{
     i18n::{Locale, tr},
     theme::Theme,
 };
-use base64::Engine as _;
 use gpui::{
     Context, FocusHandle, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render, SharedString,
     Window, div, img, prelude::*, px, rgb,
@@ -17,7 +16,7 @@ pub struct HoverProfile {
     pub display_name: String,
     pub initials: String,
     pub tint: u32,
-    pub photo: Option<String>,
+    pub photo: Option<Arc<str>>,
     pub presence: String,
     pub presence_text: String,
     pub busy_until_text: String,
@@ -45,6 +44,8 @@ pub struct ChatProfileHoverCard {
     pub theme: Theme,
     pub locale: Locale,
     pub profile: HoverProfile,
+    width: f32,
+    height: f32,
     pub profile_loading: bool,
     pub profile_issue: String,
     pub quick_message_draft: String,
@@ -53,9 +54,6 @@ pub struct ChatProfileHoverCard {
     pub more_details_visible: bool,
     on_intent: Option<IntentHandler>,
     quick_message_focus: Option<FocusHandle>,
-    /// Decoded `data:` photo keyed by its source string, so render does not
-    /// decode the same profile photo again on every frame.
-    photo_image: Option<(String, Option<Arc<gpui::Image>>)>,
 }
 
 impl ChatProfileHoverCard {
@@ -64,6 +62,8 @@ impl ChatProfileHoverCard {
             theme,
             locale,
             profile,
+            width: 340.,
+            height: 447.,
             profile_loading: false,
             profile_issue: String::new(),
             quick_message_draft: String::new(),
@@ -72,38 +72,7 @@ impl ChatProfileHoverCard {
             more_details_visible: false,
             on_intent: None,
             quick_message_focus: None,
-            photo_image: None,
         }
-    }
-
-    /// Resolve the profile photo like QML `Image { source: Qt.resolvedUrl(photo) }`.
-    /// Graph photos arrive as `data:` URLs, which `gpui::img` would otherwise
-    /// send to the HTTP client; local `file:` URLs are opened as paths.
-    fn photo_source(&mut self, photo: &str) -> Option<ImageSource> {
-        let photo = photo.trim();
-        if photo.is_empty() {
-            return None;
-        }
-        if let Some(data_url) = photo.strip_prefix("data:") {
-            if self.photo_image.as_ref().map(|(key, _)| key.as_str()) != Some(photo) {
-                self.photo_image = Some((photo.to_owned(), decode_data_url_image(data_url)));
-            }
-            return self
-                .photo_image
-                .as_ref()
-                .and_then(|(_, image)| image.clone())
-                .map(ImageSource::from);
-        }
-        let resolved = super::resolve_chat_asset_path(photo);
-        if let Ok(url) = url::Url::parse(&resolved)
-            && url.scheme() == "file"
-        {
-            return url.to_file_path().ok().map(ImageSource::from);
-        }
-        if PathBuf::from(&resolved).is_absolute() {
-            return Some(ImageSource::from(PathBuf::from(resolved)));
-        }
-        Some(ImageSource::from(resolved))
     }
 
     pub fn with_action_handler(
@@ -126,9 +95,25 @@ impl ChatProfileHoverCard {
         self.locale = locale;
     }
 
+    pub fn set_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
+        if (self.width - width).abs() > f32::EPSILON || (self.height - height).abs() > f32::EPSILON
+        {
+            self.width = width;
+            self.height = height;
+            cx.notify();
+        }
+    }
+
     pub fn set_profile(&mut self, profile: HoverProfile, cx: &mut Context<Self>) {
         self.profile = profile;
         cx.notify();
+    }
+
+    pub fn set_photo(&mut self, photo: Option<Arc<str>>, cx: &mut Context<Self>) {
+        if self.profile.photo != photo {
+            self.profile.photo = photo;
+            cx.notify();
+        }
     }
 
     pub fn notify_dismissed(&self) {
@@ -163,11 +148,12 @@ impl ChatProfileHoverCard {
     }
 
     fn request_profile_details(&mut self, view: &str, cx: &mut Context<Self>) {
+        let profile = self.profile.clone();
+        self.dismiss(cx);
         self.emit(ChatProfileHoverCardIntent::ProfileDetailsRequested {
-            profile: self.profile.clone(),
+            profile,
             view: view.to_owned(),
         });
-        self.dismiss(cx);
     }
 
     fn send_quick_message(&mut self, cx: &mut Context<Self>) {
@@ -219,11 +205,10 @@ impl Render for ChatProfileHoverCard {
         }
         let theme = self.theme;
         let locale = self.locale;
+        let width = self.width;
+        let height = self.height;
         let profile = self.profile.clone();
-        let photo_source = profile
-            .photo
-            .as_deref()
-            .and_then(|photo| self.photo_source(photo));
+        let photo_source = profile.photo.as_deref().and_then(chat_photo_source);
         let quick_message_focus = self
             .quick_message_focus
             .clone()
@@ -245,13 +230,13 @@ impl Render for ChatProfileHoverCard {
             .child(profile.initials.clone())
             .when_some(photo_source, |element, photo| {
                 element.child(
-                    div()
+                    img(photo)
                         .id("profile-hover-avatar-photo")
                         .absolute()
+                        .inset_0()
                         .size_full()
                         .rounded_full()
-                        .overflow_hidden()
-                        .child(img(photo).size_full().object_fit(ObjectFit::Cover)),
+                        .object_fit(ObjectFit::Cover),
                 )
             })
             .when(!profile.presence.is_empty(), |element| {
@@ -367,6 +352,8 @@ impl Render for ChatProfileHoverCard {
                 "profile-hover-back",
                 tr(locale, "profile-hover.backToProfile", "Voltar ao perfil"),
                 theme,
+                11.,
+                gpui::FontWeight::NORMAL,
                 cx.listener(|this, _, _, cx| {
                     this.organization_view = false;
                     cx.notify();
@@ -414,11 +401,62 @@ impl Render for ChatProfileHoverCard {
                     )),
             );
 
+        let profile_details = div()
+            .mx(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(text_button(
+                "profile-hover-profile-details",
+                format!("{}  ›", tr(locale, "profile-hover.profile", "Perfil")),
+                theme,
+                12.,
+                gpui::FontWeight::SEMIBOLD,
+                cx.listener(|this, _, _, cx| this.request_profile_details("profile", cx)),
+            ))
+            .when(!profile.email.is_empty(), |element| {
+                element.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(fluent_icon("MailRegular", icon_tone(theme), 16.))
+                        .child(profile.email.clone())
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.brand_bright)),
+                )
+            })
+            .when(
+                !profile.department.is_empty()
+                    && !profile.job_title.is_empty()
+                    && profile.department != profile.job_title,
+                |element| {
+                    element.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(fluent_icon("BriefcaseRegular", icon_tone(theme), 16.))
+                            .child(profile.job_title.clone())
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.muted)),
+                    )
+                },
+            )
+            .child(text_button(
+                "profile-hover-show-more",
+                tr(locale, "profile-hover.showMore", "Mostrar mais"),
+                theme,
+                12.,
+                gpui::FontWeight::MEDIUM,
+                cx.listener(|this, _, _, cx| this.request_profile_details("overview", cx)),
+            ));
+
         let profile_body = div()
             .id("profile-hover-details")
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .w_full()
             .child(
                 div()
                     .flex()
@@ -452,57 +490,16 @@ impl Render for ChatProfileHoverCard {
                         .child(self.profile_issue.clone()),
                 )
             })
+            .child(div().h(px(12.)))
             .child(presence_detail)
-            .child(text_button(
-                "profile-hover-profile-details",
-                format!("{}  ›", tr(locale, "profile-hover.profile", "Perfil")),
-                theme,
-                cx.listener(|this, _, _, cx| this.request_profile_details("profile", cx)),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(fluent_icon("MailRegular", icon_tone(theme), 16.))
-                    .child(if profile.email.is_empty() {
-                        tr(locale, "profile-hover.notProvided", "Não informado")
-                    } else {
-                        profile.email.clone().into()
-                    })
-                    .text_size(px(11.))
-                    .text_color(rgb(if profile.email.is_empty() {
-                        theme.muted
-                    } else {
-                        theme.brand_bright
-                    })),
-            )
-            .when(
-                !profile.department.is_empty()
-                    && !profile.job_title.is_empty()
-                    && profile.department != profile.job_title,
-                |element| {
-                    element.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(fluent_icon("BriefcaseRegular", icon_tone(theme), 16.))
-                            .child(profile.job_title.clone())
-                            .text_size(px(12.))
-                            .text_color(rgb(theme.muted)),
-                    )
-                },
-            )
-            .child(text_button(
-                "profile-hover-show-more",
-                tr(locale, "profile-hover.showMore", "Mostrar mais"),
-                theme,
-                cx.listener(|this, _, _, cx| this.request_profile_details("overview", cx)),
-            ))
+            .child(div().h(px(12.)))
+            .child(profile_details)
+            .child(div().h(px(12.)))
             .child(div().h(px(1.)).bg(rgb(theme.line)))
+            .child(div().h(px(12.)))
             .child(
                 div()
+                    .mx(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -517,6 +514,7 @@ impl Render for ChatProfileHoverCard {
             )
             .child(
                 div()
+                    .mx(px(6.))
                     .text_size(px(12.))
                     .text_color(rgb(theme.muted))
                     .child(tr(locale, "profile-hover.notProvided", "Não informado")),
@@ -534,9 +532,9 @@ impl Render for ChatProfileHoverCard {
             .id("profile-hover-body")
             .flex()
             .flex_col()
-            .gap(px(12.))
             .w_full()
-            .p(px(14.))
+            .px(px(14.))
+            .child(div().h(px(14.)))
             .when(org_view, |element| element.child(organization_body))
             .when(!org_view, |element| element.child(profile_body));
 
@@ -544,8 +542,8 @@ impl Render for ChatProfileHoverCard {
             .id("chat-profile-hover-card")
             .flex()
             .flex_col()
-            .w(px(340.))
-            .h(px(447.))
+            .w(px(width))
+            .h(px(height))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(theme.color_rgb("profileDialogBorder")))
@@ -845,36 +843,30 @@ fn text_button(
     id: &'static str,
     label: impl Into<SharedString>,
     theme: Theme,
+    font_size: f32,
+    font_weight: gpui::FontWeight,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let label = label.into();
     div()
         .id(id)
         .py(px(3.))
-        .text_size(px(11.))
+        .text_size(px(font_size))
+        .font_weight(font_weight)
         .text_color(rgb(theme.brand_bright))
         .cursor_pointer()
         .child(label)
         .on_click(on_click)
 }
 
-/// Resolve a projected profile photo (`data:` URL, `file:` URL or bundled
-/// path) into a GPUI image source, decoding each `data:` URL at most once per
-/// cache entry. Shared by chat surfaces that show the same Qt `Image` sources.
-pub(super) fn chat_photo_source(
-    photo: &str,
-    decoded: &mut std::collections::HashMap<String, Option<Arc<gpui::Image>>>,
-) -> Option<ImageSource> {
+/// Resolve the same in-memory photo for the hover card and the timeline.
+pub(super) fn chat_photo_source(photo: &str) -> Option<ImageSource> {
     let photo = photo.trim();
     if photo.is_empty() {
         return None;
     }
-    if let Some(data_url) = photo.strip_prefix("data:") {
-        return decoded
-            .entry(photo.to_owned())
-            .or_insert_with(|| decode_data_url_image(data_url))
-            .clone()
-            .map(ImageSource::from);
+    if photo.starts_with("data:") {
+        return super::chat_list_item::avatar_image_source(photo);
     }
     let resolved = super::resolve_chat_asset_path(photo);
     if let Ok(url) = url::Url::parse(&resolved)
@@ -886,20 +878,4 @@ pub(super) fn chat_photo_source(
         return Some(ImageSource::from(PathBuf::from(resolved)));
     }
     Some(ImageSource::from(resolved))
-}
-
-/// Decode the payload after `data:` (`<mime>;base64,<bytes>`) into an encoded
-/// GPUI image; GPUI decodes the pixels asynchronously through its image cache.
-fn decode_data_url_image(data_url: &str) -> Option<Arc<gpui::Image>> {
-    let (header, payload) = data_url.split_once(',')?;
-    let mut parts = header.split(';');
-    let mime = parts.next()?.trim().to_ascii_lowercase();
-    if !parts.any(|part| part.trim().eq_ignore_ascii_case("base64")) {
-        return None;
-    }
-    let format = gpui::ImageFormat::from_mime_type(&mime)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
-        .ok()?;
-    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
 }

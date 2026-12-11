@@ -1,4 +1,6 @@
-use super::*;
+use super::{message_media::read_bounded_media_body, *};
+
+const CUSTOM_AVATAR_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 impl StartupData {
     /// Loads the same 96x96 Graph profile photos requested by the Tauri chat
@@ -30,11 +32,7 @@ impl StartupData {
                 token = self.teams_media_token(true).await?;
                 response = self.request_teams_media_image(&url, &token).await?;
             }
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|length| length > 8 * 1024 * 1024)
-            {
+            if !response.status().is_success() {
                 continue;
             }
             let mime = response
@@ -53,19 +51,21 @@ impl StartupData {
             ) {
                 continue;
             }
-            let bytes = response.bytes().await.map_err(|_| {
-                AppError::new(
-                    "chat_avatar_unavailable",
-                    "Não foi possível ler a foto do chat.",
-                )
-            })?;
-            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 || !valid_avatar_image(&bytes) {
+            let Some(bytes) = read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES)
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "chat_avatar_unavailable",
+                        "Não foi possível ler a foto do chat.",
+                    )
+                })?
+            else {
+                continue;
+            };
+            if bytes.is_empty() || !valid_avatar_image(&bytes) {
                 continue;
             }
-            photos.insert(
-                item.id.clone(),
-                Some(format!("data:{mime};base64,{}", BASE64.encode(bytes))),
-            );
+            photos.insert(item.id.clone(), Some(avatar_data_url(&mime, &bytes)));
         }
         Ok(photos)
     }
@@ -88,6 +88,7 @@ impl StartupData {
                 "Não foi possível iniciar a consulta das fotos dos participantes.",
             )
         })?;
+        let batch_started = std::time::Instant::now();
         let mut ids = user_ids
             .into_iter()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -96,6 +97,7 @@ impl StartupData {
         ids.sort_unstable();
         ids.dedup();
         ids.truncate(64);
+        let ids_len = ids.len();
 
         let current_user_id = current_user_id
             .map(|id| profile_user_id(&id))
@@ -150,8 +152,11 @@ impl StartupData {
 
         let mut photos = HashMap::new();
         let mut pending = ids.into_iter();
+        // Avatares visíveis são o gargalo percebido; 8 requisições simultâneas
+        // mantêm o primeiro quadro preenchido em poucos ciclos sem saturar a
+        // rede (o lote continua limitado a 64 ids por chamada).
         if let Some(token) = token.as_deref() {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 if let Some(id) = pending.next() {
                     let http = self.http.clone();
                     let token = token.to_owned();
@@ -187,10 +192,32 @@ impl StartupData {
                 );
             }
         }
+        if crate::startup_trace::enabled() {
+            crate::startup_trace::event(
+                "avatar.batch_done",
+                crate::startup_trace::generation(),
+                "avatar-batch",
+                &format!(
+                    "requested={ids_len} resolved={} with_photo={} elapsed_us={}",
+                    photos.len(),
+                    photos.values().filter(|photo| photo.is_some()).count(),
+                    batch_started.elapsed().as_micros()
+                ),
+            );
+        }
         if photos.is_empty() {
             if let Some(error) = request_error {
                 return Err(error);
             }
+        } else if let Some(error) = request_error {
+            // Fotos ausentes silenciosas escondiam falhas de permissão ou de
+            // rede: sem este log, o avatar simplesmente nunca aparecia.
+            eprintln!(
+                "[chat-avatar] photo batch partial failure requested={} resolved={} code={}",
+                ids_len,
+                photos.len(),
+                error.code
+            );
         }
         Ok(photos)
     }
@@ -276,7 +303,7 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                     "unreadKnown": item.is_unread.is_some(),
                     "lastMessageAt": timestamp,
                     "group": item.chat_type != "oneOnOne",
-                    "muted": false,
+                    "muted": item.muted,
                     "section": "conversations",
                     "presence": "",
                     "draft": false,
@@ -502,15 +529,25 @@ pub fn presence_updates_json(
     Value::Object(updates).to_string()
 }
 
-pub fn chat_avatar_ids(items: &[Conversation]) -> Vec<String> {
-    let mut ids = items
+/// Todos os ids de participantes com foto potencial, na ordem do catálogo
+/// (conversas mais recentes primeiro) e sem o teto de 64. Usado apenas para
+/// leituras locais: o cache do banco guarda as fotos já baixadas, e o Tauri
+/// resolve qualquer avatar visível direto do banco, sem depender do lote de
+/// hidratação remota. Manter a ordem do catálogo garante que o lote remoto
+/// (64) priorize as linhas que aparecem primeiro na lista.
+pub fn chat_avatar_ids_all(items: &[Conversation]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
         .iter()
         .flat_map(|item| item.avatar_members.iter().take(4))
         .map(|member| profile_user_id(&member.user_id))
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    ids.dedup();
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+pub fn chat_avatar_ids(items: &[Conversation]) -> Vec<String> {
+    let mut ids = chat_avatar_ids_all(items);
     ids.truncate(64);
     ids
 }
@@ -540,6 +577,44 @@ pub fn chat_avatar_ids_with_current_user(
     ids
 }
 
+/// Collects every participant represented by a chat-list avatar for presence
+/// lookup and live subscriptions. Photo hydration remains separately bounded
+/// by `chat_avatar_ids`; presence endpoints already batch up to 650 IDs.
+pub fn chat_presence_ids(items: &[Conversation]) -> Vec<String> {
+    let mut ids = items
+        .iter()
+        .flat_map(|item| item.avatar_members.iter().take(4))
+        .map(|member| profile_user_id(&member.user_id))
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub fn chat_presence_ids_with_current_user(
+    items: &[Conversation],
+    current_user_id: Option<&str>,
+) -> Vec<String> {
+    let mut ids = chat_presence_ids(items);
+    if let Some(current_user_id) = current_user_id
+        .map(profile_user_id)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        && !ids.contains(&current_user_id)
+    {
+        ids.push(current_user_id);
+        ids.sort_unstable();
+    }
+    ids
+}
+
+/// Chave de cache (banco/UI) para a foto de um usuário: MRI sem o prefixo
+/// `8:orgid:`, minúscula. Exposta para o bootstrap local publicar as fotos
+/// já persistidas sem depender do refresh remoto.
+pub fn profile_photo_key(user_id: &str) -> String {
+    profile_user_id(user_id)
+}
+
 pub(super) fn profile_user_id(user_id: &str) -> String {
     user_id
         .get(..8)
@@ -554,6 +629,8 @@ pub(super) async fn graph_profile_photo(
     token: &str,
     user_id: &str,
 ) -> Result<Option<String>, AppError> {
+    let started = std::time::Instant::now();
+    let trace = crate::startup_trace::enabled();
     let url = graph_user_photo_url(user_id, true)?;
     let mut response = http
         .get(url)
@@ -567,6 +644,19 @@ pub(super) async fn graph_profile_photo(
                 "Não foi possível consultar uma foto de participante.",
             )
         })?;
+    let first_status = response.status();
+    if trace {
+        crate::startup_trace::event(
+            "avatar.http",
+            crate::startup_trace::generation(),
+            "avatar-graph",
+            &format!(
+                "step=96x96 status={} elapsed_us={}",
+                first_status.as_u16(),
+                started.elapsed().as_micros()
+            ),
+        );
+    }
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         let fallback = graph_user_photo_url(user_id, false)?;
         response = http
@@ -582,7 +672,30 @@ pub(super) async fn graph_profile_photo(
                 )
             })?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
+            if trace {
+                crate::startup_trace::event(
+                    "avatar.http",
+                    crate::startup_trace::generation(),
+                    "avatar-graph",
+                    &format!(
+                        "step=photo status=404 elapsed_us={}",
+                        started.elapsed().as_micros()
+                    ),
+                );
+            }
             return Ok(None);
+        }
+        if trace {
+            crate::startup_trace::event(
+                "avatar.http",
+                crate::startup_trace::generation(),
+                "avatar-graph",
+                &format!(
+                    "step=photo status={} elapsed_us={}",
+                    response.status().as_u16(),
+                    started.elapsed().as_micros()
+                ),
+            );
         }
     }
     if !response.status().is_success() {
@@ -654,16 +767,30 @@ pub(super) async fn graph_photo_data_url(
         "image/gif" => "image/gif",
         _ => return Ok(None),
     };
-    let bytes = response.bytes().await.map_err(|_| {
-        AppError::new(
-            "graph_response_invalid",
-            "A resposta da foto de perfil não pôde ser lida.",
-        )
-    })?;
-    if bytes.is_empty() || bytes.len() > PROFILE_PHOTO_LIMIT {
+    let Some(bytes) = read_bounded_media_body(response, PROFILE_PHOTO_LIMIT)
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "graph_response_invalid",
+                "A resposta da foto de perfil não pôde ser lida.",
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(format!("data:{mime};base64,{}", BASE64.encode(bytes))))
+    Ok(Some(avatar_data_url(mime, &bytes)))
+}
+
+fn avatar_data_url(mime: &str, bytes: &[u8]) -> String {
+    let mut url = String::with_capacity(13 + mime.len() + 4 * bytes.len().div_ceil(3));
+    url.push_str("data:");
+    url.push_str(mime);
+    url.push_str(";base64,");
+    BASE64.encode_string(bytes, &mut url);
+    url
 }
 
 pub(super) fn graph_current_user_photo_url() -> Result<Url, AppError> {

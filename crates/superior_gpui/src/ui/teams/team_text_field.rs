@@ -2,7 +2,7 @@
 //! cursor movement, selection, clipboard operations, and IME composition in the
 //! native input path instead of treating key presses as appended characters.
 
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use crate::ui::assets::fluent_icon;
 use gpui::{
@@ -38,6 +38,10 @@ pub struct TeamTextField {
     chrome: bool,
     prefix_icon: Option<(&'static str, &'static str, f32)>,
     focus_handle: FocusHandle,
+    focus_watchers_registered: bool,
+    caret_blinking: bool,
+    caret_visible: bool,
+    caret_blink_generation: u64,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -89,6 +93,10 @@ impl TeamTextField {
             chrome: true,
             prefix_icon: None,
             focus_handle: cx.focus_handle(),
+            focus_watchers_registered: false,
+            caret_blinking: false,
+            caret_visible: true,
+            caret_blink_generation: 0,
             selected_range: cursor..cursor,
             selection_reversed: false,
             marked_range: None,
@@ -110,6 +118,43 @@ impl TeamTextField {
     pub fn with_cancel_handler(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
         self.on_cancel = Some(Rc::new(handler));
         self
+    }
+
+    fn start_caret_blink(&mut self, cx: &mut Context<Self>) {
+        if self.caret_blinking {
+            return;
+        }
+        self.caret_blinking = true;
+        self.caret_visible = true;
+        self.caret_blink_generation = self.caret_blink_generation.wrapping_add(1);
+        let generation = self.caret_blink_generation;
+        let task = cx.spawn(
+            async move |field: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let keep_blinking = field
+                    .update(cx, |field, cx| {
+                        if !field.caret_blinking || field.caret_blink_generation != generation {
+                            return false;
+                        }
+                        field.caret_visible = !field.caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_blinking {
+                    break;
+                }
+            },
+        );
+        task.detach();
+    }
+
+    fn stop_caret_blink(&mut self) {
+        self.caret_blinking = false;
+        self.caret_visible = true;
+        self.caret_blink_generation = self.caret_blink_generation.wrapping_add(1);
     }
 
     pub fn with_id(mut self, id: impl Into<SharedString>) -> Self {
@@ -802,8 +847,25 @@ impl Focusable for TeamTextField {
 }
 
 impl Render for TeamTextField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus_handle.clone();
+        if !self.focus_watchers_registered {
+            self.focus_watchers_registered = true;
+            let focus_for_in = focus.clone();
+            cx.on_focus_in(&focus_for_in, window, |field, _, cx| {
+                field.start_caret_blink(cx);
+                cx.notify();
+            })
+            .detach();
+            cx.on_focus_out(&focus, window, |field, _, _, cx| {
+                field.stop_caret_blink();
+                cx.notify();
+            })
+            .detach();
+            if focus.is_focused(window) {
+                self.start_caret_blink(cx);
+            }
+        }
         let prefix_icon = self.prefix_icon;
         let height = self.height;
         let font_size = self.font_size;
@@ -918,6 +980,7 @@ impl Element for TeamTextFieldElement {
             fallback,
             cursor_offset,
             prior_scroll_x,
+            caret_visible,
         ) = {
             let input = self.input.read(cx);
             (
@@ -931,6 +994,7 @@ impl Element for TeamTextFieldElement {
                 input.placeholder,
                 input.cursor_offset(),
                 input.scroll_x,
+                input.caret_visible,
             )
         };
         let style = window.text_style();
@@ -1007,7 +1071,7 @@ impl Element for TeamTextFieldElement {
             scroll_x = px(0.);
         }
         let cursor_x = raw_cursor_x - scroll_x;
-        let (selection, cursor) = if selection.is_empty() {
+        let (selection, cursor) = if selection.is_empty() && caret_visible {
             (
                 None,
                 Some(fill(
@@ -1018,6 +1082,8 @@ impl Element for TeamTextFieldElement {
                     rgba((theme.brand_bright << 8) | 0xff),
                 )),
             )
+        } else if selection.is_empty() {
+            (None, None)
         } else {
             (
                 Some(fill(

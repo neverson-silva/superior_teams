@@ -128,18 +128,32 @@ impl Database {
         &self,
         user_ids: Vec<String>,
     ) -> Result<std::collections::HashMap<String, Option<String>>, AppError> {
-        self.run(move |connection| {
+        self.run_named("cached_profile_photos", move |connection| {
             let mut photos = std::collections::HashMap::with_capacity(user_ids.len());
-            let mut statement = connection.prepare_cached(
-                "SELECT data_url FROM profile_photos WHERE user_id=?1
-                     AND (data_url IS NOT NULL OR updated_at >= unixepoch()-600)",
-            )?;
-            for user_id in user_ids {
-                if let Some(photo) = statement
-                    .query_row([user_id.as_str()], |row| row.get::<_, Option<String>>(0))
-                    .optional()?
-                {
-                    photos.insert(user_id, photo);
+            // Um catálogo real tem milhares de participantes. Buscar em
+            // lotes com `IN` reduz ~3.000 consultas pontuais a poucas
+            // consultas indexadas, mantendo o filtro de validade no SQL.
+            let mut wanted = user_ids;
+            wanted.sort_unstable();
+            wanted.dedup();
+            for ids in wanted.chunks(400) {
+                let placeholders = std::iter::repeat_n("?", ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT user_id, data_url FROM profile_photos
+                     WHERE user_id IN ({placeholders})
+                       AND (data_url IS NOT NULL OR updated_at >= unixepoch()-600)"
+                );
+                let mut values = Vec::with_capacity(ids.len());
+                values.extend(ids.iter().cloned().map(Value::Text));
+                let mut statement = connection.prepare(&sql)?;
+                let rows = statement.query_map(params_from_iter(values), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, data_url) = row?;
+                    photos.insert(id, data_url);
                 }
             }
             Ok(photos)
@@ -166,7 +180,7 @@ impl Database {
         &self,
         account_id: String,
     ) -> Result<bool, AppError> {
-        self.run(move |connection| {
+        self.run_named("save_profile_photos", move |connection| {
             connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM app_metadata

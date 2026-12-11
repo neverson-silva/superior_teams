@@ -310,8 +310,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "A conversa não está disponível.",
             ));
         }
-        self.validate_current_user().await?;
-        self.remote.set_chat_muted(chat_id, muted).await
+        self.database.set_conversation_muted(chat_id, muted).await
     }
 
     pub async fn chat_muted(&self, chat_id: String) -> Result<bool, AppError> {

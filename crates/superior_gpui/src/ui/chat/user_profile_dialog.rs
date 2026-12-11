@@ -78,6 +78,18 @@ impl UserProfileDialog {
         }
     }
 
+    pub fn open(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.closing || !self.was_visible {
+            self.transition_generation = self.transition_generation.wrapping_add(1);
+            self.was_visible = true;
+            self.closing = false;
+            self.organization_open = false;
+            self.active_tab = "overview".into();
+        }
+        self.visible = true;
+        cx.notify();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         if !self.visible || self.closing {
             return;

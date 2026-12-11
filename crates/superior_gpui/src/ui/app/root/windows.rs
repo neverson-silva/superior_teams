@@ -275,18 +275,33 @@ impl AppRoot {
 
     pub(super) fn close_startup_splash_window(&mut self, cx: &mut Context<Self>) {
         self.cancel_window_open(WindowRole::Splash);
-        if let Some(window) = self.startup_window.take() {
-            self.startup_window_hidden = false;
-            self.startup_window_bounds = window.update(cx, |_, window, _| window.bounds()).ok();
-            // Queue removal until this update ends so GPUI has returned the
-            // live native handle before its backend destroys the window.
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, _| {
-                    WindowRole::release_native_window(window);
-                    window.remove_window();
-                });
+        let Some(splash) = self.startup_window.take() else {
+            return;
+        };
+        self.startup_window_hidden = false;
+        self.startup_window_bounds = splash.update(cx, |_, window, _| window.bounds()).ok();
+
+        // Queue splash removal until GPUI returns to the app. Then explicitly
+        // activate the app and its main window: the splash is topmost and the
+        // macOS app may otherwise remain inactive after its removal.
+        let main_window = self.main_window;
+        cx.defer(move |cx| {
+            let _ = splash.update(cx, |_, window, _| {
+                WindowRole::release_native_window(window);
+                window.remove_window();
             });
-        }
+            crate::startup_trace::event(
+                "splash_dismissed",
+                crate::startup_trace::generation(),
+                "window-lifecycle",
+                "",
+            );
+
+            if let Some(main_window) = main_window {
+                cx.activate(true);
+                let _ = main_window.update(cx, |_, window, _| window.activate_window());
+            }
+        });
     }
 
     pub(super) fn hide_startup_splash_window(&mut self, cx: &mut Context<Self>) {
@@ -357,6 +372,12 @@ impl AppRoot {
                 .is_ok()
             {
                 self.main_window_presented = true;
+                crate::startup_trace::event(
+                    "main_window_ready",
+                    crate::startup_trace::generation(),
+                    "window-lifecycle",
+                    "existing_window=true",
+                );
                 return;
             }
             self.main_window = None;
@@ -400,7 +421,20 @@ impl AppRoot {
                 root.main_window = handle;
                 root.main_window_presented = handle.is_some();
                 if root.main_window_presented {
+                    crate::startup_trace::event(
+                        "main_window_ready",
+                        crate::startup_trace::generation(),
+                        "window-lifecycle",
+                        "existing_window=false",
+                    );
+                    let had_startup_splash = root.startup_window.is_some();
                     root.close_startup_splash_window(cx);
+                    if !had_startup_splash && let Some(main_window) = root.main_window {
+                        cx.defer(move |cx| {
+                            cx.activate(true);
+                            let _ = main_window.update(cx, |_, window, _| window.activate_window());
+                        });
+                    }
                 }
             },
             cx,

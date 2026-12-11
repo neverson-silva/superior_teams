@@ -1,14 +1,14 @@
 use crate::ui::{
     assets::fluent_icon,
-    i18n::{Locale, tr},
+    i18n::{Locale, tr, tr_args},
     teams::TeamTextField,
     theme::Theme,
 };
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, InteractiveElement, MouseButton, Render, Window, div,
-    prelude::*, px, rgb,
+    Animation, AnimationExt, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, MouseButton, Render, SharedString, Window, div, prelude::*, px, rgb,
 };
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum QuickMeetingAction {
@@ -31,6 +31,8 @@ pub struct QuickMeetingDialog {
     pub visible: bool,
     pub last_action: Option<QuickMeetingAction>,
     pub focused_field: bool,
+    current_user_name: String,
+    open_generation: u64,
     focus_on_open: bool,
     title_input: Option<Entity<TeamTextField>>,
     action_handler: Option<Rc<dyn Fn(QuickMeetingAction)>>,
@@ -52,6 +54,8 @@ impl QuickMeetingDialog {
             visible: false,
             last_action: None,
             focused_field: false,
+            current_user_name: String::new(),
+            open_generation: 0,
             focus_on_open: false,
             title_input: None,
             action_handler: None,
@@ -83,8 +87,7 @@ impl QuickMeetingDialog {
     }
 
     pub fn open(&mut self) {
-        self.title_draft =
-            tr(self.locale, "meeting.instantTitle", "Reunião instantânea").to_string();
+        self.title_draft = self.default_meeting_title();
         self.link_visible = false;
         self.link_copied = false;
         self.pending = false;
@@ -92,9 +95,34 @@ impl QuickMeetingDialog {
         self.join_url.clear();
         self.share_issue.clear();
         self.visible = true;
+        self.open_generation = self.open_generation.wrapping_add(1);
         self.focused_field = true;
         self.focus_on_open = true;
         self.last_action = None;
+    }
+
+    pub fn set_current_user_name(&mut self, name: impl Into<String>) {
+        let keep_default_title =
+            self.title_draft.is_empty() || self.title_draft == self.default_meeting_title();
+        self.current_user_name = name.into().trim().to_owned();
+        if self.visible && keep_default_title {
+            self.title_draft = self.default_meeting_title();
+        }
+    }
+
+    fn default_meeting_title(&self) -> String {
+        let name = self.current_user_name.trim();
+        if name.is_empty() {
+            tr(self.locale, "meeting.instantTitle", "Reunião instantânea").to_string()
+        } else {
+            tr_args(
+                self.locale,
+                "meeting.quickMeetingDefaultName",
+                "Reunião com {name}",
+                [("name", name)],
+            )
+            .to_string()
+        }
     }
 
     pub fn set_share_result(&mut self, url: impl Into<String>, issue: impl Into<String>) {
@@ -125,7 +153,7 @@ impl Render for QuickMeetingDialog {
         let t = self.theme;
         let locale = self.locale;
         if !self.visible {
-            return div().size_0();
+            return div().size_0().into_any_element();
         }
         let theme = t;
         let pending = self.pending;
@@ -195,6 +223,13 @@ impl Render for QuickMeetingDialog {
         }
         let width = (window.bounds().size.width - px(32.)).min(px(600.));
         let title_is_empty = self.title_draft.trim().is_empty();
+        let quick_meeting_background = t.color_rgb("calendarQuickMeetingBackground");
+        let quick_meeting_border = t.color_rgb("calendarQuickMeetingBorder");
+        let quick_meeting_control_border = t.color_rgb("calendarQuickMeetingControlBorder");
+        let quick_meeting_link_background = t.color_rgb("calendarQuickMeetingLinkBackground");
+        let quick_meeting_title =
+            tr(self.locale, "meeting.quickMeetingTitle", "Reunir agora").to_string();
+        let open_generation = self.open_generation;
         div()
             .absolute()
             .inset_0()
@@ -225,8 +260,8 @@ impl Render for QuickMeetingDialog {
                     .flex_col()
                     .rounded(px(9.))
                     .border_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    .border_color(rgb(quick_meeting_border))
+                    .bg(rgb(quick_meeting_background))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(
                         MouseButton::Left,
@@ -237,7 +272,6 @@ impl Render for QuickMeetingDialog {
                             .pt(px(20.))
                             .pl(px(25.))
                             .pr(px(16.))
-                            .pb(px(4.))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -245,12 +279,15 @@ impl Render for QuickMeetingDialog {
                                 div()
                                     .flex_grow(1.)
                                     .overflow_hidden()
-                                    .text_size(px(20.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tr(
-                                        self.locale,
-                                        "meeting.quickMeetingTitle",
-                                        "Reunir agora",
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .child(crate::ui::chat::sidebar_label::label_with_weight(
+                                        SharedString::from(quick_meeting_title),
+                                        t.color_rgb("appText"),
+                                        20.,
+                                        -0.3,
+                                        FontWeight::SEMIBOLD,
                                     )),
                             )
                             .child(
@@ -262,7 +299,9 @@ impl Render for QuickMeetingDialog {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(6.))
-                                    .hover(|style| style.bg(rgb(t.surface2)))
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .hover(|style| style.bg(t.color("surface3")))
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| {
                                             crate::ui::shared::StyledToolTip::new(
@@ -306,14 +345,14 @@ impl Render for QuickMeetingDialog {
                                 div()
                                     .w_full()
                                     .h(px(32.))
-                                    .rounded_sm()
                                     .border_1()
                                     .border_color(rgb(if title_focused {
-                                        t.text
+                                        t.color_rgb("appText")
                                     } else {
-                                        0x686868
+                                        quick_meeting_control_border
                                     }))
-                                    .bg(rgb(0x292929))
+                                    .rounded(px(4.))
+                                    .bg(rgb(quick_meeting_background))
                                     .when(self.pending, |this| this.opacity(0.55))
                                     .on_mouse_up(
                                         MouseButton::Left,
@@ -343,12 +382,13 @@ impl Render for QuickMeetingDialog {
                             .rounded(px(6.))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .bg(rgb(t.surface2))
+                            .bg(rgb(quick_meeting_link_background))
                             .child(fluent_icon("LinkRegular", "muted", 14.))
                             .child(
                                 div()
                                     .flex_grow(1.)
                                     .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(12.))
                                     .text_color(rgb(if self.share_issue.is_empty() {
                                         t.muted
@@ -369,14 +409,16 @@ impl Render for QuickMeetingDialog {
                                     }),
                             )
                             .child(
-                                div().flex().gap_2().child(
+                                div().flex().gap(px(5.)).child(
                                     div()
                                         .px(px(10.))
                                         .py(px(7.))
                                         .rounded_sm()
-                                        .bg(rgb(t.surface))
                                         .border_1()
                                         .border_color(rgb(t.line))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .hover(|style| style.bg(t.color("surface3")))
                                         .when(
                                             self.join_url.is_empty() || self.share_pending,
                                             |this| this.opacity(0.5),
@@ -402,7 +444,13 @@ impl Render for QuickMeetingDialog {
                                             } else {
                                                 "ClipboardRegular"
                                             },
-                                            if self.link_copied { "brand" } else { "muted" },
+                                            if self.link_copied {
+                                                "brand"
+                                            } else if t.is_dark {
+                                                "light"
+                                            } else {
+                                                "dark"
+                                            },
                                             13.,
                                         ))
                                         .child(if self.link_copied {
@@ -450,8 +498,11 @@ impl Render for QuickMeetingDialog {
                                     .border_1()
                                     .border_color(rgb(t.brand))
                                     .bg(rgb(t.brand))
-                                    .text_color(rgb(0xffffff))
-                                    .when(title_is_empty || self.pending, |this| this.opacity(0.55))
+                                    .hover(|style| style.bg(rgb(t.color_rgb("brandHover"))))
+                                    .text_color(rgb(t.color_rgb("textOnAccent")))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(title_is_empty || self.pending, |this| this.opacity(0.6))
                                     .when(!title_is_empty && !self.pending, |this| {
                                         this.cursor_pointer()
                                     })
@@ -470,7 +521,11 @@ impl Render for QuickMeetingDialog {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(fluent_icon("VideoRegular", "light", 16.))
+                                    .child(fluent_icon(
+                                        "VideoRegular",
+                                        if t.is_dark { "dark" } else { "light" },
+                                        16.,
+                                    ))
                                     .child(if self.pending {
                                         tr(
                                             self.locale,
@@ -490,6 +545,7 @@ impl Render for QuickMeetingDialog {
                             .child(
                                 div()
                                     .flex_grow(1.)
+                                    .min_w(px(180.))
                                     .max_w(px(266.))
                                     .h(px(32.))
                                     .flex()
@@ -498,8 +554,10 @@ impl Render for QuickMeetingDialog {
                                     .gap(px(6.))
                                     .rounded(px(6.))
                                     .border_1()
-                                    .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface2))
+                                    .border_color(rgb(quick_meeting_control_border))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .hover(|style| style.bg(t.color("surface3")))
                                     .when(
                                         title_is_empty || self.pending || self.share_pending,
                                         |this| this.opacity(0.55),
@@ -529,7 +587,11 @@ impl Render for QuickMeetingDialog {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(fluent_icon("LinkRegular", "muted", 16.))
+                                    .child(fluent_icon(
+                                        "LinkRegular",
+                                        if t.is_dark { "dark" } else { "light" },
+                                        18.,
+                                    ))
                                     .child(if self.share_pending {
                                         tr(
                                             self.locale,
@@ -548,5 +610,12 @@ impl Render for QuickMeetingDialog {
                             ),
                     ),
             )
+            .with_animation(
+                ("quick-meeting-dialog-enter", open_generation),
+                Animation::new(Duration::from_millis(240))
+                    .with_easing(|progress| 1. - (1. - progress).powi(3)),
+                |overlay, progress| overlay.opacity(progress),
+            )
+            .into_any_element()
     }
 }

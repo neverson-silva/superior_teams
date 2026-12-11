@@ -590,12 +590,12 @@ impl MessageContentView {
                 index += 1;
             }
         }
-        if rendered_blocks.is_empty() && !self.body.trim().is_empty() {
+        if let Some(body) = body_fallback_if_needed(rendered_blocks.is_empty(), &self.body) {
             rendered_blocks.push(
                 div()
                     .text_size(px(14.))
                     .line_height(px(20.))
-                    .child(localize_backend_text(locale, &self.body))
+                    .child(localize_backend_text(locale, body))
                     .into_any_element(),
             );
         }
@@ -861,9 +861,9 @@ impl MessageContentView {
             .when(self.outgoing, |element| element)
     }
 
-    /// Enumerate authenticated message-image requests without starting I/O.
-    /// The shell can submit these through `AppBackend::load_message_image`
-    /// when its message projection changes, then pass `message_media_json` to
+    /// Enumerate message-image requests without starting I/O. The shell can
+    /// submit them through `AppBackend::load_message_image` when its message
+    /// projection changes, then pass `message_media_json` to
     /// [`render_with_image_media`].
     pub fn protected_image_requests(&self, chat_id: &str) -> Vec<ProtectedMessageImageRequest> {
         let Ok(content) = serde_json::from_str::<Value>(&self.content_json) else {
@@ -1047,6 +1047,13 @@ fn protected_image_request(
             }
             ("teams", url.to_owned())
         }
+        "public" => {
+            let url = source.get("url")?.as_str()?.trim();
+            if !is_public_message_image_url(url) {
+                return None;
+            }
+            ("public", url.to_owned())
+        }
         _ => return None,
     };
     if source_value.is_empty() {
@@ -1074,6 +1081,25 @@ fn is_protected_teams_image_url(raw_url: &str) -> bool {
         || (host.ends_with(".asyncgw.teams.microsoft.com")
             && path == "/urlp/v1/url/image/Thumbnail")
         || (host == "statics.teams.cdn.office.net" && path.starts_with('/'))
+}
+
+fn is_public_message_image_url(raw_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    host == "giphy.com"
+        || host.ends_with(".giphy.com")
+        || host == "tenor.com"
+        || host.ends_with(".tenor.com")
 }
 
 fn is_inline_block(block: &Value) -> bool {
@@ -1186,6 +1212,10 @@ fn render_inline_segments<T: 'static>(
         })
         .into_any_element()
     }
+}
+
+fn body_fallback_if_needed(rendered_blocks_empty: bool, body: &str) -> Option<&str> {
+    (rendered_blocks_empty && !body.trim().is_empty()).then_some(body)
 }
 
 pub(super) fn localize_backend_text(locale: Locale, value: &str) -> String {
@@ -1313,10 +1343,7 @@ impl gpui::RenderOnce for CodeBlock {
                             .child(fluent_icon("CopyRegular", icon_tone(theme), 15.))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
-                                    crate::ui::shared::StyledToolTip::new(
-                                        theme,
-                                        "Copiar código",
-                                    )
+                                    crate::ui::shared::StyledToolTip::new(theme, "Copiar código")
                                 })
                                 .into()
                             })
@@ -1749,4 +1776,19 @@ fn safe_sharepoint_file_url(value: &str) -> Option<&str> {
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
     trusted.then_some(candidate)
+}
+
+#[cfg(test)]
+mod message_body_source_tests {
+    use super::*;
+
+    #[test]
+    fn body_fallback_is_not_rendered_when_content_blocks_render() {
+        assert_eq!(body_fallback_if_needed(false, "same fixture text"), None);
+        assert_eq!(
+            body_fallback_if_needed(true, "fallback fixture text"),
+            Some("fallback fixture text")
+        );
+        assert_eq!(body_fallback_if_needed(true, "  "), None);
+    }
 }

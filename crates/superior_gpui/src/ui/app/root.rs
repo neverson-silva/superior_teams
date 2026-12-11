@@ -45,7 +45,11 @@ use crate::ui::{
         AudioMode, CameraPreviewState, MediaDevice, MeetingLive, MeetingLiveAction,
         MeetingParticipant, MeetingPrejoin, MeetingPrejoinAction, MeetingView, MeetingViewAction,
     },
-    navigation::{AppRailView, AppTopBarView, NavigationIntent, NavigationTarget, TopBarIntent},
+    navigation::{
+        AccountMenuIntent, AccountMenuPage, AccountMenuView, AppRailView, AppTopBarView,
+        NavigationIntent, NavigationTarget, TopBarIntent, localized_presence_label,
+        normalize_presence,
+    },
     search::{
         ChannelSearchResult, ConversationSearchResult, DirectoryPersonDialog,
         DirectoryPersonDialogIntent, EventSearchResult, FileSearchResult, GlobalSearchPageView,
@@ -79,6 +83,7 @@ mod projection_common;
 mod projection_meeting;
 mod projection_search;
 mod render;
+mod search;
 mod settings;
 mod windows;
 
@@ -101,11 +106,12 @@ const AUTH_ERROR: i32 = 3;
 enum AppIntent {
     Navigation(NavigationIntent),
     TopBar(TopBarIntent),
+    AccountMenu(AccountMenuIntent),
     Chat(ChatAction),
     UserProfileDialog(UserProfileDialogIntent),
     DetachedChat {
         chat_id: String,
-        intent: ChatConversationWindowIntent,
+        intent: DetachedChatWindowEvent,
     },
     Team(TeamAction),
     SharedChatListWidthChanged(f32),
@@ -161,6 +167,8 @@ pub struct AppRoot {
     system_appearance: WindowAppearance,
     appearance_subscription: Option<gpui::Subscription>,
     window_bounds_subscription: Option<gpui::Subscription>,
+    window_display_subscription: Option<gpui::Subscription>,
+    main_window_display_id: Option<gpui::DisplayId>,
     chat_activation_subscription: Option<gpui::Subscription>,
     conversation_search_subscription: Option<gpui::Subscription>,
     chat_sync_timer_started: bool,
@@ -177,6 +185,8 @@ pub struct AppRoot {
     splash_exit_generation: u64,
     search_results_visible: bool,
     account_profile_open: bool,
+    account_work_location: Option<String>,
+    account_action_page: Option<crate::ui::navigation::AccountMenuPage>,
     service_info_message: Option<String>,
     pending_calendar_delete: Option<PendingCalendarDelete>,
     pending_calendar_search_event_id: String,
@@ -185,46 +195,58 @@ pub struct AppRoot {
     meeting_camera_enabled: bool,
     meeting_microphone_enabled: bool,
     service_notice: Option<String>,
-    last_auth_url: String,
-    last_calendar_events: String,
-    last_calendar_attendees: String,
-    last_calendar_activity: String,
-    last_calendar_availability: String,
-    last_calendar_issue: String,
+    last_auth_url: Arc<str>,
+    last_calendar_events: Arc<str>,
+    last_calendar_attendees: Arc<str>,
+    last_calendar_activity: Arc<str>,
+    last_calendar_availability: Arc<str>,
+    last_calendar_categories_json: Arc<str>,
+    last_calendar_issue: Arc<str>,
     last_calendar_revision: i32,
     last_calendar_view: CalendarViewKind,
     last_calendar_date: NaiveDate,
-    last_profile_json: String,
-    last_chat_profiles_json: String,
+    last_profile_json: Arc<str>,
+    last_account_presence_json: Arc<str>,
+    last_account_action_issue: Arc<str>,
+    last_account_action_busy: bool,
+    last_account_action_revision: i32,
     last_chat_auth_state: i32,
-    last_chat_presence_updates_json: String,
-    last_conversations_json: String,
-    last_chat_sync_updates_json: String,
-    last_next_conversations_json: String,
-    last_chat_unread_states_json: String,
-    last_messages_json: String,
-    last_message_media_json: String,
+    last_conversations_json: Arc<str>,
+    last_sections_json: Arc<str>,
+    last_projected_counts: (usize, usize),
+    last_chrome_synced: Option<(Theme, Locale, NavigationTarget)>,
+    last_search_query: String,
+    message_search_tasks: search::MessageSearchTasks,
+    last_calendar_search_json: Arc<str>,
+    projected_sections: Vec<ChatSectionViewModel>,
+    last_chat_sync_updates_json: Arc<str>,
+    last_next_conversations_json: Arc<str>,
+    last_chat_unread_states_json: Arc<str>,
+    last_messages_json: Arc<str>,
+    last_message_media_json: Arc<str>,
     last_messages_selected_chat_id: String,
-    last_older_messages_json: String,
-    last_newer_messages_json: String,
-    last_message_issue: String,
+    last_older_messages_json: Arc<str>,
+    last_newer_messages_json: Arc<str>,
+    last_message_issue: Arc<str>,
     last_message_issue_locale: Option<Locale>,
-    last_message_send_result_json: String,
-    last_chat_sections_issue: String,
+    last_message_send_result_json: Arc<str>,
+    last_chat_sections_issue: Arc<str>,
     active_chat_profile_id: String,
-    last_chat_profile_json: String,
-    last_chat_profile_issue: String,
+    last_chat_profile_json: Arc<str>,
+    last_chat_profile_issue: Arc<str>,
     pending_members_chat_id: String,
     last_splash_state: Option<(bool, bool, usize, bool)>,
-    last_meeting_result_json: String,
-    last_meeting_issue: String,
+    last_meeting_result_json: Arc<str>,
+    last_meeting_issue: Arc<str>,
     last_meeting_video_frame_id: Option<usize>,
     last_meeting_camera_preview_image_id: Option<usize>,
+    prejoin_devices_generation: u64,
     pending_meeting_action: Option<PendingMeetingAction>,
     meeting_join_url: String,
     meeting_data_json: String,
     rail: Entity<AppRailView>,
     top_bar: Entity<AppTopBarView>,
+    account_menu: Entity<AccountMenuView>,
     chat: Entity<ChatView>,
     profile_dialog: Entity<UserProfileDialog>,
     about_dialog: Entity<AboutDialog>,
@@ -258,12 +280,21 @@ pub struct AppRoot {
     live_meeting_window: Option<WindowHandle<MeetingLive>>,
     authentication_window: Option<WindowHandle<AuthenticationWindow>>,
     login_browser_window: Option<WindowHandle<LoginBrowserWindow>>,
-    detached_chat_windows: HashMap<String, WindowHandle<ChatConversationWindow>>,
-    detached_chat_messages: HashMap<String, Vec<ChatMessage>>,
-    chat_profile_cache: HashMap<String, Value>,
-    chat_catalog_extra: HashMap<String, Value>,
-    chat_sync_row_updates: HashMap<String, Value>,
-    chat_unread_updates: HashMap<String, Value>,
+    detached_chat_windows: HashMap<String, DetachedChatWindow>,
+    detached_chat_session: Option<(u64, i32)>,
+    chat_profile_cache: ChatProfileCache,
+    chat_catalog: ChatCatalog,
+}
+
+struct DetachedChatWindow {
+    handle: WindowHandle<ChatConversationWindow>,
+    _on_close: gpui::Subscription,
+}
+
+#[derive(Clone)]
+struct DetachedChatWindowEvent {
+    window_id: gpui::WindowId,
+    intent: ChatConversationWindowIntent,
 }
 
 struct AppRootGlobal {
@@ -273,25 +304,25 @@ struct AppRootGlobal {
 impl gpui::Global for AppRootGlobal {}
 
 struct BackendSnapshot {
+    startup_generation: u64,
     auth_state: i32,
     auth_error_code: i32,
-    auth_url: String,
+    auth_url: Arc<str>,
     busy: bool,
     startup_ready: bool,
     startup_stage: i32,
-    startup_error: String,
-    conversations_json: String,
-    next_conversations_json: String,
-    chat_sync_updates_json: String,
-    chat_presence_updates_json: String,
-    chat_unread_states_json: String,
-    sections_json: String,
-    messages_json: String,
-    message_media_json: String,
-    older_messages_json: String,
-    newer_messages_json: String,
-    message_issue: String,
-    message_send_result_json: String,
+    startup_error: Arc<str>,
+    conversations_json: Arc<str>,
+    next_conversations_json: Arc<str>,
+    chat_sync_updates_json: Arc<str>,
+    chat_unread_states_json: Arc<str>,
+    sections_json: Arc<str>,
+    messages_json: Arc<str>,
+    message_media_json: Arc<str>,
+    older_messages_json: Arc<str>,
+    newer_messages_json: Arc<str>,
+    message_issue: Arc<str>,
+    message_send_result_json: Arc<str>,
     selected_chat_id: String,
     has_more_chats: bool,
     loading_more_chats: bool,
@@ -300,62 +331,78 @@ struct BackendSnapshot {
     has_more_newer_messages: bool,
     loading_newer_messages: bool,
     message_sending: bool,
-    profile_json: String,
-    chat_profiles_json: String,
-    chat_custom_avatars_json: String,
-    chat_avatar_members_json: String,
-    chat_user_profile_json: String,
-    chat_user_profile_issue: String,
-    chat_members_json: String,
+    profile_json: Arc<str>,
+    account_presence_json: Arc<str>,
+    account_action_issue: Arc<str>,
+    account_action_busy: bool,
+    account_action_revision: i32,
+    chat_user_profile_json: Arc<str>,
+    chat_user_profile_issue: Arc<str>,
+    chat_members_json: Arc<str>,
     chat_sections_saving: bool,
-    chat_sections_issue: String,
-    calendar_events_json: String,
-    calendar_attendees_json: String,
-    calendar_activity_json: String,
-    calendar_availability_json: String,
-    calendar_today_key: String,
-    calendar_now: String,
-    calendar_issue: String,
+    chat_sections_issue: Arc<str>,
+    calendar_events_json: Arc<str>,
+    calendar_attendees_json: Arc<str>,
+    calendar_activity_json: Arc<str>,
+    calendar_availability_json: Arc<str>,
+    calendar_today_key: Arc<str>,
+    calendar_now: Arc<str>,
+    calendar_issue: Arc<str>,
     calendar_busy: bool,
-    calendar_categories_json: String,
-    calendar_search_json: String,
+    calendar_categories_json: Arc<str>,
+    calendar_search_json: Arc<str>,
     calendar_revision: i32,
-    meeting_call_state: String,
-    meeting_call_issue: String,
-    meeting_call_roster_json: String,
-    meeting_call_network_json: String,
+    meeting_call_state: Arc<str>,
+    meeting_call_issue: Arc<str>,
+    meeting_call_roster_json: Arc<str>,
+    meeting_call_network_json: Arc<str>,
     meeting_call_busy: bool,
     meeting_screen_share_active: bool,
     meeting_microphone_enabled: bool,
+    meeting_camera_enabled: bool,
     meeting_video_frame: Option<Arc<gpui::RenderImage>>,
-    meeting_camera_preview_state: String,
-    meeting_camera_preview_issue: String,
+    meeting_camera_preview_state: Arc<str>,
+    meeting_camera_preview_issue: Arc<str>,
     meeting_camera_preview_image: Option<Arc<gpui::RenderImage>>,
-    current_user_photo: String,
-    meeting_result_json: String,
-    meeting_issue: String,
+    meeting_result_json: Arc<str>,
+    meeting_issue: Arc<str>,
     meeting_busy: bool,
 }
 
-pub(crate) fn i420_to_render_image(
+// Match the largest software-decoded frame while also accepting portrait layouts.
+const MAX_MEETING_PREVIEW_PIXELS: usize = 3840 * 2160;
+
+fn meeting_preview_pixels(width: u32, height: u32) -> Option<usize> {
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    (1..=MAX_MEETING_PREVIEW_PIXELS)
+        .contains(&pixels)
+        .then_some(pixels)
+}
+
+pub(crate) fn meeting_video_to_render_image(
     frame: Arc<crate::application::meeting_call::MeetingVideoFrame>,
+) -> Option<Arc<gpui::RenderImage>> {
+    native_video_preview_to_render_image(frame.preview.clone())
+}
+
+fn i420_video_preview_to_render_image(
+    frame: superiorteams_media_engine::VideoPreviewFrame,
 ) -> Option<Arc<gpui::RenderImage>> {
     let width = usize::try_from(frame.width).ok()?;
     let height = usize::try_from(frame.height).ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let y_len = width.checked_mul(height)?;
+    let y_len = meeting_preview_pixels(frame.width, frame.height)?;
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
     let chroma_len = chroma_width.checked_mul(chroma_height)?;
     let expected_len = y_len.checked_add(chroma_len.checked_mul(2)?)?;
-    if frame.planes.len() < expected_len {
+    if frame.pixels.len() < expected_len {
         return None;
     }
     let output_len = y_len.checked_mul(4)?;
     let mut bgra = vec![0; output_len];
-    let (y_plane, chroma) = frame.planes.split_at(y_len);
+    let (y_plane, chroma) = frame.pixels.split_at(y_len);
     let (u_plane, v_plane) = chroma.split_at(chroma_len);
     for row in 0..height {
         for column in 0..width {
@@ -376,12 +423,39 @@ pub(crate) fn i420_to_render_image(
     )])))
 }
 
+/// Encapsula um quadro de preview da câmera cujos bytes já estão em BGRA,
+/// o layout que o GPUI envia para a GPU em `RenderImage`.
 pub(crate) fn video_preview_to_render_image(
     frame: image::RgbaImage,
 ) -> Option<Arc<gpui::RenderImage>> {
     Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
         frame,
     )])))
+}
+
+pub(crate) fn native_video_preview_to_render_image(
+    frame: superiorteams_media_engine::VideoPreviewFrame,
+) -> Option<Arc<gpui::RenderImage>> {
+    match frame.format {
+        superiorteams_media_engine::VideoPreviewPixelFormat::Bgra8 => {
+            let pixels = meeting_preview_pixels(frame.width, frame.height)?;
+            if frame.pixels.len() != pixels.checked_mul(4)? {
+                return None;
+            }
+            let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)?;
+            video_preview_to_render_image(image)
+        }
+        superiorteams_media_engine::VideoPreviewPixelFormat::I420 => {
+            let width = usize::try_from(frame.width).ok()?;
+            let height = usize::try_from(frame.height).ok()?;
+            let chroma_width = usize::try_from(frame.chroma_width).ok()?;
+            let chroma_height = usize::try_from(frame.chroma_height).ok()?;
+            if chroma_width != width.div_ceil(2) || chroma_height != height.div_ceil(2) {
+                return None;
+            }
+            i420_video_preview_to_render_image(frame)
+        }
+    }
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -465,6 +539,12 @@ impl AppRoot {
             view.set_chrome_fallback(WindowChromePolicy::current().uses_client_side_fallback, cx);
             view.with_intent_handler(move |intent| {
                 let _ = top_sender.send(AppIntent::TopBar(intent));
+            })
+        });
+        let account_sender = intent_sender.clone();
+        let account_menu = cx.new(|cx| {
+            AccountMenuView::new(cx, theme, locale).with_intent_handler(move |intent| {
+                let _ = account_sender.send(AppIntent::AccountMenu(intent));
             })
         });
         let chat_sender = intent_sender.clone();
@@ -644,6 +724,8 @@ impl AppRoot {
             system_appearance: WindowAppearance::Dark,
             appearance_subscription: None,
             window_bounds_subscription: None,
+            window_display_subscription: None,
+            main_window_display_id: None,
             chat_activation_subscription: None,
             conversation_search_subscription: None,
             chat_sync_timer_started: false,
@@ -660,6 +742,8 @@ impl AppRoot {
             splash_exit_generation: 0,
             search_results_visible: false,
             account_profile_open: false,
+            account_work_location: None,
+            account_action_page: None,
             service_info_message: None,
             pending_calendar_delete: None,
             pending_calendar_search_event_id: String::new(),
@@ -668,46 +752,58 @@ impl AppRoot {
             meeting_camera_enabled,
             meeting_microphone_enabled,
             service_notice: None,
-            last_auth_url: String::new(),
-            last_calendar_events: String::new(),
-            last_calendar_attendees: String::new(),
-            last_calendar_activity: String::new(),
-            last_calendar_availability: String::new(),
-            last_calendar_issue: String::new(),
+            last_auth_url: crate::app_backend::shared_empty_str(),
+            last_calendar_events: crate::app_backend::shared_empty_str(),
+            last_calendar_attendees: crate::app_backend::shared_empty_str(),
+            last_calendar_activity: crate::app_backend::shared_empty_str(),
+            last_calendar_availability: crate::app_backend::shared_empty_str(),
+            last_calendar_categories_json: crate::app_backend::shared_empty_str(),
+            last_calendar_issue: crate::app_backend::shared_empty_str(),
             last_calendar_revision: -1,
             last_calendar_view: initial_calendar_view,
             last_calendar_date: today,
-            last_profile_json: String::new(),
-            last_chat_profiles_json: String::new(),
+            last_profile_json: crate::app_backend::shared_empty_str(),
+            last_account_presence_json: crate::app_backend::shared_empty_str(),
+            last_account_action_issue: crate::app_backend::shared_empty_str(),
+            last_account_action_busy: false,
+            last_account_action_revision: 0,
             last_chat_auth_state: -1,
-            last_chat_presence_updates_json: String::new(),
-            last_conversations_json: String::new(),
-            last_chat_sync_updates_json: String::new(),
-            last_next_conversations_json: String::new(),
-            last_chat_unread_states_json: String::new(),
-            last_messages_json: String::new(),
-            last_message_media_json: String::new(),
+            last_conversations_json: crate::app_backend::shared_empty_str(),
+            last_sections_json: crate::app_backend::shared_empty_str(),
+            last_projected_counts: (0, 0),
+            last_chrome_synced: None,
+            last_search_query: String::new(),
+            message_search_tasks: search::MessageSearchTasks::default(),
+            last_calendar_search_json: crate::app_backend::shared_empty_str(),
+            projected_sections: Vec::new(),
+            last_chat_sync_updates_json: crate::app_backend::shared_empty_str(),
+            last_next_conversations_json: crate::app_backend::shared_empty_str(),
+            last_chat_unread_states_json: crate::app_backend::shared_empty_str(),
+            last_messages_json: crate::app_backend::shared_empty_str(),
+            last_message_media_json: crate::app_backend::shared_empty_str(),
             last_messages_selected_chat_id: String::new(),
-            last_older_messages_json: String::new(),
-            last_newer_messages_json: String::new(),
-            last_message_issue: String::new(),
+            last_older_messages_json: crate::app_backend::shared_empty_str(),
+            last_newer_messages_json: crate::app_backend::shared_empty_str(),
+            last_message_issue: crate::app_backend::shared_empty_str(),
             last_message_issue_locale: None,
-            last_message_send_result_json: String::new(),
-            last_chat_sections_issue: String::new(),
+            last_message_send_result_json: crate::app_backend::shared_empty_str(),
+            last_chat_sections_issue: crate::app_backend::shared_empty_str(),
             active_chat_profile_id: String::new(),
-            last_chat_profile_json: String::new(),
-            last_chat_profile_issue: String::new(),
+            last_chat_profile_json: crate::app_backend::shared_empty_str(),
+            last_chat_profile_issue: crate::app_backend::shared_empty_str(),
             pending_members_chat_id: String::new(),
             last_splash_state: None,
-            last_meeting_result_json: String::new(),
-            last_meeting_issue: String::new(),
+            last_meeting_result_json: crate::app_backend::shared_empty_str(),
+            last_meeting_issue: crate::app_backend::shared_empty_str(),
             last_meeting_video_frame_id: None,
             last_meeting_camera_preview_image_id: None,
+            prejoin_devices_generation: 0,
             pending_meeting_action: None,
             meeting_join_url: String::new(),
             meeting_data_json: String::new(),
             rail,
             top_bar,
+            account_menu,
             chat,
             profile_dialog,
             about_dialog,
@@ -742,11 +838,9 @@ impl AppRoot {
             authentication_window: None,
             login_browser_window: None,
             detached_chat_windows: HashMap::new(),
-            detached_chat_messages: HashMap::new(),
-            chat_profile_cache: HashMap::new(),
-            chat_catalog_extra: HashMap::new(),
-            chat_sync_row_updates: HashMap::new(),
-            chat_unread_updates: HashMap::new(),
+            detached_chat_session: None,
+            chat_profile_cache: ChatProfileCache::default(),
+            chat_catalog: ChatCatalog::default(),
         }
     }
 
@@ -758,59 +852,29 @@ impl AppRoot {
     ) {
         self.open_startup_splash_window(cx);
         Pin::new(&mut self.backend).initialize();
-        cx.spawn(
-            async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                let devices = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let cameras =
-                            crate::infrastructure::local::media_devices::discover_cameras()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|device| MediaDevice {
-                                    id: device.id,
-                                    description: device.name,
-                                })
-                                .collect::<Vec<_>>();
-                        let (mut microphone_devices, mut speaker_devices) =
-                            crate::infrastructure::local::media_devices::discover_audio_devices()
-                                .unwrap_or_default();
-                        microphone_devices.sort_by_key(|device| !device.is_default);
-                        speaker_devices.sort_by_key(|device| !device.is_default);
-                        let microphones = microphone_devices
-                            .into_iter()
-                            .map(|device| MediaDevice {
-                                id: device.id,
-                                description: device.name,
-                            })
-                            .collect::<Vec<_>>();
-                        let speakers = speaker_devices
-                            .into_iter()
-                            .map(|device| MediaDevice {
-                                id: device.id,
-                                description: device.name,
-                            })
-                            .collect::<Vec<_>>();
-                        (cameras, microphones, speakers)
-                    })
-                    .await;
-                let _ = root.update(&mut *cx, |root, cx| {
-                    let (cameras, microphones, speakers) = devices;
-                    root.meeting.update(cx, |view, cx| {
-                        view.set_prejoin_devices(cx, cameras, microphones, speakers);
-                    });
-                });
-            },
-        )
-        .detach();
+        self.refresh_prejoin_devices(cx);
         let backend_root = cx.weak_entity();
         cx.spawn(
             async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let mut updates = backend_updates;
                 while let Some(update) = updates.recv().await {
+                    // Coalesce rajadas (presença/digitação/mídia): o GPUI
+                    // renderiza no máximo um frame por passagem, então aplicar
+                    // todas as mutações pendentes antes de um único sync evita
+                    // N projeções completas para o mesmo frame. A ordem é
+                    // preservada e o sync enxerga sempre o estado mais novo.
+                    let mut pending = vec![update];
+                    while pending.len() < 64 {
+                        match updates.try_recv() {
+                            Ok(update) => pending.push(update),
+                            Err(_) => break,
+                        }
+                    }
                     if root
                         .update(&mut *cx, move |root, cx| {
-                            update(&mut root.backend);
+                            for update in pending {
+                                update(&mut root.backend);
+                            }
                             root.sync_backend(cx);
                             cx.notify();
                         })

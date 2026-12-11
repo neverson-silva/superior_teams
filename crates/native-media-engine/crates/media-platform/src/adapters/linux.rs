@@ -6,10 +6,10 @@ use superiorteams_media_application::ports::foundation::{
 };
 use superiorteams_media_application::ports::{
     audio::{
-        AudioCaptureSessionPort, AudioPlaybackPort, BufferedAudioPlaybackSessionPort,
-        InterleavedAudioPlaybackSessionPort, MicrophoneCapturePort, SystemAudioCapturePort,
-        TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile,
-        TonePlaybackSessionPort,
+        AudioCaptureSessionPort, AudioPlaybackBufferPort, AudioPlaybackPort,
+        BufferedAudioPlaybackSessionPort, InterleavedAudioPlaybackSessionPort,
+        MicrophoneCapturePort, SystemAudioCapturePort, TimedAudioCaptureSessionPort,
+        TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
     },
     camera_video::{
         CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
@@ -32,7 +32,8 @@ use crate::linux::LinuxV4l2CaptureModeRequest;
 use crate::{
     LinuxCameraDeviceInfo, LinuxCameraPermissionRequest, LinuxMicrophonePermissionDecision,
     LinuxPipeWireAudioBlock, LinuxPipeWireAudioCapture, LinuxPipeWireAudioMetrics,
-    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireVideoCaptureResult,
+    LinuxPipeWireAudioPlayback, LinuxPipeWireAudioPlaybackBuffer,
+    LinuxPipeWireAudioPlaybackMetrics, LinuxPipeWireVideoCaptureResult,
     LinuxPortalCameraCaptureRequest, LinuxPortalScreenCaptureRequest,
     LinuxPortalScreenCaptureSession, LinuxScreenCaptureError, LinuxScreenCaptureResult,
     LinuxV4l2Capture, LinuxV4l2CaptureError, LinuxV4l2CaptureMetrics,
@@ -283,7 +284,7 @@ impl InterleavedAudioPlaybackSessionPort for LinuxPipeWireAudioPlayback {
 }
 
 impl BufferedAudioPlaybackSessionPort for LinuxPipeWireAudioPlayback {
-    type Buffer<'a> = crate::LinuxPipeWireAudioPlaybackBuffer<'a>;
+    type Buffer<'a> = LinuxPipeWireAudioPlaybackBuffer<'a>;
     type AcquireError = PipeWireAudioPlaybackSubmitError;
 
     fn playback_format(&self) -> AudioFormat {
@@ -296,6 +297,42 @@ impl BufferedAudioPlaybackSessionPort for LinuxPipeWireAudioPlayback {
 
     fn try_acquire_buffer(&self) -> Result<Self::Buffer<'_>, Self::AcquireError> {
         LinuxPipeWireAudioPlayback::try_acquire_buffer(self)
+    }
+
+    fn is_acquire_backpressure(error: &Self::AcquireError) -> bool {
+        matches!(
+            error,
+            PipeWireAudioPlaybackSubmitError::BufferPoolEmpty
+                | PipeWireAudioPlaybackSubmitError::QueueFull
+        )
+    }
+
+    fn playback_frames_played(&self) -> u64 {
+        LinuxPipeWireAudioPlayback::metrics(self).frames_played
+    }
+}
+
+impl AudioPlaybackBufferPort for LinuxPipeWireAudioPlaybackBuffer<'_> {
+    type SubmitError = PipeWireAudioPlaybackSubmitError;
+
+    fn samples_mut(&mut self) -> &mut [f32] {
+        LinuxPipeWireAudioPlaybackBuffer::samples_mut(self)
+    }
+
+    fn maximum_frames_per_channel(&self) -> usize {
+        LinuxPipeWireAudioPlaybackBuffer::maximum_frames_per_channel(self)
+    }
+
+    fn submit(self, frames_per_channel: usize) -> Result<(), Self::SubmitError> {
+        LinuxPipeWireAudioPlaybackBuffer::submit(self, frames_per_channel)
+    }
+
+    fn is_submit_backpressure(error: &Self::SubmitError) -> bool {
+        matches!(
+            error,
+            PipeWireAudioPlaybackSubmitError::BufferPoolEmpty
+                | PipeWireAudioPlaybackSubmitError::QueueFull
+        )
     }
 }
 

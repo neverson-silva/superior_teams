@@ -247,6 +247,25 @@ impl MessageContent {
         descriptions.join(" ")
     }
 
+    /// Return the normalized message text used by a conversation preview.
+    /// Structured content wins over the provider's flattened body so quotes
+    /// and attachment summaries are not replaced by quoted or raw body text.
+    pub fn sidebar_preview_body(&self, body: &str) -> String {
+        let content_preview = self.preview();
+        let preview = if !content_preview.trim().is_empty() {
+            content_preview
+        } else if self
+            .blocks
+            .iter()
+            .any(|block| matches!(block, MessageBlock::Quote { .. }))
+        {
+            "⟪i18n:chat-preview.reply⟫".to_owned()
+        } else {
+            body.to_owned()
+        };
+        preview.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     pub fn has_attachment_preview(&self) -> bool {
         self.leaf_blocks().any(|block| {
             matches!(

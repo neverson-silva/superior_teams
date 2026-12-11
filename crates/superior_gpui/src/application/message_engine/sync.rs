@@ -20,13 +20,31 @@ impl<R: MessageRemote> MessageEngine<R> {
     }
 
     pub async fn sync_chat(&self, chat_id: String) -> Result<MessagePage, AppError> {
-        self.sync_chat_with_policy(chat_id, true)
+        self.sync_chat_with_policy(chat_id, true, &|| true)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// Força a reconciliação como `sync_chat`, mas abandona as páginas
+    /// restantes de catch-up assim que `keep_going` devolver `false`.
+    /// Trocar rapidamente de conversa cancela o trabalho remoto e as escritas
+    /// das conversas que já perderam a seleção, em vez de enfileirar dezenas
+    /// de transações atrás da leitura interativa atual.
+    pub async fn sync_chat_while<F>(
+        &self,
+        chat_id: String,
+        keep_going: F,
+    ) -> Result<MessagePage, AppError>
+    where
+        F: Fn() -> bool + Send + Sync,
+    {
+        self.sync_chat_with_policy(chat_id, true, &keep_going)
             .await
             .map(|(page, _)| page)
     }
 
     pub async fn sync_chat_if_due(&self, chat_id: String) -> Result<bool, AppError> {
-        self.sync_chat_with_policy(chat_id, false)
+        self.sync_chat_with_policy(chat_id, false, &|| true)
             .await
             .map(|(_, changed)| changed)
     }
@@ -35,6 +53,7 @@ impl<R: MessageRemote> MessageEngine<R> {
         &self,
         chat_id: String,
         force: bool,
+        keep_going: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(MessagePage, bool), AppError> {
         if !force
             && let Some(page) = self
@@ -106,6 +125,9 @@ impl<R: MessageRemote> MessageEngine<R> {
             // the locally known latest row is reconciled. Each page is
             // committed to the local database before the next request.
             for _ in 0..MAX_RECENT_CATCHUP_PAGES {
+                if !keep_going() {
+                    break;
+                }
                 if next_link.is_none() || (reached_previous && recent_message_count >= PAGE_SIZE) {
                     break;
                 }

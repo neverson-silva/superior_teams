@@ -302,7 +302,10 @@ impl Render for LoginBrowserWindow {
 
         let white = rgb(0xffffff);
         if !self.loading && !self.load_failed {
-            return div().size_full().bg(white);
+            return div()
+                .size_full()
+                .font(crate::ui::theme::application_ui_font())
+                .bg(white);
         }
 
         let text = rgb(self.theme.text);
@@ -319,6 +322,7 @@ impl Render for LoginBrowserWindow {
 
         div()
             .size_full()
+            .font(crate::ui::theme::application_ui_font())
             .flex()
             .items_center()
             .justify_center()

@@ -379,6 +379,29 @@ pub struct EncodedVideoStreamConfig {
 }
 
 impl EncodedVideoStreamConfig {
+    /// Build an H.264 decoder configuration from its SPS/PPS NAL units.
+    ///
+    /// Remote streams carry their dimensions in the sequence parameter set,
+    /// so callers do not need a separate, potentially stale width/height
+    /// signal before opening a native decoder.
+    pub fn from_h264_parameter_sets(
+        nal_unit_length_bytes: u8,
+        parameter_sets: Vec<Vec<u8>>,
+    ) -> Result<Self, EncodedVideoStreamConfigError> {
+        let (width, height) = parameter_sets
+            .iter()
+            .filter(|unit| unit.first().is_some_and(|header| header & 0x1f == 7))
+            .find_map(|unit| h264_sps_dimensions(unit))
+            .ok_or(EncodedVideoStreamConfigError::InvalidH264SequenceParameterSet)?;
+        Self::new(
+            VideoCodec::H264,
+            width,
+            height,
+            nal_unit_length_bytes,
+            parameter_sets,
+        )
+    }
+
     pub fn new(
         codec: VideoCodec,
         width: u32,
@@ -576,6 +599,7 @@ pub enum EncodedVideoStreamConfigError {
     MissingParameterSets,
     IncompleteParameterSets,
     ParameterSetTooLarge,
+    InvalidH264SequenceParameterSet,
 }
 
 impl std::fmt::Display for EncodedVideoStreamConfigError {
@@ -594,11 +618,212 @@ impl std::fmt::Display for EncodedVideoStreamConfigError {
             Self::ParameterSetTooLarge => {
                 formatter.write_str("codec parameter set exceeds the one MiB limit")
             }
+            Self::InvalidH264SequenceParameterSet => {
+                formatter.write_str("H.264 sequence parameter set has invalid dimensions")
+            }
         }
     }
 }
 
 impl std::error::Error for EncodedVideoStreamConfigError {}
+
+fn h264_sps_dimensions(sps: &[u8]) -> Option<(u32, u32)> {
+    if sps.len() < 4 || sps[0] & 0x1f != 7 {
+        return None;
+    }
+    let mut rbsp = Vec::with_capacity(sps.len().saturating_sub(1));
+    let mut zeroes = 0_u8;
+    for byte in &sps[1..] {
+        if zeroes >= 2 && *byte == 3 {
+            zeroes = 0;
+            continue;
+        }
+        rbsp.push(*byte);
+        zeroes = if *byte == 0 {
+            zeroes.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    let mut bits = H264BitReader::new(&rbsp);
+    let profile_idc = bits.read_bits(8)?;
+    bits.skip_bits(16)?; // constraint flags and level_idc
+    bits.read_ue()?; // seq_parameter_set_id
+
+    let mut chroma_format_idc = 1_u32;
+    let mut separate_colour_plane = false;
+    if matches!(
+        profile_idc,
+        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244
+    ) {
+        chroma_format_idc = bits.read_ue()?;
+        if chroma_format_idc > 3 {
+            return None;
+        }
+        if chroma_format_idc == 3 {
+            separate_colour_plane = bits.read_bit()?;
+        }
+        bits.read_ue()?; // bit_depth_luma_minus8
+        bits.read_ue()?; // bit_depth_chroma_minus8
+        bits.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
+        if bits.read_bit()? {
+            let scaling_list_count = if chroma_format_idc == 3 { 12 } else { 8 };
+            for index in 0..scaling_list_count {
+                if bits.read_bit()? {
+                    skip_h264_scaling_list(&mut bits, if index < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+
+    bits.read_ue()?; // log2_max_frame_num_minus4
+    match bits.read_ue()? {
+        0 => {
+            bits.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            bits.skip_bits(1)?; // delta_pic_order_always_zero_flag
+            bits.read_se()?;
+            bits.read_se()?;
+            let cycle = bits.read_ue()?;
+            if cycle > 255 {
+                return None;
+            }
+            for _ in 0..cycle {
+                bits.read_se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+    bits.read_ue()?; // max_num_ref_frames
+    bits.skip_bits(1)?; // gaps_in_frame_num_value_allowed_flag
+    let width_in_mbs = bits.read_ue()?.checked_add(1)?;
+    let height_in_map_units = bits.read_ue()?.checked_add(1)?;
+    let frame_mbs_only = bits.read_bit()?;
+    if !frame_mbs_only {
+        bits.skip_bits(1)?; // mb_adaptive_frame_field_flag
+    }
+    bits.skip_bits(1)?; // direct_8x8_inference_flag
+    let (crop_left, crop_right, crop_top, crop_bottom) = if bits.read_bit()? {
+        (
+            bits.read_ue()?,
+            bits.read_ue()?,
+            bits.read_ue()?,
+            bits.read_ue()?,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let chroma_array_type = if separate_colour_plane {
+        0
+    } else {
+        chroma_format_idc
+    };
+    let (sub_width_c, sub_height_c) = match chroma_array_type {
+        0 => (1_u32, 1_u32),
+        1 => (2, 2),
+        2 => (2, 1),
+        3 => (1, 1),
+        _ => return None,
+    };
+    let crop_unit_x = if chroma_array_type == 0 {
+        1
+    } else {
+        sub_width_c
+    };
+    let crop_unit_y = if chroma_array_type == 0 {
+        2 - u32::from(frame_mbs_only)
+    } else {
+        sub_height_c * (2 - u32::from(frame_mbs_only))
+    };
+    let coded_width = width_in_mbs.checked_mul(16)?;
+    let coded_height = height_in_map_units
+        .checked_mul(16)?
+        .checked_mul(2 - u32::from(frame_mbs_only))?;
+    let crop_width = crop_left
+        .checked_add(crop_right)?
+        .checked_mul(crop_unit_x)?;
+    let crop_height = crop_top
+        .checked_add(crop_bottom)?
+        .checked_mul(crop_unit_y)?;
+    let width = coded_width.checked_sub(crop_width)?;
+    let height = coded_height.checked_sub(crop_height)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn skip_h264_scaling_list(bits: &mut H264BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8_i32;
+    let mut next_scale = 8_i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta_scale = bits.read_se()?;
+            next_scale = (last_scale + delta_scale + 256).rem_euclid(256);
+        }
+        if next_scale != 0 {
+            last_scale = next_scale;
+        }
+    }
+    Some(())
+}
+
+struct H264BitReader<'a> {
+    bytes: &'a [u8],
+    bit_index: usize,
+}
+
+impl<'a> H264BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            bit_index: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Option<bool> {
+        let byte = *self.bytes.get(self.bit_index / 8)?;
+        let bit = (byte >> (7 - self.bit_index % 8)) & 1 != 0;
+        self.bit_index = self.bit_index.checked_add(1)?;
+        Some(bit)
+    }
+
+    fn read_bits(&mut self, count: u8) -> Option<u32> {
+        let mut value = 0_u32;
+        for _ in 0..count {
+            value = (value << 1) | u32::from(self.read_bit()?);
+        }
+        Some(value)
+    }
+
+    fn skip_bits(&mut self, count: usize) -> Option<()> {
+        for _ in 0..count {
+            self.read_bit()?;
+        }
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeroes = 0_u8;
+        while !self.read_bit()? {
+            leading_zeroes = leading_zeroes.checked_add(1)?;
+            if leading_zeroes > 31 {
+                return None;
+            }
+        }
+        let suffix = self.read_bits(leading_zeroes)?;
+        ((1_u32 << leading_zeroes) - 1).checked_add(suffix)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        let magnitude = i32::try_from(code.checked_add(1)? / 2).ok()?;
+        Some(if code & 1 == 0 { -magnitude } else { magnitude })
+    }
+}
 
 /// Fixed-capacity encoded-packet queue with a per-packet byte ceiling.
 ///

@@ -173,6 +173,7 @@ impl Render for StartupSplashView {
         let content = div()
             .size_full()
             .relative()
+            .font(crate::ui::theme::application_ui_font())
             .flex()
             .items_center()
             .justify_center()

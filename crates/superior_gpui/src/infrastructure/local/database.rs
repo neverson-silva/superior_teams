@@ -46,7 +46,7 @@ pub struct Database {
     connection: Arc<Mutex<Connection>>,
 }
 
-const LOCAL_SCHEMA_VERSION: i64 = 2;
+const LOCAL_SCHEMA_VERSION: i64 = 3;
 const LOCALLY_CLEARED_CHAT_HISTORIES_KEY: &str = "locally_cleared_chat_histories";
 
 const CONVERSATION_SELECT_COLUMNS: &str = r#"
@@ -71,7 +71,9 @@ const CONVERSATION_SELECT_COLUMNS: &str = r#"
                     OR (newer.created_at = started.created_at AND newer.id > started.id)
                 )
           )
-    ) THEN 1 ELSE 0 END AS is_active_meeting
+    ) THEN 1 ELSE 0 END AS is_active_meeting,
+    COALESCE((SELECT preference.is_muted FROM conversation_preferences preference
+              WHERE preference.chat_id=c.id),0) AS is_muted
 "#;
 
 fn conversation_select_sql(where_clause: &str) -> String {
@@ -92,6 +94,7 @@ fn conversation_from_row(row: &Row) -> Result<Conversation, DatabaseError> {
         effective_activity_at: row.get(9)?,
         catalog_order: row.get(10)?,
         is_active_meeting: Some(row.get::<_, i64>(11)? != 0),
+        muted: row.get::<_, i64>(12)? != 0,
         activity_moves_chat: None,
     })
 }
@@ -244,15 +247,51 @@ pub(super) fn normalize_search_text(value: &str) -> String {
         .collect()
 }
 
-fn insert_graph_message(
-    transaction: &Transaction<'_>,
-    message: &Message,
-) -> Result<bool, AppError> {
+/// Forma preparada de uma mensagem para persistência: todo o trabalho de CPU
+/// (serialização e normalização Unicode) acontece fora do mutex global do
+/// banco, antes de adquirir o lock. O lock cobre apenas as escritas curtas.
+#[derive(Clone)]
+pub(super) struct PreparedMessageInsert {
+    message: Message,
+    reactions_json: String,
+    content_json: String,
+    search_sender_name: String,
+    search_body: String,
+    search_content_json: String,
+}
+
+pub(super) fn prepare_message_insert(message: Message) -> PreparedMessageInsert {
     let reactions_json = serde_json::to_string(&message.reactions).unwrap_or_else(|_| "[]".into());
     let content_json = serde_json::to_string(&message.content).unwrap_or_else(|_| "{}".into());
     let search_sender_name = normalize_search_text(&message.sender_name);
     let search_body = normalize_search_text(&message.body);
     let search_content_json = normalize_search_text(&content_json);
+    PreparedMessageInsert {
+        message,
+        reactions_json,
+        content_json,
+        search_sender_name,
+        search_body,
+        search_content_json,
+    }
+}
+
+/// Tamanho máximo de mensagens por transação de salvamento. Transações longas
+/// bloqueiam todas as leituras no mutex global; transações curtas permitem
+/// que leituras interativas passem entre os lotes. Medido: páginas densas com
+/// FTS chegam a ~80ms por mensagem; lotes de 5 limitam o bloqueio a ~400ms
+/// no pior caso observado.
+pub(super) const MESSAGE_SAVE_CHUNK_SIZE: usize = 5;
+
+/// Tamanho máximo de conversas por transação de salvamento de catálogo, pelo
+/// mesmo motivo de contenção do mutex global.
+pub(super) const CONVERSATION_SAVE_CHUNK_SIZE: usize = 10;
+
+fn insert_prepared_message(
+    transaction: &Transaction<'_>,
+    prepared: &PreparedMessageInsert,
+) -> Result<bool, AppError> {
+    let message = &prepared.message;
     let affected = transaction.execute(
         "INSERT INTO messages(chat_id,id,sender_id,sender_name,search_sender_name,body,search_body,created_at,is_mine,delivery_state,reactions_json,content_json,search_content_json,modified_at,is_important,is_urgent)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
@@ -266,14 +305,60 @@ fn insert_graph_message(
          search_content_json=CASE WHEN excluded.delivery_state='deleted' THEN messages.search_content_json ELSE excluded.search_content_json END,
          modified_at=COALESCE(excluded.modified_at,messages.modified_at),
          is_important=excluded.is_important,is_urgent=excluded.is_urgent
-         WHERE messages.modified_at IS NULL
+         WHERE (messages.modified_at IS NULL
             OR (excluded.modified_at IS NOT NULL AND excluded.modified_at >= messages.modified_at)
-            OR excluded.delivery_state='deleted'",
-        params![message.chat_id, message.id, message.sender_id, message.sender_name, search_sender_name,
-            message.body, search_body, message.created_at, message.is_mine, message.delivery_state, reactions_json,
-            content_json, search_content_json, message.modified_at, message.is_important, message.is_urgent],
+            OR excluded.delivery_state='deleted')
+           -- Páginas re-sincronizadas costumam trazer exatamente as mesmas
+           -- linhas. Um UPDATE no-op ainda reescreveria os três índices FTS
+           -- (~26ms por mensagem medido); pular quando nada mudou mantém o
+           -- caminho de leitura livre durante a sincronização periódica.
+           AND (messages.content_json != excluded.content_json
+            OR messages.body != excluded.body
+            OR messages.delivery_state != excluded.delivery_state
+            OR messages.reactions_json != excluded.reactions_json
+            OR messages.sender_name != excluded.sender_name
+            OR messages.sender_id IS NOT excluded.sender_id
+            OR messages.is_mine != excluded.is_mine
+            OR messages.is_important != excluded.is_important
+            OR messages.is_urgent != excluded.is_urgent
+            OR messages.created_at != excluded.created_at)",
+        params![message.chat_id, message.id, message.sender_id, message.sender_name, prepared.search_sender_name,
+            message.body, prepared.search_body, message.created_at, message.is_mine, message.delivery_state, prepared.reactions_json,
+            prepared.content_json, prepared.search_content_json, message.modified_at, message.is_important, message.is_urgent],
     )?;
     Ok(affected != 0)
+}
+
+fn insert_graph_message(
+    transaction: &Transaction<'_>,
+    message: &Message,
+) -> Result<bool, AppError> {
+    insert_prepared_message(transaction, &prepare_message_insert(message.clone()))
+}
+
+/// Persiste mensagens em lotes curtos. Cada lote adquire e libera o mutex
+/// global do banco, permitindo que leituras interativas passem entre os
+/// lotes em vez de esperar a página inteira (até ~2s em páginas densas).
+pub(super) async fn insert_prepared_chunks(
+    database: &Database,
+    label: &'static str,
+    prepared: Vec<PreparedMessageInsert>,
+) -> Result<(), AppError> {
+    for chunk in prepared.chunks(MESSAGE_SAVE_CHUNK_SIZE) {
+        let chunk = chunk.to_vec();
+        database
+            .run_named(label, move |connection| {
+                let transaction = connection.transaction()?;
+                for prepared in &chunk {
+                    ensure_conversation_parent(&transaction, &prepared.message.chat_id)?;
+                    insert_prepared_message(&transaction, prepared)?;
+                }
+                transaction.commit()?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 fn compare_message_times(left: &str, right: &str) -> Ordering {
@@ -722,6 +807,7 @@ mod qt_migration_tests {
                 is_active_meeting: None,
                 chat_type: "oneOnOne".into(),
                 is_unread: Some(false),
+                muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
                 avatar_photo_ref: None,
@@ -765,6 +851,180 @@ mod qt_migration_tests {
         assert_eq!(messages.items[0].body, "hello");
 
         drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn conversation_summary_pages_cover_the_full_cached_catalog() {
+        let path = temporary_database_path();
+        let database = Database::open(&path).await.expect("open account database");
+        let conversations = (0..205)
+            .map(|index| Conversation {
+                id: format!("chat-{index}"),
+                title: format!("Conversation {index}"),
+                preview: String::new(),
+                last_message_at: None,
+                effective_activity_at: None,
+                catalog_order: Some(index),
+                is_active_meeting: None,
+                chat_type: "oneOnOne".into(),
+                is_unread: Some(false),
+                muted: false,
+                avatar_members: vec![],
+                has_custom_avatar: false,
+                avatar_photo_ref: None,
+                activity_moves_chat: None,
+            })
+            .collect::<Vec<_>>();
+        database
+            .save_conversations(conversations)
+            .await
+            .expect("save local chat summaries");
+
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        let mut page_count = 0usize;
+        loop {
+            let page = database
+                .list_conversations_page(offset, 100)
+                .await
+                .expect("read a bounded local page");
+            let page_len = page.items.len();
+            all.extend(page.items);
+            offset += page_len;
+            page_count += 1;
+            if !page.has_more {
+                break;
+            }
+        }
+
+        assert_eq!(all.len(), 205);
+        assert_eq!(page_count, 3);
+        assert_eq!(
+            all.iter()
+                .map(|conversation| conversation.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            205
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn chat_mute_preference_round_trips_and_survives_catalog_upserts() {
+        let path = temporary_database_path();
+        let database = Database::open(&path).await.expect("open account database");
+        let chat = Conversation {
+            id: "chat-muted".into(),
+            title: "Muted chat".into(),
+            preview: String::new(),
+            last_message_at: None,
+            effective_activity_at: None,
+            catalog_order: Some(0),
+            is_active_meeting: None,
+            chat_type: "oneOnOne".into(),
+            is_unread: Some(false),
+            muted: false,
+            avatar_members: vec![],
+            has_custom_avatar: false,
+            avatar_photo_ref: None,
+            activity_moves_chat: None,
+        };
+        database
+            .save_conversations(vec![chat.clone()])
+            .await
+            .expect("save remote catalog row");
+        database
+            .set_conversation_muted(chat.id.clone(), true)
+            .await
+            .expect("save local mute preference");
+        drop(database);
+
+        let reopened = Database::open(&path)
+            .await
+            .expect("reopen account database");
+        assert!(
+            reopened
+                .conversation_by_id(chat.id.clone())
+                .await
+                .expect("read muted chat")
+                .expect("chat exists")
+                .muted
+        );
+
+        // A provider refresh supplies its default false value; the separate
+        // local preference row must remain authoritative across the upsert.
+        reopened
+            .save_conversations(vec![chat.clone()])
+            .await
+            .expect("upsert remote catalog row");
+        assert!(
+            reopened
+                .conversation_by_id("chat-muted".into())
+                .await
+                .expect("read upserted chat")
+                .expect("chat exists")
+                .muted
+        );
+
+        drop(reopened);
+        let other_account_path = temporary_database_path();
+        let other_account = Database::open(&other_account_path)
+            .await
+            .expect("open another account database");
+        other_account
+            .save_conversations(vec![chat])
+            .await
+            .expect("save same chat in another account");
+        assert!(
+            !other_account
+                .conversation_by_id("chat-muted".into())
+                .await
+                .expect("read other account chat")
+                .expect("chat exists in other account")
+                .muted
+        );
+        drop(other_account);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(other_account_path);
+    }
+
+    #[tokio::test]
+    async fn schema_two_database_migrates_chat_mute_preferences() {
+        let path = temporary_database_path();
+        let database = Database::open(&path)
+            .await
+            .expect("create fixture database");
+        database
+            .run(|connection| {
+                connection
+                    .execute_batch("DROP TABLE conversation_preferences; PRAGMA user_version=2;")?;
+                Ok(())
+            })
+            .await
+            .expect("prepare schema two fixture");
+        drop(database);
+
+        let migrated = Database::open(&path)
+            .await
+            .expect("migrate schema two database");
+        let schema_version = migrated
+            .run(|connection| {
+                connection
+                    .query_row("PRAGMA user_version", (), |row| row.get::<_, i64>(0))
+                    .map_err(AppError::from)
+            })
+            .await
+            .expect("read migrated schema version");
+        assert_eq!(schema_version, 3);
+        migrated
+            .set_conversation_muted("chat-after-migration".into(), true)
+            .await
+            .expect("write migrated preference table");
+
+        drop(migrated);
         let _ = std::fs::remove_file(path);
     }
 
@@ -847,6 +1107,7 @@ mod qt_migration_tests {
                 is_active_meeting: None,
                 chat_type: "oneOnOne".into(),
                 is_unread: Some(true),
+                muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
                 avatar_photo_ref: None,
@@ -890,6 +1151,7 @@ mod qt_migration_tests {
                 is_active_meeting: None,
                 chat_type: "oneOnOne".into(),
                 is_unread: Some(false),
+                muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
                 avatar_photo_ref: None,
