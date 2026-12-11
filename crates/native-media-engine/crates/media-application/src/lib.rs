@@ -11,6 +11,9 @@ pub use ports::audio::{
     SystemAudioCapturePort, TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile,
     TonePlaybackSessionPort,
 };
+pub use ports::audio_decode::{
+    AudioDecodePort, StreamingAudioDecoder, StreamingPacketAudioDecoder,
+};
 pub use ports::call_audio::{NoiseSuppression, VoiceProcessingSettings};
 pub use ports::camera_video::{
     CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
@@ -31,14 +34,15 @@ pub use ports::video_codec::{
     VideoEncoderSessionPort,
 };
 pub use ports::video_io::{
-    RealtimeVideoDecoder, RealtimeVideoEncoder, VideoBackgroundImage, VideoCaptureRequest,
-    VideoCaptureSession, VideoIoError, VideoIoPort, VideoPreviewFrame, VideoPreviewPixelFormat,
-    VideoPreviewProcessor, VideoProcessingSettings, VideoSourceId, VideoSourceInfo,
-    VideoSourceKind,
+    MAX_VIDEO_PREVIEW_PIXELS, RealtimeVideoDecoder, RealtimeVideoEncoder, VideoBackgroundImage,
+    VideoCaptureRequest, VideoCaptureSession, VideoIoError, VideoIoPort, VideoPreviewFrame,
+    VideoPreviewPixelFormat, VideoPreviewProcessor, VideoProcessingSettings, VideoSourceId,
+    VideoSourceInfo, VideoSourceKind, video_preview_pixels,
 };
 pub use services::audio::{
     AudioCaptureStartError, AudioPlaybackStartError, AudioService, ManagedAudioCapture,
 };
+pub use services::audio_decode::AudioDecodeService;
 pub use services::camera::{CameraCaptureStartError, CameraService, ManagedCameraCapture};
 pub use services::foundation::{DeviceService, DiagnosticsService, PermissionService};
 pub use services::screen_sharing::{

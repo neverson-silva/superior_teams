@@ -10,7 +10,8 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
 
-use crate::auth::AuthService;
+use super::teams_presence;
+use crate::{auth::AuthService, infrastructure::local::database::CachedPresence};
 
 const GRAPH: &str = "https://graph.microsoft.com";
 const PRESENCE_RESOURCE: &str = "https://presence.teams.microsoft.com";
@@ -61,35 +62,88 @@ async fn graph_token(auth: &AuthService, scope: &str) -> Result<String, String> 
         .map_err(|error| error.message)
 }
 
-fn is_forbidden(status: reqwest::StatusCode, body: &str) -> bool {
-    status == reqwest::StatusCode::FORBIDDEN
-        || body.contains("graph_forbidden")
-        || body.contains("AADSTS")
+pub struct PresenceWriteError {
+    pub reason: String,
+    pub observed: Option<CachedPresence>,
 }
 
-/// Define a presença preferida. Tenta o Graph com `Presence.ReadWrite` e,
-/// quando o tenant recusa esse escopo, usa o mesmo fallback do cliente Tauri:
-/// `PUT /me/forceavailability/` no serviço de presença do Teams.
+impl From<String> for PresenceWriteError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            observed: None,
+        }
+    }
+}
+
+/// Grava a preferência e lê a presença efetiva na mesma fonte.
 pub async fn set_presence(
     auth: &AuthService,
     user_id: &str,
     availability_value: &str,
     duration: &str,
-) -> Result<(), String> {
-    if uuid::Uuid::parse_str(user_id.trim()).is_err() {
-        return Err("a sessão ainda não identificou a conta atual".into());
-    }
+) -> Result<CachedPresence, PresenceWriteError> {
+    let id = uuid::Uuid::parse_str(user_id.trim())
+        .map_err(|_| "current user ID unavailable".to_owned())?
+        .to_string();
     let Some((graph_availability, activity)) = availability(availability_value) else {
-        return Err("status de presença desconhecido".into());
+        return Err("unknown presence choice".to_owned().into());
     };
-    let token = graph_token(auth, "Presence.ReadWrite").await?;
+    let mut graph_observed = None;
+    if write_graph_presence(auth, &id, graph_availability, activity, duration).await? {
+        let observed = match read_after_write(auth, &id, graph_availability, false).await {
+            Some(row) => Some(row),
+            None => read_after_write(auth, &id, graph_availability, true).await,
+        };
+        // A Graph preference can be accepted while the effective presence is
+        // still Offline, for example when there is no active presence session.
+        match observed {
+            Some(row) if matches_choice(&row, graph_availability) => return Ok(row),
+            Some(row) if matches_choice(&row, "Offline") => graph_observed = Some(row),
+            observed => {
+                return Err(PresenceWriteError {
+                    reason: "Graph did not report the requested effective presence".into(),
+                    observed,
+                });
+            }
+        }
+    }
+
+    if let Err(reason) = set_presence_via_teams(auth, graph_availability, duration).await {
+        return Err(PresenceWriteError {
+            reason,
+            observed: graph_observed,
+        });
+    }
+    match read_after_write(auth, &id, graph_availability, true).await {
+        Some(row) if matches_choice(&row, graph_availability) => Ok(row),
+        teams_observed => Err(PresenceWriteError {
+            reason: "Teams did not report the requested effective presence".into(),
+            observed: teams_observed.or(graph_observed),
+        }),
+    }
+}
+
+/// Returns false when Graph cannot authorize this write and Teams can be tried.
+async fn write_graph_presence(
+    auth: &AuthService,
+    user_id: &str,
+    availability: &str,
+    activity: &str,
+    duration: &str,
+) -> Result<bool, String> {
+    let token = match auth.access_token(GRAPH, "Presence.ReadWrite").await {
+        Ok(token) => token,
+        Err(error) if error.code == "auth_token_refresh_rejected" => return Ok(false),
+        Err(error) => return Err(error.code.to_owned()),
+    };
     let response = client()
         .post(format!(
             "{GRAPH}/v1.0/users/{user_id}/presence/setUserPreferredPresence"
         ))
         .bearer_auth(token)
         .json(&json!({
-            "availability": graph_availability,
+            "availability": availability,
             "activity": activity,
             "expirationDuration": graph_expiration(duration),
         }))
@@ -97,14 +151,66 @@ pub async fn set_presence(
         .await
         .map_err(|_| "o Microsoft Graph não confirmou a alteração do status".to_owned())?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
     if status.is_success() {
-        return Ok(());
+        return Ok(true);
     }
-    if is_forbidden(status, &body) {
-        return set_presence_via_teams(auth, graph_availability, duration).await;
+    if matches!(
+        status,
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
+    ) {
+        return Ok(false);
     }
-    Err("o Microsoft Graph não confirmou a alteração do status".into())
+    Err(format!("Graph presence write returned HTTP {status}"))
+}
+
+fn matches_choice(row: &CachedPresence, choice: &str) -> bool {
+    let activity = row.activity.as_deref().unwrap_or_default();
+    if choice == "BeRightBack" && row.availability.eq_ignore_ascii_case("Away") {
+        return activity.eq_ignore_ascii_case("BeRightBack");
+    }
+    row.availability.eq_ignore_ascii_case(choice)
+        && !(choice == "Away" && activity.eq_ignore_ascii_case("BeRightBack"))
+}
+
+async fn read_after_write(
+    auth: &AuthService,
+    user_id: &str,
+    choice: &str,
+    via_teams: bool,
+) -> Option<CachedPresence> {
+    let mut observed = None;
+    // Give the service a short window to propagate a successful write.
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        for delay in [0, 250, 750] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let row = if via_teams {
+                teams_presence::lookup(auth, &[user_id.to_owned()])
+                    .await
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter()
+                            .find(|row| row.user_id.eq_ignore_ascii_case(user_id))
+                    })
+            } else {
+                teams_presence::graph_current_user_presence(auth, user_id)
+                    .await
+                    .ok()
+            };
+            if let Some(row) = row
+                && teams_presence::is_known_availability(&row.availability)
+            {
+                let confirmed = matches_choice(&row, choice);
+                observed = Some(row);
+                if confirmed {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    observed
 }
 
 async fn set_presence_via_teams(
@@ -115,7 +221,7 @@ async fn set_presence_via_teams(
     let token = auth
         .access_token(PRESENCE_RESOURCE, PRESENCE_SCOPE)
         .await
-        .map_err(|error| error.message)?;
+        .map_err(|error| error.code.to_owned())?;
     let mut body = json!({ "availability": availability_value });
     if availability_value.eq_ignore_ascii_case("offline") {
         body["activity"] = json!("OffWork");
@@ -134,7 +240,10 @@ async fn set_presence_via_teams(
     if response.status().is_success() {
         Ok(())
     } else {
-        Err("o Teams não confirmou a alteração do status".into())
+        Err(format!(
+            "Teams presence write returned HTTP {}",
+            response.status()
+        ))
     }
 }
 

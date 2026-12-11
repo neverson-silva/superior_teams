@@ -35,11 +35,13 @@ use crate::{
 
 static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
 static CHAT_AVATAR_ROSTER_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static CHAT_AVATAR_DETAIL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 static CALENDAR_TIME_ZONES: OnceLock<
     tokio::sync::Mutex<HashMap<String, (chrono_tz::Tz, std::time::Instant)>>,
 > = OnceLock::new();
 const STARTUP_CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 const STARTUP_CATALOG_MAX_RETRIES: usize = 4;
+const STARTUP_PRESENCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 const SIGN_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const REALTIME_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
 const VISIBLE_CHAT_SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(75);
@@ -256,7 +258,7 @@ pub struct AppBackendRust {
     pub(crate) chat_sync_updates_json: Arc<str>,
     pub(crate) chat_profiles_json: String,
     pub(crate) current_user_photo: Arc<str>,
-    pub(crate) chat_presence_updates_json: String,
+    pub(crate) chat_presence_updates: Vec<String>,
     pub(crate) account_presence_json: String,
     pub(crate) account_action_issue: Arc<str>,
     pub(crate) account_action_busy: bool,
@@ -319,6 +321,7 @@ pub struct AppBackendRust {
     pub(crate) chat_sections_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) current_user_id: Arc<tokio::sync::Mutex<Option<String>>>,
     pub(crate) selection_generation: Arc<AtomicU64>,
+    pub(crate) pending_chat_selection_save: Option<tokio::task::JoinHandle<()>>,
     message_page_generation: Arc<AtomicU64>,
     pub(crate) selected_chat_id_state: Arc<std::sync::RwLock<String>>,
     pub(crate) visible_chat_sync_in_flight: Arc<AtomicBool>,
@@ -332,6 +335,7 @@ pub struct AppBackendRust {
     pub(crate) meeting_generation: Arc<AtomicU64>,
     pub(crate) meeting_call_generation: Arc<AtomicU64>,
     pub(crate) meeting_camera_preview_generation: Arc<AtomicU64>,
+    pub(crate) media_effects: Arc<native_media_effects::NativeMediaEffects>,
     pub(crate) meeting_call_commands:
         Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<MeetingCallCommand>>>>,
     pub(crate) calendar_attendees_generation: Arc<AtomicU64>,
@@ -361,7 +365,7 @@ impl Default for AppBackendRust {
             chat_sync_updates_json: shared_empty_array_json(),
             chat_profiles_json: String::from("{}"),
             current_user_photo: shared_empty_str(),
-            chat_presence_updates_json: String::from("{}"),
+            chat_presence_updates: Vec::new(),
             account_presence_json: String::from("{}"),
             account_action_issue: shared_empty_str(),
             account_action_busy: false,
@@ -426,6 +430,7 @@ impl Default for AppBackendRust {
             chat_sections_write: Arc::default(),
             current_user_id: Arc::new(tokio::sync::Mutex::new(None)),
             selection_generation: Arc::new(AtomicU64::new(0)),
+            pending_chat_selection_save: None,
             message_page_generation: Arc::new(AtomicU64::new(0)),
             selected_chat_id_state: Arc::new(std::sync::RwLock::new(String::new())),
             visible_chat_sync_in_flight: Arc::new(AtomicBool::new(false)),
@@ -439,6 +444,10 @@ impl Default for AppBackendRust {
             meeting_generation: Arc::new(AtomicU64::new(0)),
             meeting_call_generation: Arc::new(AtomicU64::new(0)),
             meeting_camera_preview_generation: Arc::new(AtomicU64::new(0)),
+            media_effects: Arc::new(
+                native_media_effects::NativeMediaEffects::new()
+                    .expect("native-media-effects initialization"),
+            ),
             meeting_call_commands: Arc::new(std::sync::Mutex::new(None)),
             calendar_attendees_generation: Arc::new(AtomicU64::new(0)),
             calendar_search_generation: Arc::new(AtomicU64::new(0)),
@@ -622,12 +631,12 @@ pub mod backend_model {
             set_shared_str_field(&mut self.get_mut().rust.current_user_photo, value);
         }
 
-        pub fn chat_presence_updates_json(&self) -> &String {
-            &self.rust.chat_presence_updates_json
+        pub fn queue_chat_presence_updates(self: Pin<&mut Self>, value: String) {
+            self.get_mut().rust.chat_presence_updates.push(value);
         }
 
-        pub fn set_chat_presence_updates_json(self: Pin<&mut Self>, value: String) {
-            self.get_mut().rust.chat_presence_updates_json = value;
+        pub fn clear_chat_presence_updates(self: Pin<&mut Self>) {
+            self.get_mut().rust.chat_presence_updates.clear();
         }
 
         pub fn account_presence_json(&self) -> &String {
@@ -683,7 +692,13 @@ pub mod backend_model {
         }
 
         pub fn set_selected_chat_id(self: Pin<&mut Self>, value: String) {
-            set_string_field(&mut self.get_mut().rust.selected_chat_id, value);
+            let backend = &mut self.get_mut().rust;
+            backend
+                .selected_chat_id_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone_from(&value);
+            set_string_field(&mut backend.selected_chat_id, value);
         }
 
         pub fn next_conversations_json(&self) -> &str {
@@ -1130,132 +1145,127 @@ fn start_presence_refresh(
     ui_dispatcher: backend_model::UiDispatcher,
     startup_generation: Arc<AtomicU64>,
     expected_generation: u64,
-    presence_ids: Vec<String>,
+    mut presence_ids: Vec<String>,
     current_presence_user_id: Option<String>,
     operation: String,
-) {
-    if presence_ids.is_empty() {
-        return;
-    }
+) -> tokio::task::JoinHandle<()> {
+    use crate::infrastructure::remote::teams_presence;
 
+    if let Some(user_id) = current_presence_user_id.as_deref() {
+        let key = teams_presence::normalize_id(user_id);
+        presence_ids.retain(|id| id != &key);
+    }
     tokio::spawn(async move {
-        let mut snapshots =
-            match crate::infrastructure::remote::teams_presence::lookup(&auth, &presence_ids).await
-            {
-                Ok(snapshots) => {
-                    let known = snapshots
-                        .iter()
-                        .filter(|snapshot| {
-                            !matches!(
-                                snapshot.availability.trim().to_ascii_lowercase().as_str(),
-                                "" | "unknown" | "presenceunknown"
-                            )
-                        })
-                        .count();
-                    eprintln!(
-                        "[teams-presence] lookup requested={} received={} known={} unknown={}",
-                        presence_ids.len(),
-                        snapshots.len(),
-                        known,
-                        snapshots.len().saturating_sub(known)
-                    );
-                    snapshots
-                }
-                Err(error) => {
-                    eprintln!("[teams-presence] snapshot failed: {error}");
-                    Vec::new()
-                }
-            };
-        if let Some(user_id) = current_presence_user_id.as_deref() {
-            match crate::infrastructure::remote::teams_presence::current_user_presence(
-                &auth, user_id,
-            )
-            .await
-            {
-                Ok(snapshot) => {
-                    eprintln!(
-                        "[teams-presence] current account snapshot known={}",
-                        !matches!(
-                            snapshot.availability.trim().to_ascii_lowercase().as_str(),
-                            "" | "unknown" | "presenceunknown"
-                        )
-                    );
-                    let normalized_id = user_id
-                        .trim()
-                        .strip_prefix("8:orgid:")
-                        .unwrap_or(user_id.trim())
-                        .to_ascii_lowercase();
-                    snapshots
-                        .retain(|existing| !existing.user_id.eq_ignore_ascii_case(&normalized_id));
-                    snapshots.push(snapshot);
-                }
-                Err(error) => {
-                    eprintln!("[teams-presence] current account status failed: {error}")
-                }
-            }
-        }
-        if snapshots.is_empty() || startup_generation.load(Ordering::Acquire) != expected_generation
-        {
-            return;
-        }
-        let known = snapshots
-            .iter()
-            .filter(|snapshot| {
-                !matches!(
-                    snapshot.availability.trim().to_ascii_lowercase().as_str(),
-                    "" | "unknown" | "presenceunknown"
-                )
-            })
-            .count();
-        eprintln!(
-            "[teams-presence] publishing snapshots={} known={} unknown={}",
-            snapshots.len(),
-            known,
-            snapshots.len().saturating_sub(known)
-        );
-        crate::startup_trace::event(
-            "remote_sync_completed",
-            expected_generation,
-            &operation,
-            &format!(
-                "entity=presence requested={} received={} known={} unknown={}",
-                presence_ids.len(),
-                snapshots.len(),
-                known,
-                snapshots.len().saturating_sub(known)
-            ),
-        );
-        if let Err(error) = engine.save_presence(snapshots.clone()).await {
-            eprintln!("[teams-presence] cache write failed: {}", error.code);
-            return;
-        }
         if startup_generation.load(Ordering::Acquire) != expected_generation {
             return;
         }
-        let payload = crate::startup_data::presence_updates_json(&snapshots);
-        let generation = startup_generation.clone();
-        let rows = snapshots.len();
-        let operation_for_ui = operation.clone();
-        let _ = ui_dispatcher.queue(move |mut object| {
-            if generation.load(Ordering::Acquire) == expected_generation {
-                object
-                    .as_mut()
-                    .set_chat_presence_updates_json(String::from(payload));
-                crate::startup_trace::event(
-                    "state_updated",
-                    expected_generation,
-                    &operation_for_ui,
-                    &format!("source=remote_presence snapshot_count={rows}"),
-                );
+        crate::startup_trace::event(
+            "remote_sync_started",
+            expected_generation,
+            &operation,
+            &format!(
+                "entity=presence requested={}",
+                presence_ids.len() + usize::from(current_presence_user_id.is_some()),
+            ),
+        );
+        let publish = |snapshots, source| {
+            publish_presence_snapshots(
+                &engine,
+                &ui_dispatcher,
+                &startup_generation,
+                expected_generation,
+                &operation,
+                snapshots,
+                source,
+            )
+        };
+        let peers = async {
+            for ids in presence_ids.chunks(teams_presence::MAX_LOOKUP_IDS) {
+                if startup_generation.load(Ordering::Acquire) != expected_generation {
+                    break;
+                }
+                match teams_presence::lookup(&auth, ids).await {
+                    Ok(snapshots) => publish(snapshots, "contacts").await,
+                    Err(error) => {
+                        eprintln!("[teams-presence] lookup failed: {error}");
+                        break;
+                    }
+                }
             }
-        });
+        };
+        let account = async {
+            if let Some(user_id) = current_presence_user_id.as_deref() {
+                match teams_presence::current_user_presence(&auth, user_id).await {
+                    Ok(snapshot) => publish(vec![snapshot], "account").await,
+                    Err(error) => eprintln!("[teams-presence] account status failed: {error}"),
+                }
+            }
+        };
+        tokio::join!(peers, account);
+    })
+}
+
+async fn publish_presence_snapshots(
+    engine: &MessageEngine<StartupData>,
+    ui_dispatcher: &backend_model::UiDispatcher,
+    startup_generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+    operation: &str,
+    snapshots: Vec<crate::infrastructure::local::database::CachedPresence>,
+    source: &str,
+) {
+    if snapshots.is_empty() || startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let known = snapshots
+        .iter()
+        .filter(|row| {
+            crate::infrastructure::remote::teams_presence::is_known_availability(&row.availability)
+        })
+        .count();
+    crate::startup_trace::event(
+        "remote_sync_completed",
+        expected_generation,
+        operation,
+        &format!(
+            "entity=presence source={source} received={} known={known}",
+            snapshots.len()
+        ),
+    );
+    let payload = crate::startup_data::presence_updates_json(&snapshots);
+    let generation = startup_generation.clone();
+    let _ = ui_dispatcher.queue(move |mut object| {
+        if generation.load(Ordering::Acquire) == expected_generation {
+            object.as_mut().queue_chat_presence_updates(payload);
+        }
     });
+    if let Err(error) = engine.save_presence(snapshots).await {
+        eprintln!("[teams-presence] cache write failed: {}", error.code);
+    }
+}
+
+async fn wait_for_initial_presence(
+    task: tokio::task::JoinHandle<()>,
+    deadline: tokio::time::Instant,
+    generation: u64,
+    operation: &str,
+) {
+    let outcome = match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(())) => "finished",
+        Ok(Err(_)) => "failed",
+        Err(_) => "deadline",
+    };
+    crate::startup_trace::event(
+        "initial_presence_ready",
+        generation,
+        operation,
+        &format!("outcome={outcome}"),
+    );
 }
 
 /// Re-lê do banco as fotos já persistidas e republica perfis + foto do
 /// usuário atual. Cada onda de hidratação chama isto para que as linhas
 /// ganhem as imagens progressivamente, como o flush em lotes do Tauri.
-/// Retorna se a foto do usuário atual continua ausente.
 #[allow(clippy::too_many_arguments)]
 async fn republish_avatar_photos_from_cache(
     engine: MessageEngine<StartupData>,
@@ -1265,7 +1275,7 @@ async fn republish_avatar_photos_from_cache(
     ui_dispatcher: backend_model::UiDispatcher,
     startup_generation: Arc<AtomicU64>,
     expected_generation: u64,
-) -> bool {
+) {
     let ids = crate::startup_data::chat_avatar_ids_with_current_user(
         &conversations,
         current_user_profile
@@ -1284,11 +1294,6 @@ async fn republish_avatar_photos_from_cache(
             .unwrap_or(id)
             .to_ascii_lowercase()
     });
-    let current_photo_missing = normalized_current_user_id
-        .as_ref()
-        .and_then(|id| photos.get(id))
-        .and_then(Option::as_ref)
-        .is_none();
     let current_user_photo = normalized_current_user_id
         .as_ref()
         .and_then(|id| photos.get(id))
@@ -1305,7 +1310,12 @@ async fn republish_avatar_photos_from_cache(
                 .set_current_user_photo(String::from(current_user_photo));
         }
     });
-    current_photo_missing
+}
+
+struct StartupPresencePlan {
+    local_snapshot_ready: bool,
+    initial_presence_ids: Vec<String>,
+    user_id: String,
 }
 
 async fn refresh_catalog_in_background(
@@ -1321,8 +1331,51 @@ async fn refresh_catalog_in_background(
     selection_generation: Arc<AtomicU64>,
     background_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     realtime_stop: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    presence_plan: StartupPresencePlan,
 ) {
+    let StartupPresencePlan {
+        local_snapshot_ready,
+        initial_presence_ids,
+        user_id: startup_user_id,
+    } = presence_plan;
     let startup_operation = crate::startup_trace::next_operation("catalog-startup");
+    let initial_presence_set = initial_presence_ids.iter().cloned().collect::<HashSet<_>>();
+    let account_presence_in_initial_batch = initial_presence_set
+        .contains(&crate::infrastructure::remote::teams_presence::normalize_id(&startup_user_id));
+    let initial_presence_gate = if initial_presence_ids.is_empty() {
+        None
+    } else {
+        let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
+        let task = start_presence_refresh(
+            auth.clone(),
+            engine.clone(),
+            ui_dispatcher.clone(),
+            startup_generation.clone(),
+            expected_generation,
+            initial_presence_ids,
+            account_presence_in_initial_batch.then_some(startup_user_id),
+            crate::startup_trace::next_operation("presence-first-frame"),
+        );
+        let generation = startup_generation.clone();
+        let dispatcher = ui_dispatcher.clone();
+        let operation = startup_operation.clone();
+        Some(tokio::spawn(async move {
+            wait_for_initial_presence(task, deadline, expected_generation, &operation).await;
+            if local_snapshot_ready {
+                let _ = dispatcher.queue(move |mut object| {
+                    if generation.load(Ordering::Acquire) == expected_generation {
+                        object.as_mut().set_startup_ready(true);
+                        crate::startup_trace::event(
+                            "startup_ready",
+                            expected_generation,
+                            &operation,
+                            "source=local_cache_with_presence_barrier",
+                        );
+                    }
+                });
+            }
+        }))
+    };
     // Warm the current calendar grid while the splash is still covering the
     // first account frame. The task publishes the local snapshot immediately,
     // then revalidates it against Graph and persists the refreshed range.
@@ -1379,25 +1432,9 @@ async fn refresh_catalog_in_background(
     let remote_section_data = startup_data.clone();
     let remote_sections_task =
         tokio::spawn(async move { remote_section_data.chat_sections().await });
-    let selected_chat_id = engine.last_selected_chat_id().await.ok().flatten();
-    crate::startup_trace::event(
-        "selected_chat_restored",
-        expected_generation,
-        &startup_operation,
-        &format!("selected={}", selected_chat_id.is_some()),
-    );
-    eprintln!(
-        "[chat-selection] restored_last_selected={}",
-        selected_chat_id.as_deref().unwrap_or_default(),
-    );
-    *selected_chat_id_state
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        selected_chat_id.clone().unwrap_or_default();
 
-    // Presence is part of the local chat-list projection. Hydrate it from the
-    // account database before starting the multi-page remote catalog pass;
-    // otherwise known cached statuses wait behind every catalog page.
+    // Reuse account and conversation metadata for the remaining background
+    // presence work and for the avatar requests.
     let current_user_profile = engine.cached_current_user_profile().await.ok().flatten();
     let photo_account_id = engine.local_account_id().await.ok().flatten();
     let current_user_id = current_user_profile
@@ -1411,72 +1448,131 @@ async fn refresh_catalog_in_background(
             .to_ascii_lowercase()
     });
     let local_cached_conversations = engine.list_all_cached_chats().await.unwrap_or_default();
+    // A foto do usuário logado tem uma requisição isolada. Ela começa antes
+    // da paginação do catálogo e nunca aguarda as fotos dos participantes.
+    if let Some(user_id) = current_user_id.clone() {
+        let photo_engine = engine.clone();
+        let photo_data = startup_data.clone();
+        let photo_account = photo_account_id.clone();
+        let photo_profile = current_user_profile.clone();
+        let photo_conversations = local_cached_conversations.clone();
+        let photo_dispatcher = ui_dispatcher.clone();
+        let photo_generation = startup_generation.clone();
+        tokio::spawn(async move {
+            let operation = crate::startup_trace::next_operation("current-user-avatar");
+            let started = std::time::Instant::now();
+            if photo_generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            let photo_key = crate::infrastructure::remote::teams::profile_photo_key(&user_id);
+            if let Some(Some(photo)) = photo_engine
+                .cached_profile_photos(vec![photo_key.clone()])
+                .await
+                .ok()
+                .and_then(|photos| photos.get(&photo_key).cloned())
+            {
+                let _ = photo_dispatcher.queue(move |mut object| {
+                    if photo_generation.load(Ordering::Acquire) == expected_generation {
+                        object.as_mut().set_current_user_photo(photo);
+                    }
+                });
+                return;
+            }
+            crate::startup_trace::event(
+                "avatar.http",
+                expected_generation,
+                &operation,
+                "source=current_user_photo result=request_started",
+            );
+            let fetched = photo_data
+                .current_user_avatar_photo_for_account(&user_id)
+                .await;
+            if photo_generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            match fetched {
+                Ok(Some(photo)) => {
+                    let cache = [(photo_key, Some(photo.clone()))]
+                        .into_iter()
+                        .collect::<HashMap<_, _>>();
+                    let persisted = if let Some(account_id) = photo_account {
+                        photo_engine
+                            .save_account_profile_photos(account_id, cache)
+                            .await
+                    } else {
+                        photo_engine.save_profile_photos(cache).await
+                    };
+                    if let Err(error) = persisted {
+                        eprintln!(
+                            "[chat-avatar] current user photo cache failed: {}",
+                            error.code
+                        );
+                    }
+                    crate::startup_trace::event(
+                        "avatar.http",
+                        expected_generation,
+                        &operation,
+                        &format!(
+                            "source=current_user_photo result=resolved elapsed_us={}",
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                    let refresh_generation = photo_generation.clone();
+                    let _ = photo_dispatcher.queue(move |mut object| {
+                        if refresh_generation.load(Ordering::Acquire) == expected_generation {
+                            object.as_mut().set_current_user_photo(photo);
+                        }
+                    });
+                    republish_avatar_photos_from_cache(
+                        photo_engine,
+                        photo_conversations,
+                        photo_profile,
+                        Some(user_id),
+                        photo_dispatcher,
+                        photo_generation,
+                        expected_generation,
+                    )
+                    .await;
+                }
+                Ok(None) => crate::startup_trace::event(
+                    "avatar.http",
+                    expected_generation,
+                    &operation,
+                    &format!(
+                        "source=current_user_photo result=absent elapsed_us={}",
+                        started.elapsed().as_micros()
+                    ),
+                ),
+                Err(error) => eprintln!(
+                    "[chat-avatar] current user photo failed code={} elapsed_ms={}",
+                    error.code,
+                    started.elapsed().as_millis()
+                ),
+            }
+        });
+    }
     let local_presence_ids = crate::startup_data::chat_presence_ids_with_current_user(
         &local_cached_conversations,
         current_user_id.as_deref(),
     );
-    let local_cached_presence = engine
-        .cached_presence(local_presence_ids.clone())
-        .await
-        .unwrap_or_default();
-    let local_known_presence_count = local_cached_presence
-        .iter()
-        .filter(|snapshot| {
-            !matches!(
-                snapshot.availability.trim().to_ascii_lowercase().as_str(),
-                "" | "unknown" | "presenceunknown"
-            )
-        })
-        .count();
-    crate::startup_trace::event(
-        "local_presence_hydrated",
-        expected_generation,
-        &startup_operation,
-        &format!(
-            "conversation_count={} requested={} snapshots={} known={}",
-            local_cached_conversations.len(),
-            local_presence_ids.len(),
-            local_cached_presence.len(),
-            local_known_presence_count
-        ),
-    );
-    eprintln!(
-        "[teams-presence] local cache conversations={} requested={} snapshots={} known={}",
-        local_cached_conversations.len(),
-        local_presence_ids.len(),
-        local_cached_presence.len(),
-        local_known_presence_count
-    );
-    if !local_cached_presence.is_empty() {
-        let payload = crate::startup_data::presence_updates_json(&local_cached_presence);
-        let generation = startup_generation.clone();
-        let _ = ui_dispatcher.queue(move |mut object| {
-            if generation.load(Ordering::Acquire) == expected_generation {
-                object
-                    .as_mut()
-                    .set_chat_presence_updates_json(String::from(payload));
-            }
-        });
-    }
     let startup_local_presence_ids = local_presence_ids.iter().cloned().collect::<HashSet<_>>();
-    if !local_presence_ids.is_empty() {
-        let presence_operation = crate::startup_trace::next_operation("presence-local-cache");
-        crate::startup_trace::event(
-            "remote_sync_started",
-            expected_generation,
-            &presence_operation,
-            &format!("entity=presence requested={}", local_presence_ids.len()),
-        );
-        start_presence_refresh(
+    let remaining_ids = local_presence_ids
+        .into_iter()
+        .filter(|id| !initial_presence_set.contains(id))
+        .collect::<Vec<_>>();
+    if !remaining_ids.is_empty() {
+        drop(start_presence_refresh(
             auth.clone(),
             engine.clone(),
             ui_dispatcher.clone(),
             startup_generation.clone(),
             expected_generation,
-            local_presence_ids.clone(),
-            current_user_id.clone(),
-            presence_operation,
-        );
+            remaining_ids,
+            current_user_id
+                .clone()
+                .filter(|_| !account_presence_in_initial_batch),
+            crate::startup_trace::next_operation("presence-local-cache"),
+        ));
     }
     let catalog_refresh_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
     crate::startup_trace::event(
@@ -1560,26 +1656,15 @@ async fn refresh_catalog_in_background(
             (cached, false, Some(error.ui_issue_json()))
         }
     };
-    if let Some(selected_id) = selected_chat_id.as_deref()
-        && !conversations.iter().any(|chat| chat.id == selected_id)
-        && let Ok(Some(selected)) = engine.cached_chat(selected_id.to_owned()).await
-        && !engine
-            .chat_is_hidden(selected.id.clone())
-            .await
-            .unwrap_or(true)
-        && (!crate::startup_data::is_meeting_conversation(&selected)
-            || selected.is_active_meeting == Some(true))
-    {
-        conversations.push(selected);
-    }
     // The local snapshot is already available. Keep reconciling the remote
     // catalog page by page and append each bounded result, so a slow first
     // sync does not leave the sidebar stuck on only the rows from old cache.
     if has_more {
-        let mut known_chat_ids = conversations
+        let mut conversation_indices = conversations
             .iter()
-            .map(|chat| chat.id.clone())
-            .collect::<HashSet<_>>();
+            .enumerate()
+            .map(|(index, chat)| (chat.id.clone(), index))
+            .collect::<HashMap<_, _>>();
         let mut pages_loaded = 1usize;
         let catalog_deadline = tokio::time::Instant::now() + STARTUP_CATALOG_DEADLINE;
         let catalog_result = async {
@@ -1620,7 +1705,10 @@ async fn refresh_catalog_in_background(
                     ),
                 );
                 for chat in page.items {
-                    if known_chat_ids.insert(chat.id.clone()) {
+                    if let Some(&index) = conversation_indices.get(&chat.id) {
+                        conversations[index] = chat;
+                    } else {
+                        conversation_indices.insert(chat.id.clone(), conversations.len());
                         conversations.push(chat);
                     }
                 }
@@ -1647,6 +1735,17 @@ async fn refresh_catalog_in_background(
             }
         }
     }
+    let selected_chat_id = selected_chat_id_state
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !selected_chat_id.is_empty()
+        && !conversations.iter().any(|chat| chat.id == selected_chat_id)
+        && let Ok(Some(selected)) = engine.cached_chat(selected_chat_id).await
+        && !engine.chat_is_hidden(selected.id.clone()).await.unwrap_or(true)
+    {
+        conversations.push(selected);
+    }
     let avatar_ids = crate::startup_data::chat_avatar_ids_with_current_user(
         &conversations,
         current_user_id.as_deref(),
@@ -1655,11 +1754,46 @@ async fn refresh_catalog_in_background(
         &conversations,
         current_user_id.as_deref(),
     );
+    let additional_presence_ids = presence_ids
+        .iter()
+        .filter(|id| {
+            !startup_local_presence_ids.contains(*id) && !initial_presence_set.contains(*id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    // Lookup new catalog rows as soon as their identities are known.
+    let catalog_presence_gate = if additional_presence_ids.is_empty() {
+        None
+    } else {
+        let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
+        let task = start_presence_refresh(
+            auth.clone(),
+            engine.clone(),
+            ui_dispatcher.clone(),
+            startup_generation.clone(),
+            expected_generation,
+            additional_presence_ids,
+            None,
+            crate::startup_trace::next_operation("presence-catalog-delta"),
+        );
+        if local_snapshot_ready {
+            None
+        } else {
+            Some((task, deadline))
+        }
+    };
     // O Tauri resolve qualquer avatar visível direto do banco; o teto de 64
     // vale apenas para a hidratação remota. Ler todas as fotos já persistidas
     // faz a primeira renderização da lista trazer as imagens em vez de
     // iniciais, sem nenhuma dependência de rede.
-    let all_avatar_ids = crate::startup_data::chat_avatar_ids_all(&conversations);
+    let mut all_avatar_ids = crate::startup_data::chat_avatar_ids_all(&conversations);
+    if let Some(current_user_photo_id) = current_user_photo_id
+        .as_ref()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        && !all_avatar_ids.contains(current_user_photo_id)
+    {
+        all_avatar_ids.push(current_user_photo_id.clone());
+    }
     let cached_photos = engine
         .cached_profile_photos(all_avatar_ids.clone())
         .await
@@ -1690,6 +1824,7 @@ async fn refresh_catalog_in_background(
         .cached_presence(presence_ids.clone())
         .await
         .unwrap_or_default();
+    let cached_presence_updates = crate::startup_data::presence_updates_json(&cached_presence);
     let cached_known_presence_count = cached_presence
         .iter()
         .filter(|snapshot| {
@@ -1784,20 +1919,18 @@ async fn refresh_catalog_in_background(
         .filter(|id| {
             uuid::Uuid::parse_str(id.trim().strip_prefix("8:orgid:").unwrap_or(id)).is_ok()
         });
-    let current_photo_account_id = photo_account_id.clone();
     let engine_for_photo_refresh = engine.clone();
-    let current_photo_engine = engine.clone();
-    let current_photo_startup_data = startup_data.clone();
-    let current_photo_thread = ui_dispatcher.clone();
-    let current_photo_generation = startup_generation.clone();
     let ui_dispatcher_for_photo_refresh = ui_dispatcher.clone();
-    let startup_generation_for_photo_refresh = startup_generation.clone();
     let startup_generation_for_photo_task = startup_generation.clone();
     let section_thread = ui_dispatcher.clone();
     let section_generation = startup_generation.clone();
     let section_engine = engine.clone();
     let section_startup_data = startup_data.clone();
     let section_base_conversations = conversations.clone();
+    let section_presence_auth = auth.clone();
+    let mut section_covered_presence_ids = startup_local_presence_ids;
+    section_covered_presence_ids.extend(presence_ids.iter().cloned());
+    section_covered_presence_ids.extend(initial_presence_set);
     let section_hydration_task = tokio::spawn(async move {
         let sections = match remote_sections_task.await {
             Ok(Ok(sections)) => sections,
@@ -1917,6 +2050,35 @@ async fn refresh_catalog_in_background(
                 }
             }
         }
+        let new_presence_ids =
+            crate::startup_data::chat_presence_ids(&all[base_conversation_count..])
+                .into_iter()
+                .filter(|id| !section_covered_presence_ids.contains(id))
+                .collect::<Vec<_>>();
+        let cached_section_presence = section_engine
+            .cached_presence(new_presence_ids.clone())
+            .await
+            .unwrap_or_default();
+        let section_presence_gate = if new_presence_ids.is_empty() {
+            None
+        } else {
+            let deadline = tokio::time::Instant::now() + STARTUP_PRESENCE_DEADLINE;
+            let task = start_presence_refresh(
+                section_presence_auth,
+                section_engine.clone(),
+                section_thread.clone(),
+                section_generation.clone(),
+                expected_generation,
+                new_presence_ids,
+                None,
+                crate::startup_trace::next_operation("presence-section-delta"),
+            );
+            if local_snapshot_ready {
+                None
+            } else {
+                Some((task, deadline))
+            }
+        };
         let avatar_ids = crate::startup_data::chat_avatar_ids(&all);
         let cached_photos = section_engine
             .cached_profile_photos(avatar_ids.clone())
@@ -1948,6 +2110,7 @@ async fn refresh_catalog_in_background(
             .collect::<Vec<_>>();
         let custom_json = crate::startup_data::chat_custom_avatars_json(&all, &custom_cache);
         let rows_json = crate::startup_data::conversations_json(&all);
+        let presence_json = crate::startup_data::presence_updates_json(&cached_section_presence);
         crate::startup_trace::event(
             "section_conversation_count",
             expected_generation,
@@ -1973,6 +2136,7 @@ async fn refresh_catalog_in_background(
                 object
                     .as_mut()
                     .set_conversations_json(String::from(rows_json));
+                object.as_mut().queue_chat_presence_updates(presence_json);
                 object
                     .as_mut()
                     .set_chat_profiles_json(String::from(profiles_json));
@@ -2042,6 +2206,10 @@ async fn refresh_catalog_in_background(
                 });
             });
         }
+        if let Some((task, deadline)) = section_presence_gate {
+            wait_for_initial_presence(task, deadline, expected_generation, "section-presence")
+                .await;
+        }
     });
     let startup_generation_for_catalog = startup_generation.clone();
     let startup_operation_for_catalog = startup_operation.clone();
@@ -2052,6 +2220,7 @@ async fn refresh_catalog_in_background(
         object
             .as_mut()
             .set_conversations_json(String::from(conversations_json));
+        object.as_mut().queue_chat_presence_updates(cached_presence_updates);
         object
             .as_mut()
             .set_chat_profiles_json(String::from(profiles_json));
@@ -2130,7 +2299,6 @@ async fn refresh_catalog_in_background(
         }
     }
 
-    let presence_auth = auth.clone();
     let realtime_connected = start_realtime_listener(
         auth,
         engine.clone(),
@@ -2148,34 +2316,6 @@ async fn refresh_catalog_in_background(
         // listener keeps retrying in the background and will publish events
         // once the transport recovers.
         eprintln!("[teams-realtime] startup deadline elapsed; continuing with local chat cache");
-    }
-
-    let additional_presence_ids = presence_ids
-        .iter()
-        .filter(|id| !startup_local_presence_ids.contains(*id))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !additional_presence_ids.is_empty() {
-        let presence_operation = crate::startup_trace::next_operation("presence-catalog-delta");
-        crate::startup_trace::event(
-            "remote_sync_started",
-            expected_generation,
-            &presence_operation,
-            &format!(
-                "entity=presence requested={}",
-                additional_presence_ids.len()
-            ),
-        );
-        start_presence_refresh(
-            presence_auth,
-            engine.clone(),
-            ui_dispatcher.clone(),
-            startup_generation.clone(),
-            expected_generation,
-            additional_presence_ids,
-            None,
-            presence_operation,
-        );
     }
 
     if custom_avatar_ids.iter().any(|id| {
@@ -2220,14 +2360,14 @@ async fn refresh_catalog_in_background(
     // sem travar o startup, publicando progressivamente. Parciais nunca são
     // descartadas: cada onda salva o que resolveu, como o flush do Tauri.
     // A ordem do catálogo prioriza as linhas visíveis na primeira dobra.
-    let hydrate_set: std::collections::HashSet<String> = photo_ids_to_hydrate.into_iter().collect();
-    let mut priority_wave: Vec<String> = Vec::new();
-    if let Some(id) = current_user_photo_id
-        .as_deref()
-        .filter(|id| hydrate_set.contains(*id))
-    {
-        priority_wave.push(id.to_owned());
+    let mut hydrate_set: std::collections::HashSet<String> =
+        photo_ids_to_hydrate.into_iter().collect();
+    if let Some(current_user_photo_id) = current_user_photo_id.as_deref() {
+        // Own-photo requests run independently above; participant waves must
+        // never hold the current-user avatar behind a slower peer request.
+        hydrate_set.remove(current_user_photo_id);
     }
+    let mut priority_wave: Vec<String> = Vec::new();
     for id in crate::startup_data::chat_avatar_ids_all(&conversations) {
         if priority_wave.len() >= 16 {
             break;
@@ -2252,8 +2392,7 @@ async fn refresh_catalog_in_background(
         ),
     );
     if !priority_wave.is_empty() {
-        let photo_hydration =
-            startup_data.chat_avatar_photos_for_account(priority_wave, photo_account_id.clone());
+        let photo_hydration = startup_data.chat_avatar_photos_for_account(priority_wave, None);
         match tokio::time::timeout(std::time::Duration::from_secs(8), photo_hydration).await {
             Ok(Ok(fetched)) if !fetched.is_empty() => {
                 let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
@@ -2299,7 +2438,7 @@ async fn refresh_catalog_in_background(
             }
             Err(_) => eprintln!("[chat-avatar] startup photo hydration timed out"),
         }
-        let current_photo_missing = republish_avatar_photos_from_cache(
+        republish_avatar_photos_from_cache(
             engine_for_photo_refresh.clone(),
             conversations_for_photo_refresh.clone(),
             current_user_profile_for_photo_refresh.clone(),
@@ -2309,52 +2448,6 @@ async fn refresh_catalog_in_background(
             expected_generation,
         )
         .await;
-        if current_photo_missing
-            && let (Some(user_id), Some(account_id)) =
-                (current_photo_user_id, current_photo_account_id)
-        {
-            tokio::spawn(async move {
-                for delay_seconds in [2u64, 5, 15] {
-                    tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
-                    if current_photo_generation.load(Ordering::Acquire) != expected_generation {
-                        return;
-                    }
-                    let result = current_photo_startup_data
-                        .chat_avatar_photos_for_account(
-                            vec![user_id.clone()],
-                            Some(user_id.clone()),
-                        )
-                        .await;
-                    let Ok(fetched) = result else { continue };
-                    if !fetched.values().any(Option::is_some) {
-                        eprintln!("[chat-avatar] current user photo retry returned no image");
-                        continue;
-                    }
-                    eprintln!("[chat-avatar] current user photo retry resolved an image");
-                    if let Err(error) = current_photo_engine
-                        .save_account_profile_photos(account_id.clone(), fetched)
-                        .await
-                    {
-                        eprintln!(
-                            "[chat-avatar] could not persist current user photo: {}",
-                            error.message
-                        );
-                        return;
-                    }
-                    republish_avatar_photos_from_cache(
-                        current_photo_engine,
-                        conversations_for_photo_refresh,
-                        current_user_profile_for_photo_refresh,
-                        Some(user_id),
-                        current_photo_thread,
-                        current_photo_generation,
-                        expected_generation,
-                    )
-                    .await;
-                    return;
-                }
-            });
-        }
     }
     if !background_ids.is_empty() {
         let background_engine = engine.clone();
@@ -2369,10 +2462,8 @@ async fn refresh_catalog_in_background(
                 if background_generation.load(Ordering::Acquire) != expected_generation {
                     return;
                 }
-                let fetch = background_startup_data.chat_avatar_photos_for_account(
-                    chunk.to_vec(),
-                    background_photo_account.clone(),
-                );
+                let fetch =
+                    background_startup_data.chat_avatar_photos_for_account(chunk.to_vec(), None);
                 match tokio::time::timeout(std::time::Duration::from_secs(10), fetch).await {
                     Ok(Ok(fetched)) if !fetched.is_empty() => {
                         if let Some(account_id) = background_photo_account.clone() {
@@ -2438,8 +2529,13 @@ async fn refresh_catalog_in_background(
         }
     }
 
-    // The first chat list frame is revealed after initial chat, avatar, and
-    // calendar cache hydration have had a chance to publish their snapshots.
+    if let Some(task) = initial_presence_gate {
+        let _ = task.await;
+    }
+    if let Some((task, deadline)) = catalog_presence_gate {
+        wait_for_initial_presence(task, deadline, expected_generation, &startup_operation).await;
+    }
+
     let startup_generation_for_ready = startup_generation.clone();
     let _ = ui_dispatcher.queue(move |mut object| {
         if startup_generation_for_ready.load(Ordering::Acquire) == expected_generation {
@@ -2676,7 +2772,7 @@ async fn start_realtime_listener(
                             let selection_at_event = selection_generation.load(Ordering::Acquire);
                             let result = sync_realtime_chat(&engine, conversation_id.clone(), &kind).await;
                             match result {
-                                Ok(sync_result) => {
+                                Ok(mut sync_result) => {
                                     let selected = selected_chat_at_event == conversation_id;
                                     let confirmed_incoming = sync_result.messages.as_ref().is_some_and(|page| {
                                         is_confirmed_incoming_message(&page.items, message_id.as_deref())
@@ -2685,13 +2781,15 @@ async fn start_realtime_listener(
                                         .read()
                                         .map(|value| value.as_str() == conversation_id)
                                         .unwrap_or(false);
-                                    if kind == "new_message" && !currently_selected && confirmed_incoming {
-                                        let _ = engine.mark_chat_unread_local(conversation_id.clone()).await;
+                                    if kind == "new_message" && !currently_selected && confirmed_incoming
+                                        && engine.mark_chat_unread_local(conversation_id.clone()).await.is_ok()
+                                        && let Some(chat) = sync_result.conversation.as_mut()
+                                    {
+                                        chat.is_unread = Some(true);
                                     }
                                     let update_json = match sync_result.conversation.as_ref() {
                                         Some(chat)
-                                            if !engine.chat_is_hidden(chat.id.clone()).await.unwrap_or(true)
-                                                && (!crate::startup_data::is_meeting_conversation(chat) || chat.is_active_meeting == Some(true)) =>
+                                            if !engine.chat_is_hidden(chat.id.clone()).await.unwrap_or(true) =>
                                         {
                                             Some(conversations_json(std::slice::from_ref(chat)))
                                         }
@@ -2791,7 +2889,7 @@ async fn start_realtime_listener(
                                 if generation.load(Ordering::Acquire) == expected_generation {
                                     object
                                         .as_mut()
-                                        .set_chat_presence_updates_json(String::from(payload));
+                                        .queue_chat_presence_updates(payload);
                                 }
                             });
                         }
@@ -2919,13 +3017,15 @@ fn is_confirmed_incoming_message(
     messages
         .iter()
         .find(|message| message.id == message_id)
-        .is_some_and(|message| !message.is_mine && message.delivery_state != "deleted")
+        .is_some_and(|message| {
+            !message.is_mine && !matches!(message.delivery_state.as_str(), "deleted" | "system")
+        })
 }
 
 fn realtime_message_requires_chat_sync(kind: &str) -> bool {
     matches!(
         kind,
-        "new_message" | "message_update" | "thread_update" | "pins_changed"
+        "new_message" | "message_update" | "thread_update" | "pins_changed" | "meeting_member_joined"
     )
 }
 
@@ -3255,8 +3355,12 @@ impl backend_model::AppBackend {
         backend_auth::sign_out(self);
     }
 
-    pub fn set_account_presence(mut self: Pin<&mut Self>, availability: String, duration: String) {
-        backend_account::set_presence(self, availability, duration);
+    pub fn set_account_presence(
+        self: Pin<&mut Self>,
+        availability: String,
+        duration: String,
+    ) -> bool {
+        backend_account::set_presence(self, availability, duration)
     }
 
     pub fn set_account_status_message(mut self: Pin<&mut Self>, message: String, duration: String) {
@@ -3272,7 +3376,11 @@ impl backend_model::AppBackend {
     }
 
     pub fn select_chat(mut self: Pin<&mut Self>, chat_id: String) {
-        backend_chats::select_chat(self, chat_id);
+        backend_chats::select_chat(self, chat_id, true);
+    }
+
+    pub(crate) fn restore_chat_selection(self: Pin<&mut Self>, chat_id: String) {
+        backend_chats::select_chat(self, chat_id, false);
     }
 
     pub fn sync_visible_chat(self: Pin<&mut Self>, chat_id: String) {
@@ -3493,8 +3601,15 @@ impl backend_model::AppBackend {
         backend_calendar::set_meeting_camera_enabled(self, enabled);
     }
 
-    pub fn toggle_meeting_screen_share(self: Pin<&mut Self>) {
-        backend_calendar::toggle_meeting_screen_share(self);
+    pub fn start_meeting_screen_share(
+        self: Pin<&mut Self>,
+        source: superiorteams_media_engine::VideoSourceId,
+    ) {
+        backend_calendar::start_meeting_screen_share(self, source);
+    }
+
+    pub fn stop_meeting_screen_share(self: Pin<&mut Self>) {
+        backend_calendar::stop_meeting_screen_share(self);
     }
 
     pub fn start_meeting_camera_preview(self: Pin<&mut Self>, camera_id: Option<String>) {
@@ -3503,6 +3618,26 @@ impl backend_model::AppBackend {
 
     pub fn stop_meeting_camera_preview(self: Pin<&mut Self>) {
         backend_calendar::stop_meeting_camera_preview(self);
+    }
+
+    pub fn set_meeting_video_background(self: Pin<&mut Self>, choice: String) {
+        backend_calendar::set_meeting_video_background(self, choice);
+    }
+
+    pub fn set_meeting_custom_background_path(self: Pin<&mut Self>, path: std::path::PathBuf) {
+        backend_calendar::set_meeting_custom_background_path(self, path);
+    }
+
+    pub fn set_meeting_camera_adjustment(self: Pin<&mut Self>, name: String, enabled: bool) {
+        backend_calendar::set_meeting_camera_adjustment(self, name, enabled);
+    }
+
+    pub fn set_meeting_soft_focus_strength(self: Pin<&mut Self>, strength: u8) {
+        backend_calendar::set_meeting_soft_focus_strength(self, strength);
+    }
+
+    pub fn reset_meeting_video_effects(self: Pin<&mut Self>) {
+        backend_calendar::reset_meeting_video_effects(self);
     }
 }
 
@@ -3767,6 +3902,7 @@ mod tests {
             muted: true,
             avatar_members: vec![],
             has_custom_avatar: false,
+            avatar_photo_metadata_known: false,
             avatar_photo_ref: None,
             activity_moves_chat: None,
         };

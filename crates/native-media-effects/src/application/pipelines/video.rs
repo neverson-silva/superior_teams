@@ -1,0 +1,301 @@
+//! Real-time video pipeline orchestrator.
+//!
+//! Coordinates bypass, person segmentation with age/resolution-aware mask
+//! caching, temporal EMA smoothing, fail-closed privacy mode, and adaptive
+//! quality hysteresis.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use superiorteams_media_core::frame::{PixelFormat, VideoFrame};
+
+use crate::application::ports::outbound::{
+    PersonSegmentationPort, SegmentationMask, VideoCompositorPort,
+};
+use crate::domain::compute::{EffectStatus, HardwareBackend, QualityProfile};
+use crate::domain::errors::EffectsError;
+use crate::domain::policies::AdaptiveQualityController;
+use crate::domain::video::{BackgroundMode, VideoEffectsConfig};
+
+/// Telemetry snapshot for the video effects pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoMetricsSnapshot {
+    pub frames_processed: u64,
+    pub segmentation_runs: u64,
+    pub mask_cache_hits: u64,
+    pub fallback_frames: u64,
+    pub last_process_us: u64,
+    pub quality_level: QualityProfile,
+}
+
+/// Shared control state between the control plane (`VideoEffectsHandle`) and
+/// the real-time video pipeline.
+#[derive(Debug)]
+pub struct SharedVideoState {
+    pub config: Mutex<VideoEffectsConfig>,
+    pub status: Mutex<EffectStatus>,
+    pub metrics: Mutex<VideoMetricsSnapshot>,
+    pub fallback_enabled: Mutex<bool>,
+    pub quality_profile: Mutex<QualityProfile>,
+}
+
+impl Default for SharedVideoState {
+    fn default() -> Self {
+        Self {
+            config: Mutex::new(VideoEffectsConfig::default()),
+            status: Mutex::new(EffectStatus::Disabled),
+            metrics: Mutex::new(VideoMetricsSnapshot {
+                quality_level: QualityProfile::Auto,
+                ..Default::default()
+            }),
+            fallback_enabled: Mutex::new(true),
+            quality_profile: Mutex::new(QualityProfile::Auto),
+        }
+    }
+}
+
+/// Real-time video effects pipeline.
+pub struct VideoPipelineOrchestrator {
+    segmenter: Box<dyn PersonSegmentationPort>,
+    compositor: Box<dyn VideoCompositorPort>,
+    shared: Arc<SharedVideoState>,
+    cached_mask: Option<SegmentationMask>,
+    cached_frame_dims: Option<(u32, u32)>,
+    adaptive_quality: AdaptiveQualityController,
+}
+
+impl VideoPipelineOrchestrator {
+    pub fn new(
+        segmenter: Box<dyn PersonSegmentationPort>,
+        compositor: Box<dyn VideoCompositorPort>,
+        shared: Arc<SharedVideoState>,
+    ) -> Self {
+        // 33.33 ms budget for 30 FPS realtime video.
+        let adaptive_quality = AdaptiveQualityController::new(QualityProfile::Auto, 33_333);
+        Self {
+            segmenter,
+            compositor,
+            shared,
+            cached_mask: None,
+            cached_frame_dims: None,
+            adaptive_quality,
+        }
+    }
+
+    pub fn process_frame(&mut self, frame: VideoFrame) -> Result<VideoFrame, EffectsError> {
+        let start = Instant::now();
+        let config = self
+            .shared
+            .config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        if config.is_bypass() {
+            self.cached_mask = None;
+            self.cached_frame_dims = None;
+            if let Ok(mut status) = self.shared.status.lock() {
+                *status = EffectStatus::Disabled;
+            }
+            if let Ok(mut m) = self.shared.metrics.lock() {
+                m.frames_processed += 1;
+                m.last_process_us = start.elapsed().as_micros() as u64;
+            }
+            return Ok(frame);
+        }
+
+        let mask = if config.requires_segmentation() {
+            match self.obtain_mask(&frame, &config) {
+                Ok(mask) => Some(mask),
+                Err(err) => {
+                    if config.mask_policy.fail_closed {
+                        if let Ok(mut status) = self.shared.status.lock() {
+                            *status = EffectStatus::Degraded {
+                                backend: self.segmenter.backend(),
+                                reason: format!("fail-closed privacy active: {err}"),
+                            };
+                        }
+                        let mut closed_cfg = config.clone();
+                        closed_cfg.background = BackgroundMode::SolidColor {
+                            r: 18,
+                            g: 18,
+                            b: 22,
+                        };
+                        let zero_mask = SegmentationMask {
+                            width: frame.metadata().format.width,
+                            height: frame.metadata().format.height,
+                            timestamp_ns: frame.metadata().timestamp_ns,
+                            data: vec![
+                                0;
+                                (frame.metadata().format.width as usize)
+                                    * (frame.metadata().format.height as usize)
+                            ],
+                        };
+                        return self
+                            .compositor
+                            .compose(frame, Some(&zero_mask), &closed_cfg);
+                    }
+                    let fallback = self
+                        .shared
+                        .fallback_enabled
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(true);
+                    if fallback {
+                        if let Ok(mut status) = self.shared.status.lock() {
+                            *status = EffectStatus::Fallback {
+                                from: self.segmenter.backend(),
+                                to: HardwareBackend::Bypass,
+                                reason: err.to_string(),
+                            };
+                        }
+                        if let Ok(mut m) = self.shared.metrics.lock() {
+                            m.frames_processed += 1;
+                            m.fallback_frames += 1;
+                        }
+                        return Ok(frame);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            self.cached_mask = None;
+            None
+        };
+
+        let result = self.compositor.compose(frame, mask.as_ref(), &config);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+
+        let active_backend = if config.requires_segmentation() {
+            self.segmenter.backend()
+        } else {
+            self.compositor.backend()
+        };
+
+        match result {
+            Ok(out_frame) => {
+                if let Ok(mut status) = self.shared.status.lock() {
+                    *status = EffectStatus::Active {
+                        backend: active_backend,
+                    };
+                }
+                let quality = self
+                    .adaptive_quality
+                    .observe_frame_us(elapsed_us)
+                    .unwrap_or_else(|| self.adaptive_quality.current_quality());
+                if let Ok(mut m) = self.shared.metrics.lock() {
+                    m.frames_processed += 1;
+                    m.last_process_us = elapsed_us;
+                    m.quality_level = quality;
+                }
+                Ok(out_frame)
+            }
+            Err(err) => {
+                let fallback = self
+                    .shared
+                    .fallback_enabled
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(true);
+                if fallback {
+                    if let Ok(mut status) = self.shared.status.lock() {
+                        *status = EffectStatus::Fallback {
+                            from: self.compositor.backend(),
+                            to: HardwareBackend::Bypass,
+                            reason: err.to_string(),
+                        };
+                    }
+                    if let Ok(mut m) = self.shared.metrics.lock() {
+                        m.frames_processed += 1;
+                        m.fallback_frames += 1;
+                        m.last_process_us = elapsed_us;
+                    }
+                    // If we reach here, we couldn't compose; return error only when fallback disabled.
+                    Err(err)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cached_mask = None;
+        self.cached_frame_dims = None;
+        self.segmenter.reset();
+        self.compositor.reset();
+    }
+
+    fn obtain_mask(
+        &mut self,
+        frame: &VideoFrame,
+        config: &VideoEffectsConfig,
+    ) -> Result<SegmentationMask, EffectsError> {
+        let meta = frame.metadata();
+        let width = meta.format.width;
+        let height = meta.format.height;
+        let max_age_ns = config.mask_policy.max_mask_age_ms.saturating_mul(1_000_000);
+
+        if let (Some(cached), Some((cw, ch))) = (&self.cached_mask, self.cached_frame_dims) {
+            let age_ns = meta.timestamp_ns.saturating_sub(cached.timestamp_ns);
+            if cw == width && ch == height && age_ns <= max_age_ns {
+                if let Ok(mut m) = self.shared.metrics.lock() {
+                    m.mask_cache_hits += 1;
+                }
+                return Ok(cached.clone());
+            }
+        }
+
+        let mut fresh = self.segmenter.segment(frame)?;
+        fresh.validate()?;
+
+        if let Some(prev) = &self.cached_mask
+            && self.cached_frame_dims == Some((width, height))
+            && prev.width == fresh.width
+            && prev.height == fresh.height
+            && config.mask_policy.temporal_smoothing > 0.0
+        {
+            // Motion-adaptive temporal EMA: stabilizes subtle jitter on hair
+            // and shoulders while reacting immediately to fast head/hand motion
+            // without ghosting trails.
+            let base_alpha = config.mask_policy.temporal_smoothing.clamp(0.0, 0.9);
+            for (cur, old) in fresh.data.iter_mut().zip(prev.data.iter()) {
+                let c = *cur as f32;
+                let o = *old as f32;
+                let diff = (c - o).abs() / 255.0;
+                // Smoothly drop temporal weight when per-pixel motion exceeds 8%..32%.
+                let t = ((diff - 0.08) / 0.24).clamp(0.0, 1.0);
+                let motion_factor = 1.0 - (t * t * (3.0 - 2.0 * t));
+                let alpha = base_alpha * motion_factor;
+                let blended = c * (1.0 - alpha) + o * alpha;
+                *cur = blended.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        if let Ok(mut m) = self.shared.metrics.lock() {
+            m.segmentation_runs += 1;
+        }
+        self.cached_mask = Some(fresh.clone());
+        self.cached_frame_dims = Some((width, height));
+        Ok(fresh)
+    }
+}
+
+/// Validates that a CPU `VideoFrame` has a supported format and non-empty plane data.
+pub fn validate_cpu_video_frame(frame: &VideoFrame) -> Result<(), EffectsError> {
+    let fmt = &frame.metadata().format;
+    match fmt.pixel_format {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Nv12 | PixelFormat::Gray8 => {}
+        other => {
+            return Err(EffectsError::UnsupportedFormat(format!(
+                "pixel format {other:?} is not supported by CPU compositor"
+            )));
+        }
+    }
+    if frame.cpu_bytes().is_none() {
+        return Err(EffectsError::UnsupportedFormat(
+            "native GPU surface requires native/GPU adapter or CPU readback".to_owned(),
+        ));
+    }
+    Ok(())
+}

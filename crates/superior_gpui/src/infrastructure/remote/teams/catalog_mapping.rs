@@ -1,4 +1,7 @@
 use super::*;
+use crate::domain::message::{
+    MEETING_MEMBER_JOINED_LABEL, is_meeting_chat_id, is_meeting_join_activity,
+};
 
 pub(super) fn choose_startup_chat_id(
     conversations: &[Conversation],
@@ -388,6 +391,72 @@ pub(super) fn avatar_members(
     unique
 }
 
+fn chat_service_read_horizon(value: Option<&Value>) -> Option<(i64, &str)> {
+    let mut fields = value?.as_str()?.split(';');
+    let arrival = fields.next()?.trim().parse::<i64>().ok()?;
+    fields.next()?.trim().parse::<i64>().ok()?;
+    let message_id = fields.next()?.trim();
+    (arrival >= 0 && !message_id.is_empty() && fields.next().is_none())
+        .then_some((arrival, message_id))
+}
+
+fn chat_service_unread_state(
+    conversation: &Value,
+    last_message: &Value,
+    last_arrival: Option<DateTime<Utc>>,
+    sender_id: Option<&str>,
+    current_user_id: &str,
+) -> Option<bool> {
+    let properties = &conversation["properties"];
+    let bookmark = chat_service_value_ci(properties, "consumptionHorizonBookmark");
+    if chat_service_read_horizon(bookmark)
+        .is_some_and(|(arrival, message_id)| arrival > 0 && message_id != "0")
+    {
+        return Some(true);
+    }
+    let horizon = chat_service_value_ci(properties, "consumptionhorizon");
+    let (read_until, read_id) = chat_service_read_horizon(horizon)?;
+    if sender_id.is_some_and(|sender| same_user(sender, current_user_id)) {
+        return Some(false);
+    }
+    if chat_service_value_ci(last_message, "messagetype")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("ThreadActivity/") || kind.starts_with("Event/"))
+        || last_message["properties"]["deletetime"]
+            .as_i64()
+            .is_some_and(|time| time > 0)
+    {
+        return None;
+    }
+
+    let epoch_millis = |value| (1_000_000_000_000..100_000_000_000_000).contains(&value);
+    let latest_id = &last_message["id"];
+    let latest_id_ms = latest_id
+        .as_i64()
+        .or_else(|| latest_id.as_str()?.parse().ok())
+        .filter(|id| epoch_millis(*id));
+    // The horizon can contain a client ID or the server's time-based ID.
+    let matches_last_message = read_id != "0"
+        && ["id", "clientmessageid", "skypeeditedid"]
+            .iter()
+            .any(|field| {
+                chat_service_value_ci(last_message, field).and_then(Value::as_str) == Some(read_id)
+            });
+    let read_id_ms = read_id.parse().ok().filter(|id| epoch_millis(*id));
+    let last_message_id_was_read = latest_id_ms
+        .zip(read_id_ms)
+        .is_some_and(|(latest, read)| latest <= read);
+    if matches_last_message || last_message_id_was_read {
+        return Some(false);
+    }
+    let latest_arrival = parse_chat_service_timestamp(conversation.get("lastMessageTimeUtc"))
+        .map(|time| time.timestamp_millis())
+        .filter(|time| *time > 0)
+        .or_else(|| last_arrival.map(|time| time.timestamp_millis()))
+        .or(latest_id_ms)?;
+    Some(latest_arrival > read_until)
+}
+
 pub(super) fn map_chat_service_conversation(
     value: &Value,
     current_user_id: &str,
@@ -400,7 +469,7 @@ pub(super) fn map_chat_service_conversation(
     let properties = &value["threadProperties"];
     let chat_type = if id.ends_with("@unq.gbl.spaces") {
         "oneOnOne"
-    } else if id.to_ascii_lowercase().starts_with("19:meeting_")
+    } else if is_meeting_chat_id(&id)
         || value["chatType"]
             .as_str()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("meeting"))
@@ -479,21 +548,46 @@ pub(super) fn map_chat_service_conversation(
         member.display_name = chat_service_sender_name(last_message).map(str::to_owned);
     }
     let participants = avatar_members(participants, current_user_id, direct);
-    let message_content = last_message["content"].as_str().unwrap_or_default();
-    let preview_text = plain_text_with_inline_emoji(message_content);
-    let sender_id = chat_service_sender_id(last_message);
-    let preview = if preview_text.is_empty() {
-        String::new()
-    } else if sender_id
-        .as_deref()
-        .is_some_and(|sender| same_user(sender, current_user_id))
-    {
-        format!("⟪i18n:chat-preview.you⟫: {preview_text}")
+    let preview = if chat_type == "meeting" && is_member_joined_activity(last_message) {
+        MEETING_MEMBER_JOINED_LABEL.to_owned()
     } else {
-        preview_text
+        let message_content = last_message["content"].as_str().unwrap_or_default();
+        let text = plain_text_with_inline_emoji(message_content);
+        if !text.is_empty()
+            && last_sender
+                .as_deref()
+                .is_some_and(|sender| same_user(sender, current_user_id))
+        {
+            format!("⟪i18n:chat-preview.you⟫: {text}")
+        } else {
+            text
+        }
     };
-    let last_message_at = chat_service_timestamp(last_message.get("originalarrivaltime"))
-        .or_else(|| chat_service_timestamp(last_message.get("originalArrivalTime")));
+    let last_arrival = chat_service_message_arrival(last_message);
+    let is_unread = chat_service_unread_state(
+        value,
+        last_message,
+        last_arrival,
+        last_sender.as_deref(),
+        current_user_id,
+    );
+    let meeting_activity = if chat_type == "meeting" {
+        parse_chat_service_timestamp(value.get("lastMessageTimeUtc"))
+    } else {
+        None
+    };
+    let format_timestamp = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let last_message_at = last_arrival.or(meeting_activity).map(format_timestamp);
+    let effective_activity_at = last_arrival
+        .max(meeting_activity)
+        .or_else(|| {
+            if chat_type == "meeting" {
+                parse_chat_service_timestamp(chat_service_value_ci(properties, "createdat"))
+            } else {
+                None
+            }
+        })
+        .map(format_timestamp);
     let topic = properties["topic"].as_str().map(str::trim).filter(|topic| {
         !topic.is_empty() && !(direct && topic.eq_ignore_ascii_case("chat individual"))
     });
@@ -535,15 +629,19 @@ pub(super) fn map_chat_service_conversation(
         id,
         title,
         preview,
-        effective_activity_at: last_message_at.clone(),
+        effective_activity_at,
         last_message_at,
         catalog_order: Some(order as i64),
         is_active_meeting: None,
         chat_type: chat_type.to_owned(),
-        is_unread: None,
+        is_unread,
         muted: false,
         avatar_members: participants,
         has_custom_avatar: avatar_photo_ref.is_some(),
+        avatar_photo_metadata_known: value
+            .get("avatarPhotoMetadataKnown")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         avatar_photo_ref,
         activity_moves_chat: None,
     })
@@ -590,6 +688,11 @@ pub(super) fn chat_service_sender_name(value: &Value) -> Option<&str> {
 }
 
 pub(super) fn chat_service_timestamp(value: Option<&Value>) -> Option<String> {
+    parse_chat_service_timestamp(value)
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn parse_chat_service_timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
     let value = value?;
     value
         .as_i64()
@@ -600,7 +703,6 @@ pub(super) fn chat_service_timestamp(value: Option<&Value>) -> Option<String> {
                 .ok()
                 .map(|date| date.with_timezone(&Utc))
         })
-        .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn chat_service_value_ci<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -774,6 +876,24 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
     reactions
 }
 
+fn is_member_joined_activity(value: &Value) -> bool {
+    chat_service_value_ci(value, "messagetype").and_then(Value::as_str)
+        .is_some_and(is_meeting_join_activity)
+}
+
+fn chat_service_message_arrival(value: &Value) -> Option<DateTime<Utc>> {
+    parse_chat_service_timestamp(chat_service_value_ci(value, "originalarrivaltime"))
+        .or_else(|| parse_chat_service_timestamp(chat_service_value_ci(value, "composetime")))
+        .or_else(|| {
+            let id = value.get("id")?;
+            let millis = id.as_i64().or_else(|| id.as_str()?.parse().ok())?;
+            (1_000_000_000_000..100_000_000_000_000)
+                .contains(&millis)
+                .then(|| DateTime::<Utc>::from_timestamp_millis(millis))
+                .flatten()
+        })
+}
+
 pub(super) fn map_chat_service_message(
     chat_id: &str,
     current_user_id: &str,
@@ -793,15 +913,29 @@ pub(super) fn map_chat_service_message(
         .or_else(|| value.get("messageType"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let created_at = chat_service_timestamp(value.get("originalarrivaltime"))
-        .or_else(|| chat_service_timestamp(value.get("originalArrivalTime")))
-        .or_else(|| {
-            value
-                .get("id")
-                .and_then(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()))
-                .and_then(DateTime::<Utc>::from_timestamp_millis)
-                .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
-        })?;
+    let created_at = chat_service_message_arrival(value)?
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    if is_meeting_chat_id(chat_id) && is_member_joined_activity(value) {
+        return Some(Message {
+            id,
+            chat_id: chat_id.to_owned(),
+            sender_id: None,
+            sender_name: String::new(),
+            body: MEETING_MEMBER_JOINED_LABEL.to_owned(),
+            created_at,
+            delivery_state: "system".to_owned(),
+            content: MessageContent {
+                meeting_event: Some(json!({"kind": "memberJoined"})),
+                ..MessageContent::default()
+            },
+            is_mine: false,
+            read_receipt_state: None,
+            is_important: false,
+            is_urgent: false,
+            reactions: Vec::new(),
+            modified_at: None,
+        });
+    }
     if message_type.starts_with("ThreadActivity/") || message_type.starts_with("Event/") {
         return None;
     }

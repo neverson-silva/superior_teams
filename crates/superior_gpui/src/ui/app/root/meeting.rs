@@ -73,6 +73,7 @@ impl AppRoot {
                 self.meeting_audio_test_generation
                     .fetch_add(1, Ordering::AcqRel);
                 Pin::new(&mut self.backend).stop_meeting_camera_preview();
+                Pin::new(&mut self.backend).reset_meeting_video_effects();
                 self.meeting.update(cx, |view, cx| view.reset_effects(cx));
                 self.close_meeting_prejoin_window(cx);
             }
@@ -183,9 +184,46 @@ impl AppRoot {
                     .detach();
                 }
             }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::SelectBackground(choice)) => {
+                Pin::new(&mut self.backend).set_meeting_video_background(choice);
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::LoadCustomBackground)
+            | MeetingViewAction::Live(MeetingLiveAction::LoadCustomBackground) => {
+                let paths_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Selecionar plano de fundo".into()),
+                });
+                cx.spawn(
+                    async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if let Ok(Ok(Some(paths))) = paths_rx.await
+                            && let Some(path) = paths.into_iter().next()
+                        {
+                            let _ = root.update(&mut *cx, |root, _| {
+                                Pin::new(&mut root.backend)
+                                    .set_meeting_custom_background_path(path);
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::SetCameraAdjustment {
+                name,
+                enabled,
+            })
+            | MeetingViewAction::Live(MeetingLiveAction::SetCameraAdjustment { name, enabled }) => {
+                Pin::new(&mut self.backend).set_meeting_camera_adjustment(name, enabled);
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::SetSoftFocusStrength(strength))
+            | MeetingViewAction::Live(MeetingLiveAction::SetSoftFocusStrength(strength)) => {
+                Pin::new(&mut self.backend).set_meeting_soft_focus_strength(strength);
+            }
             MeetingViewAction::Prejoin(_) => {}
             MeetingViewAction::Live(MeetingLiveAction::Leave) => {
                 Pin::new(&mut self.backend).leave_meeting();
+                Pin::new(&mut self.backend).reset_meeting_video_effects();
                 self.meeting.update(cx, |view, cx| {
                     view.reset_effects(cx);
                     view.show_prejoin(cx);
@@ -230,17 +268,22 @@ impl AppRoot {
             }
             MeetingViewAction::Live(MeetingLiveAction::SelectScreenShareSource { id, kind }) => {
                 let source = match kind {
-                    superiorteams_media_engine::VideoSourceKind::Display => {
-                        id.parse::<u32>().ok().map(superiorteams_media_engine::VideoSourceId::Display)
-                    }
-                    superiorteams_media_engine::VideoSourceKind::Window => {
-                        id.parse::<u32>().ok().map(superiorteams_media_engine::VideoSourceId::Window)
-                    }
+                    superiorteams_media_engine::VideoSourceKind::Display => id
+                        .parse::<u32>()
+                        .ok()
+                        .map(superiorteams_media_engine::VideoSourceId::Display),
+                    superiorteams_media_engine::VideoSourceKind::Window => id
+                        .parse::<u32>()
+                        .ok()
+                        .map(superiorteams_media_engine::VideoSourceId::Window),
                     superiorteams_media_engine::VideoSourceKind::Camera => None,
                 };
                 if let Some(source) = source {
                     Pin::new(&mut self.backend).start_meeting_screen_share(source);
                 }
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetBackground(choice)) => {
+                Pin::new(&mut self.backend).set_meeting_video_background(choice);
             }
             MeetingViewAction::Live(_) => {}
         }
@@ -304,8 +347,9 @@ impl AppRoot {
     pub(super) fn open_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
         self.refresh_prejoin_devices(cx);
         self.meeting.update(cx, |view, cx| view.show_prejoin(cx));
-        let view = self.meeting.read_with(cx, |view, _| view.prejoin());
-        let meeting_title = view.read_with(cx, |view, _| view.meeting_title.clone());
+        let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+        let meeting_title = prejoin.read_with(cx, |view, _| view.meeting_title.clone());
+        let view = self.meeting.clone();
         let title = format!(
             "{} | {}",
             tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
@@ -343,6 +387,11 @@ impl AppRoot {
         options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
         WindowRole::MeetingPrejoin.configure_options(&mut options);
         policy.configure_window_options(&mut options);
+        options.icon = Some(std::sync::Arc::new(
+            image::load_from_memory(include_bytes!("../../../../assets/logo_st.png"))
+                .expect("the bundled prejoin window icon must be a valid PNG")
+                .to_rgba8(),
+        ));
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
@@ -380,8 +429,9 @@ impl AppRoot {
     }
 
     pub(super) fn open_live_meeting_window(&mut self, cx: &mut Context<Self>) {
-        let view = self.meeting.read_with(cx, |view, _| view.live());
-        let title = view.read_with(cx, |view, _| view.meeting_title.clone());
+        let live = self.meeting.read_with(cx, |view, _| view.live());
+        let title = live.read_with(cx, |view, _| view.meeting_title.clone());
+        let view = self.meeting.clone();
         if let Some(window) = self.live_meeting_window {
             if window
                 .update(cx, |_, window, _| {

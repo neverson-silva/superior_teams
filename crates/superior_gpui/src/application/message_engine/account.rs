@@ -61,7 +61,12 @@ impl<R: MessageRemote> MessageEngine<R> {
         &self,
         user_ids: Vec<String>,
     ) -> Result<Vec<crate::infrastructure::local::database::CachedPresence>, AppError> {
-        self.database.cached_presence(user_ids, 5 * 60 * 1000).await
+        self.database
+            .cached_presence(
+                user_ids,
+                crate::infrastructure::local::database::PRESENCE_DISPLAY_MAX_AGE_MS,
+            )
+            .await
     }
 
     pub async fn save_presence(

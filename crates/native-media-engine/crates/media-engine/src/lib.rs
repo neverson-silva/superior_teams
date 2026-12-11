@@ -37,27 +37,34 @@ pub use superiorteams_media_application::ports::foundation::{
     AudioEndpoints, CameraAccess, MicrophoneAccess,
 };
 pub use superiorteams_media_application::{
-    AudioCaptureSessionPort, AudioCaptureStartError, AudioPlaybackBufferPort, AudioPlaybackPort,
-    AudioPlaybackStartError, AudioService, BufferedAudioPlaybackSessionPort, CameraCapturePort,
-    CameraCaptureSessionPort, CameraCaptureStartError, CameraService, CapabilityDiscoveryPort,
-    DeviceInventoryPort, DeviceService, DiagnosticsService, GpuVideoPort,
-    InterleavedAudioPlaybackSessionPort, ManagedAudioCapture, ManagedCameraCapture,
-    ManagedMediaSession, ManagedMediaSessionControlError, ManagedMediaSessionPort,
-    ManagedMediaSessionStopError, ManagedScreenAudioCapture, ManagedScreenCapture,
-    MicrophoneCapturePort, NativeFrameImportPort, NativeFrameProcessingPort, PermissionPort,
-    PermissionService, RealtimeVideoDecoder, RealtimeVideoEncoder, ScreenAudioCaptureStartError,
-    ScreenAudioCaptureStopError, ScreenAudioSnapshotCapture, ScreenAudioSnapshotError,
-    ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort, ScreenCaptureSnapshotPort,
-    ScreenCaptureStartError, ScreenPickerCapturePort, ScreenSharingService, SystemAudioCapturePort,
-    TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile, TonePlaybackSessionPort,
-    VideoBackgroundImage, VideoCaptureRequest, VideoCaptureSession, VideoCompositorPort,
-    VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort, VideoEncoderPort,
-    VideoEncoderSessionPort, VideoFrameCaptureSessionPort, VideoIoError, VideoIoPort,
-    VideoIoService, VideoPresentationPort, VideoPreviewFrame, VideoPreviewPixelFormat,
+    AudioCaptureSessionPort, AudioCaptureStartError, AudioDecodeService, AudioPlaybackBufferPort,
+    AudioPlaybackPort, AudioPlaybackStartError, AudioService, BufferedAudioPlaybackSessionPort,
+    CameraCapturePort, CameraCaptureSessionPort, CameraCaptureStartError, CameraService,
+    CapabilityDiscoveryPort, DeviceInventoryPort, DeviceService, DiagnosticsService, GpuVideoPort,
+    InterleavedAudioPlaybackSessionPort, MAX_VIDEO_PREVIEW_PIXELS, ManagedAudioCapture,
+    ManagedCameraCapture, ManagedMediaSession, ManagedMediaSessionControlError,
+    ManagedMediaSessionPort, ManagedMediaSessionStopError, ManagedScreenAudioCapture,
+    ManagedScreenCapture, MicrophoneCapturePort, NativeFrameImportPort, NativeFrameProcessingPort,
+    PermissionPort, PermissionService, RealtimeVideoDecoder, RealtimeVideoEncoder,
+    ScreenAudioCaptureStartError, ScreenAudioCaptureStopError, ScreenAudioSnapshotCapture,
+    ScreenAudioSnapshotError, ScreenCapturePausePort, ScreenCapturePort, ScreenCaptureSessionPort,
+    ScreenCaptureSnapshotPort, ScreenCaptureStartError, ScreenPickerCapturePort,
+    ScreenSharingService, StreamingAudioDecoder, StreamingPacketAudioDecoder,
+    SystemAudioCapturePort, TimedAudioCaptureSessionPort, TonePlaybackPort, TonePlaybackProfile,
+    TonePlaybackSessionPort, VideoBackgroundImage, VideoCaptureRequest, VideoCaptureSession,
+    VideoCompositorPort, VideoDecoderPort, VideoDecoderSessionPort, VideoEncoderFramePoolPort,
+    VideoEncoderPort, VideoEncoderSessionPort, VideoFrameCaptureSessionPort, VideoIoError,
+    VideoIoPort, VideoIoService, VideoPresentationPort, VideoPreviewFrame, VideoPreviewPixelFormat,
     VideoPreviewProcessor, VideoProcessingPort, VideoProcessingSettings, VideoService,
-    VideoSourceCapturePort, VideoSourceId, VideoSourceInfo, VideoSourceKind,
+    VideoSourceCapturePort, VideoSourceId, VideoSourceInfo, VideoSourceKind, video_preview_pixels,
 };
-pub use superiorteams_media_core::audio::{AudioDirection, AudioEndpoint};
+pub use superiorteams_media_core::audio::{
+    AacAudioDecoderConfig, AudioDirection, AudioEndpoint, AudioFormat, AudioStreamInfo,
+    StreamingAudioConverter,
+};
+pub use superiorteams_media_core::processing::{
+    AudioProcessor, AudioRenderReferenceSink, ProcessorError, VideoProcessor,
+};
 
 /// Build the realtime capture/codec service for the current host. Device
 /// access and codec ownership remain in the selected outbound adapter.
@@ -142,6 +149,11 @@ impl NativeMediaEngine {
     /// facade; OS handles remain inside that adapter.
     pub fn realtime_video_io(&self) -> VideoIoService<NativePlatformAdapters> {
         VideoIoService::new(NativePlatformAdapters)
+    }
+
+    /// Audio-file and encoded audio decoding on the selected host adapter.
+    pub fn audio_assets(&self) -> AudioDecodeService<NativePlatformAdapters> {
+        AudioDecodeService::new(NativePlatformAdapters)
     }
 }
 

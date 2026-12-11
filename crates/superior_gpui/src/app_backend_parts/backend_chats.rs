@@ -76,16 +76,14 @@ pub(super) fn load_chat_user_profile(
     });
 }
 
-pub(super) fn select_chat(mut this: Pin<&mut backend_model::AppBackend>, chat_id: String) {
-    let chat_id = chat_id.to_string();
+pub(super) fn select_chat(
+    mut this: Pin<&mut backend_model::AppBackend>,
+    chat_id: String,
+    mark_read: bool,
+) {
     this.as_mut()
         .set_selected_chat_id(String::from(chat_id.clone()));
     this.as_mut().invalidate_message_pages();
-    *this
-        .rust()
-        .selected_chat_id_state
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = chat_id.clone();
     let database_slot = this.rust().database.clone();
     let engine_slot = this.rust().message_engine.clone();
     let user_id_slot = this.rust().current_user_id.clone();
@@ -105,6 +103,27 @@ pub(super) fn select_chat(mut this: Pin<&mut backend_model::AppBackend>, chat_id
     let chat_tag = crate::startup_trace::short_hash(&chat_id);
     let startup_generation = this.rust().startup_generation.clone();
     let expected_startup = startup_generation.load(Ordering::Acquire);
+    if mark_read {
+        let previous_save = this.as_mut().rust_mut().pending_chat_selection_save.take();
+        let selected = chat_id.clone();
+        let database_slot = database_slot.clone();
+        let startup_generation = startup_generation.clone();
+        let selection_generation = selection_generation.clone();
+        this.as_mut().rust_mut().pending_chat_selection_save = Some(runtime.spawn(async move {
+            // Serialize writes so a slower save cannot replace a later click.
+            if let Some(previous_save) = previous_save {
+                let _ = previous_save.await;
+            }
+            let database = database_slot.lock().await.clone();
+            if startup_generation.load(Ordering::Acquire) == expected_startup
+                && selection_generation.load(Ordering::Acquire) == generation
+                && let Some(database) = database
+                && let Err(error) = database.set_last_selected_chat_id(selected).await
+            {
+                eprintln!("[chat-selection] persistence failed code={}", error.code);
+            }
+        }));
+    }
     crate::startup_trace::event(
         "conversation.open_requested",
         expected_startup,
@@ -136,9 +155,7 @@ pub(super) fn select_chat(mut this: Pin<&mut backend_model::AppBackend>, chat_id
                     let engine = engine_slot.lock().await.clone();
                     match engine {
                         Some(engine) => {
-                            // 1. Timeline local primeiro: depende só de uma
-                            // leitura. O bookkeeping abaixo (duas escritas)
-                            // não deve atrasar o primeiro frame.
+                            // Publique o histórico local antes da sincronização remota.
                             let cached = engine.latest_messages(chat_id.clone()).await.ok();
                             mark("latest_messages");
                             if let Some(cached) = cached {
@@ -161,21 +178,24 @@ pub(super) fn select_chat(mut this: Pin<&mut backend_model::AppBackend>, chat_id
                                     }
                                 });
                             }
-                            let _ = database.set_last_selected_chat_id(chat_id.clone()).await;
-                            mark("last_selected_write");
-                            if engine.mark_chat_read(chat_id.clone()).await.is_ok() {
-                                let unread_state = serde_json::json!([{
-                                    "chatId": chat_id,
-                                    "isUnread": false
-                                }]);
-                                let serialized = unread_state.to_string();
-                                let _ = ui_dispatcher.queue(move |mut object| {
-                                    object
-                                        .as_mut()
-                                        .set_chat_unread_states_json(String::from(serialized));
-                                });
+                            if mark_read {
+                                if engine.mark_chat_read(chat_id.clone()).await.is_ok() {
+                                    let unread_state = serde_json::json!([{
+                                        "chatId": chat_id,
+                                        "isUnread": false
+                                    }]);
+                                    let serialized = unread_state.to_string();
+                                    let startup_generation = startup_generation.clone();
+                                    let _ = ui_dispatcher.queue(move |mut object| {
+                                        if startup_generation.load(Ordering::Acquire)
+                                            == expected_startup
+                                        {
+                                            object.as_mut().set_chat_unread_states_json(serialized);
+                                        }
+                                    });
+                                }
+                                mark("mark_read");
                             }
-                            mark("mark_read");
                             let keep_selection = selection_generation.clone();
                             engine
                                 .sync_chat_while(chat_id, move || {
@@ -186,7 +206,6 @@ pub(super) fn select_chat(mut this: Pin<&mut backend_model::AppBackend>, chat_id
                                 .map(|page| (page.items, page.has_more_older))
                         }
                         None => {
-                            let _ = database.set_last_selected_chat_id(chat_id.clone()).await;
                             startup_data
                                 .hydrate_chat(&database, chat_id, user_id)
                                 .await
@@ -915,6 +934,36 @@ pub(super) fn load_chat_avatar_members(this: Pin<&mut backend_model::AppBackend>
         if startup_generation.load(Ordering::Acquire) != expected_generation {
             return;
         }
+        let mut cached_conversation = engine.cached_chat(chat_id.clone()).await.ok().flatten();
+        // Graph's chat catalog omits the configured group picture. For rows
+        // whose photo metadata is therefore unknown, resolve ChatSvc details
+        // lazily when the avatar enters the viewport. This avoids guessing
+        // that a group has no photo and rendering a participant mosaic in its
+        // place. The request is bounded and does not block the first row.
+        let avatar_detail_task = cached_conversation
+            .as_ref()
+            .filter(|chat| {
+                chat.chat_type.eq_ignore_ascii_case("group") && !chat.avatar_photo_metadata_known
+            })
+            .map(|_| {
+                let detail_engine = engine.clone();
+                let detail_chat_id = chat_id.clone();
+                tokio::spawn(async move {
+                    let _permit = CHAT_AVATAR_DETAIL_REQUESTS.acquire().await.ok()?;
+                    let refreshed = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        detail_engine.refresh_chat_details(detail_chat_id.clone()),
+                    )
+                    .await
+                    .ok()?;
+                    refreshed.ok()?;
+                    detail_engine
+                        .cached_chat(detail_chat_id)
+                        .await
+                        .ok()
+                        .flatten()
+                })
+            });
         let members = {
             let Ok(_permit) = CHAT_AVATAR_ROSTER_REQUESTS.acquire().await else {
                 return;
@@ -940,9 +989,30 @@ pub(super) fn load_chat_avatar_members(this: Pin<&mut backend_model::AppBackend>
         // ConversationAvatar in the React client loads a configured group
         // image only when its row becomes visible. Mirror that behavior
         // here instead of depending on the bounded startup prefetch.
+        if let Some(task) = avatar_detail_task
+            && let Ok(Some(refreshed)) = task.await
+        {
+            let avatar_metadata_update = serde_json::json!([{
+                "chatId": refreshed.id,
+                "hasCustomAvatar": refreshed.has_custom_avatar,
+                "avatarPhotoMetadataKnown": refreshed.avatar_photo_metadata_known,
+            }])
+            .to_string();
+            let update_generation = startup_generation.clone();
+            let update_dispatcher = ui_dispatcher.clone();
+            let _ = update_dispatcher.queue(move |mut object| {
+                if update_generation.load(Ordering::Acquire) == expected_generation {
+                    object
+                        .as_mut()
+                        .set_chat_sync_updates_json(avatar_metadata_update);
+                }
+            });
+            cached_conversation = Some(refreshed);
+        }
         let mut custom_avatar_source = String::new();
-        if let Ok(Some(conversation)) = engine.cached_chat(chat_id.clone()).await
-            && conversation.has_custom_avatar
+        if let Some(conversation) = cached_conversation
+            .as_ref()
+            .filter(|conversation| conversation.has_custom_avatar)
         {
             let cache_key = format!("chat-avatar:{}", chat_id.to_ascii_lowercase());
             let cached = engine

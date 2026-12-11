@@ -88,6 +88,8 @@ struct RawCatalogRow {
     #[serde(deserialize_with = "deserialize_null_default")]
     has_custom_avatar: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
+    avatar_photo_metadata_known: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     members_json: String,
 }
 
@@ -134,6 +136,8 @@ struct RawCatalogRowPatch {
     draft: Option<Option<bool>>,
     #[serde(deserialize_with = "deserialize_some")]
     has_custom_avatar: Option<Option<bool>>,
+    #[serde(deserialize_with = "deserialize_some")]
+    avatar_photo_metadata_known: Option<Option<bool>>,
     #[serde(deserialize_with = "deserialize_some")]
     members_json: Option<Option<String>>,
 }
@@ -228,6 +232,7 @@ fn catalog_row_from_raw(
         draft: raw.draft,
         section_id: String::new(),
         has_custom_avatar: raw.has_custom_avatar,
+        avatar_photo_metadata_known: raw.avatar_photo_metadata_known,
     };
     (
         model,
@@ -311,6 +316,9 @@ fn apply_patch_to_entry(
     if let Some(has_custom_avatar) = patch.has_custom_avatar {
         model.has_custom_avatar = has_custom_avatar.unwrap_or(false);
     }
+    if let Some(avatar_photo_metadata_known) = patch.avatar_photo_metadata_known {
+        model.avatar_photo_metadata_known = avatar_photo_metadata_known.unwrap_or(false);
+    }
     if let Some(members_json) = patch.members_json {
         meta.avatar_members = if model.group {
             parse_avatar_members(members_json.as_deref().unwrap_or(""))
@@ -389,9 +397,15 @@ impl ChatCatalog {
     }
 
     pub fn replace_base(&mut self, base_json: &str) {
+        self.replace_base_preserving_selection(base_json, "");
+    }
+
+    pub fn replace_base_preserving_selection(&mut self, base_json: &str, selected_chat_id: &str) {
         let mut retained_extra = Vec::new();
         for (model, entry) in self.models.drain(..).zip(self.meta.drain(..)) {
-            if entry.source == CatalogRowSource::ExtraPage && !model.chat_id.is_empty() {
+            if !model.chat_id.is_empty()
+                && (entry.source == CatalogRowSource::ExtraPage || model.chat_id == selected_chat_id)
+            {
                 retained_extra.push((model, entry));
             }
         }
@@ -443,6 +457,13 @@ impl ChatCatalog {
                 continue;
             }
             if let Some(&index) = self.index_by_id.get(&raw.chat_id) {
+                if raw.unread_known
+                    && (!self.models[index].unread_known || self.models[index].unread != raw.unread)
+                {
+                    let model = Arc::make_mut(&mut self.models[index]);
+                    model.unread = raw.unread;
+                    model.unread_known = true;
+                }
                 if self.meta[index].source == CatalogRowSource::SyncOnly {
                     // This chat now belongs to a loaded page. Keep its newer
                     // realtime fields when a later base snapshot arrives.
@@ -516,9 +537,13 @@ impl ChatCatalog {
     ) {
         let patches =
             serde_json::from_str::<Vec<RawCatalogRowPatch>>(updates_json).unwrap_or_default();
-        for patch in patches {
+        for mut patch in patches {
             if patch.chat_id.is_empty() {
                 continue;
+            }
+            if matches!(patch.unread_known, Some(None | Some(false))) {
+                patch.unread = None;
+                patch.unread_known = None;
             }
             if patch.unread.is_some() {
                 refreshed_read_states.insert(patch.chat_id.clone());
@@ -554,6 +579,9 @@ impl ChatCatalog {
     ) {
         let rows = serde_json::from_str::<Vec<RawUnreadState>>(unread_json).unwrap_or_default();
         for row in rows {
+            let Some(is_unread) = row.is_unread else {
+                continue;
+            };
             if row.chat_id.is_empty() {
                 continue;
             }
@@ -561,7 +589,7 @@ impl ChatCatalog {
             let Some(&index) = self.index_by_id.get(&row.chat_id) else {
                 continue;
             };
-            let unread = if row.is_unread == Some(true) { "1" } else { "" };
+            let unread = if is_unread { "1" } else { "" };
             if !self.models[index].unread_known || self.models[index].unread != unread {
                 let model = Arc::make_mut(&mut self.models[index]);
                 model.unread_known = true;
@@ -703,6 +731,7 @@ struct ChatProfile {
     mail: String,
     user_principal_name: String,
     presence: String,
+    presence_observed_at: Option<u64>,
     revision: u64,
 }
 
@@ -805,11 +834,14 @@ impl ChatProfileCache {
             }
             let profile = self.profiles.entry(key.clone()).or_default();
             profile.revision = self.revision;
+            let observed_at = update.get("presenceObservedAt").and_then(Value::as_u64);
             if let Some(presence) = update.get("presence").and_then(Value::as_str)
                 && presence.len() <= 128
                 && (presence != "unknown" || profile.presence.is_empty())
+                && observed_at >= profile.presence_observed_at
             {
                 presence.clone_into(&mut profile.presence);
+                profile.presence_observed_at = observed_at;
             }
             if presence_only {
                 continue;
@@ -1059,11 +1091,9 @@ pub(super) fn first_sectioned_chat_id(
     conversations: &[Arc<ConversationViewModel>],
     sections: &[ChatSectionViewModel],
 ) -> Option<String> {
-    let eligible = |chat: &&Arc<ConversationViewModel>| !chat.meeting || chat.active_meeting;
     if sections.is_empty() {
         return conversations
             .iter()
-            .filter(eligible)
             .min_by(|left, right| compare_activity_rows(left, right))
             .map(|chat| chat.chat_id.clone());
     }
@@ -1076,7 +1106,6 @@ pub(super) fn first_sectioned_chat_id(
         if section.kind == "conversations" {
             conversations
                 .iter()
-                .filter(eligible)
                 .filter(|chat| {
                     !explicit_membership.contains(&chat.chat_id)
                         && !section.chat_ids.contains(&chat.chat_id)
@@ -1087,7 +1116,6 @@ pub(super) fn first_sectioned_chat_id(
             section.chat_ids.iter().find_map(|chat_id| {
                 conversations
                     .iter()
-                    .filter(eligible)
                     .find(|chat| &chat.chat_id == chat_id)
                     .map(|chat| chat.chat_id.clone())
             })

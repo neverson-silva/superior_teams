@@ -78,8 +78,8 @@ pub(super) fn render_row(
         theme,
         initials,
         tint,
-        &title,
-        &preview,
+        title,
+        preview,
         time,
         unread,
         presence,
@@ -245,7 +245,6 @@ pub(super) fn render_row_with_profile_hover(
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let title = localize_preview(title, locale);
-    let preview = localize_preview(preview, locale);
     let typing_preview = localize_typing_preview(typing_preview, locale);
     // Keep the chat's own image visible when it is muted. The mute state is
     // shown beside the title so it remains clear without hiding group photos.
@@ -323,7 +322,7 @@ pub(super) fn render_row_with_profile_hover(
         initials,
         tint,
         &title,
-        &preview,
+        preview,
         time,
         unread,
         selected,
@@ -408,6 +407,8 @@ fn build_row(
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let typing = !typing_preview.is_empty();
+    let joined_meeting = preview == crate::domain::message::MEETING_MEMBER_JOINED_LABEL;
+    let preview = localize_preview(preview, locale);
     let has_unread = !unread.is_empty();
     let group_name = format!("chat-list-row-{stable_id}");
     // Qt paints a transparent row and only fills the selected one. Use RGBA
@@ -463,6 +464,7 @@ fn build_row(
                     element.child(
                         div()
                             .size(px(8.))
+                            .mr(px(3.))
                             .rounded_full()
                             .bg(rgb(theme.color_rgb("chatItemUnreadIndicator"))),
                     )
@@ -526,14 +528,15 @@ fn build_row(
                         theme.color_rgb("chatItemSecondaryText")
                     }))
                     .font_weight(if has_unread {
-                        gpui::FontWeight::SEMIBOLD
+                        gpui::FontWeight::BOLD
                     } else {
                         gpui::FontWeight::NORMAL
                     })
+                    .when(joined_meeting && !draft, |preview| preview.italic())
                     .child(if draft {
-                        draft_preview(preview, locale)
+                        draft_preview(&preview, locale)
                     } else {
-                        preview.to_owned()
+                        preview
                     }),
             ),
         )
@@ -598,7 +601,7 @@ fn build_row(
                                     theme.color_rgb("chatItemPrimaryText")
                                 }))
                                 .font_weight(if has_unread {
-                                    gpui::FontWeight::SEMIBOLD
+                                    gpui::FontWeight::BOLD
                                 } else {
                                     gpui::FontWeight::NORMAL
                                 })

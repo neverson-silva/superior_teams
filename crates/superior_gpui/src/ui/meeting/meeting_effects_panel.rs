@@ -1,12 +1,24 @@
-use crate::ui::{
-    assets::fluent_icon,
-    i18n::{Locale, tr},
-    theme::Theme,
+use crate::{
+    infrastructure::local::meeting_backgrounds::{
+        MeetingBackgroundOption, fetch_catalog_and_thumbnails_blocking, load_cached_catalog,
+    },
+    ui::{
+        assets::fluent_icon,
+        i18n::{Locale, tr},
+        shared::StyledToolTip,
+        theme::{Theme, ThemeVariant},
+    },
 };
 use gpui::{
-    Context, FocusHandle, InteractiveElement, MouseButton, Render, Window, div, prelude::*, px, rgb,
+    Anchor, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, MouseButton, ObjectFit,
+    Pixels, Render, Window, anchored, deferred, div, img, point, prelude::*, px, rgb,
 };
 use std::rc::Rc;
+
+const SWITCH_WIDTH: f32 = 32.;
+const SWITCH_HEIGHT: f32 = 18.;
+const SWITCH_THUMB_SIZE: f32 = 12.;
+const SWITCH_THUMB_INSET: f32 = 2.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CameraAdjustment {
@@ -32,13 +44,19 @@ pub struct MeetingEffectsPanel {
     pub theme: Theme,
     pub locale: Locale,
     pub visible: bool,
+    pub camera_enabled: bool,
     pub selected_background: String,
     pub expanded: bool,
     pub auto_framing: bool,
     pub adjust_brightness: bool,
     pub soft_focus: bool,
     pub soft_focus_strength: u8,
+    pub backgrounds: Vec<MeetingBackgroundOption>,
+    pub backgrounds_loading: bool,
+    pub backgrounds_unavailable: bool,
     pub last_action: Option<MeetingEffectsAction>,
+    anchor_bounds: Option<Bounds<Pixels>>,
+    catalog_synced: bool,
     action_handler: Option<Rc<dyn Fn(MeetingEffectsAction)>>,
     context_action_handler: Option<Rc<ContextActionHandler>>,
     focus_handle: Option<FocusHandle>,
@@ -51,13 +69,19 @@ impl Default for MeetingEffectsPanel {
             theme: Theme::dark(),
             locale: Locale::PtBr,
             visible: false,
+            camera_enabled: true,
             selected_background: "none".into(),
             expanded: false,
             auto_framing: false,
             adjust_brightness: false,
             soft_focus: false,
             soft_focus_strength: 35,
+            backgrounds: Vec::new(),
+            backgrounds_loading: false,
+            backgrounds_unavailable: false,
             last_action: None,
+            anchor_bounds: None,
+            catalog_synced: false,
             action_handler: None,
             context_action_handler: None,
             focus_handle: None,
@@ -74,6 +98,7 @@ impl MeetingEffectsPanel {
             ..Self::default()
         }
     }
+
     pub fn with_action_handler(
         theme: Theme,
         locale: Locale,
@@ -83,20 +108,85 @@ impl MeetingEffectsPanel {
         view.action_handler = Some(Rc::new(handler));
         view
     }
+
     pub fn set_action_handler(&mut self, handler: impl Fn(MeetingEffectsAction) + 'static) {
         self.action_handler = Some(Rc::new(handler));
     }
+
     pub fn set_context_action_handler(
         &mut self,
         handler: impl for<'a> Fn(MeetingEffectsAction, &mut Context<'a, Self>) + 'static,
     ) {
         self.context_action_handler = Some(Rc::new(handler));
     }
+
     pub fn open(&mut self) {
         self.visible = true;
         self.last_action = None;
         self.needs_focus = true;
     }
+
+    pub fn set_camera_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.camera_enabled == enabled {
+            return;
+        }
+        self.camera_enabled = enabled;
+        if enabled && self.visible {
+            self.ensure_backgrounds_loaded(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_anchored(&mut self, anchor_bounds: Option<Bounds<Pixels>>, cx: &mut Context<Self>) {
+        self.anchor_bounds = anchor_bounds;
+        self.expanded = false;
+        self.open();
+        if self.camera_enabled {
+            self.ensure_backgrounds_loaded(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn ensure_backgrounds_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.backgrounds.is_empty() {
+            let cached = load_cached_catalog();
+            if !cached.is_empty() {
+                self.backgrounds = cached;
+                self.backgrounds_unavailable = false;
+            }
+        }
+        if self.catalog_synced || self.backgrounds_loading {
+            return;
+        }
+        self.backgrounds_loading = true;
+        self.backgrounds_unavailable = false;
+        cx.spawn(async move |panel, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fetch_catalog_and_thumbnails_blocking() })
+                .await;
+            let _ = panel.update(cx, |this, cx| {
+                this.backgrounds_loading = false;
+                match result {
+                    Ok(items) => {
+                        this.catalog_synced = true;
+                        this.backgrounds_unavailable = false;
+                        if !items.is_empty() {
+                            this.backgrounds = items;
+                        }
+                    }
+                    Err(_) => {
+                        if this.backgrounds.is_empty() {
+                            this.backgrounds_unavailable = true;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn set_effects_state(
         &mut self,
         selected_background: impl Into<String>,
@@ -113,6 +203,22 @@ impl MeetingEffectsPanel {
         self.soft_focus = soft_focus;
         self.soft_focus_strength = soft_focus_strength.min(100);
     }
+
+    fn close_panel(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.expanded = false;
+        self.dispatch(MeetingEffectsAction::Close, cx);
+    }
+
+    fn select_background(&mut self, choice: String, close: bool, cx: &mut Context<Self>) {
+        self.selected_background = choice.clone();
+        if close {
+            self.visible = false;
+            self.expanded = false;
+        }
+        self.dispatch(MeetingEffectsAction::SelectBackground(choice), cx);
+    }
+
     fn toggle(&mut self, setting: CameraAdjustment, cx: &mut Context<Self>) {
         match setting {
             CameraAdjustment::AutoFraming => self.auto_framing = !self.auto_framing,
@@ -121,6 +227,7 @@ impl MeetingEffectsPanel {
         }
         self.dispatch(MeetingEffectsAction::ToggleAdjustment(setting), cx);
     }
+
     fn dispatch(&mut self, action: MeetingEffectsAction, cx: &mut Context<Self>) {
         self.last_action = Some(action.clone());
         if let Some(handler) = &self.action_handler {
@@ -135,7 +242,6 @@ impl MeetingEffectsPanel {
 
 impl Render for MeetingEffectsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
         if !self.visible {
             return div().size_0();
         }
@@ -147,380 +253,1082 @@ impl Render for MeetingEffectsPanel {
             window.focus(&focus, cx);
             self.needs_focus = false;
         }
-        let panel_width = (window.bounds().size.width - px(32.)).min(px(360.));
-        let panel_height = (window.bounds().size.height - px(28.)).min(px(if self.expanded {
-            670.
+
+        let content = if self.expanded {
+            self.render_drawer(window, cx).into_any_element()
         } else {
-            435.
-        }));
-        let backgrounds: [(&str, &str, &str, &str); 5] = [
-            ("none", "meeting.backgroundNone", "Nenhum", "none"),
-            ("blur", "meeting.backgroundBlur", "Desfoque", "blur"),
-            ("office", "meeting.backgroundOffice", "Escritório", "office"),
-            ("bright", "meeting.backgroundBright", "Sala clara", "bright"),
-            (
-                "gradient",
-                "meeting.backgroundGradient",
-                "Gradiente",
-                "gradient",
-            ),
-        ];
+            self.render_popover(window, cx).into_any_element()
+        };
+
         div()
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(t.color("overlayModal"))
             .track_focus(&focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    this.visible = false;
-                    this.dispatch(MeetingEffectsAction::Close, cx);
+                    this.close_panel(cx);
+                    cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(content)
+    }
+}
+
+impl MeetingEffectsPanel {
+    fn render_popover(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let popover_width = (window.bounds().size.width - px(32.)).min(px(360.));
+        let max_height = (window.bounds().size.height - px(32.)).max(px(240.));
+
+        let mut grid_cards: Vec<gpui::AnyElement> = Vec::new();
+        grid_cards.push(
+            self.popover_icon_card(
+                "none",
+                "PersonRegular",
+                tr(self.locale, "meeting.backgroundNone", "Nenhum").to_string(),
+                false,
+                cx,
+            )
+            .into_any_element(),
+        );
+        grid_cards.push(
+            self.popover_icon_card(
+                "blur",
+                "SparkleRegular",
+                tr(self.locale, "meeting.backgroundBlur", "Desfocar").to_string(),
+                true,
+                cx,
+            )
+            .into_any_element(),
+        );
+        for background in self.backgrounds.iter().take(4) {
+            grid_cards.push(
+                self.popover_background_card(background, cx)
+                    .into_any_element(),
+            );
+        }
+        grid_cards.push(self.popover_upload_card(cx).into_any_element());
+
+        let mut row_elements: Vec<gpui::AnyElement> = Vec::new();
+        let mut iter = grid_cards.into_iter();
+        loop {
+            let first = iter.next();
+            let Some(c1) = first else { break };
+            let c2 = iter.next();
+            let c3 = iter.next();
+            row_elements.push(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .bg(gpui::rgba(0x00000001))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.visible = false;
-                            this.dispatch(MeetingEffectsAction::Close, cx);
+                    .w_full()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).child(c1))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .when_some(c2, |el, card| el.child(card)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .when_some(c3, |el, card| el.child(card)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let card = if !self.camera_enabled {
+            div()
+                .id("meeting-effects-popover")
+                .w(popover_width)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                .bg(rgb(t.color_rgb("meetingPrejoinMenuBackground")))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(16.))
+                        .pt(px(10.))
+                        .border_b_1()
+                        .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .pb(px(10.))
+                                .border_b_2()
+                                .border_color(rgb(t.brand_bright))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(tr(
+                                    self.locale,
+                                    "meeting.videoEffectsTab",
+                                    "Efeitos de vídeo",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("meeting-effects-camera-off-notice")
+                        .w_full()
+                        .min_h(px(156.))
+                        .px(px(24.))
+                        .py(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(t.text))
+                        .child(tr(
+                            self.locale,
+                            "meeting.effectsRequireCamera",
+                            "Para habilitar os efeitos de vídeo, ligue a câmera",
+                        )),
+                )
+        } else {
+            div()
+                .id("meeting-effects-popover")
+                .w(popover_width)
+                .max_h(max_height)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(12.))
+                .overflow_y_scroll()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                .bg(rgb(t.color_rgb("meetingPrejoinMenuBackground")))
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(tr(
+                                    self.locale,
+                                    "meeting.backgroundPickerTitle",
+                                    "Planos de fundo",
+                                )),
+                        )
+                        .when(self.backgrounds_loading, |header| {
+                            header.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.muted))
+                                    .child(tr(
+                                        self.locale,
+                                        "meeting.backgroundLoading",
+                                        "Carregando fundos…",
+                                    )),
+                            )
                         }),
-                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .children(row_elements),
+                )
+                .when(
+                    self.backgrounds_unavailable && self.backgrounds.is_empty(),
+                    |container| {
+                        container.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .child(tr(
+                                    self.locale,
+                                    "meeting.backgroundUnavailable",
+                                    "Não foi possível carregar os fundos. Você ainda pode usar o desfoque ou uma imagem do seu dispositivo.",
+                                )),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .id("meeting-effects-see-more")
+                        .w_full()
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                        .bg(rgb(t.color_rgb("meetingPrejoinPanelBackground")))
+                        .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+                        .active(|style| style.bg(rgb(t.color_rgb("meetingPrejoinControlPressed"))))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.brand_bright))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.expanded = true;
+                                this.ensure_backgrounds_loaded(cx);
+                                this.dispatch(MeetingEffectsAction::ToggleExpanded, cx);
+                            }),
+                        )
+                        .child(tr(
+                            self.locale,
+                            "meeting.backgroundSeeMore",
+                            "Ver mais",
+                        )),
+                )
+        };
+
+        let positioned = if let Some(anchor) = self.anchor_bounds {
+            deferred(
+                anchored()
+                    .attach(anchor, Anchor::BottomLeft)
+                    .anchor(Anchor::TopLeft)
+                    .offset(point(px(0.), px(6.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+                .into_any_element()
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000001))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_panel(cx);
+                }),
+            )
+            .child(positioned)
+    }
+
+    fn popover_icon_card(
+        &self,
+        key: &'static str,
+        icon: &'static str,
+        label: String,
+        accent_icon: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let selected = self.selected_background == key;
+        let icon_tone = if accent_icon {
+            "brand"
+        } else if t.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        let key_owned = key.to_owned();
+        div()
+            .id(gpui::SharedString::from(format!(
+                "effects-popover-card-{key}"
+            )))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.brand_bright
+            } else {
+                t.color_rgb("meetingPrejoinMenuBorder")
+            }))
+            .bg(rgb(if selected {
+                t.color_rgb("brandWash")
+            } else {
+                t.color_rgb("meetingPrejoinPanelBackground")
+            }))
+            .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_background(key_owned.clone(), true, cx);
+                }),
             )
             .child(
                 div()
-                    .id("meeting-effects-content")
-                    .w(panel_width)
-                    .h(panel_height)
-                    .max_h(panel_height)
+                    .w_full()
+                    .h(px(54.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(rgb(t.color_rgb("meetingPrejoinMenuSelected")))
+                    .child(fluent_icon(icon, icon_tone, 18.)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.))
+                    .text_color(rgb(t.text))
+                    .truncate()
+                    .child(label),
+            )
+    }
+
+    fn popover_upload_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let selected = self.selected_background == "custom";
+        let icon_tone = if t.is_dark { "muted" } else { "light" };
+        div()
+            .id("effects-popover-upload")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.brand_bright
+            } else {
+                t.color_rgb("meetingPrejoinMenuBorder")
+            }))
+            .bg(rgb(if selected {
+                t.color_rgb("brandWash")
+            } else {
+                t.color_rgb("meetingPrejoinPanelBackground")
+            }))
+            .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.selected_background = "custom".into();
+                    this.visible = false;
+                    this.expanded = false;
+                    this.dispatch(MeetingEffectsAction::LoadCustomBackground, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(54.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(rgb(t.color_rgb("meetingPrejoinMenuSelected")))
+                    .child(fluent_icon("ImageAddRegular", icon_tone, 18.)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.))
+                    .text_color(rgb(t.text))
+                    .truncate()
+                    .child(tr(
+                        self.locale,
+                        "meeting.backgroundUpload",
+                        "Adicionar imagem",
+                    )),
+            )
+    }
+
+    fn popover_background_card(
+        &self,
+        background: &MeetingBackgroundOption,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let id = background.id.clone();
+        let name = background.name.clone();
+        let tooltip_name = name.clone();
+        let selected = self.selected_background == id;
+        let thumb_path = background.thumbnail_path.clone();
+
+        div()
+            .id(gpui::SharedString::from(format!("effects-popover-bg-{id}")))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .p(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.brand_bright
+            } else {
+                t.color_rgb("meetingPrejoinMenuBorder")
+            }))
+            .bg(rgb(if selected {
+                t.color_rgb("brandWash")
+            } else {
+                t.color_rgb("meetingPrejoinPanelBackground")
+            }))
+            .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+            .cursor_pointer()
+            .tooltip(move |_, cx| {
+                cx.new(|_| StyledToolTip::new(t, tooltip_name.clone()))
+                    .into()
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_background(id.clone(), true, cx);
+                }),
+            )
+            .child(self.thumbnail_box(thumb_path, selected, 54., 18.))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.))
+                    .text_color(rgb(t.text))
+                    .truncate()
+                    .child(name),
+            )
+    }
+
+    fn render_drawer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let drawer_width = window.bounds().size.width.min(px(420.));
+
+        let mut grid_rows: Vec<gpui::AnyElement> = Vec::new();
+        for pair in self.backgrounds.chunks(2) {
+            let left = self.drawer_background_card(&pair[0], cx).into_any_element();
+            let right = pair
+                .get(1)
+                .map(|bg| self.drawer_background_card(bg, cx).into_any_element());
+            grid_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w(px(0.)).child(left))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .when_some(right, |el, card| el.child(card)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(t.color("overlayModal"))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_panel(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("meeting-effects-drawer")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(drawer_width)
                     .flex()
                     .flex_col()
-                    .overflow_y_scroll()
-                    .gap_3()
-                    .p(px(12.))
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tr(
-                                        self.locale,
-                                        "meeting.backgroundPickerTitle",
-                                        "Efeitos de vídeo",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .size(px(32.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .bg(rgb(t.surface2))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.visible = false;
-                                            this.dispatch(MeetingEffectsAction::Close, cx);
-                                        }),
-                                    )
-                                    .child(fluent_icon("DismissRegular", "muted", 16.)),
-                            ),
-                    )
-                    .child(div().text_size(px(10.)).text_color(rgb(t.muted)).child(tr(
-                        self.locale,
-                        "meeting.backgroundTitle",
-                        "Plano de fundo",
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(backgrounds.iter().map(|(key, label_key, fallback, kind)| {
-                                let key_owned = (*key).to_owned();
-                                let selected = self.selected_background == *key;
-                                let label = match *key {
-                                    "office" => match self.locale {
-                                        Locale::Es => "Oficina".to_owned(),
-                                        Locale::EnUs => "Office".to_owned(),
-                                        Locale::Fr => "Bureau".to_owned(),
-                                        _ => "Escritório".to_owned(),
-                                    },
-                                    "bright" => match self.locale {
-                                        Locale::Es => "Sala luminosa".to_owned(),
-                                        Locale::EnUs => "Bright room".to_owned(),
-                                        Locale::Fr => "Pièce claire".to_owned(),
-                                        _ => "Sala clara".to_owned(),
-                                    },
-                                    "gradient" => match self.locale {
-                                        Locale::Es => "Degradado".to_owned(),
-                                        Locale::EnUs => "Gradient".to_owned(),
-                                        Locale::Fr => "Dégradé".to_owned(),
-                                        _ => "Gradiente".to_owned(),
-                                    },
-                                    _ => tr(self.locale, label_key, fallback).to_string(),
-                                };
-                                let preview_color = match *kind {
-                                    "none" => t.color_rgb("surface3"),
-                                    "blur" => t.color_rgb("brandWash"),
-                                    "office" => 0x46574d,
-                                    "bright" => 0x9caaac,
-                                    _ => 0x525086,
-                                };
-                                let preview_icon = match *kind {
-                                    "none" => "PersonRegular",
-                                    "blur" => "SparkleRegular",
-                                    _ => "ImageAddRegular",
-                                };
-                                div()
-                                    .w(px(if self.expanded { 160. } else { 100. }))
-                                    .h(px(if self.expanded { 104. } else { 88. }))
-                                    .p(px(5.))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(if selected {
-                                        t.brand_bright
-                                    } else {
-                                        t.line
-                                    }))
-                                    .bg(rgb(if selected { t.color_rgb("brandWash") } else { t.surface }))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.selected_background = key_owned.clone();
-                                            this.visible = false;
-                                            this.dispatch(
-                                                MeetingEffectsAction::SelectBackground(
-                                                    key_owned.clone(),
-                                                ),
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w_full()
-                                            .flex_grow(1.)
-                                            .min_h(px(48.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_sm()
-                                            .bg(rgb(preview_color))
-                                            .child(fluent_icon(
-                                                preview_icon,
-                                                if *kind == "blur" { "brand" } else { "muted" },
-                                                20.,
-                                            ))
-                                            .when(selected, |this| this.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(3.))
-                                                    .right(px(3.))
-                                                    .size(px(18.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded_full()
-                                                    .bg(rgb(t.brand_bright))
-                                                    .child(fluent_icon("CheckmarkRegular", "light", 11.)),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(9.))
-                                            .text_color(rgb(t.text))
-                                            .truncate()
-                                            .child(label),
-                                    )
-                            })),
-                    )
+                    .border_l_1()
+                    .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                    .bg(rgb(t.color_rgb("meetingPrejoinMenuBackground")))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w_full()
                             .flex()
+                            .items_start()
+                            .gap(px(12.))
+                            .px(px(20.))
+                            .py(px(16.))
+                            .border_b_1()
+                            .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                            .child(
+                                div()
+                                    .size(px(36.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .bg(rgb(t.color_rgb("brandWash")))
+                                    .child(fluent_icon("SparkleRegular", "brand", 17.)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.backgroundPickerTitle",
+                                                "Planos de fundo",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(t.muted))
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.backgroundHint",
+                                                "Escolha o que as outras pessoas verão quando você entrar.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("meeting-effects-drawer-close")
+                                    .size(px(32.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .hover(|style| {
+                                        style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover")))
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_panel(cx);
+                                        }),
+                                    )
+                                    .child(fluent_icon(
+                                        "DismissRegular",
+                                        if t.is_dark { "muted" } else { "light" },
+                                        16.,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("meeting-effects-drawer-scroll")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .p(px(16.))
+                            .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap(px(16.))
                             .child(
                                 div()
                                     .w_full()
-                                    .p(px(9.))
-                                    .rounded_sm()
-                                    .bg(rgb(t.surface2))
-                                    .hover(|style| style.bg(rgb(t.color_rgb("lineSoft"))))
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(self.drawer_quick_button(
+                                        "none",
+                                        "PersonRegular",
+                                        tr(self.locale, "meeting.backgroundNone", "Nenhum")
+                                            .to_string(),
+                                        cx,
+                                    ))
+                                    .child(self.drawer_quick_button(
+                                        "blur",
+                                        "SparkleRegular",
+                                        tr(self.locale, "meeting.backgroundBlur", "Desfocar")
+                                            .to_string(),
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .p(px(12.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                                    .bg(rgb(t.color_rgb("meetingPrejoinPanelBackground")))
+                                    .child(
+                                        div()
+                                            .pb(px(8.))
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.cameraAdjustmentsTitle",
+                                                "Ajustes de câmera",
+                                            )),
+                                    )
+                                    .child(self.toggle_row(
+                                        "meeting.autoFraming",
+                                        "Enquadramento automático",
+                                        CameraAdjustment::AutoFraming,
+                                        self.auto_framing,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(self.toggle_row(
+                                        "meeting.adjustBrightness",
+                                        "Ajustar brilho",
+                                        CameraAdjustment::AdjustBrightness,
+                                        self.adjust_brightness,
+                                        true,
+                                        cx,
+                                    ))
+                                    .child(self.toggle_row(
+                                        "meeting.softFocus",
+                                        "Foco suave",
+                                        CameraAdjustment::SoftFocus,
+                                        self.soft_focus,
+                                        true,
+                                        cx,
+                                    ))
+                                    .when(self.soft_focus, |section| {
+                                        section.child(
+                                            div()
+                                                .pt(px(10.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(t.muted))
+                                                        .child(tr(
+                                                            self.locale,
+                                                            "meeting.softFocusStrength",
+                                                            "Intensidade do foco suave",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .children((0..=100).map(|step| {
+                                                            let value = step;
+                                                            let enabled =
+                                                                value <= self.soft_focus_strength as usize;
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(6.))
+                                                                .rounded_full()
+                                                                .bg(rgb(if enabled {
+                                                                    t.brand_bright
+                                                                } else {
+                                                                    t.color_rgb("meetingPrejoinMenuSelected")
+                                                                }))
+                                                                .cursor_pointer()
+                                                                .on_mouse_up(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(move |this, _, _, cx| {
+                                                                        this.soft_focus_strength = value as u8;
+                                                                        this.dispatch(
+                                                                            MeetingEffectsAction::SetSoftFocusStrength(value as u8),
+                                                                            cx,
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .on_mouse_move(cx.listener(
+                                                                    move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                                                        if event.pressed_button == Some(MouseButton::Left)
+                                                                            && this.soft_focus_strength != value as u8
+                                                                        {
+                                                                            this.soft_focus_strength = value as u8;
+                                                                            this.dispatch(
+                                                                                MeetingEffectsAction::SetSoftFocusStrength(value as u8),
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                ))
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(32.))
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(t.muted))
+                                                        .child(format!(
+                                                            "{}%",
+                                                            self.soft_focus_strength
+                                                        )),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.muted))
+                                    .child(
+                                        tr(
+                                            self.locale,
+                                            "meeting.backgroundImages",
+                                            "Fundos disponíveis",
+                                        )
+                                        .to_uppercase(),
+                                    ),
+                            )
+                            .when(
+                                self.backgrounds_loading && self.backgrounds.is_empty(),
+                                |body| {
+                                    body.child(
+                                        div()
+                                            .p(px(12.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                                            .text_size(px(12.))
+                                            .text_color(rgb(t.muted))
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.backgroundLoading",
+                                                "Carregando fundos…",
+                                            )),
+                                    )
+                                },
+                            )
+                            .when(
+                                self.backgrounds_unavailable && self.backgrounds.is_empty(),
+                                |body| {
+                                    body.child(
+                                        div()
+                                            .p(px(12.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                                            .text_size(px(12.))
+                                            .text_color(rgb(t.muted))
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.backgroundUnavailable",
+                                                "Não foi possível carregar os fundos. Você ainda pode usar o desfoque ou uma imagem do seu dispositivo.",
+                                            )),
+                                    )
+                                },
+                            )
+                            .when(!grid_rows.is_empty(), |body| {
+                                body.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.))
+                                        .children(grid_rows),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("meeting-effects-drawer-upload")
+                                    .w_full()
+                                    .h(px(42.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                                    .bg(rgb(t.color_rgb("meetingPrejoinPanelBackground")))
+                                    .hover(|style| {
+                                        style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover")))
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             this.selected_background = "custom".into();
                                             this.visible = false;
+                                            this.expanded = false;
                                             this.dispatch(
                                                 MeetingEffectsAction::LoadCustomBackground,
                                                 cx,
-                                            )
+                                            );
                                         }),
                                     )
+                                    .child(fluent_icon(
+                                        "ImageAddRegular",
+                                        if t.is_dark { "muted" } else { "light" },
+                                        16.,
+                                    ))
                                     .child(tr(
                                         self.locale,
                                         "meeting.backgroundUpload",
-                                        "Carregar imagem personalizada",
+                                        "Adicionar imagem",
                                     )),
-                            )
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .border_t_1()
+                            .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
                             .child(
                                 div()
+                                    .id("meeting-effects-drawer-cancel")
                                     .w_full()
-                                    .p(px(8.))
-                                    .rounded_sm()
-                                    .bg(rgb(t.surface2))
+                                    .h(px(40.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+                                    .bg(rgb(t.color_rgb("meetingPrejoinPanelBackground")))
+                                    .hover(|style| {
+                                        style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover")))
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this.expanded = !this.expanded;
-                                            this.dispatch(MeetingEffectsAction::ToggleExpanded, cx);
+                                            this.close_panel(cx);
                                         }),
                                     )
-                                    .child(if self.expanded {
-                                        tr(self.locale, "meeting.backgroundSeeLess", "Ver menos")
-                                    } else {
-                                        tr(self.locale, "meeting.backgroundSeeMore", "Ver mais")
-                                    }),
+                                    .child(tr(self.locale, "meeting.cancel", "Cancelar")),
                             ),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(rgb(t.line)))
-                    .child(if self.expanded {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tr(
-                                        self.locale,
-                                        "meeting.cameraAdjustmentsTitle",
-                                        "Ajustes da câmera",
-                                    )),
-                            )
-                            .child(self.toggle_row(
-                                "meeting.autoFraming",
-                                "Enquadramento automático",
-                                CameraAdjustment::AutoFraming,
-                                self.auto_framing,
-                                cx,
-                            ))
-                            .child(self.toggle_row(
-                                "meeting.adjustBrightness",
-                                "Ajustar brilho",
-                                CameraAdjustment::AdjustBrightness,
-                                self.adjust_brightness,
-                                cx,
-                            ))
-                            .child(self.toggle_row(
-                                "meeting.softFocus",
-                                "Foco suave",
-                                CameraAdjustment::SoftFocus,
-                                self.soft_focus,
-                                cx,
-                            ))
-                            .child(if self.soft_focus {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(tr(
-                                        self.locale,
-                                        "meeting.softFocusStrength",
-                                        "Intensidade",
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_grow(1.)
-                                            .flex()
-                                            .items_center()
-                                            .children((0..=100).map(|step| {
-                                                let value = step;
-                                                let enabled = value <= self.soft_focus_strength as usize;
-                                                div()
-                                                    .flex_grow(1.)
-                                                    .h(px(8.))
-                                                    .rounded_full()
-                                                    .bg(rgb(if enabled { t.brand_bright } else { t.surface2 }))
-                                                    .cursor_pointer()
-                                                    .on_mouse_up(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.soft_focus_strength = value as u8;
-                                                            this.dispatch(
-                                                                MeetingEffectsAction::SetSoftFocusStrength(value as u8),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                                                        if event.pressed_button == Some(MouseButton::Left)
-                                                            && this.soft_focus_strength != value as u8
-                                                        {
-                                                            this.soft_focus_strength = value as u8;
-                                                            this.dispatch(
-                                                                MeetingEffectsAction::SetSoftFocusStrength(value as u8),
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }))
-                                            })),
-                                    )
-                                    .child(div().text_size(px(9.)).text_color(rgb(t.muted)).child(format!("{}%", self.soft_focus_strength)))
-                            } else {
-                                div()
-                            })
-                            .child(div().text_size(px(8.)).text_color(rgb(t.muted)).child(tr(
-                                self.locale,
-                                "meeting.backgroundHint",
-                                "Escolha o que as outras pessoas verão quando você entrar.",
-                            )))
-                    } else {
-                        div()
-                    }),
+                    ),
             )
     }
-}
 
-impl MeetingEffectsPanel {
+    fn drawer_quick_button(
+        &self,
+        key: &'static str,
+        icon: &'static str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let selected = self.selected_background == key;
+        let key_owned = key.to_owned();
+        let icon_tone = if selected {
+            "brand"
+        } else if t.is_dark {
+            "muted"
+        } else {
+            "light"
+        };
+        div()
+            .id(gpui::SharedString::from(format!(
+                "effects-drawer-quick-{key}"
+            )))
+            .flex_1()
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.brand_bright
+            } else {
+                t.color_rgb("meetingPrejoinMenuBorder")
+            }))
+            .bg(rgb(if selected {
+                t.color_rgb("brandWash")
+            } else {
+                t.color_rgb("meetingPrejoinPanelBackground")
+            }))
+            .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if selected { t.brand_bright } else { t.text }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_background(key_owned.clone(), true, cx);
+                }),
+            )
+            .child(fluent_icon(icon, icon_tone, 15.))
+            .child(label)
+    }
+
+    fn drawer_background_card(
+        &self,
+        background: &MeetingBackgroundOption,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let id = background.id.clone();
+        let name = background.name.clone();
+        let tooltip_name = name.clone();
+        let selected = self.selected_background == id;
+        let thumb_path = background.thumbnail_path.clone();
+
+        div()
+            .id(gpui::SharedString::from(format!("effects-drawer-bg-{id}")))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if selected {
+                t.brand_bright
+            } else {
+                t.color_rgb("meetingPrejoinMenuBorder")
+            }))
+            .bg(rgb(t.color_rgb("meetingPrejoinPanelBackground")))
+            .hover(|style| style.bg(rgb(t.color_rgb("meetingPrejoinMenuHover"))))
+            .cursor_pointer()
+            .tooltip(move |_, cx| {
+                cx.new(|_| StyledToolTip::new(t, tooltip_name.clone()))
+                    .into()
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_background(id.clone(), true, cx);
+                }),
+            )
+            .child(self.thumbnail_box(thumb_path, selected, 96., 20.))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(11.))
+                    .text_color(rgb(t.text))
+                    .truncate()
+                    .child(name),
+            )
+    }
+
+    fn thumbnail_box(
+        &self,
+        thumb_path: Option<std::path::PathBuf>,
+        selected: bool,
+        height: f32,
+        check_size: f32,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let placeholder_tone = if t.is_dark { "muted" } else { "light" };
+        let check_tone = if t.variant == ThemeVariant::HighContrast && !t.is_dark {
+            "dark"
+        } else {
+            "light"
+        };
+        div()
+            .relative()
+            .w_full()
+            .h(px(height))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .bg(rgb(t.color_rgb("meetingPrejoinMenuSelected")))
+            .when_some(thumb_path, |box_div, path| {
+                box_div.child(img(path).size_full().object_fit(ObjectFit::Cover))
+            })
+            .when_else(
+                selected,
+                |box_div| {
+                    box_div.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(t.color("overlayModal"))
+                            .child(
+                                div()
+                                    .size(px(check_size + 4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(rgb(t.brand))
+                                    .child(fluent_icon(
+                                        "CheckmarkRegular",
+                                        check_tone,
+                                        check_size - 4.,
+                                    )),
+                            ),
+                    )
+                },
+                |box_div| {
+                    box_div.when(false, |el| {
+                        el.child(fluent_icon("ImageRegular", placeholder_tone, 18.))
+                    })
+                },
+            )
+    }
+
     fn toggle_row(
         &self,
         key: &'static str,
         fallback: &'static str,
         setting: CameraAdjustment,
         enabled: bool,
+        top_border: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
+        let thumb_offset = if enabled {
+            SWITCH_WIDTH - SWITCH_THUMB_SIZE - SWITCH_THUMB_INSET * 2.
+        } else {
+            0.
+        };
         div()
+            .w_full()
+            .min_h(px(36.))
             .flex()
             .items_center()
-            .gap_2()
+            .justify_between()
+            .gap(px(12.))
+            .py(px(6.))
+            .when(top_border, |row| {
+                row.border_t_1()
+                    .border_color(rgb(t.color_rgb("meetingPrejoinMenuBorder")))
+            })
             .cursor_pointer()
             .on_mouse_up(
                 MouseButton::Left,
@@ -528,24 +1336,43 @@ impl MeetingEffectsPanel {
             )
             .child(
                 div()
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(2.))
-                    .border_1()
-                    .border_color(rgb(if enabled { t.brand_bright } else { t.muted }))
-                    .bg(rgb(if enabled { t.brand_bright } else { t.surface }))
-                    .child(if enabled {
-                        fluent_icon("CheckmarkRegular", "light", 12.)
-                    } else {
-                        div().size_0().into_any_element()
-                    }),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(12.))
+                    .text_color(rgb(t.text))
+                    .child(tr(self.locale, key, fallback)),
             )
             .child(
                 div()
-                    .text_size(px(10.))
-                    .child(tr(self.locale, key, fallback)),
+                    .w(px(SWITCH_WIDTH))
+                    .h(px(SWITCH_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .p(px(SWITCH_THUMB_INSET))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if enabled {
+                        t.brand_bright
+                    } else {
+                        t.color_rgb("meetingPrejoinSwitchBorder")
+                    }))
+                    .bg(rgb(if enabled {
+                        t.brand_bright
+                    } else {
+                        t.color_rgb("meetingPrejoinSwitchBackground")
+                    }))
+                    .child(
+                        div()
+                            .size(px(SWITCH_THUMB_SIZE))
+                            .ml(px(thumb_offset))
+                            .rounded_full()
+                            .bg(rgb(if enabled {
+                                t.color_rgb("textOnAccent")
+                            } else {
+                                t.muted
+                            })),
+                    ),
             )
     }
 }

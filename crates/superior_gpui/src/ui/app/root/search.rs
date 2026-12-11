@@ -163,9 +163,7 @@ impl AppRoot {
             .startup_generation
             .load(Ordering::Acquire);
         let Some(job) = self.backend.spawn_message_query(move |engine| async move {
-            engine
-                .search_cached_global_messages(query, offset, filters)
-                .await
+            engine.search_global_messages(query, offset, filters).await
         }) else {
             return;
         };
@@ -192,15 +190,19 @@ impl AppRoot {
                         next,
                         cx,
                     ),
-                    Err(_) => root.search.update(cx, |view, cx| {
-                        view.set_message_search_issue(
-                            tr(
-                                view.locale,
+                    Err(error) => root.search.update(cx, |view, cx| {
+                        let (key, fallback) = if error.code == "remote_message_search_failed" {
+                            (
+                                "errors.microsoft_request_failed",
+                                "A solicitação à Microsoft não foi concluída.",
+                            )
+                        } else {
+                            (
                                 "search.global.localIssue",
-                                "Não foi possível consultar o histórico local.",
-                            ),
-                            cx,
-                        );
+                                "Parte do histórico local não pôde ser pesquisada.",
+                            )
+                        };
+                        view.set_message_search_issue(tr(view.locale, key, fallback), cx);
                     }),
                 }
             });
@@ -257,7 +259,7 @@ impl AppRoot {
         let query_chat = chat_id.clone();
         let Some(job) = self.backend.spawn_message_query(move |engine| async move {
             engine
-                .search_cached_conversation_messages(query_chat, query, offset, filters)
+                .search_conversation_messages(query_chat, query, offset, filters)
                 .await
         }) else {
             self.chat.update(cx, |view, cx| {

@@ -239,7 +239,11 @@ impl Database {
                 let preview = message_preview_for_chat(&transaction, &chat_id, &message)?;
                 let search_preview = normalize_search_text(&preview);
                 transaction.execute(
-                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3 WHERE id=?1",
+                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3
+                     WHERE id=?1 AND (
+                         chat_type!='meeting' OR last_message_at IS NULL
+                         OR julianday(last_message_at) <= julianday(?3)
+                     )",
                     params![chat_id, preview, message.created_at, search_preview],
                 )?;
             }
@@ -286,7 +290,11 @@ impl Database {
                 let preview = message_preview_for_chat(&transaction, &chat_id, &message)?;
                 let search_preview = normalize_search_text(&preview);
                 transaction.execute(
-                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3 WHERE id=?1",
+                    "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3
+                     WHERE id=?1 AND (
+                         chat_type!='meeting' OR last_message_at IS NULL
+                         OR julianday(last_message_at) <= julianday(?3)
+                     )",
                     params![chat_id, preview, message.created_at, search_preview],
                 )?;
             }
@@ -554,8 +562,8 @@ impl Database {
             )?;
         }
         transaction.execute(
-        "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        "INSERT INTO conversations(id,title,search_title,preview,search_preview,last_message_at,chat_type,is_unread,avatar_members_json,has_custom_avatar,avatar_photo_ref,catalog_order,sidebar_activity_at,avatar_photo_metadata_known)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
          ON CONFLICT(id) DO UPDATE SET
          title=CASE WHEN excluded.title='Chat individual' AND (excluded.avatar_members_json='[]' OR conversations.avatar_members_json=excluded.avatar_members_json)
              THEN conversations.title ELSE excluded.title END,
@@ -565,15 +573,15 @@ impl Database {
          search_preview=excluded.search_preview,
          last_message_at=excluded.last_message_at, chat_type=excluded.chat_type,
          is_unread=CASE
-             WHEN conversations.is_unread_override=0 AND ?14=1
+             WHEN conversations.is_unread_override=0 AND ?15=1
              THEN excluded.is_unread
              WHEN conversations.is_unread_override IS NOT NULL
                  AND (excluded.is_unread IS NULL
                       OR conversations.is_unread_override != excluded.is_unread)
              THEN conversations.is_unread_override
-             ELSE excluded.is_unread END,
+             ELSE COALESCE(excluded.is_unread, conversations.is_unread) END,
          is_unread_override=CASE
-             WHEN conversations.is_unread_override=0 AND ?14=1
+             WHEN conversations.is_unread_override=0 AND ?15=1
              THEN NULL
              WHEN excluded.is_unread IS NOT NULL
                  AND conversations.is_unread_override=excluded.is_unread
@@ -581,6 +589,7 @@ impl Database {
          avatar_members_json=CASE WHEN excluded.avatar_members_json='[]' THEN conversations.avatar_members_json ELSE excluded.avatar_members_json END,
          has_custom_avatar=CASE WHEN excluded.has_custom_avatar=1 THEN 1 ELSE conversations.has_custom_avatar END,
          avatar_photo_ref=COALESCE(excluded.avatar_photo_ref,conversations.avatar_photo_ref),
+         avatar_photo_metadata_known=CASE WHEN excluded.avatar_photo_metadata_known=1 THEN 1 ELSE conversations.avatar_photo_metadata_known END,
          catalog_order=COALESCE(excluded.catalog_order,conversations.catalog_order),
          sidebar_activity_at=CASE
              WHEN conversations.sidebar_activity_at IS NULL OR excluded.sidebar_activity_at > conversations.sidebar_activity_at
@@ -599,6 +608,7 @@ impl Database {
             conversation.avatar_photo_ref,
             conversation.catalog_order,
             sidebar_activity_at,
+            i64::from(conversation.avatar_photo_metadata_known),
             i64::from(has_newer_activity),
         ],
     )?;
@@ -742,6 +752,18 @@ impl Database {
                 "UPDATE conversations SET preview=?2,search_preview=?4,last_message_at=?3
                  WHERE id=?1 AND (last_message_at IS NULL OR ?3 >= last_message_at OR (last_message_at=?3 AND trim(preview)=''))",
                 params![chat_id, effective_preview, created_at, normalize_search_text(&effective_preview)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn clear_local_read_overrides(&self) -> Result<(), AppError> {
+        self.run_named("clear_local_read_overrides", |connection| {
+            // Retain the cached marker until the server supplies its current state.
+            connection.execute(
+                "UPDATE conversations SET is_unread_override=NULL WHERE is_unread_override=0",
+                (),
             )?;
             Ok(())
         })

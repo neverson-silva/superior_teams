@@ -12,6 +12,7 @@ use superiorteams_media_core::{
         VideoEncoderConfig,
     },
     frame::VideoFrame,
+    processing::VideoProcessor,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +103,22 @@ impl VideoBackgroundImage {
     }
 }
 
+/// Maximum pixel count permitted when copying or presenting a native video
+/// frame as a CPU preview buffer (covers 4K UHD in either landscape or
+/// portrait orientation).
+pub const MAX_VIDEO_PREVIEW_PIXELS: usize = 3840 * 2160;
+
+/// Returns the checked pixel count when `width` and `height` are positive and
+/// do not exceed [`MAX_VIDEO_PREVIEW_PIXELS`].
+pub fn video_preview_pixels(width: u32, height: u32) -> Option<usize> {
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    (1..=MAX_VIDEO_PREVIEW_PIXELS)
+        .contains(&pixels)
+        .then_some(pixels)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoPreviewPixelFormat {
     Bgra8,
@@ -118,6 +135,30 @@ pub struct VideoPreviewFrame {
     pub chroma_width: u32,
     pub chroma_height: u32,
     pub pixels: Vec<u8>,
+}
+
+impl VideoPreviewFrame {
+    /// Returns the expected packed byte length when dimensions, chroma plane
+    /// geometry, and pixel count fit within [`MAX_VIDEO_PREVIEW_PIXELS`].
+    pub fn expected_byte_len(&self) -> Option<usize> {
+        let pixels = video_preview_pixels(self.width, self.height)?;
+        match self.format {
+            VideoPreviewPixelFormat::Bgra8 => pixels.checked_mul(4),
+            VideoPreviewPixelFormat::I420 => {
+                let width = usize::try_from(self.width).ok()?;
+                let height = usize::try_from(self.height).ok()?;
+                let expected_chroma_width = width.div_ceil(2);
+                let expected_chroma_height = height.div_ceil(2);
+                if usize::try_from(self.chroma_width).ok()? != expected_chroma_width
+                    || usize::try_from(self.chroma_height).ok()? != expected_chroma_height
+                {
+                    return None;
+                }
+                let chroma_len = expected_chroma_width.checked_mul(expected_chroma_height)?;
+                pixels.checked_add(chroma_len.checked_mul(2)?)
+            }
+        }
+    }
 }
 
 /// Stateful adapter-owned processing for a local preview. Implementations can
@@ -201,6 +242,14 @@ pub trait RealtimeVideoEncoder {
     fn encode(&mut self, frame: &VideoFrame) -> Result<(), VideoIoError>;
     fn try_next_packet(&self) -> Option<EncodedVideoPacket>;
     fn finish(&mut self) -> Result<(), VideoIoError>;
+    /// Registers an external [`VideoProcessor`] (e.g. from `native-media-effects`)
+    /// to process frames before encoding.
+    fn set_video_processor(
+        &mut self,
+        _processor: Option<Box<dyn VideoProcessor>>,
+    ) -> Result<(), VideoIoError> {
+        Err(VideoIoError::Unavailable("external video processor"))
+    }
 }
 
 /// Native decoder session. Decoded frames remain native surfaces where the

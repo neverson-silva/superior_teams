@@ -1,13 +1,15 @@
 use super::message_attachment_preview_dialog::MessageAttachmentPreviewDialog;
-use super::{ChatMessage, MessageAttachmentPreviewRequest, ProtectedMessageImageRequest};
+use super::{
+    ChatMessage, MessageAttachmentPreviewRequest, ProtectedMessageImageRequest, message_composer,
+};
 use crate::ui::{
     i18n::{Locale, tr},
     teams::TeamTextArea,
-    theme::Theme,
+    theme::{Theme, chat_layout},
 };
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString,
-    Window, div, prelude::*, px, rgb,
+    Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 use std::rc::Rc;
 
@@ -1060,7 +1062,7 @@ fn render_composer(
     view: &mut ChatConversationWindow,
     theme: Theme,
     locale: Locale,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<ChatConversationWindow>,
 ) -> impl IntoElement + 'static {
     let placeholder = tr(
@@ -1082,14 +1084,12 @@ fn render_composer(
         };
     let action_width = 4. * 32. + 7. + 4. * 2.;
     let composer_width = (panel_width - left_inset - rail_inset - action_width - 7.).max(0.);
-    let wrapping_columns = ((composer_width - 24.) / 7.5).max(1.) as usize;
-    let draft_lines = view
-        .draft
-        .split('\n')
-        .map(|line| line.chars().count().max(1).div_ceil(wrapping_columns))
-        .sum::<usize>()
-        .max(1);
-    let composer_height = (draft_lines as f32 * 18. + 16.).clamp(36., 160.);
+    let (line_height, composer_height) = message_composer::input_metrics(
+        &view.draft,
+        composer_width,
+        chat_layout::COMPOSER_ACTIONS_HEIGHT,
+        window,
+    );
     if view.composer_input.is_none() {
         let change_weak = cx.entity().downgrade();
         let initial = view.draft.clone();
@@ -1116,8 +1116,13 @@ fn render_composer(
             )
             .with_id("detached-composer-input")
             .without_frame()
-            .with_text_metrics(14., 18.)
+            .hide_placeholder_on_focus()
         }));
+        if let Some(input) = &view.composer_input {
+            let focus = input.read(cx).focus_handle(cx);
+            cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+        }
     }
     let composer_input = view
         .composer_input
@@ -1128,13 +1133,20 @@ fn render_composer(
     let draft = view.draft.clone();
     composer_input.update(cx, |field, field_cx| {
         field.set_theme_locale(theme, locale, field_cx);
-        field.configure_metrics(14., 18., 10., 8., field_cx);
+        field.configure_metrics(
+            chat_layout::COMPOSER_FONT_SIZE,
+            line_height,
+            chat_layout::COMPOSER_INPUT_PADDING_X,
+            chat_layout::COMPOSER_INPUT_PADDING_Y,
+            field_cx,
+        );
         field.configure_size(composer_width, composer_height, field_cx);
         field.configure_placeholder(placeholder, field_cx);
         if field.text != draft {
             field.set_text(draft, field_cx);
         }
     });
+    let composer_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
     let formatting = div().when(formatting_open, |element| {
         element.child(
             div()
@@ -1196,7 +1208,9 @@ fn render_composer(
     });
     let composer_controls = div()
         .flex()
+        .flex_none()
         .items_center()
+        .h(px(chat_layout::COMPOSER_ACTIONS_HEIGHT))
         .gap(px(2.))
         .child(format_icon_button(
             "detached-format-toggle",
@@ -1282,6 +1296,7 @@ fn render_composer(
         )
     });
     div()
+        .relative()
         .ml(px(left_inset))
         .mr(px(rail_inset))
         .mb(px(crate::ui::theme::chat_layout::COMPOSER_BOTTOM_MARGIN))
@@ -1293,12 +1308,15 @@ fn render_composer(
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_end()
                 .pr(px(5.))
                 .child(div().flex_1().min_w(px(0.)).child(composer_input))
                 .child(composer_controls),
         )
         .child(emoji_picker)
+        .when(composer_focused, |panel| {
+            panel.child(message_composer::focus_indicator(theme))
+        })
 }
 
 fn format_button(

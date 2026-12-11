@@ -30,6 +30,7 @@ pub struct TeamTextArea {
     pub placeholder_key: &'static str,
     pub placeholder: &'static str,
     placeholder_override: Option<String>,
+    hide_placeholder_on_focus: bool,
     pub text: String,
     pub width: f32,
     pub height: f32,
@@ -89,6 +90,7 @@ impl TeamTextArea {
             placeholder_key,
             placeholder,
             placeholder_override: None,
+            hide_placeholder_on_focus: false,
             text,
             width,
             height,
@@ -133,6 +135,11 @@ impl TeamTextArea {
     /// The composer owns the border and background around both input and actions.
     pub fn without_frame(mut self) -> Self {
         self.framed = false;
+        self
+    }
+
+    pub fn hide_placeholder_on_focus(mut self) -> Self {
+        self.hide_placeholder_on_focus = true;
         self
     }
 
@@ -1063,6 +1070,8 @@ impl Element for TeamTextAreaElement {
             fallback,
             cursor,
             ensure_cursor_visible,
+            focused,
+            hide_placeholder_on_focus,
         ) = {
             let input = self.input.read(cx);
             (
@@ -1076,10 +1085,12 @@ impl Element for TeamTextAreaElement {
                 input.placeholder,
                 input.cursor_offset(),
                 input.ensure_cursor_visible,
+                input.enabled && input.focus_handle.is_focused(window),
+                input.hide_placeholder_on_focus,
             )
         };
         let style = window.text_style();
-        let (display, text_color) = if text.is_empty() {
+        let (display, text_color) = if text.is_empty() && !(focused && hide_placeholder_on_focus) {
             (
                 placeholder
                     .map(Into::into)
@@ -1228,25 +1239,18 @@ impl Element for TeamTextAreaElement {
             scroll_y,
             rgba((theme.brand_bright << 8) | 0x55),
         );
-        let cursor_quad = if selection.is_empty() {
-            let input = self.input.read(cx);
-            let focused = input.enabled && input.focus_handle.is_focused(window);
-            drop(input);
-            focused.then(|| {
-                fill(
-                    Bounds::new(
-                        point(
-                            bounds.left() + cursor_position.x,
-                            bounds.top() + cursor_position.y - scroll_y,
-                        ),
-                        size(px(1.5), line_height),
+        let cursor_quad = (selection.is_empty() && focused).then(|| {
+            fill(
+                Bounds::new(
+                    point(
+                        bounds.left() + cursor_position.x,
+                        bounds.top() + cursor_position.y - scroll_y,
                     ),
-                    rgba((theme.brand_bright << 8) | 0xff),
-                )
-            })
-        } else {
-            None
-        };
+                    size(px(1.5), line_height),
+                ),
+                rgba((theme.brand_bright << 8) | 0xff),
+            )
+        });
         let _ = self.input.update(cx, |input, _| {
             input.paragraphs = paragraphs.clone();
             input.last_bounds = Some(bounds);

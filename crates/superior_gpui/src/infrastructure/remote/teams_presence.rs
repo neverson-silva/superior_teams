@@ -16,7 +16,7 @@ const SUBSCRIBE_URL: &str = "https://presence.teams.microsoft.com/v1/pubsub/subs
 const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
 const CLIENT_VERSION: &str = "1415/26091712213";
 const ORGID_PREFIX: &str = "8:orgid:";
-const MAX_LOOKUP_IDS: usize = 650;
+pub(crate) const MAX_LOOKUP_IDS: usize = 650;
 const MAX_SUBSCRIBE_IDS: usize = 200;
 
 pub async fn lookup(
@@ -49,11 +49,10 @@ pub async fn current_user_presence(
     auth: &AuthService,
     user_id: &str,
 ) -> Result<CachedPresence, String> {
-    let graph_result = graph_current_user_presence(auth).await;
-    if let Ok(mut snapshot) = graph_result.clone()
+    let graph_result = graph_current_user_presence(auth, user_id).await;
+    if let Ok(snapshot) = graph_result.clone()
         && is_known_availability(&snapshot.availability)
     {
-        snapshot.user_id = normalize_id(user_id);
         return Ok(snapshot);
     }
 
@@ -65,21 +64,17 @@ pub async fn current_user_presence(
             {
                 return Ok(snapshot);
             }
-            graph_result.map(|mut snapshot| {
-                snapshot.user_id = normalize_id(user_id);
-                snapshot
-            })
+            graph_result
         }
-        Err(error) => graph_result
-            .map(|mut snapshot| {
-                snapshot.user_id = normalize_id(user_id);
-                snapshot
-            })
-            .or(Err(error)),
+        Err(error) => graph_result.or(Err(error)),
     }
 }
 
-async fn graph_current_user_presence(auth: &AuthService) -> Result<CachedPresence, String> {
+pub(super) async fn graph_current_user_presence(
+    auth: &AuthService,
+    user_id: &str,
+) -> Result<CachedPresence, String> {
+    let observed_at = now_ms();
     let token = auth
         .access_token("https://graph.microsoft.com", "Presence.Read")
         .await
@@ -106,7 +101,7 @@ async fn graph_current_user_presence(auth: &AuthService) -> Result<CachedPresenc
         .unwrap_or("Unknown")
         .to_owned();
     Ok(CachedPresence {
-        user_id: String::new(),
+        user_id: normalize_id(user_id),
         availability,
         activity: value
             .get("activity")
@@ -116,18 +111,18 @@ async fn graph_current_user_presence(auth: &AuthService) -> Result<CachedPresenc
             .pointer("/calendarData/isOutOfOffice")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        observed_at: now_ms(),
+        observed_at,
     })
 }
 
-fn is_known_availability(availability: &str) -> bool {
+pub(crate) fn is_known_availability(availability: &str) -> bool {
     !matches!(
         availability.trim().to_ascii_lowercase().as_str(),
         "" | "unknown" | "presenceunknown"
     )
 }
 
-fn normalize_id(user_id: &str) -> String {
+pub(crate) fn normalize_id(user_id: &str) -> String {
     let value = user_id.trim();
     value
         .get(..ORGID_PREFIX.len())

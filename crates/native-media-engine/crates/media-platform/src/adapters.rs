@@ -14,6 +14,8 @@ mod windows;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativePlatformAdapters;
 
+mod audio_decode;
+
 impl CapabilityDiscoveryPort for NativePlatformAdapters {
     fn collect_host_report(&self) -> CapabilityReport {
         super::collect_host_report()

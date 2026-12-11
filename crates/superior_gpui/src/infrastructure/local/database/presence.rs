@@ -56,7 +56,9 @@ impl Database {
                 transaction.execute(
                     "INSERT INTO presence_snapshots(account_id,user_id,availability,activity,out_of_office,observed_at) VALUES(?1,?2,?3,?4,?5,?6)
                      ON CONFLICT(account_id,user_id) DO UPDATE SET availability=excluded.availability,activity=excluded.activity,out_of_office=excluded.out_of_office,observed_at=excluded.observed_at
-                     WHERE excluded.observed_at >= presence_snapshots.observed_at",
+                     WHERE excluded.observed_at >= presence_snapshots.observed_at
+                       AND (lower(trim(excluded.availability)) NOT IN ('', 'unknown', 'presenceunknown')
+                            OR lower(trim(presence_snapshots.availability)) IN ('', 'unknown', 'presenceunknown'))",
                     params![account_id, user_id, snapshot.availability, snapshot.activity, snapshot.out_of_office as i64, snapshot.observed_at as i64],
                 )?;
             }

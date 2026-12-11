@@ -432,6 +432,7 @@ mod sync_integration_tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             }])

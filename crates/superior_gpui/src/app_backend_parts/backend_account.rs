@@ -4,22 +4,21 @@
 //! trabalho de rede acontece no runtime Tokio e o resultado volta para a UI
 //! por fila, sem tocar em estado da thread de interface.
 
-use std::{pin::Pin, sync::Arc};
+use std::{
+    pin::Pin,
+    sync::{Arc, atomic::Ordering},
+};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{
-    TOKIO_HANDLE,
+    AUTHENTICATED, TOKIO_HANDLE,
     backend_model::{AppBackend, UiDispatcher},
 };
 use crate::infrastructure::remote::graph_presence_write;
 
 type UserIdSlot = Arc<Mutex<Option<String>>>;
-
-fn account_snapshot(object: &AppBackend) -> Value {
-    serde_json::from_str(object.rust().account_presence_json.as_str()).unwrap_or_else(|_| json!({}))
-}
 
 fn begin(mut this: Pin<&mut AppBackend>) -> (UiDispatcher, super::AuthService) {
     this.as_mut().set_account_action_issue(String::new());
@@ -39,13 +38,10 @@ fn finish_ok(dispatcher: &UiDispatcher, presence: Option<String>) {
     });
 }
 
-fn finish_error(dispatcher: &UiDispatcher, issue: String, presence: Option<String>) {
+fn finish_error(dispatcher: &UiDispatcher, issue: String) {
     let _ = dispatcher.queue(move |mut object| {
         object.as_mut().set_account_action_busy(false);
         object.as_mut().set_account_action_issue(issue);
-        if let Some(value) = presence {
-            object.as_mut().set_account_presence_json(value);
-        }
     });
 }
 
@@ -58,35 +54,63 @@ async fn user_id(slot: &UserIdSlot) -> String {
     slot.lock().await.clone().unwrap_or_default()
 }
 
-pub(super) fn set_presence(mut this: Pin<&mut AppBackend>, availability: String, duration: String) {
-    if this.rust().account_action_busy || this.rust().busy {
-        return;
+pub(super) fn set_presence(
+    mut this: Pin<&mut AppBackend>,
+    availability: String,
+    duration: String,
+) -> bool {
+    if this.rust().account_action_busy || this.rust().busy || *this.auth_state() != AUTHENTICATED {
+        return false;
     }
-    let previous = this.rust().account_presence_json.clone();
-    let user_slot = this.rust().current_user_id.clone();
-    let mut optimistic = account_snapshot(&*this);
-    let activity = if availability.eq_ignore_ascii_case("offline") {
-        "OffWork"
-    } else {
-        &availability
-    };
-    optimistic["availability"] = json!(availability);
-    optimistic["activity"] = json!(activity);
-    this.as_mut()
-        .set_account_presence_json(optimistic.to_string());
-    let (dispatcher, auth) = begin(this.as_mut());
+    const ISSUE: &str = "⟪i18n:top-bar.changePresenceFailed⟫";
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
-        no_runtime(this, "o runtime de rede não está disponível");
-        return;
+        no_runtime(this, ISSUE);
+        return false;
     };
+    let user_slot = this.rust().current_user_id.clone();
+    let engine_slot = this.rust().message_engine.clone();
+    let generation = this.rust().startup_generation.clone();
+    let expected_generation = generation.load(Ordering::Acquire);
+    let (dispatcher, auth) = begin(this.as_mut());
     runtime.spawn(async move {
         let id = user_id(&user_slot).await;
-        let result = graph_presence_write::set_presence(&auth, &id, &availability, &duration).await;
-        match result {
-            Ok(()) => finish_ok(&dispatcher, None),
-            Err(error) => finish_error(&dispatcher, error, Some(previous)),
+        let engine = engine_slot.lock().await.clone();
+        if generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let (snapshot, issue) =
+            match graph_presence_write::set_presence(&auth, &id, &availability, &duration).await {
+                Ok(snapshot) => (Some(snapshot), ""),
+                Err(error) => {
+                    eprintln!("[teams-presence] status change failed: {}", error.reason);
+                    (error.observed, ISSUE)
+                }
+            };
+        let updates = snapshot.as_ref().map(|snapshot| {
+            crate::startup_data::presence_updates_json(std::slice::from_ref(snapshot))
+        });
+        let _ = dispatcher.queue(move |mut object| {
+            if object.rust().startup_generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            if let Some(updates) = updates {
+                object.as_mut().queue_chat_presence_updates(updates);
+            }
+            object.as_mut().set_account_action_busy(false);
+            object.as_mut().set_account_action_issue(issue.into());
+            if issue.is_empty() {
+                let revision = object.rust().account_action_revision.wrapping_add(1);
+                object.as_mut().set_account_action_revision(revision);
+            }
+        });
+        if let (Some(engine), Some(snapshot)) = (engine, snapshot)
+            && generation.load(Ordering::Acquire) == expected_generation
+            && let Err(error) = engine.save_presence(vec![snapshot]).await
+        {
+            eprintln!("[teams-presence] status cache write failed: {}", error.code);
         }
     });
+    true
 }
 
 pub(super) fn set_status_message(
@@ -116,7 +140,7 @@ pub(super) fn set_status_message(
                 snapshot["statusMessage"] = json!(optimistic_message);
                 finish_ok(&dispatcher, Some(snapshot.to_string()));
             }
-            Err(error) => finish_error(&dispatcher, error, None),
+            Err(error) => finish_error(&dispatcher, error),
         }
     });
 }
@@ -139,7 +163,7 @@ pub(super) fn set_work_location(
             graph_presence_write::set_work_location(&auth, &location, ends_at.as_deref()).await;
         match result {
             Ok(()) => finish_ok(&dispatcher, None),
-            Err(error) => finish_error(&dispatcher, error, None),
+            Err(error) => finish_error(&dispatcher, error),
         }
     });
 }

@@ -502,6 +502,7 @@ pub(super) fn join_meeting(
         return;
     };
 
+    let media_effects = this.rust().media_effects.clone();
     let dispatcher_runtime = runtime.clone();
     runtime.spawn(async move {
         let (updates_tx, mut updates_rx) =
@@ -613,7 +614,7 @@ pub(super) fn join_meeting(
         )
         .await;
         let result = match joined {
-            Ok(call) => call.run(command_rx, updates_tx).await,
+            Ok(call) => call.run(command_rx, updates_tx, Some(media_effects)).await,
             Err(error) => {
                 drop(updates_tx);
                 Err(error)
@@ -684,11 +685,22 @@ pub(super) fn set_meeting_camera_enabled(this: Pin<&mut backend_model::AppBacken
     }
 }
 
-pub(super) fn toggle_meeting_screen_share(this: Pin<&mut backend_model::AppBackend>) {
+pub(super) fn start_meeting_screen_share(
+    this: Pin<&mut backend_model::AppBackend>,
+    source: superiorteams_media_engine::VideoSourceId,
+) {
     let commands = this.rust().meeting_call_commands.clone();
     let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
     if let Some(command) = command {
-        let _ = command.send(MeetingCallCommand::ToggleScreenShare);
+        let _ = command.send(MeetingCallCommand::StartScreenShare(source));
+    }
+}
+
+pub(super) fn stop_meeting_screen_share(this: Pin<&mut backend_model::AppBackend>) {
+    let commands = this.rust().meeting_call_commands.clone();
+    let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
+    if let Some(command) = command {
+        let _ = command.send(MeetingCallCommand::StopScreenShare);
     }
 }
 
@@ -697,6 +709,7 @@ pub(super) fn start_meeting_camera_preview(
     camera_id: Option<String>,
 ) {
     let generation = this.rust().meeting_camera_preview_generation.clone();
+    let media_effects = this.rust().media_effects.clone();
     let expected = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     this.as_mut()
         .set_meeting_camera_preview_state(String::from("requesting"));
@@ -728,6 +741,7 @@ pub(super) fn start_meeting_camera_preview(
             let mut capture =
                 match crate::infrastructure::local::media_devices::CameraPreviewCapture::open(
                     camera_id.as_deref(),
+                    Some(media_effects),
                 ) {
                     Ok(capture) => capture,
                     Err(error) => {
@@ -822,4 +836,158 @@ pub(super) fn stop_meeting_camera_preview(mut this: Pin<&mut backend_model::AppB
     this.as_mut()
         .set_meeting_camera_preview_issue(String::from(""));
     this.as_mut().set_meeting_camera_preview_image(None);
+}
+
+static BACKGROUND_SELECT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn set_meeting_video_background(
+    this: Pin<&mut backend_model::AppBackend>,
+    choice: String,
+) {
+    use native_media_effects::{BackgroundMode, BlurIntensity, VideoControlPort};
+    let expected = BACKGROUND_SELECT_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let effects = this.rust().media_effects.clone();
+    match choice.as_str() {
+        "" | "none" => {
+            let _ = effects.video().set_virtual_background(BackgroundMode::None);
+        }
+        "blur" => {
+            let _ = effects.video().set_background_blur(BlurIntensity::High);
+        }
+        "custom" => {
+            // Custom file selection is applied via `set_meeting_custom_background_path`.
+        }
+        bg_id => {
+            let bg_id = bg_id.to_owned();
+            if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
+                runtime.spawn(async move {
+                    // Instant preview from cached thumbnail while full-resolution image loads.
+                    let thumb_id = bg_id.clone();
+                    if let Ok(Some((tw, th, trgba))) = tokio::task::spawn_blocking(move || {
+                        let option =
+                            crate::infrastructure::local::meeting_backgrounds::load_cached_catalog()
+                                .into_iter()
+                                .find(|item| item.id == thumb_id)?;
+                        let thumb_path = option.thumbnail_path?;
+                        crate::infrastructure::local::meeting_backgrounds::load_custom_background_rgba(
+                            &thumb_path,
+                        )
+                        .ok()
+                    })
+                    .await
+                        && BACKGROUND_SELECT_GENERATION.load(Ordering::Acquire) == expected
+                    {
+                        let _ = effects.video().set_virtual_background(
+                            BackgroundMode::ImageRgba {
+                                width: tw,
+                                height: th,
+                                rgba: trgba,
+                            },
+                        );
+                    }
+
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        crate::infrastructure::local::meeting_backgrounds::load_full_background_rgba_blocking(
+                            &bg_id,
+                        )
+                    })
+                    .await;
+                    if BACKGROUND_SELECT_GENERATION.load(Ordering::Acquire) == expected
+                        && let Ok(Ok((width, height, rgba))) = loaded
+                    {
+                        let _ = effects.video().set_virtual_background(
+                            BackgroundMode::ImageRgba {
+                                width,
+                                height,
+                                rgba,
+                            },
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+pub(super) fn set_meeting_custom_background_path(
+    this: Pin<&mut backend_model::AppBackend>,
+    path: std::path::PathBuf,
+) {
+    use native_media_effects::{BackgroundMode, VideoControlPort};
+    let expected = BACKGROUND_SELECT_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let effects = this.rust().media_effects.clone();
+    if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
+        runtime.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::infrastructure::local::meeting_backgrounds::load_custom_background_rgba(
+                    &path,
+                )
+            })
+            .await;
+            if BACKGROUND_SELECT_GENERATION.load(Ordering::Acquire) == expected
+                && let Ok(Ok((width, height, rgba))) = loaded
+            {
+                let _ = effects.video().set_virtual_background(
+                    BackgroundMode::ImageRgba {
+                        width,
+                        height,
+                        rgba,
+                    },
+                );
+            }
+        });
+    }
+}
+
+pub(super) fn set_meeting_camera_adjustment(
+    this: Pin<&mut backend_model::AppBackend>,
+    name: String,
+    enabled: bool,
+) {
+    use native_media_effects::{ColorAdjustments, VideoControlPort};
+    let effects = this.rust().media_effects.clone();
+    match name.as_str() {
+        "auto_framing" | "AutoFraming" => {
+            let _ = effects.video().set_auto_framing(enabled);
+        }
+        "brightness" | "AdjustBrightness" => {
+            let mut color = effects.video().config().color;
+            if enabled {
+                color.brightness = 0.14;
+                color.contrast = 1.05;
+                color.gamma = 1.12;
+            } else {
+                color = ColorAdjustments::default();
+            }
+            let _ = effects.video().set_color_adjustments(color);
+        }
+        "soft_focus" | "SoftFocus" => {
+            let strength = if enabled { 0.35 } else { 0.0 };
+            let _ = effects.video().set_soft_focus(strength);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn set_meeting_soft_focus_strength(
+    this: Pin<&mut backend_model::AppBackend>,
+    strength: u8,
+) {
+    use native_media_effects::VideoControlPort;
+    let normalized = (f32::from(strength.min(100)) / 100.0).clamp(0.0, 1.0);
+    let _ = this.rust().media_effects.video().set_soft_focus(normalized);
+}
+
+pub(super) fn reset_meeting_video_effects(this: Pin<&mut backend_model::AppBackend>) {
+    use native_media_effects::{VideoControlPort, VideoEffectsConfig};
+    let _ = this
+        .rust()
+        .media_effects
+        .video()
+        .apply_config(VideoEffectsConfig::default());
 }

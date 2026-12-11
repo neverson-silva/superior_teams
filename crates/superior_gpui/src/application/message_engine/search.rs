@@ -2,6 +2,7 @@ use super::*;
 
 pub const CONVERSATION_SEARCH_PAGE_SIZE: usize = 20;
 pub const GLOBAL_SEARCH_PAGE_SIZE: usize = 25;
+const GLOBAL_LOCAL_RESULT_LIMIT: usize = 10_000;
 
 impl<R: MessageRemote> MessageEngine<R> {
     pub async fn search_cached_conversation_messages(
@@ -62,6 +63,152 @@ impl<R: MessageRemote> MessageEngine<R> {
         Ok((rows, next_offset))
     }
 
+    /// Searches the local index first, then continues through Graph Search
+    /// once the locally indexed result set is exhausted. The UI offset counts
+    /// local results first, followed by Graph's raw `from` cursor.
+    pub async fn search_global_messages(
+        &self,
+        query: String,
+        offset: usize,
+        filters: ConversationMessageSearchFilters,
+    ) -> Result<
+        (
+            Vec<crate::domain::search::GlobalSearchMessageResult>,
+            Option<usize>,
+        ),
+        AppError,
+    > {
+        let query = query.trim().to_owned();
+        let query_length = query.chars().count();
+        if !(1..=256).contains(&query_length) || query.chars().any(char::is_control) {
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa está vazia ou contém caracteres inválidos.",
+            ));
+        }
+        if offset > GLOBAL_LOCAL_RESULT_LIMIT.saturating_add(10_000) {
+            return Err(AppError::new(
+                "search_offset_invalid",
+                "A busca chegou ao limite de páginas disponíveis.",
+            ));
+        }
+
+        let local_total = self
+            .database
+            .count_global_cached_messages(
+                query.clone(),
+                "messages".into(),
+                filters.sender.clone(),
+                filters.after.clone(),
+                filters.before.clone(),
+            )
+            .await?
+            .min(GLOBAL_LOCAL_RESULT_LIMIT);
+
+        if offset < local_total {
+            let (items, _) = self
+                .search_cached_global_messages(query, offset, filters)
+                .await?;
+            let next = if offset.saturating_add(items.len()) < local_total {
+                Some(offset.saturating_add(GLOBAL_SEARCH_PAGE_SIZE))
+            } else {
+                // The next page starts the remote fallback at Graph `from=0`.
+                Some(local_total)
+            };
+            return Ok((items, next));
+        }
+
+        let remote_offset = offset.saturating_sub(local_total);
+        let page = self
+            .search_chat_messages(query.clone(), remote_offset)
+            .await
+            .map_err(|error| AppError::new("remote_message_search_failed", error.message))?;
+        let keys = page
+            .items
+            .iter()
+            .map(|item| (item.chat_id.clone(), item.message_id.clone()))
+            .collect::<Vec<_>>();
+        let chat_ids = page
+            .items
+            .iter()
+            .map(|item| item.chat_id.clone())
+            .collect::<Vec<_>>();
+        let (cached_keys, conversations) = self
+            .database
+            .global_search_remote_cache_projection(
+                keys,
+                chat_ids,
+                query,
+                filters.sender.clone(),
+                filters.after.clone(),
+                filters.before.clone(),
+            )
+            .await?;
+        let cached_keys = cached_keys.into_iter().collect::<HashSet<_>>();
+        let sender_filter = filters
+            .sender
+            .as_deref()
+            .map(|sender| sender.trim().to_lowercase())
+            .filter(|sender| !sender.is_empty());
+        let after = filters
+            .after
+            .as_deref()
+            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok());
+        let before = filters
+            .before
+            .as_deref()
+            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok());
+        let items = page
+            .items
+            .into_iter()
+            .filter_map(|hit| {
+                if cached_keys.contains(&(hit.chat_id.clone(), hit.message_id.clone())) {
+                    return None;
+                }
+                if sender_filter
+                    .as_ref()
+                    .is_some_and(|sender| !hit.sender_name.to_lowercase().contains(sender))
+                {
+                    return None;
+                }
+                if (after.is_some() || before.is_some()) && hit.created_at.is_none() {
+                    return None;
+                }
+                let created_at = hit.created_at.unwrap_or_default();
+                let timestamp = chrono::DateTime::parse_from_rfc3339(&created_at).ok();
+                if after.is_some_and(|after| timestamp.is_none_or(|time| time < after))
+                    || before.is_some_and(|before| timestamp.is_none_or(|time| time >= before))
+                {
+                    return None;
+                }
+                let metadata = conversations.get(&hit.chat_id);
+                if metadata.is_some_and(|(_, _, hidden)| *hidden) {
+                    return None;
+                }
+                Some(crate::domain::search::GlobalSearchMessageResult {
+                    message_id: hit.message_id,
+                    chat_id: hit.chat_id.clone(),
+                    chat_title: metadata
+                        .map(|(title, _, _)| title.clone())
+                        .unwrap_or_else(|| hit.chat_id.clone()),
+                    chat_type: metadata
+                        .map(|(_, chat_type, _)| chat_type.clone())
+                        .unwrap_or_else(|| "group".to_owned()),
+                    summary: hit.summary,
+                    sender_name: hit.sender_name,
+                    created_at,
+                    is_mine: false,
+                    has_files: false,
+                    has_images: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let next_offset = page
+            .next_offset
+            .map(|next| local_total.saturating_add(next));
+        Ok((items, next_offset))
+    }
+
     pub async fn search_chat_messages(
         &self,
         query: String,
@@ -69,10 +216,10 @@ impl<R: MessageRemote> MessageEngine<R> {
     ) -> Result<ChatMessageSearchPage, AppError> {
         let query = query.trim();
         let length = query.chars().count();
-        if !(2..=256).contains(&length) {
+        if !(1..=256).contains(&length) {
             return Err(AppError::new(
                 "search_query_invalid",
-                "Digite entre 2 e 256 caracteres para buscar mensagens.",
+                "Digite entre 1 e 256 caracteres para buscar mensagens.",
             ));
         }
         if offset > 10_000 {
@@ -102,10 +249,10 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "A conversa selecionada é inválida.",
             ));
         }
-        if !(2..=256).contains(&length) {
+        if !(1..=256).contains(&length) {
             return Err(AppError::new(
                 "search_query_invalid",
-                "Digite entre 2 e 256 caracteres para buscar mensagens.",
+                "Digite entre 1 e 256 caracteres para buscar mensagens.",
             ));
         }
         if offset > 100_000 {
@@ -132,6 +279,32 @@ impl<R: MessageRemote> MessageEngine<R> {
                 filters.clone(),
             )
             .await?;
+        // Legacy/partially hydrated accounts can have local messages without a
+        // provider cursor. Establish a bounded remote newest page before
+        // deciding that the local result set is the complete conversation.
+        if matches.len() < wanted
+            && !self
+                .database
+                .older_pagination_initialized(chat_id.clone())
+                .await?
+        {
+            match self.sync_chat(chat_id.clone()).await {
+                Ok(_) => {
+                    matches = self
+                        .database
+                        .search_messages_in_chat(
+                            chat_id.clone(),
+                            query.clone(),
+                            wanted,
+                            offset,
+                            filters.clone(),
+                        )
+                        .await?;
+                }
+                Err(error) if matches.is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
         let mut cursor = self.database.oldest_message_cursor(chat_id.clone()).await?;
         let mut has_more_history = self
             .database
@@ -150,9 +323,16 @@ impl<R: MessageRemote> MessageEngine<R> {
                 has_more_history = false;
                 break;
             };
-            let page = self
+            let page = match self
                 .load_older(chat_id.clone(), oldest.created_at, oldest.id)
-                .await?;
+                .await
+            {
+                Ok(page) => page,
+                Err(error) if matches.is_empty() => return Err(error),
+                // A remote outage must not erase results already found in
+                // Turso. Keep the remote continuation available for retry.
+                Err(_) => break,
+            };
             has_more_history = page.has_more_older;
             if let Some(next_oldest) = page.items.first() {
                 cursor = Some(MessageWindowCursor {

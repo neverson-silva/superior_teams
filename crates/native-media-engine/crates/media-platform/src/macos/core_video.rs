@@ -30,7 +30,8 @@ use objc2_core_video::{
 #[allow(deprecated)]
 use objc2_core_video::kCVImageBufferTransferFunction_EBU_3213;
 use superiorteams_media_application::ports::video_io::{
-    VideoIoError, VideoPreviewFrame, VideoPreviewPixelFormat,
+    MAX_VIDEO_PREVIEW_PIXELS, VideoIoError, VideoPreviewFrame, VideoPreviewPixelFormat,
+    video_preview_pixels,
 };
 use superiorteams_media_core::frame::{
     ColorPrimaries, ColorRange, Colorimetry, FrameTransform, MatrixCoefficients,
@@ -118,6 +119,22 @@ impl MacCoreVideoPixelBuffer {
                 "WebView preview for this native pixel format",
             ));
         }
+        let width = frame.metadata().format.width;
+        let height = frame.metadata().format.height;
+        if width == 0 || height == 0 {
+            return Err(VideoIoError::InvalidRequest(
+                "preview dimensions must be positive".into(),
+            ));
+        }
+        let pixel_count = video_preview_pixels(width, height).ok_or_else(|| {
+            VideoIoError::InvalidRequest(format!(
+                "preview dimensions {width}x{height} exceed the {MAX_VIDEO_PREVIEW_PIXELS} pixel preview limit"
+            ))
+        })?;
+        let width_usize = usize::try_from(width)
+            .map_err(|_| VideoIoError::InvalidRequest("preview dimensions overflow".into()))?;
+        let height_usize = usize::try_from(height)
+            .map_err(|_| VideoIoError::InvalidRequest("preview dimensions overflow".into()))?;
         let status =
             unsafe { CVPixelBufferLockBaseAddress(&self.pixel_buffer, CVPixelBufferLockFlags(0)) };
         if status != 0 {
@@ -126,13 +143,19 @@ impl MacCoreVideoPixelBuffer {
             )));
         }
         let _lock = PixelBufferBaseAddressLock(&self.pixel_buffer);
-        let width = frame.metadata().format.width;
-        let height = frame.metadata().format.height;
-        let width_usize = width as usize;
-        let height_usize = height as usize;
+        if CVPixelBufferGetWidth(&self.pixel_buffer) < width_usize
+            || CVPixelBufferGetHeight(&self.pixel_buffer) < height_usize
+        {
+            return Err(VideoIoError::Adapter(
+                "Core Video preview surface is smaller than its frame dimensions".into(),
+            ));
+        }
         match format {
             PixelFormat::Bgra8 => {
                 let row_bytes = width_usize.checked_mul(4).ok_or_else(|| {
+                    VideoIoError::InvalidRequest("preview dimensions overflow".into())
+                })?;
+                let total_bytes = pixel_count.checked_mul(4).ok_or_else(|| {
                     VideoIoError::InvalidRequest("preview dimensions overflow".into())
                 })?;
                 let stride = CVPixelBufferGetBytesPerRow(&self.pixel_buffer);
@@ -141,13 +164,23 @@ impl MacCoreVideoPixelBuffer {
                         "Core Video BGRA preview stride is shorter than its row".into(),
                     ));
                 }
+                let last_row_end = height_usize
+                    .checked_sub(1)
+                    .and_then(|last_row| last_row.checked_mul(stride))
+                    .and_then(|offset| offset.checked_add(row_bytes))
+                    .filter(|end| *end <= isize::MAX as usize);
+                if last_row_end.is_none() {
+                    return Err(VideoIoError::Adapter(
+                        "Core Video BGRA preview stride overflowed".into(),
+                    ));
+                }
                 let base = CVPixelBufferGetBaseAddress(&self.pixel_buffer).cast::<u8>();
                 if base.is_null() {
                     return Err(VideoIoError::Adapter(
                         "Core Video returned no BGRA preview address".into(),
                     ));
                 }
-                let mut pixels = Vec::with_capacity(row_bytes * height_usize);
+                let mut pixels = Vec::with_capacity(total_bytes);
                 for row in 0..height_usize {
                     let source =
                         unsafe { std::slice::from_raw_parts(base.add(row * stride), row_bytes) };
@@ -163,13 +196,43 @@ impl MacCoreVideoPixelBuffer {
                 })
             }
             PixelFormat::Nv12 => {
-                let chroma_width = width.div_ceil(2) as usize;
-                let chroma_height = height.div_ceil(2) as usize;
+                if CVPixelBufferGetPlaneCount(&self.pixel_buffer) < 2 {
+                    return Err(VideoIoError::Adapter(
+                        "Core Video NV12 preview surface is missing chroma plane".into(),
+                    ));
+                }
+                let chroma_width = width_usize.div_ceil(2);
+                let chroma_height = height_usize.div_ceil(2);
+                let chroma_row_bytes = chroma_width.checked_mul(2).ok_or_else(|| {
+                    VideoIoError::InvalidRequest("preview dimensions overflow".into())
+                })?;
+                if CVPixelBufferGetHeightOfPlane(&self.pixel_buffer, 0) < height_usize
+                    || CVPixelBufferGetHeightOfPlane(&self.pixel_buffer, 1) < chroma_height
+                {
+                    return Err(VideoIoError::Adapter(
+                        "Core Video NV12 preview plane height is shorter than its frame".into(),
+                    ));
+                }
                 let luma_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixel_buffer, 0);
                 let chroma_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixel_buffer, 1);
-                if luma_stride < width_usize || chroma_stride < chroma_width * 2 {
+                if luma_stride < width_usize || chroma_stride < chroma_row_bytes {
                     return Err(VideoIoError::Adapter(
                         "Core Video NV12 preview plane stride is shorter than its row".into(),
+                    ));
+                }
+                let luma_last_end = height_usize
+                    .checked_sub(1)
+                    .and_then(|last_row| last_row.checked_mul(luma_stride))
+                    .and_then(|offset| offset.checked_add(width_usize))
+                    .filter(|end| *end <= isize::MAX as usize);
+                let chroma_last_end = chroma_height
+                    .checked_sub(1)
+                    .and_then(|last_row| last_row.checked_mul(chroma_stride))
+                    .and_then(|offset| offset.checked_add(chroma_row_bytes))
+                    .filter(|end| *end <= isize::MAX as usize);
+                if luma_last_end.is_none() || chroma_last_end.is_none() {
+                    return Err(VideoIoError::Adapter(
+                        "Core Video NV12 preview plane stride overflowed".into(),
                     ));
                 }
                 let luma = CVPixelBufferGetBaseAddressOfPlane(&self.pixel_buffer, 0).cast::<u8>();
@@ -179,41 +242,51 @@ impl MacCoreVideoPixelBuffer {
                         "Core Video returned an empty NV12 preview plane".into(),
                     ));
                 }
-                let luma_len = width_usize.checked_mul(height_usize).ok_or_else(|| {
-                    VideoIoError::InvalidRequest("preview dimensions overflow".into())
-                })?;
+                let luma_len = pixel_count;
                 let chroma_len = chroma_width.checked_mul(chroma_height).ok_or_else(|| {
                     VideoIoError::InvalidRequest("preview dimensions overflow".into())
                 })?;
-                let mut pixels = Vec::with_capacity(luma_len + chroma_len * 2);
+                let total_len = chroma_len
+                    .checked_mul(2)
+                    .and_then(|chroma_bytes| luma_len.checked_add(chroma_bytes))
+                    .ok_or_else(|| {
+                        VideoIoError::InvalidRequest("preview dimensions overflow".into())
+                    })?;
+                let mut pixels = vec![0_u8; total_len];
                 for row in 0..height_usize {
                     let source = unsafe {
                         std::slice::from_raw_parts(luma.add(row * luma_stride), width_usize)
                     };
-                    pixels.extend_from_slice(source);
+                    let dst_start = row * width_usize;
+                    pixels[dst_start..dst_start + width_usize].copy_from_slice(source);
                 }
-                let mut u_plane = Vec::with_capacity(chroma_len);
-                let mut v_plane = Vec::with_capacity(chroma_len);
+                let (_, chroma_dst) = pixels.split_at_mut(luma_len);
+                let (u_plane, v_plane) = chroma_dst.split_at_mut(chroma_len);
                 for row in 0..chroma_height {
                     let source = unsafe {
                         std::slice::from_raw_parts(
                             chroma.add(row * chroma_stride),
-                            chroma_width * 2,
+                            chroma_row_bytes,
                         )
                     };
-                    for pair in source.chunks_exact(2) {
-                        u_plane.push(pair[0]);
-                        v_plane.push(pair[1]);
+                    let dst_row = row * chroma_width;
+                    for (column, pair) in source.chunks_exact(2).enumerate() {
+                        u_plane[dst_row + column] = pair[0];
+                        v_plane[dst_row + column] = pair[1];
                     }
                 }
-                pixels.extend_from_slice(&u_plane);
-                pixels.extend_from_slice(&v_plane);
+                let chroma_width = u32::try_from(chroma_width).map_err(|_| {
+                    VideoIoError::InvalidRequest("preview dimensions overflow".into())
+                })?;
+                let chroma_height = u32::try_from(chroma_height).map_err(|_| {
+                    VideoIoError::InvalidRequest("preview dimensions overflow".into())
+                })?;
                 Ok(VideoPreviewFrame {
                     format: VideoPreviewPixelFormat::I420,
                     width,
                     height,
-                    chroma_width: chroma_width as u32,
-                    chroma_height: chroma_height as u32,
+                    chroma_width,
+                    chroma_height,
                     pixels,
                 })
             }

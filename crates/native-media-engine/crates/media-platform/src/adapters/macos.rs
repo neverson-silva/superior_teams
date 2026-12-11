@@ -62,9 +62,10 @@ use superiorteams_media_application::ports::video_codec::{
     VideoEncoderSessionPort,
 };
 use superiorteams_media_application::ports::video_io::{
-    RealtimeVideoDecoder, RealtimeVideoEncoder, VideoBackgroundImage, VideoCaptureRequest,
-    VideoCaptureSession, VideoIoError, VideoIoPort, VideoPreviewFrame, VideoPreviewProcessor,
-    VideoProcessingSettings, VideoSourceId, VideoSourceInfo, VideoSourceKind,
+    MAX_VIDEO_PREVIEW_PIXELS, RealtimeVideoDecoder, RealtimeVideoEncoder, VideoBackgroundImage,
+    VideoCaptureRequest, VideoCaptureSession, VideoIoError, VideoIoPort, VideoPreviewFrame,
+    VideoPreviewProcessor, VideoProcessingSettings, VideoSourceId, VideoSourceInfo,
+    VideoSourceKind, video_preview_pixels,
 };
 use superiorteams_media_core::audio::{AudioDirection, AudioEndpoint};
 use superiorteams_media_core::codec::{
@@ -590,6 +591,7 @@ struct MacRealtimeEncoder {
     background_effect_retry_after: Option<std::time::Instant>,
     latest_processed_frame: Option<VideoFrame>,
     background_image: Option<metal::Texture>,
+    video_processor: Option<Box<dyn superiorteams_media_core::processing::VideoProcessor>>,
 }
 
 impl RealtimeVideoEncoder for MacRealtimeEncoder {
@@ -742,7 +744,56 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
                 }
             }
         }
-        let input = if let Some(metal) = self.metal_bgra.as_mut() {
+        let input = if let Some(processor) = self.video_processor.as_mut() {
+            let resource = frame
+                .native_resource()
+                .and_then(|r| {
+                    r.as_any()
+                        .downcast_ref::<crate::macos::MacCoreVideoPixelBuffer>()
+                })
+                .ok_or_else(|| {
+                    VideoIoError::Adapter(
+                        "external video processor requires CoreVideo frame".into(),
+                    )
+                })?;
+            let preview = resource.copy_for_preview(frame)?;
+            let bgra_bytes = preview_to_bgra_bytes(&preview)?;
+            let meta = frame.metadata();
+            let cpu_format = superiorteams_media_core::frame::VideoFormat {
+                pixel_format: PixelFormat::Bgra8,
+                width: preview.width,
+                height: preview.height,
+                planes: vec![superiorteams_media_core::frame::VideoPlaneLayout {
+                    offset: Some(0),
+                    row_stride: (preview.width as usize) * 4,
+                    rows: preview.height as usize,
+                }],
+                colorimetry: meta.format.colorimetry,
+                bit_depth: 8,
+            };
+            let cpu_meta = superiorteams_media_core::frame::VideoFrameMetadata {
+                sequence: meta.sequence,
+                timestamp_ns: meta.timestamp_ns,
+                clock_domain: meta.clock_domain,
+                format: cpu_format,
+            };
+            let cpu_frame = VideoFrame::from_cpu(cpu_meta, Arc::<[u8]>::from(bgra_bytes))
+                .map_err(|e| VideoIoError::Adapter(e.to_string()))?;
+            let processed = processor
+                .process(cpu_frame)
+                .map_err(|e| VideoIoError::Adapter(e.to_string()))?;
+            if let Some(processed_bytes) = processed.cpu_bytes() {
+                bgra_bytes_to_core_video_frame(
+                    processed_bytes,
+                    preview.width as usize,
+                    preview.height as usize,
+                    meta.sequence,
+                    meta.timestamp_ns,
+                )?
+            } else {
+                frame.clone()
+            }
+        } else if let Some(metal) = self.metal_bgra.as_mut() {
             let matte = if self.background_blur || self.background_image.is_some() {
                 let result = metal.person_segmenter.as_mut().map_or_else(
                     || Err("Vision person segmenter is unavailable".to_owned()),
@@ -888,6 +939,14 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
             .finish()
             .map_err(|error| VideoIoError::Adapter(error.to_string()))
     }
+
+    fn set_video_processor(
+        &mut self,
+        processor: Option<Box<dyn superiorteams_media_core::processing::VideoProcessor>>,
+    ) -> Result<(), VideoIoError> {
+        self.video_processor = processor;
+        Ok(())
+    }
 }
 
 struct MacRealtimeDecoder(MacVideoDecoder);
@@ -939,13 +998,24 @@ impl VideoPreviewProcessor for MacRealtimePreviewProcessor {
         frame: &VideoFrame,
         settings: VideoProcessingSettings,
     ) -> Result<VideoPreviewFrame, VideoIoError> {
-        if settings == VideoProcessingSettings::default() && self.background_image.is_none() {
-            return NativePlatformAdapters.copy_for_preview(frame);
-        }
         let dimensions = (
             frame.metadata().format.width,
             frame.metadata().format.height,
         );
+        if dimensions.0 == 0 || dimensions.1 == 0 {
+            return Err(VideoIoError::InvalidRequest(
+                "preview dimensions must be positive".into(),
+            ));
+        }
+        if video_preview_pixels(dimensions.0, dimensions.1).is_none() {
+            return Err(VideoIoError::InvalidRequest(format!(
+                "preview dimensions {}x{} exceed the {MAX_VIDEO_PREVIEW_PIXELS} pixel preview limit",
+                dimensions.0, dimensions.1
+            )));
+        }
+        if settings == VideoProcessingSettings::default() && self.background_image.is_none() {
+            return NativePlatformAdapters.copy_for_preview(frame);
+        }
         if self.dimensions != Some(dimensions) {
             self.output_pool = Some(
                 MacCoreVideoOutputPool::new_bgra(dimensions.0, dimensions.1, 3)
@@ -1251,6 +1321,7 @@ impl VideoIoPort for NativePlatformAdapters {
             background_effect_retry_after: None,
             latest_processed_frame: None,
             background_image: None,
+            video_processor: None,
         }))
     }
 
@@ -1413,4 +1484,110 @@ impl PermissionPort<MicrophoneAccess> for NativePlatformAdapters {
     fn request_permission(&self, _: MicrophoneAccess) -> Result<Self::Decision, Self::Error> {
         request_microphone_access()
     }
+}
+
+fn preview_to_bgra_bytes(
+    preview: &superiorteams_media_application::ports::video_io::VideoPreviewFrame,
+) -> Result<Vec<u8>, VideoIoError> {
+    use superiorteams_media_application::ports::video_io::VideoPreviewPixelFormat;
+    match preview.format {
+        VideoPreviewPixelFormat::Bgra8 => Ok(preview.pixels.clone()),
+        VideoPreviewPixelFormat::I420 => {
+            let w = preview.width as usize;
+            let h = preview.height as usize;
+            let y_len = w * h;
+            let uv_w = preview.chroma_width as usize;
+            let uv_h = preview.chroma_height as usize;
+            let u_len = uv_w * uv_h;
+            if preview.pixels.len() < y_len + u_len * 2 {
+                return Err(VideoIoError::Adapter("truncated I420 preview frame".into()));
+            }
+            let y_plane = &preview.pixels[..y_len];
+            let u_plane = &preview.pixels[y_len..y_len + u_len];
+            let v_plane = &preview.pixels[y_len + u_len..y_len + u_len * 2];
+            let mut bgra = vec![0u8; y_len * 4];
+            for row in 0..h {
+                for col in 0..w {
+                    let y = y_plane[row * w + col] as f32 - 16.0;
+                    let u = u_plane[(row / 2) * uv_w + (col / 2)] as f32 - 128.0;
+                    let v = v_plane[(row / 2) * uv_w + (col / 2)] as f32 - 128.0;
+                    let r = (1.164_f32 * y + 1.596_f32 * v).round().clamp(0.0, 255.0) as u8;
+                    let g = (1.164_f32 * y - 0.392_f32 * u - 0.813_f32 * v)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = (1.164_f32 * y + 2.017_f32 * u).round().clamp(0.0, 255.0) as u8;
+                    let off = (row * w + col) * 4;
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = 255;
+                }
+            }
+            Ok(bgra)
+        }
+    }
+}
+
+fn bgra_bytes_to_core_video_frame(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    sequence: u64,
+    timestamp_ns: u64,
+) -> Result<VideoFrame, VideoIoError> {
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::{
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+    };
+    use std::ptr::{self, NonNull};
+
+    let mut raw_pb: *mut CVPixelBuffer = ptr::null_mut();
+    // SAFETY: Valid out-pointer and standard BGRA8 CoreVideo pixel buffer dimensions.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            None,
+            NonNull::from(&mut raw_pb),
+        )
+    };
+    if status != kCVReturnSuccess || raw_pb.is_null() {
+        return Err(VideoIoError::Adapter(format!(
+            "CVPixelBufferCreate failed with status {status}"
+        )));
+    }
+    // SAFETY: `CVPixelBufferCreate` returned a +1 retained pixel buffer.
+    let pixel_buffer = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw_pb)) };
+    let lock = unsafe { CVPixelBufferLockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags(0)) };
+    if lock != kCVReturnSuccess {
+        return Err(VideoIoError::Adapter(format!(
+            "CVPixelBufferLockBaseAddress failed with status {lock}"
+        )));
+    }
+    let base = CVPixelBufferGetBaseAddress(&pixel_buffer) as *mut u8;
+    let dst_stride = CVPixelBufferGetBytesPerRow(&pixel_buffer);
+    let row_bytes = width * 4;
+    if !base.is_null() && dst_stride >= row_bytes && bgra.len() >= row_bytes * height {
+        for y in 0..height {
+            // SAFETY: Locked buffer holds `height * dst_stride` bytes.
+            let dst_row =
+                unsafe { std::slice::from_raw_parts_mut(base.add(y * dst_stride), row_bytes) };
+            dst_row.copy_from_slice(&bgra[y * row_bytes..(y + 1) * row_bytes]);
+        }
+    }
+    unsafe {
+        CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags(0));
+    }
+    crate::macos::wrap_core_video_pixel_buffer(
+        pixel_buffer,
+        "external-video-processor-output",
+        "macos-video-processor",
+        sequence,
+        timestamp_ns,
+    )
+    .map_err(|error| VideoIoError::Adapter(format!("failed to wrap processed frame: {error:?}")))
 }

@@ -42,13 +42,12 @@ use crate::ui::{
     },
     i18n::{Locale, tr},
     meeting::{
-        AudioMode, CameraPreviewState, MediaDevice, MeetingLive, MeetingLiveAction,
-        MeetingParticipant, MeetingPrejoin, MeetingPrejoinAction, MeetingView, MeetingViewAction,
+        AudioMode, CameraPreviewState, MediaDevice, MeetingLiveAction, MeetingParticipant,
+        MeetingPrejoinAction, MeetingView, MeetingViewAction,
     },
     navigation::{
         AccountMenuIntent, AccountMenuPage, AccountMenuView, AppRailView, AppTopBarView,
-        NavigationIntent, NavigationTarget, TopBarIntent, localized_presence_label,
-        normalize_presence,
+        NavigationIntent, NavigationTarget, TopBarIntent,
     },
     search::{
         ChannelSearchResult, ConversationSearchResult, DirectoryPersonDialog,
@@ -276,8 +275,8 @@ pub struct AppRoot {
     startup_window_hidden: bool,
     startup_window_bounds: Option<Bounds<gpui::Pixels>>,
     authentication_window_bounds: Option<Bounds<gpui::Pixels>>,
-    meeting_prejoin_window: Option<WindowHandle<MeetingPrejoin>>,
-    live_meeting_window: Option<WindowHandle<MeetingLive>>,
+    meeting_prejoin_window: Option<WindowHandle<MeetingView>>,
+    live_meeting_window: Option<WindowHandle<MeetingView>>,
     authentication_window: Option<WindowHandle<AuthenticationWindow>>,
     login_browser_window: Option<WindowHandle<LoginBrowserWindow>>,
     detached_chat_windows: HashMap<String, DetachedChatWindow>,
@@ -369,37 +368,35 @@ struct BackendSnapshot {
     meeting_busy: bool,
 }
 
-// Match the largest software-decoded frame while also accepting portrait layouts.
-const MAX_MEETING_PREVIEW_PIXELS: usize = 3840 * 2160;
-
 fn meeting_preview_pixels(width: u32, height: u32) -> Option<usize> {
-    let pixels = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?;
-    (1..=MAX_MEETING_PREVIEW_PIXELS)
-        .contains(&pixels)
-        .then_some(pixels)
+    superiorteams_media_engine::video_preview_pixels(width, height)
 }
 
 pub(crate) fn meeting_video_to_render_image(
     frame: Arc<crate::application::meeting_call::MeetingVideoFrame>,
 ) -> Option<Arc<gpui::RenderImage>> {
-    native_video_preview_to_render_image(frame.preview.clone())
+    match Arc::try_unwrap(frame) {
+        Ok(owned) => native_video_preview_to_render_image(owned.preview),
+        Err(shared) => native_video_preview_ref_to_render_image(&shared.preview),
+    }
 }
 
 fn i420_video_preview_to_render_image(
-    frame: superiorteams_media_engine::VideoPreviewFrame,
+    frame: &superiorteams_media_engine::VideoPreviewFrame,
 ) -> Option<Arc<gpui::RenderImage>> {
+    if frame.format != superiorteams_media_engine::VideoPreviewPixelFormat::I420 {
+        return None;
+    }
+    let expected_len = frame.expected_byte_len()?;
+    if frame.pixels.len() != expected_len {
+        return None;
+    }
     let width = usize::try_from(frame.width).ok()?;
     let height = usize::try_from(frame.height).ok()?;
     let y_len = meeting_preview_pixels(frame.width, frame.height)?;
-    let chroma_width = width.div_ceil(2);
-    let chroma_height = height.div_ceil(2);
+    let chroma_width = usize::try_from(frame.chroma_width).ok()?;
+    let chroma_height = usize::try_from(frame.chroma_height).ok()?;
     let chroma_len = chroma_width.checked_mul(chroma_height)?;
-    let expected_len = y_len.checked_add(chroma_len.checked_mul(2)?)?;
-    if frame.pixels.len() < expected_len {
-        return None;
-    }
     let output_len = y_len.checked_mul(4)?;
     let mut bgra = vec![0; output_len];
     let (y_plane, chroma) = frame.pixels.split_at(y_len);
@@ -418,9 +415,7 @@ fn i420_video_preview_to_render_image(
         }
     }
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, bgra)?;
-    Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-        buffer,
-    )])))
+    video_preview_to_render_image(buffer)
 }
 
 /// Encapsula um quadro de preview da câmera cujos bytes já estão em BGRA,
@@ -428,32 +423,48 @@ fn i420_video_preview_to_render_image(
 pub(crate) fn video_preview_to_render_image(
     frame: image::RgbaImage,
 ) -> Option<Arc<gpui::RenderImage>> {
+    let pixels = meeting_preview_pixels(frame.width(), frame.height())?;
+    if frame.as_raw().len() != pixels.checked_mul(4)? {
+        return None;
+    }
     Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
         frame,
     )])))
 }
 
+fn native_video_preview_ref_to_render_image(
+    frame: &superiorteams_media_engine::VideoPreviewFrame,
+) -> Option<Arc<gpui::RenderImage>> {
+    let expected_len = frame.expected_byte_len()?;
+    if frame.pixels.len() != expected_len {
+        return None;
+    }
+    match frame.format {
+        superiorteams_media_engine::VideoPreviewPixelFormat::Bgra8 => {
+            let image =
+                image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())?;
+            video_preview_to_render_image(image)
+        }
+        superiorteams_media_engine::VideoPreviewPixelFormat::I420 => {
+            i420_video_preview_to_render_image(frame)
+        }
+    }
+}
+
 pub(crate) fn native_video_preview_to_render_image(
     frame: superiorteams_media_engine::VideoPreviewFrame,
 ) -> Option<Arc<gpui::RenderImage>> {
+    let expected_len = frame.expected_byte_len()?;
+    if frame.pixels.len() != expected_len {
+        return None;
+    }
     match frame.format {
         superiorteams_media_engine::VideoPreviewPixelFormat::Bgra8 => {
-            let pixels = meeting_preview_pixels(frame.width, frame.height)?;
-            if frame.pixels.len() != pixels.checked_mul(4)? {
-                return None;
-            }
             let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)?;
             video_preview_to_render_image(image)
         }
         superiorteams_media_engine::VideoPreviewPixelFormat::I420 => {
-            let width = usize::try_from(frame.width).ok()?;
-            let height = usize::try_from(frame.height).ok()?;
-            let chroma_width = usize::try_from(frame.chroma_width).ok()?;
-            let chroma_height = usize::try_from(frame.chroma_height).ok()?;
-            if chroma_width != width.div_ceil(2) || chroma_height != height.div_ceil(2) {
-                return None;
-            }
-            i420_video_preview_to_render_image(frame)
+            i420_video_preview_to_render_image(&frame)
         }
     }
 }
@@ -922,5 +933,19 @@ pub fn open_app_window(cx: &mut gpui::App) {
     cx.set_global(AppRootGlobal {
         _root: root.clone(),
     });
-    let _ = root.update(cx, move |root, cx| root.start(backend_updates, intents, cx));
+    root.update(cx, move |root, cx| {
+        cx.on_app_quit(|root, _| {
+            let pending = Pin::new(&mut root.backend)
+                .rust_mut()
+                .pending_chat_selection_save
+                .take();
+            async move {
+                if let Some(pending) = pending {
+                    let _ = pending.await;
+                }
+            }
+        })
+        .detach();
+        root.start(backend_updates, intents, cx);
+    });
 }

@@ -42,6 +42,7 @@ impl StartupData {
         crate::startup_trace::event("database_ready", startup_generation, &operation, "");
         database.save_current_user_id(profile.id.clone()).await?;
         database.save_current_user_profile(profile.clone()).await?;
+        database.clear_local_read_overrides().await?;
 
         let cached_conversation_count = database.count_visible_conversations().await?;
         if crate::startup_trace::enabled() {
@@ -139,58 +140,74 @@ impl StartupData {
         // Fotos e presença já persistidas entram no primeiro publish, como
         // o cache JS do Tauri: a lista abre com imagens, sem esperar a rede.
         // Leituras locais indexadas (lote IN), sem round-trip por usuário.
-        let all_avatar_ids =
+        let mut all_avatar_ids =
             crate::infrastructure::remote::teams::chat_avatar_ids_all(&conversations);
-        let mut cached_photos = database
+        let current_user_photo_id =
+            crate::infrastructure::remote::teams::profile_photo_key(&profile.id);
+        if uuid::Uuid::parse_str(&current_user_photo_id).is_ok()
+            && !all_avatar_ids.contains(&current_user_photo_id)
+        {
+            all_avatar_ids.push(current_user_photo_id.clone());
+        }
+        let cached_photos = database
             .cached_profile_photos(all_avatar_ids)
             .await
             .unwrap_or_default();
-        // GetMe do splash: se o banco não tem a foto do usuário logado, busca
-        // agora com timeout curto e persiste. Não falha o bootstrap.
-        let current_photo_key =
-            crate::infrastructure::remote::teams::profile_photo_key(&profile.id);
-        let current_photo_missing = cached_photos
-            .get(&current_photo_key)
-            .and_then(|photo| photo.as_ref())
-            .is_none();
-        if current_photo_missing {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), self.current_user_photo())
-                .await
-            {
-                Ok(Ok(Some(photo))) => {
-                    eprintln!("[chat-avatar] bootstrap splash photo resolved");
-                    let _ = database
-                        .save_profile_photos(
-                            [(current_photo_key.clone(), Some(photo.clone()))]
-                                .into_iter()
-                                .collect(),
-                        )
-                        .await;
-                    cached_photos.insert(current_photo_key, Some(photo));
-                }
-                Ok(Ok(None)) => {
-                    eprintln!("[chat-avatar] bootstrap splash photo absent remotely");
-                }
-                Ok(Err(error)) => {
-                    eprintln!(
-                        "[chat-avatar] bootstrap splash photo failed: {}",
-                        error.code
-                    );
-                }
-                Err(_) => {
-                    eprintln!("[chat-avatar] bootstrap splash photo timed out");
-                }
-            }
-        }
+        // O bootstrap local não consulta a rede para resolver a foto do
+        // usuário. A hidratação remota acontece em background assim que o ID
+        // da conta está disponível, sem segurar a abertura da Chat List.
         let presence_ids =
             crate::infrastructure::remote::teams::chat_presence_ids_with_current_user(
                 &conversations,
                 Some(profile.id.as_str()),
             );
         let cached_presence = database
-            .cached_presence(presence_ids, 300_000)
+            .cached_presence(
+                presence_ids,
+                crate::infrastructure::local::database::PRESENCE_DISPLAY_MAX_AGE_MS,
+            )
             .await
             .unwrap_or_default();
+        let fresh_after = (chrono::Utc::now().timestamp_millis().max(0) as u64)
+            .saturating_sub(crate::infrastructure::local::database::PRESENCE_FRESH_MAX_AGE_MS);
+        let fresh_ids = cached_presence
+            .iter()
+            .filter(|row| {
+                row.observed_at >= fresh_after
+                    && crate::infrastructure::remote::teams_presence::is_known_availability(
+                        &row.availability,
+                    )
+            })
+            .map(|row| row.user_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        // The account and direct chats have badges. Group mosaics do not need
+        // presence to render. Bound the splash to one batch of badge identities.
+        let mut seen = std::collections::HashSet::new();
+        let initial_presence_refresh_ids = std::iter::once(current_user_photo_id)
+            .chain(
+                conversations
+                    .iter()
+                    .filter(|chat| chat.chat_type == "oneOnOne")
+                    .filter_map(|chat| chat.avatar_members.first())
+                    .map(|member| {
+                        crate::infrastructure::remote::teams::profile_photo_key(&member.user_id)
+                    }),
+            )
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !fresh_ids.contains(id.as_str()))
+            .filter(|id| seen.insert(id.clone()))
+            .take(crate::infrastructure::remote::teams_presence::MAX_LOOKUP_IDS)
+            .collect::<Vec<_>>();
+        crate::startup_trace::event(
+            "local_presence_hydrated",
+            startup_generation,
+            &operation,
+            &format!(
+                "cached={} fresh={} initial_refresh={}",
+                cached_presence.len(),
+                fresh_ids.len(),
+                initial_presence_refresh_ids.len(),
+            ),
+        );
         let section_json = serde_json::to_string(&chat_sections).unwrap_or_else(|_| "[]".into());
         let (section_count, favorite_members, conversation_members, custom_members) =
             crate::startup_trace::section_counts(&section_json);
@@ -215,12 +232,21 @@ impl StartupData {
         let saved_chat_id = database.last_selected_chat_id().await?;
         if let Some(saved_id) = saved_chat_id.as_deref()
             && !conversations.iter().any(|chat| chat.id == saved_id)
-            && let Some(saved_chat) = database.conversation_by_id(saved_id.to_owned()).await?
         {
-            conversations.push(saved_chat);
+            conversations.extend(
+                database.conversations_for_ids(vec![saved_id.to_owned()]).await?,
+            );
         }
         let local_snapshot_ready = !conversations.is_empty() || !chat_sections.is_empty();
-        let selected_chat_id = choose_startup_chat_id(&conversations, saved_chat_id.as_deref());
+        let saved_self_chat = saved_chat_id.as_deref() == Some("48:notes")
+            && chat_sections.iter().any(|section| {
+                section.chat_ids.iter().any(|chat_id| chat_id == "48:notes")
+            });
+        let selected_chat_id = if saved_self_chat {
+            saved_chat_id
+        } else {
+            choose_startup_chat_id(&conversations, saved_chat_id.as_deref())
+        };
         let (initial_messages, initial_messages_has_more_older) = match selected_chat_id.as_ref() {
             Some(chat_id) => {
                 crate::startup_trace::event(
@@ -319,6 +345,7 @@ impl StartupData {
             profiles_json,
             custom_avatars_json,
             presence_updates_json,
+            initial_presence_refresh_ids,
             current_user_photo,
         })
     }

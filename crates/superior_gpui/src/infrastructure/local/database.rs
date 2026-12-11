@@ -41,12 +41,15 @@ pub struct CachedPresence {
     pub observed_at: u64,
 }
 
+pub const PRESENCE_DISPLAY_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+pub const PRESENCE_FRESH_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+
 #[derive(Clone)]
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
 }
 
-const LOCAL_SCHEMA_VERSION: i64 = 3;
+const LOCAL_SCHEMA_VERSION: i64 = 4;
 const LOCALLY_CLEARED_CHAT_HISTORIES_KEY: &str = "locally_cleared_chat_histories";
 
 const CONVERSATION_SELECT_COLUMNS: &str = r#"
@@ -73,7 +76,8 @@ const CONVERSATION_SELECT_COLUMNS: &str = r#"
           )
     ) THEN 1 ELSE 0 END AS is_active_meeting,
     COALESCE((SELECT preference.is_muted FROM conversation_preferences preference
-              WHERE preference.chat_id=c.id),0) AS is_muted
+              WHERE preference.chat_id=c.id),0) AS is_muted,
+    c.avatar_photo_metadata_known
 "#;
 
 fn conversation_select_sql(where_clause: &str) -> String {
@@ -91,6 +95,7 @@ fn conversation_from_row(row: &Row) -> Result<Conversation, DatabaseError> {
         avatar_members: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
         has_custom_avatar: row.get::<_, i64>(7)? != 0,
         avatar_photo_ref: row.get(8)?,
+        avatar_photo_metadata_known: row.get::<_, i64>(13)? != 0,
         effective_activity_at: row.get(9)?,
         catalog_order: row.get(10)?,
         is_active_meeting: Some(row.get::<_, i64>(11)? != 0),
@@ -391,6 +396,17 @@ fn advance_sidebar_activity(
         let target = match message.delivery_state.as_str() {
             "sent" | "deleted" if !message.id.starts_with("local:") => &mut latest_participant,
             "system"
+                if message
+                    .content
+                    .meeting_event
+                    .as_ref()
+                    .and_then(|event| event.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("memberJoined") =>
+            {
+                &mut latest_participant
+            }
+            "system"
                 if !message.content.meeting_event.as_ref().is_some_and(|event| {
                     matches!(
                         event.get("kind").and_then(serde_json::Value::as_str),
@@ -492,7 +508,9 @@ fn merge_conversation_preview(
                 && !message.sender_name.eq_ignore_ascii_case("Microsoft Teams"))
             || fallback_sender_name.is_some();
         let preview = message.sidebar_preview_with_group_sender(is_group, fallback_sender_name);
-        if has_sidebar_preview_content(&preview) && (!is_group || sender_name_known) {
+        if has_sidebar_preview_content(&preview)
+            && (!is_group || sender_name_known || message.delivery_state == "system")
+        {
             candidates.push((Some(message.created_at.clone()), preview, 3));
         }
     }
@@ -587,7 +605,9 @@ fn reconcile_non_moving_roster_event(
             || (!message.sender_name.trim().is_empty()
                 && !message.sender_name.eq_ignore_ascii_case("Microsoft Teams"))
             || fallback_sender_name.is_some();
-        if has_sidebar_preview_content(&preview) && (!is_group || sender_name_known) {
+        if has_sidebar_preview_content(&preview)
+            && (!is_group || sender_name_known || message.delivery_state == "system")
+        {
             candidates.push((Some(message.created_at.clone()), preview, 3));
         }
     }
@@ -810,6 +830,7 @@ mod qt_migration_tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             }])
@@ -872,6 +893,7 @@ mod qt_migration_tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             })
@@ -929,6 +951,7 @@ mod qt_migration_tests {
             muted: false,
             avatar_members: vec![],
             has_custom_avatar: false,
+            avatar_photo_metadata_known: false,
             avatar_photo_ref: None,
             activity_moves_chat: None,
         };
@@ -1110,6 +1133,7 @@ mod qt_migration_tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             }])
@@ -1154,6 +1178,7 @@ mod qt_migration_tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             }])

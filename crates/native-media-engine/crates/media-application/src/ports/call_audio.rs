@@ -1,6 +1,8 @@
 //! Encoded speech and playout at the boundary of the standalone media engine.
 
-use std::sync::mpsc::Receiver;
+use std::sync::{Arc, mpsc::Receiver};
+
+use superiorteams_media_core::processing::{AudioProcessor, AudioRenderReferenceSink};
 
 pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const OPUS_CALL_FRAME_SAMPLES: u32 = OPUS_CLOCK_HZ / 50;
@@ -71,12 +73,30 @@ pub trait VoiceCapture {
     fn set_system_audio_mix(&mut self, _enabled: bool) -> Result<(), CallAudioError> {
         Err(CallAudioError::Unavailable)
     }
+
+    /// Registers an external [`AudioProcessor`] (e.g. from `native-media-effects`)
+    /// to process captured microphone frames before encoding.
+    fn set_audio_processor(
+        &mut self,
+        _processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<(), CallAudioError> {
+        Err(CallAudioError::Unavailable)
+    }
 }
 
 pub trait VoicePlayback {
     /// Accepts an Opus access unit. Under pressure the adapter may discard
     /// audio after decoding, keeping its codec state and latency bounded.
     fn play_opus(&mut self, input: &[u8]) -> Result<(), CallAudioError>;
+
+    /// Registers an [`AudioRenderReferenceSink`] notified when decoded playback
+    /// audio is rendered to speakers, enabling far-end AEC reference.
+    fn set_render_reference_sink(
+        &mut self,
+        _sink: Option<Arc<dyn AudioRenderReferenceSink>>,
+    ) -> Result<(), CallAudioError> {
+        Err(CallAudioError::Unavailable)
+    }
 }
 
 /// An outbound media port. The host handles packet transport and identity.

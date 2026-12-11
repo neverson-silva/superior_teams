@@ -26,8 +26,9 @@ use crate::{
         chat_section::{ChatSection, SectionChange, SectionKind},
         meeting::InstantMeeting,
         message::{
-            ChatMember, ChatUnreadState, Conversation, ConversationParticipant, Message,
-            MessageReaction, ReactionPerson, same_user,
+            ChatMember, ChatMessageSearchPage, ChatMessageSearchResult, ChatUnreadState,
+            Conversation, ConversationParticipant, Message, MessageReaction, ReactionPerson,
+            same_user,
         },
         message_content::{
             ImageSource, MAX_MESSAGE_IMAGE_BYTES, MessageBlock, MessageContent, OutgoingBlock,
@@ -119,6 +120,7 @@ pub struct StartupBootstrap {
     pub profiles_json: String,
     pub custom_avatars_json: String,
     pub presence_updates_json: String,
+    pub initial_presence_refresh_ids: Vec<String>,
     pub current_user_photo: String,
 }
 

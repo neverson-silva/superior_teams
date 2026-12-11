@@ -4,6 +4,19 @@ use serde::{Deserialize, Serialize};
 // Stable presentation tokens keep persisted previews locale-neutral. QML
 // resolves these tokens against the active MessageCatalog at render time.
 pub const DELETED_MESSAGE_LABEL: &str = "⟪i18n:chat-preview.deleted⟫";
+pub(crate) const MEETING_MEMBER_JOINED_LABEL: &str = "⟪i18n:chat-preview.meetingMemberJoined⟫";
+
+pub(crate) fn is_meeting_chat_id(id: &str) -> bool {
+    id.get(.."19:meeting_".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("19:meeting_"))
+}
+
+pub(crate) fn is_meeting_join_activity(message_type: &str) -> bool {
+    matches!(
+        message_type,
+        "ThreadActivity/AddMember" | "ThreadActivity/MemberJoined"
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +46,11 @@ pub struct Conversation {
     pub avatar_members: Vec<ConversationParticipant>,
     #[serde(default)]
     pub has_custom_avatar: bool,
+    /// Whether the provider supplied authoritative group-photo metadata.
+    /// Graph's chat catalog omits this field, so those rows must be resolved
+    /// lazily through ChatSvc before treating a participant mosaic as final.
+    #[serde(default)]
+    pub avatar_photo_metadata_known: bool,
     #[serde(default, skip_serializing)]
     pub avatar_photo_ref: Option<String>,
     /// ChatSvc roster events such as leaving/removing a member or renaming a
@@ -173,8 +191,8 @@ impl Message {
             };
         }
         let body = self.content.sidebar_preview_body(&self.body);
-        if body.is_empty() {
-            return String::new();
+        if body.is_empty() || self.delivery_state == "system" {
+            return body;
         }
         if self.is_mine {
             format!("⟪i18n:chat-preview.you⟫: {body}")

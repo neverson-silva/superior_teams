@@ -175,7 +175,9 @@ impl AppRoot {
         let trace_enabled = crate::startup_trace::enabled();
         let chrome_changed = self.last_chrome_synced != Some((self.theme, self.locale, self.page));
         let state = self.backend_snapshot();
-        self.sync_detached_chat_session((state.startup_generation, state.auth_state), cx);
+        let session = (state.startup_generation, state.auth_state);
+        let same_session = self.detached_chat_session == Some(session);
+        self.sync_detached_chat_session(session, cx);
         let auth_state_changed = self.last_auth_state != state.auth_state;
         self.last_auth_state = state.auth_state;
         if auth_state_changed {
@@ -191,9 +193,8 @@ impl AppRoot {
         }
         self.screen = match state.auth_state {
             AUTH_ANONYMOUS | AUTH_ERROR => WindowScreen::Authentication,
-            AUTHENTICATED if state.startup_ready && !self.splash_finished => WindowScreen::Splash,
-            AUTHENTICATED if state.startup_ready => WindowScreen::Main,
-            AUTH_CHECKING => WindowScreen::Splash,
+            AUTHENTICATED if state.startup_ready && self.splash_finished => WindowScreen::Main,
+            AUTH_CHECKING | AUTHENTICATED => WindowScreen::Splash,
             _ => WindowScreen::Authentication,
         };
 
@@ -251,7 +252,7 @@ impl AppRoot {
                 if auth_state_changed {
                     self.close_authentication_window(cx);
                 }
-                if self.splash_finished {
+                if state.startup_ready && self.splash_finished {
                     if !self.main_window_presented {
                         self.open_main_window(cx);
                     }
@@ -446,7 +447,7 @@ impl AppRoot {
         // avoids keeping a second serialized cache or copying it on other syncs.
         let backend = Pin::new(&mut self.backend).rust_mut();
         let profile_updates = std::mem::take(&mut backend.chat_profiles_json);
-        let presence_updates = std::mem::take(&mut backend.chat_presence_updates_json);
+        let presence_updates = std::mem::take(&mut backend.chat_presence_updates);
         let custom_avatar_updates = std::mem::take(&mut backend.chat_custom_avatars_json);
         let roster_update = std::mem::take(&mut backend.chat_avatar_members_json);
         let avatar_roster: Value = if roster_update.is_empty() {
@@ -474,8 +475,10 @@ impl AppRoot {
                 // when section hydration completes), so retain rows it does
                 // not contain. Drop rows now covered by the new snapshot to
                 // avoid holding duplicate summary models after catalog preload.
-                self.chat_catalog
-                    .replace_base(state.conversations_json.as_ref());
+                self.chat_catalog.replace_base_preserving_selection(
+                    state.conversations_json.as_ref(),
+                    if same_session { &state.selected_chat_id } else { "" },
+                );
             }
             if next_page_changed {
                 self.chat_catalog
@@ -536,45 +539,23 @@ impl AppRoot {
         }
         let catalog_projection = catalog_rows_changed.then(|| self.chat_catalog.models().to_vec());
         let section_projection = sections_changed.then(|| self.projected_sections.clone());
-        // Qt `AppWindow.qml::applyBackendConversations`: when the backend
-        // selection is not in the catalog, keep the row matching the current
-        // title, otherwise take the first sectioned row, and apply it through
-        // the existing `select_chat`. Apply that id to the view below now;
-        // keep this snapshot's messages keyed to its original selection so
-        // the old timeline cannot replace the newly selected conversation.
+        // The backend restores the saved chat by ID. A partial catalog can
+        // arrive before that row, so only choose a default for an empty selection.
         let auto_selected_chat_id = if state.auth_state == AUTHENTICATED
-            && (catalog_changed || state.selected_chat_id.is_empty())
-            && !self.chat_catalog.contains(&state.selected_chat_id)
+            && state.selected_chat_id.is_empty()
+            && !self.chat.read(cx).selected_chat_id().starts_with("local:")
         {
-            let view = self.chat.read(cx);
-            let view_selected_chat_id = view.selected_chat_id();
-            if view_selected_chat_id.starts_with("local:") {
-                None
-            } else {
-                let current_title = view.selected_chat_title();
-                self.chat_catalog
-                    .find_by_title(current_title)
-                    .map(|chat| chat.chat_id.clone())
-                    .or_else(|| {
-                        first_sectioned_chat_id(
-                            self.chat_catalog.models(),
-                            &self.projected_sections,
-                        )
-                    })
-            }
+            first_sectioned_chat_id(self.chat_catalog.models(), &self.projected_sections)
         } else {
             None
         };
-        // Qt selects the fallback row as part of applying the conversation
-        // catalog. `select_chat` updates the backend synchronously, but this
-        // snapshot still contains the previous selected id, so carry the
-        // effective id into the view during this same sync as well.
+        // Apply the restored selection to this snapshot and preserve its unread state.
         let effective_selected_chat_id = auto_selected_chat_id
             .as_deref()
             .unwrap_or(&state.selected_chat_id)
             .to_owned();
         if let Some(chat_id) = auto_selected_chat_id {
-            Pin::new(&mut self.backend).select_chat(chat_id);
+            Pin::new(&mut self.backend).restore_chat_selection(chat_id);
         }
         let messages_changed = arc_str_changed(&state.messages_json, &self.last_messages_json)
             || state.selected_chat_id != self.last_messages_selected_chat_id;
@@ -615,8 +596,8 @@ impl AppRoot {
             if chat_profiles_changed {
                 self.chat_profile_cache.merge(&profile_updates, false);
             }
-            if chat_presence_updates_changed {
-                profile_entries_evicted = self.chat_profile_cache.merge(&presence_updates, true);
+            for update in &presence_updates {
+                profile_entries_evicted |= self.chat_profile_cache.merge(update, true);
             }
             if chat_custom_avatars_changed || chat_avatar_members_changed {
                 self.chat_profile_cache
@@ -644,6 +625,7 @@ impl AppRoot {
                 "\"profileId\"",
                 "\"avatarPhotoRef\"",
                 "\"hasCustomAvatar\"",
+                "\"avatarPhotoMetadataKnown\"",
             ]
             .into_iter()
             .any(|field| state.chat_sync_updates_json.contains(field));
@@ -1132,27 +1114,12 @@ impl AppRoot {
         let signed_in = state.auth_state == AUTHENTICATED;
         let account_state: Value =
             serde_json::from_str(&state.account_presence_json).unwrap_or(Value::Null);
-        let account_presence =
-            if signed_in && !string(&account_state, "availability").trim().is_empty() {
-                normalize_presence(
-                    &string(&account_state, "availability"),
-                    &string(&account_state, "activity"),
-                    account_state
-                        .get("outOfOffice")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
-            } else if signed_in {
-                current_user_presence.clone()
-            } else {
-                "unknown".to_owned()
-            };
-        let account_presence_label = localized_presence_label(locale, &account_presence);
         let account_email = value_string(&current_profile, &["mail", "userPrincipalName"]);
         let account_status_message = string(&account_state, "statusMessage");
         let action_revision_changed =
             state.account_action_revision != self.last_account_action_revision;
-        let account_changed = current_user_profile_changed
+        let account_changed = chat_auth_state_changed
+            || current_user_profile_changed
             || current_user_photo_changed
             || arc_str_changed(
                 &state.account_presence_json,
@@ -1161,11 +1128,9 @@ impl AppRoot {
             || arc_str_changed(&state.account_action_issue, &self.last_account_action_issue)
             || state.account_action_busy != self.last_account_action_busy
             || action_revision_changed;
-        let close_after_action = action_revision_changed
-            && !matches!(
-                self.account_action_page,
-                Some(AccountMenuPage::StatusMessage)
-            );
+        let completed_page = action_revision_changed
+            .then(|| self.account_action_page.take())
+            .flatten();
         self.last_account_action_revision = state.account_action_revision;
         sync_arc_str(
             &mut self.last_account_action_issue,
@@ -1178,6 +1143,7 @@ impl AppRoot {
         );
         self.account_menu.update(cx, |view, cx| {
             view.set_theme_locale(theme, locale, cx);
+            view.set_presence(&current_user_presence, cx);
             view.set_busy(state.account_action_busy, cx);
             view.set_issue(
                 localize_backend_text(locale, &state.account_action_issue).to_string(),
@@ -1188,25 +1154,20 @@ impl AppRoot {
                     current_user_name.clone(),
                     account_email,
                     if signed_in { photo } else { "" },
-                    account_presence,
-                    account_presence_label,
                     account_status_message,
                     signed_in,
                     cx,
                 );
-                if action_revision_changed {
-                    if close_after_action {
-                        view.close(cx);
-                    } else {
-                        view.mark_saved(cx);
-                    }
-                }
                 cx.notify();
             }
+            match completed_page {
+                Some(AccountMenuPage::StatusMessage) => view.mark_saved(cx),
+                Some(_) => view.close(cx),
+                None => {}
+            }
         });
-        if close_after_action {
+        if completed_page == Some(AccountMenuPage::WorkLocation) {
             self.account_profile_open = false;
-            self.account_action_page = None;
         }
         sync_arc_str(&mut self.last_profile_json, &state.profile_json);
         if profile_changed || chrome_changed {

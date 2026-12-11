@@ -140,8 +140,10 @@ impl AppRoot {
                     duration,
                 } => {
                     let page = self.account_menu.read(cx).page();
-                    self.account_action_page = Some(page);
-                    Pin::new(&mut self.backend).set_account_presence(availability, duration);
+                    if Pin::new(&mut self.backend).set_account_presence(availability, duration) {
+                        self.account_action_page = Some(page);
+                    }
+                    self.sync_backend(cx);
                 }
                 AccountMenuIntent::SetWorkLocation { location } => {
                     self.account_action_page = Some(AccountMenuPage::WorkLocation);

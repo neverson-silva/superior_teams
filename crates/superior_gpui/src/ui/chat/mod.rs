@@ -147,6 +147,7 @@ pub struct ConversationViewModel {
     pub draft: bool,
     pub section_id: String,
     pub has_custom_avatar: bool,
+    pub avatar_photo_metadata_known: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2935,10 +2936,8 @@ impl ChatView {
                     || chat.preview.to_lowercase().contains(&search)
                     || chat.typing_names.to_lowercase().contains(&search);
                 let matches_filter = match self.filter {
-                    ChatFilter::Chats => !chat.meeting || chat.active_meeting,
-                    ChatFilter::Unread => {
-                        (!chat.meeting || chat.active_meeting) && !chat.unread.is_empty()
-                    }
+                    ChatFilter::Chats => true,
+                    ChatFilter::Unread => !chat.unread.is_empty(),
                     ChatFilter::Meetings => chat.meeting,
                 };
                 (matches_search && matches_filter).then_some(index)
@@ -3123,14 +3122,20 @@ impl ChatView {
 
     fn choose_chat(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(chat) = self.conversations.get(index) {
-            if self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str())
-                && self.selected_chat_title_override.is_none()
-            {
-                return;
-            }
             let chat_id = chat.chat_id.clone();
             let title = chat.title.clone();
-            if self.authenticated && !chat_id.starts_with("local:") {
+            let remote_chat = self.authenticated && !chat_id.starts_with("local:");
+            if self.selected_chat_id.as_deref() == Some(chat_id.as_str())
+                && self.selected_chat_title_override.is_none()
+            {
+                if remote_chat && !chat.unread.is_empty() {
+                    self.mark_opened_chat_read(&chat_id);
+                    self.emit(ChatAction::OpenChat { chat_id, title });
+                    cx.notify();
+                }
+                return;
+            }
+            if remote_chat {
                 self.mark_opened_chat_read(&chat_id);
             }
             self.selected_chat_id = Some(chat_id.clone());
@@ -3392,7 +3397,9 @@ impl ChatView {
                 cx.notify();
                 true
             }
-            "enter" | "return" if !self.mention_candidates.is_empty() => {
+            "enter" | "return"
+                if !event.keystroke.modifiers.shift && !self.mention_candidates.is_empty() =>
+            {
                 let candidate = self.mention_candidates[self.active_mention_index].clone();
                 self.pending_mention_choice = Some((query, candidate));
                 self.mention_query = None;
@@ -5413,9 +5420,13 @@ impl ChatView {
                         .custom_avatar
                         .as_deref()
                         .is_none_or(str::is_empty);
+                let custom_avatar_metadata_unknown =
+                    chat.group && !chat.avatar_photo_metadata_known;
                 if chat.group
                     && !chat.meeting
-                    && (avatar_roster_missing || custom_avatar_missing)
+                    && (avatar_roster_missing
+                        || custom_avatar_missing
+                        || custom_avatar_metadata_unknown)
                     && self.requested_avatar_rosters.insert(chat.chat_id.clone())
                 {
                     self.emit(ChatAction::RequestGroupAvatarMembers {
@@ -5530,7 +5541,7 @@ impl ChatView {
                     avatar_presence,
                     selected,
                     chat.group,
-                    chat.has_custom_avatar,
+                    chat.has_custom_avatar || (chat.group && !chat.avatar_photo_metadata_known),
                     chat.muted,
                     chat.meeting,
                     chat.active_meeting,
@@ -5733,7 +5744,7 @@ impl ChatView {
             (ChatFilter::Chats, tr(locale, "chat-list.chats", "Chats")),
             (
                 ChatFilter::Meetings,
-                tr(locale, "chat-list.meetings", "Reuniões"),
+                tr(locale, "chat-list.meetings", "Chats de reunião"),
             ),
         ];
         let filter_buttons = filters.into_iter().map(|(filter, label)| {
@@ -5768,6 +5779,9 @@ impl ChatView {
                     this.filter = filter;
                     if filter == ChatFilter::Unread {
                         this.request_unknown_unread_states();
+                    }
+                    if filter == ChatFilter::Meetings && this.has_more {
+                        this.schedule_chat_list_end_check(cx);
                     }
                     cx.notify();
                 }))
@@ -6153,9 +6167,11 @@ impl ChatView {
                 .custom_avatar
                 .as_deref()
                 .is_none_or(str::is_empty);
+        let custom_avatar_metadata_unknown =
+            group_conversation && !chat.avatar_photo_metadata_known;
         if group_conversation
             && !chat.meeting
-            && (avatar_roster_missing || custom_avatar_missing)
+            && (avatar_roster_missing || custom_avatar_missing || custom_avatar_metadata_unknown)
             && self.requested_avatar_rosters.insert(chat.chat_id.clone())
         {
             self.emit(ChatAction::RequestGroupAvatarMembers {
@@ -6167,7 +6183,7 @@ impl ChatView {
             &header_initials,
             chat.tint,
             group_conversation,
-            chat.has_custom_avatar,
+            chat.has_custom_avatar || (group_conversation && !chat.avatar_photo_metadata_known),
             &header_members,
             avatar_data.profile_photo.as_deref(),
             avatar_data.custom_avatar.as_deref(),
@@ -8195,48 +8211,17 @@ impl ChatView {
         let composer_width = (message_list_width - composer_left - composer_inset).max(0.);
         // Five buttons plus their spacing, the divider and the row insets.
         let composer_input_width = (composer_width - (5. * 32. + 5. + 5. * 2. + 7. + 2.)).max(0.);
-        let text_system = window.text_system();
-        let font = window.text_style().font();
-        let font_id = text_system.resolve_font(&font);
-        let font_size = px(14.);
-        let line_height = (text_system.ascent(font_id, font_size)
-            + text_system.descent(font_id, font_size))
-        .ceil();
-        let line_height_points = line_height / px(1.);
-        let content_height = if self.draft.is_empty() {
-            line_height_points
+        let minimum_input_height = if self.formatting_open {
+            98.
         } else {
-            let text: SharedString = self.draft.clone().into();
-            let run = gpui::TextRun {
-                len: text.len(),
-                font,
-                color: rgb(theme.text).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            text_system
-                .shape_text(
-                    text,
-                    font_size,
-                    &[run],
-                    Some(px((composer_input_width - 20.).max(1.))),
-                    None,
-                )
-                .ok()
-                .map_or(line_height_points, |lines| {
-                    lines
-                        .iter()
-                        .map(|line| line.size(line_height).height / px(1.))
-                        .sum()
-                })
+            chat_layout::COMPOSER_ACTIONS_HEIGHT
         };
-        let composer_height = if self.formatting_open {
-            132.
-        } else {
-            (content_height + 21.).clamp(38., 162.)
-        };
-        let composer_input_height = composer_height - if self.formatting_open { 34. } else { 2. };
+        let (line_height, composer_input_height) = message_composer::input_metrics(
+            &self.draft,
+            composer_input_width,
+            minimum_input_height,
+            window,
+        );
         if self.composer_input.is_none() {
             let weak_self = cx.entity().downgrade();
             let change_weak = weak_self.clone();
@@ -8265,6 +8250,7 @@ impl ChatView {
                 )
                 .with_id("chat-message-composer-input")
                 .without_frame()
+                .hide_placeholder_on_focus()
                 .with_key_handler(move |event, app| {
                     key_weak.upgrade().is_some_and(|view| {
                         view.update(app, |this, cx| this.handle_composer_key(event, cx))
@@ -8278,10 +8264,8 @@ impl ChatView {
             }));
             if let Some(input) = &self.composer_input {
                 let focus = input.read(cx).focus_handle(cx);
-                cx.on_focus_in(&focus, window, |_, _, cx| cx.notify())
-                    .detach();
-                cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify())
-                    .detach();
+                cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+                cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
             }
         }
         let composer_input = self
@@ -8298,7 +8282,13 @@ impl ChatView {
         .to_string();
         composer_input.update(cx, |field, field_cx| {
             field.set_theme_locale(theme, locale, field_cx);
-            field.configure_metrics(14., line_height_points, 10., 8., field_cx);
+            field.configure_metrics(
+                chat_layout::COMPOSER_FONT_SIZE,
+                line_height,
+                chat_layout::COMPOSER_INPUT_PADDING_X,
+                chat_layout::COMPOSER_INPUT_PADDING_Y,
+                field_cx,
+            );
             field.configure_size(composer_input_width, composer_input_height, field_cx);
             field.configure_placeholder(placeholder, field_cx);
             field.set_text(draft, field_cx);
@@ -8391,9 +8381,6 @@ impl ChatView {
             .flex()
             .flex_col()
             .relative()
-            .h(px(
-                composer_height + if self.attachment.is_some() { 30. } else { 0. }
-            ))
             .rounded(px(chat_layout::COMPOSER_RADIUS))
             .border_1()
             .border_color(rgb(theme.line))
@@ -8514,9 +8501,9 @@ impl ChatView {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .flex_1()
-                    .min_h(px(36.))
+                    .items_end()
+                    .h(px(composer_input_height))
+                    .flex_none()
                     .pr(px(5.))
                     .child(div().flex_1().min_w(px(0.)).child(composer_input.clone()))
                     .child(
@@ -8524,6 +8511,7 @@ impl ChatView {
                             .flex()
                             .flex_none()
                             .items_center()
+                            .h(px(chat_layout::COMPOSER_ACTIONS_HEIGHT))
                             .ml(px(2.))
                             .gap(px(2.))
                             .child(self.header_icon_action(
@@ -8600,16 +8588,7 @@ impl ChatView {
                     ),
             )
             .when(composer_focused, |panel| {
-                panel.child(
-                    div()
-                        .absolute()
-                        .left(px(5.))
-                        .right(px(5.))
-                        .bottom(px(-1.))
-                        .h(px(1.))
-                        .rounded(px(1.))
-                        .bg(rgb(theme.brand_bright)),
-                )
+                panel.child(message_composer::focus_indicator(theme))
             });
         let mention_rows = self
             .mention_candidates

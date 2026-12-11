@@ -165,6 +165,7 @@ impl GraphChat {
             muted: false,
             avatar_members: members,
             has_custom_avatar: false,
+            avatar_photo_metadata_known: chat_type != "group",
             avatar_photo_ref: None,
             activity_moves_chat: None,
         }

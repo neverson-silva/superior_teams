@@ -120,7 +120,12 @@ impl MeetingView {
         self.screen = MeetingScreen::Live;
         self.screen_state.set(MeetingScreen::Live);
         self.live_entry_generation = self.live_entry_generation.wrapping_add(1);
-        self.reset_effects(cx);
+        // Preserve effects selected in prejoin (blur, background, camera adjustments)
+        // when transitioning into the live meeting; only close the popover.
+        self.effects_panel.update(cx, |panel, cx| {
+            panel.visible = false;
+            cx.notify();
+        });
         let camera_on = self.prejoin.read_with(cx, |view, _| view.camera_on);
         self.prejoin.update(cx, |view, cx| {
             view.visible = false;
@@ -161,6 +166,7 @@ impl MeetingView {
         self.screen_state.set(MeetingScreen::Prejoin);
         self.live.update(cx, |view, cx| {
             view.visible = false;
+            view.close_screen_source_picker();
             cx.notify();
         });
         self.prejoin.update(cx, |view, cx| {
@@ -219,39 +225,98 @@ impl MeetingView {
         let screen_state = self.screen_state.clone();
         let action_handler = self.action_handler.clone();
         self.effects_panel.update(cx, move |panel, _| {
-            panel.set_context_action_handler(move |action, cx| {
-                let selected_background = match action {
-                    MeetingEffectsAction::SelectBackground(choice) => Some(choice),
-                    MeetingEffectsAction::LoadCustomBackground => Some("custom".to_owned()),
-                    _ => None,
-                };
-                let Some(selected_background) = selected_background else {
-                    return;
-                };
-
-                *shared_background.borrow_mut() = selected_background.clone();
-                let prejoin_background = selected_background.clone();
-                let _ = prejoin.update(cx, move |view, cx| {
-                    view.background_choice = prejoin_background;
-                    cx.notify();
-                });
-                let live_background = selected_background.clone();
-                let _ = live.update(cx, move |view, cx| {
-                    view.background_choice = live_background;
-                    cx.notify();
-                });
-
-                if let Some(handler) = &action_handler {
-                    let action = match screen_state.get() {
-                        MeetingScreen::Prejoin => MeetingViewAction::Prejoin(
-                            MeetingPrejoinAction::SelectBackground(selected_background),
-                        ),
-                        MeetingScreen::Live => MeetingViewAction::Live(
-                            MeetingLiveAction::SetBackground(selected_background),
-                        ),
-                    };
-                    handler(action);
+            panel.set_context_action_handler(move |action, cx| match action {
+                MeetingEffectsAction::SelectBackground(selected_background) => {
+                    *shared_background.borrow_mut() = selected_background.clone();
+                    let prejoin_background = selected_background.clone();
+                    let _ = prejoin.update(cx, move |view, cx| {
+                        view.background_choice = prejoin_background;
+                        cx.notify();
+                    });
+                    let live_background = selected_background.clone();
+                    let _ = live.update(cx, move |view, cx| {
+                        view.background_choice = live_background;
+                        cx.notify();
+                    });
+                    if let Some(handler) = &action_handler {
+                        let action = match screen_state.get() {
+                            MeetingScreen::Prejoin => MeetingViewAction::Prejoin(
+                                MeetingPrejoinAction::SelectBackground(selected_background),
+                            ),
+                            MeetingScreen::Live => MeetingViewAction::Live(
+                                MeetingLiveAction::SetBackground(selected_background),
+                            ),
+                        };
+                        handler(action);
+                    }
                 }
+                MeetingEffectsAction::LoadCustomBackground => {
+                    *shared_background.borrow_mut() = "custom".to_owned();
+                    let _ = prejoin.update(cx, |view, cx| {
+                        view.background_choice = "custom".to_owned();
+                        cx.notify();
+                    });
+                    let _ = live.update(cx, |view, cx| {
+                        view.background_choice = "custom".to_owned();
+                        cx.notify();
+                    });
+                    if let Some(handler) = &action_handler {
+                        let action = match screen_state.get() {
+                            MeetingScreen::Prejoin => {
+                                MeetingViewAction::Prejoin(MeetingPrejoinAction::LoadCustomBackground)
+                            }
+                            MeetingScreen::Live => {
+                                MeetingViewAction::Live(MeetingLiveAction::LoadCustomBackground)
+                            }
+                        };
+                        handler(action);
+                    }
+                }
+                MeetingEffectsAction::ToggleAdjustment(adjustment) => {
+                    let (name, enabled) = match adjustment {
+                        super::CameraAdjustment::AutoFraming => {
+                            ("auto_framing".to_owned(), cx.entity().read(cx).auto_framing)
+                        }
+                        super::CameraAdjustment::AdjustBrightness => (
+                            "brightness".to_owned(),
+                            cx.entity().read(cx).adjust_brightness,
+                        ),
+                        super::CameraAdjustment::SoftFocus => {
+                            ("soft_focus".to_owned(), cx.entity().read(cx).soft_focus)
+                        }
+                    };
+                    if let Some(handler) = &action_handler {
+                        let action = match screen_state.get() {
+                            MeetingScreen::Prejoin => {
+                                MeetingViewAction::Prejoin(MeetingPrejoinAction::SetCameraAdjustment {
+                                    name,
+                                    enabled,
+                                })
+                            }
+                            MeetingScreen::Live => {
+                                MeetingViewAction::Live(MeetingLiveAction::SetCameraAdjustment {
+                                    name,
+                                    enabled,
+                                })
+                            }
+                        };
+                        handler(action);
+                    }
+                }
+                MeetingEffectsAction::SetSoftFocusStrength(strength) => {
+                    if let Some(handler) = &action_handler {
+                        let action = match screen_state.get() {
+                            MeetingScreen::Prejoin => MeetingViewAction::Prejoin(
+                                MeetingPrejoinAction::SetSoftFocusStrength(strength),
+                            ),
+                            MeetingScreen::Live => MeetingViewAction::Live(
+                                MeetingLiveAction::SetSoftFocusStrength(strength),
+                            ),
+                        };
+                        handler(action);
+                    }
+                }
+                MeetingEffectsAction::ToggleExpanded | MeetingEffectsAction::Close => {}
             });
         });
     }

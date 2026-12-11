@@ -68,6 +68,144 @@ impl MessageRemote for StartupData {
         })
     }
 
+    fn search_chat_messages(
+        &self,
+        query: String,
+        offset: usize,
+    ) -> RemoteFuture<'_, ChatMessageSearchPage> {
+        Box::pin(async move {
+            let query = query.trim();
+            if query.is_empty()
+                || query.chars().count() > 256
+                || query.chars().any(char::is_control)
+            {
+                return Err(AppError::new(
+                    "search_query_invalid",
+                    "A pesquisa está vazia ou contém caracteres inválidos.",
+                ));
+            }
+            if offset > 10_000 {
+                return Err(AppError::new(
+                    "search_offset_invalid",
+                    "A busca chegou ao limite de páginas disponíveis.",
+                ));
+            }
+            const PAGE_SIZE: usize = 25;
+            let response: Value = self
+                .post_json(
+                    "/search/query",
+                    json!({
+                        "requests": [{
+                            "entityTypes": ["chatMessage"],
+                            "query": { "queryString": query },
+                            "from": offset,
+                            "size": PAGE_SIZE
+                        }]
+                    }),
+                    "Chat.Read",
+                )
+                .await?;
+            let Some(container) = response
+                .pointer("/value/0/hitsContainers/0")
+                .and_then(Value::as_object)
+            else {
+                return Ok(ChatMessageSearchPage {
+                    items: Vec::new(),
+                    next_offset: None,
+                });
+            };
+            let raw_hits = container
+                .get("hits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let more = container
+                .get("moreResultsAvailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_offset = (more && !raw_hits.is_empty())
+                .then_some(offset.saturating_add(raw_hits.len()))
+                .filter(|next| *next <= 10_000);
+            let items = raw_hits
+                .iter()
+                .filter_map(|hit| {
+                    let resource = hit.get("resource")?;
+                    let message_id = resource.get("id")?.as_str()?.trim();
+                    let chat_id = resource.get("chatId")?.as_str()?.trim();
+                    if message_id.is_empty()
+                        || message_id.len() > 512
+                        || message_id.chars().any(char::is_control)
+                        || chat_id.is_empty()
+                        || chat_id.len() > 512
+                        || chat_id.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    let sender_name = resource
+                        .pointer("/from/emailAddress/name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            resource
+                                .pointer("/from/emailAddress/address")
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("Microsoft Teams")
+                        .to_owned();
+                    Some(ChatMessageSearchResult {
+                        message_id: message_id.to_owned(),
+                        chat_id: chat_id.to_owned(),
+                        summary: hit
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        sender_name,
+                        created_at: resource
+                            .get("createdDateTime")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect();
+            Ok(ChatMessageSearchPage { items, next_offset })
+        })
+    }
+
+    fn search_message_context(
+        &self,
+        chat_id: String,
+        message_id: String,
+        current_user_id: String,
+    ) -> RemoteFuture<'_, Vec<Message>> {
+        Box::pin(async move {
+            if chat_id.trim().is_empty()
+                || chat_id.len() > 512
+                || chat_id.chars().any(char::is_control)
+                || message_id.trim().is_empty()
+                || message_id.len() > 512
+                || message_id.chars().any(char::is_control)
+            {
+                return Err(AppError::new(
+                    "message_context_invalid",
+                    "A mensagem selecionada é inválida.",
+                ));
+            }
+            let path = format!(
+                "/chats/{}/messages/{}",
+                urlencoding_segment(&chat_id),
+                urlencoding_segment(&message_id)
+            );
+            let graph_message: GraphMessage = self.get_json(&path, "Chat.Read").await?;
+            if graph_message.id != message_id {
+                return Err(AppError::new(
+                    "message_context_missing",
+                    "O Teams retornou uma mensagem diferente da selecionada.",
+                ));
+            }
+            Ok(vec![graph_message.into_domain(&chat_id, &current_user_id)])
+        })
+    }
+
     fn chat_details(
         &self,
         chat_id: String,
@@ -139,12 +277,20 @@ impl MessageRemote for StartupData {
             } else {
                 "Chat"
             };
+            let picture_value = body
+                .pointer("/threadProperties/picture")
+                .or_else(|| body.pointer("/properties/picture"))
+                .or_else(|| body.get("picture"));
+            let avatar_photo_metadata_known = picture_value.is_some();
+            let picture = picture_value.cloned().unwrap_or(Value::Null);
             let record = serde_json::json!({
                 "id": chat_id,
+                "avatarPhotoMetadataKnown": avatar_photo_metadata_known,
                 "threadProperties": {
                     "productThreadType": thread_type,
                     "topic": body["title"],
                     "createdat": body["createdAt"],
+                    "picture": picture,
                 },
                 "members": body["members"],
                 "lastMessage": body["lastMessage"],
@@ -325,7 +471,7 @@ impl MessageRemote for StartupData {
     ) -> RemoteFuture<'_, RemoteMessagePage> {
         Box::pin(async move {
             match self
-                .chat_service_messages_page(&chat_id, &current_user_id, None)
+                .chat_service_messages_page(&chat_id, &current_user_id, None, CHAT_PAGE_SIZE)
                 .await
             {
                 Ok(chat_service_page)
@@ -372,7 +518,7 @@ impl MessageRemote for StartupData {
         Box::pin(async move {
             if let Some(cursor) = next_link.strip_prefix(CHAT_MESSAGE_CURSOR_PREFIX) {
                 return self
-                    .chat_service_messages_page(&chat_id, &current_user_id, Some(cursor))
+                    .chat_service_messages_page(&chat_id, &current_user_id, Some(cursor), CHAT_PAGE_SIZE)
                     .await;
             }
             let route = format!("/chats/{}/messages", urlencoding_segment(&chat_id));

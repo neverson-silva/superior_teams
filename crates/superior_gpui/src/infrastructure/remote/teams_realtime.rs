@@ -647,6 +647,7 @@ fn notification_events(path: &str, body: Option<&Value>, received_at: i64) -> Ve
         .unwrap_or(path);
     let message_type = resource
         .get("messagetype")
+        .or_else(|| resource.get("messageType"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let kind = if path != "messaging" {
@@ -691,6 +692,14 @@ fn notification_events(path: &str, body: Option<&Value>, received_at: i64) -> Ve
     }
     let Some(conversation_id) = conversation_id(resource) else {
         return Vec::new();
+    };
+    let kind = if kind == "thread_activity"
+        && crate::domain::message::is_meeting_join_activity(message_type)
+        && crate::domain::message::is_meeting_chat_id(&conversation_id)
+    {
+        "meeting_member_joined"
+    } else {
+        kind
     };
     let message_id = resource.get("id").map(|value| {
         value
@@ -984,6 +993,7 @@ mod tests {
                 muted: false,
                 avatar_members: vec![],
                 has_custom_avatar: false,
+                avatar_photo_metadata_known: false,
                 avatar_photo_ref: None,
                 activity_moves_chat: None,
             }])

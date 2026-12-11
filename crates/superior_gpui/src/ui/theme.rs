@@ -38,6 +38,13 @@ pub(crate) mod chat_layout {
     pub const GIF_PLAYBACK_CONTROL_BACKGROUND: u32 = 0x242428cc;
     pub const COMPOSER_RADIUS: f32 = 6.;
     pub const COMPOSER_BOTTOM_MARGIN: f32 = 12.;
+    pub const COMPOSER_FONT_SIZE: f32 = 14.;
+    pub const COMPOSER_MIN_LINE_HEIGHT: f32 = 20.;
+    pub const COMPOSER_INPUT_PADDING_X: f32 = 10.;
+    pub const COMPOSER_INPUT_PADDING_Y: f32 = 8.;
+    pub const COMPOSER_ACTIONS_HEIGHT: f32 = 36.;
+    pub const COMPOSER_MAX_INPUT_HEIGHT: f32 = 160.;
+    pub const COMPOSER_FOCUS_HEIGHT: f32 = 2.;
 
     pub fn rail_inset(available_width: f32) -> f32 {
         let rail_width = available_width.min(1056.);

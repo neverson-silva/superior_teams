@@ -1,6 +1,7 @@
 //! Outbound ports grouped by the engine capability that consumes them.
 
 pub mod audio;
+pub mod audio_decode;
 pub mod call_audio;
 pub mod camera_video;
 pub mod foundation;

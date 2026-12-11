@@ -1,6 +1,7 @@
 //! Cohesive application services grouped by existing engine capability.
 
 pub mod audio;
+pub mod audio_decode;
 pub mod camera;
 pub mod foundation;
 pub mod screen_sharing;

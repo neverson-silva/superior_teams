@@ -41,6 +41,7 @@ impl Database {
                 avatar_members_json TEXT NOT NULL DEFAULT '[]',
                 has_custom_avatar INTEGER NOT NULL DEFAULT 0,
                 avatar_photo_ref TEXT,
+                avatar_photo_metadata_known INTEGER NOT NULL DEFAULT 0,
                 catalog_order INTEGER,
                 sidebar_activity_at TEXT,
                 is_hidden INTEGER NOT NULL DEFAULT 0
@@ -396,6 +397,16 @@ impl Database {
         if !has_avatar_photo_ref {
             connection
                 .execute_batch("ALTER TABLE conversations ADD COLUMN avatar_photo_ref TEXT;")?;
+        }
+        let has_avatar_photo_metadata_known: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='avatar_photo_metadata_known')",
+            (),
+            |row| row.get(0),
+        )?;
+        if !has_avatar_photo_metadata_known {
+            connection.execute_batch(
+                "ALTER TABLE conversations ADD COLUMN avatar_photo_metadata_known INTEGER NOT NULL DEFAULT 0;",
+            )?;
         }
         let has_channel_reply_reactions: bool = connection.query_row(
             "SELECT EXISTS(

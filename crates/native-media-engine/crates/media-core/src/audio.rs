@@ -28,6 +28,27 @@ pub enum AudioDirection {
     Output,
 }
 
+/// Metadata discovered when opening a progressive audio decoder stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioStreamInfo {
+    pub format: AudioFormat,
+    pub duration_ms: u64,
+}
+
+/// AAC-LC configuration extracted by a container demuxer before handing
+/// encoded samples to the media engine for progressive decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AacAudioDecoderConfig {
+    pub audio_object_type: u8,
+    pub sampling_frequency_index: u8,
+    pub channel_configuration: u8,
+    pub sample_rate_hz: u32,
+}
+
+/// Maximum channel count accepted at the core audio boundary (covers mono,
+/// stereo, 5.1, 7.1, and multichannel Teams layouts without unbounded staging).
+pub const MAX_AUDIO_CHANNELS: u16 = 32;
+
 /// Canonical audio sample description used at the core boundary.
 ///
 /// Samples in [`AudioBlock`] are interleaved `f32`; platform adapters convert
@@ -45,6 +66,12 @@ impl AudioFormat {
         }
         if channels == 0 {
             return Err(AudioBlockError::ZeroChannels);
+        }
+        if channels > MAX_AUDIO_CHANNELS {
+            return Err(AudioBlockError::TooManyChannels {
+                channels,
+                maximum: MAX_AUDIO_CHANNELS,
+            });
         }
         Ok(Self {
             sample_rate_hz,
@@ -185,6 +212,206 @@ fn average_interpolated_frame(
         sum += first + (second - first) * fraction;
     }
     sum / channels as f32
+}
+
+/// Bounded-memory streaming resampler and channel converter for progressive
+/// audio playback. Keeps one fixed-capacity input staging slice and maintains
+/// continuous fractional interpolation across chunk boundaries.
+#[derive(Clone, Debug)]
+pub struct StreamingAudioConverter {
+    source: AudioFormat,
+    target: AudioFormat,
+    max_input_frames: usize,
+    input: Vec<f32>,
+    input_frames: usize,
+    source_position: f64,
+    eof: bool,
+}
+
+impl StreamingAudioConverter {
+    pub fn try_new(
+        source: AudioFormat,
+        target: AudioFormat,
+        max_input_frames: usize,
+    ) -> Result<Self, AudioBlockError> {
+        if source.channels() > MAX_AUDIO_CHANNELS {
+            return Err(AudioBlockError::TooManyChannels {
+                channels: source.channels(),
+                maximum: MAX_AUDIO_CHANNELS,
+            });
+        }
+        if target.channels() > MAX_AUDIO_CHANNELS {
+            return Err(AudioBlockError::TooManyChannels {
+                channels: target.channels(),
+                maximum: MAX_AUDIO_CHANNELS,
+            });
+        }
+        let max_input_frames = max_input_frames.max(2);
+        let input_samples = max_input_frames
+            .checked_mul(usize::from(source.channels()))
+            .ok_or(AudioBlockError::TooManyChannels {
+                channels: source.channels(),
+                maximum: MAX_AUDIO_CHANNELS,
+            })?;
+        Ok(Self {
+            source,
+            target,
+            max_input_frames,
+            input: vec![0.0; input_samples],
+            input_frames: 0,
+            source_position: 0.0,
+            eof: false,
+        })
+    }
+
+    pub fn new(source: AudioFormat, target: AudioFormat, max_input_frames: usize) -> Self {
+        Self::try_new(source, target, max_input_frames)
+            .expect("AudioFormat enforces valid bounded channel counts")
+    }
+
+    pub fn source_format(&self) -> AudioFormat {
+        self.source
+    }
+
+    pub fn target_format(&self) -> AudioFormat {
+        self.target
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.eof && self.input_frames == 0
+    }
+
+    pub fn reset(&mut self) {
+        self.input_frames = 0;
+        self.source_position = 0.0;
+        self.eof = false;
+    }
+
+    /// Fill available space in the fixed input staging buffer without growing.
+    /// Returns `Ok(true)` if new frames were read, `Ok(false)` if the buffer is
+    /// already full or the source reached EOF.
+    pub fn fill_from<E>(
+        &mut self,
+        mut read_samples: impl FnMut(&mut [f32]) -> Result<usize, E>,
+    ) -> Result<bool, E> {
+        if self.eof {
+            return Ok(false);
+        }
+        let source_channels = usize::from(self.source.channels());
+        let free_frames = self.max_input_frames.saturating_sub(self.input_frames);
+        if free_frames == 0 {
+            return Ok(false);
+        }
+        let start = self.input_frames * source_channels;
+        let end = start + free_frames * source_channels;
+        let samples_read = read_samples(&mut self.input[start..end])?;
+        if samples_read == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        let frames_read = samples_read / source_channels;
+        self.input_frames += frames_read;
+        Ok(frames_read > 0)
+    }
+
+    /// Convert available staged input frames into `output`, returning the number
+    /// of interleaved `f32` samples written.
+    pub fn convert_into(&mut self, output: &mut [f32]) -> usize {
+        let source_channels = usize::from(self.source.channels());
+        let target_channels = usize::from(self.target.channels());
+        let max_output_frames = output.len() / target_channels;
+        if max_output_frames == 0 || self.input_frames == 0 {
+            return 0;
+        }
+
+        if self.source == self.target {
+            let start_frame = (self.source_position.floor() as usize).min(self.input_frames);
+            let available_frames = self.input_frames.saturating_sub(start_frame);
+            let copy_frames = available_frames.min(max_output_frames);
+            let copy_samples = copy_frames * target_channels;
+            let src_start = start_frame * source_channels;
+            output[..copy_samples]
+                .copy_from_slice(&self.input[src_start..src_start + copy_samples]);
+            self.discard_frames(start_frame + copy_frames, source_channels);
+            self.source_position = 0.0;
+            return copy_samples;
+        }
+
+        let sample_step =
+            f64::from(self.source.sample_rate_hz()) / f64::from(self.target.sample_rate_hz());
+        let last_valid_frame = self.input_frames - 1;
+        let mut written_frames = 0;
+
+        while written_frames < max_output_frames {
+            let within_chunk = if self.eof {
+                self.source_position <= last_valid_frame as f64
+            } else {
+                self.source_position < last_valid_frame as f64
+            };
+            if !within_chunk {
+                break;
+            }
+            let first_frame = (self.source_position.floor() as usize).min(last_valid_frame);
+            let second_frame = (first_frame + 1).min(last_valid_frame);
+            let fraction = (self.source_position - first_frame as f64) as f32;
+            let output_start = written_frames * target_channels;
+
+            if target_channels == 1 && source_channels > 1 {
+                output[output_start] = average_interpolated_frame(
+                    &self.input[..self.input_frames * source_channels],
+                    source_channels,
+                    first_frame,
+                    second_frame,
+                    fraction,
+                );
+            } else {
+                for channel in 0..target_channels {
+                    let source_channel = channel.min(source_channels - 1);
+                    let first = self.input[first_frame * source_channels + source_channel];
+                    let second = self.input[second_frame * source_channels + source_channel];
+                    output[output_start + channel] = first + (second - first) * fraction;
+                }
+            }
+
+            written_frames += 1;
+            self.source_position += sample_step;
+        }
+
+        let discard = if self.eof && self.source_position > last_valid_frame as f64 {
+            self.input_frames
+        } else {
+            (self.source_position.floor() as usize).min(self.input_frames)
+        };
+        if discard > 0 {
+            self.discard_frames(discard, source_channels);
+            self.source_position = if self.eof && self.input_frames == 0 {
+                0.0
+            } else {
+                (self.source_position - discard as f64).max(0.0)
+            };
+        }
+
+        written_frames * target_channels
+    }
+
+    fn discard_frames(&mut self, count: usize, source_channels: usize) {
+        let count = count.min(self.input_frames);
+        if count == 0 {
+            return;
+        }
+        let remaining = self.input_frames - count;
+        if remaining > 0 {
+            self.input.copy_within(
+                count * source_channels..self.input_frames * source_channels,
+                0,
+            );
+        }
+        self.input_frames = remaining;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -394,6 +621,13 @@ impl AudioBlock {
         self.storage.samples()
     }
 
+    pub fn samples_mut(&mut self) -> Option<&mut [f32]> {
+        match &mut self.storage {
+            AudioBlockStorage::Owned(samples) => Some(samples.as_mut_slice()),
+            AudioBlockStorage::Native(_) => None,
+        }
+    }
+
     pub fn into_samples(self) -> Vec<f32> {
         match self.try_into_owned_samples() {
             Ok(samples) => samples,
@@ -444,6 +678,7 @@ fn validate_samples(samples: &[f32], format: AudioFormat) -> Result<(), AudioBlo
 pub enum AudioBlockError {
     ZeroSampleRate,
     ZeroChannels,
+    TooManyChannels { channels: u16, maximum: u16 },
     EmptySamples,
     IncompleteInterleavedFrame { sample_count: usize, channels: u16 },
 }
@@ -453,6 +688,10 @@ impl std::fmt::Display for AudioBlockError {
         match self {
             Self::ZeroSampleRate => formatter.write_str("audio sample rate must be non-zero"),
             Self::ZeroChannels => formatter.write_str("audio channel count must be non-zero"),
+            Self::TooManyChannels { channels, maximum } => write!(
+                formatter,
+                "audio channel count {channels} exceeds maximum of {maximum}"
+            ),
             Self::EmptySamples => formatter.write_str("audio block must contain samples"),
             Self::IncompleteInterleavedFrame {
                 sample_count,

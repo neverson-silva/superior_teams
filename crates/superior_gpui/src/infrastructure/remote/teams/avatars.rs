@@ -10,64 +10,69 @@ impl StartupData {
         &self,
         items: &[Conversation],
     ) -> Result<HashMap<String, Option<String>>, AppError> {
-        let _permit = CHAT_AVATAR_DOWNLOADS.acquire().await.map_err(|_| {
-            AppError::new(
-                "chat_avatar_unavailable",
-                "O carregador de fotos dos chats foi encerrado.",
-            )
-        })?;
-        let mut photos = HashMap::new();
-        for item in items.iter().filter(|item| item.has_custom_avatar).take(32) {
-            let Some(reference) = item.avatar_photo_ref.as_deref() else {
-                continue;
-            };
-            photos.insert(item.id.clone(), None);
-            let url = match validated_chat_avatar_url(reference) {
-                Ok(url) => url,
-                Err(_) => continue,
-            };
-            let mut token = self.teams_media_token(false).await?;
-            let mut response = self.request_teams_media_image(&url, &token).await?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                token = self.teams_media_token(true).await?;
-                response = self.request_teams_media_image(&url, &token).await?;
-            }
-            if !response.status().is_success() {
-                continue;
-            }
-            let mime = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if !matches!(
-                mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            ) {
-                continue;
-            }
-            let Some(bytes) = read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES)
-                .await
-                .map_err(|_| {
-                    AppError::new(
-                        "chat_avatar_unavailable",
-                        "Não foi possível ler a foto do chat.",
+        use futures_util::StreamExt;
+
+        let candidates = items
+            .iter()
+            .filter(|item| item.has_custom_avatar)
+            .filter_map(|item| {
+                item.avatar_photo_ref
+                    .as_deref()
+                    .map(|reference| (item.id.clone(), reference.to_owned()))
+            })
+            .take(32)
+            .collect::<Vec<_>>();
+        let fetched = futures_util::stream::iter(candidates)
+            .map(|(chat_id, reference)| {
+                let startup_data = self.clone();
+                async move {
+                    (
+                        chat_id,
+                        startup_data.fetch_custom_avatar_photo(&reference).await,
                     )
-                })?
-            else {
-                continue;
-            };
-            if bytes.is_empty() || !valid_avatar_image(&bytes) {
-                continue;
-            }
-            photos.insert(item.id.clone(), Some(avatar_data_url(&mime, &bytes)));
+                }
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        Ok(fetched.into_iter().collect())
+    }
+
+    async fn fetch_custom_avatar_photo(&self, reference: &str) -> Option<String> {
+        let _permit = CHAT_AVATAR_DOWNLOADS.acquire().await.ok()?;
+        let url = validated_chat_avatar_url(reference).ok()?;
+        let mut token = self.teams_media_token(false).await.ok()?;
+        let mut response = self.request_teams_media_image(&url, &token).await.ok()?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            token = self.teams_media_token(true).await.ok()?;
+            response = self.request_teams_media_image(&url, &token).await.ok()?;
         }
-        Ok(photos)
+        if !response.status().is_success() {
+            return None;
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return None;
+        }
+        let bytes = read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES)
+            .await
+            .ok()??;
+        if bytes.is_empty() || !valid_avatar_image(&bytes) {
+            return None;
+        }
+        Some(avatar_data_url(&mime, &bytes))
     }
 
     pub async fn chat_avatar_photos(
@@ -230,6 +235,36 @@ impl StartupData {
             .map_err(auth_app_error)?;
         graph_current_user_photo(&self.http, &token).await
     }
+
+    /// Resolves the signed-in user's avatar independently from participant
+    /// photo waves. If `/me/photo` has no image, use the directory-photo
+    /// endpoint with the account's own ID as a fallback.
+    pub async fn current_user_avatar_photo_for_account(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        let primary = self.current_user_photo().await;
+        if matches!(&primary, Ok(Some(_))) {
+            return primary;
+        }
+        let user_id = profile_user_id(user_id);
+        if uuid::Uuid::parse_str(&user_id).is_err() {
+            return primary;
+        }
+        let fallback = async {
+            let token = self
+                .auth
+                .access_token("https://graph.microsoft.com", PROFILE_PHOTO_SCOPE)
+                .await
+                .map_err(auth_app_error)?;
+            graph_profile_photo(&self.http, &token, &user_id).await
+        }
+        .await;
+        match fallback {
+            Ok(Some(photo)) => Ok(Some(photo)),
+            Ok(None) | Err(_) => primary,
+        }
+    }
 }
 
 pub fn is_meeting_conversation(item: &Conversation) -> bool {
@@ -268,8 +303,13 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                     .filter_map(|word| word.chars().next())
                     .collect::<String>()
                     .to_uppercase();
+                let meeting = is_meeting_conversation(item);
                 let timestamp = item.last_message_at.as_deref().unwrap_or_default();
-                let time = format_chat_list_time(timestamp);
+                let time = format_chat_list_time(if meeting && timestamp.is_empty() {
+                    item.effective_activity_at.as_deref().unwrap_or_default()
+                } else {
+                    timestamp
+                });
                 let members_json = serde_json::to_string(
                     &item
                         .avatar_members
@@ -308,11 +348,12 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                     "presence": "",
                     "draft": false,
                     "mention": false,
-                    "meeting": is_meeting_conversation(item),
+                    "meeting": meeting,
                     "activeMeeting": item.is_active_meeting.unwrap_or(false),
                     "effectiveActivityAt": item.effective_activity_at.as_deref().unwrap_or(""),
                     "catalogOrder": item.catalog_order.unwrap_or(i64::MAX),
                     "hasCustomAvatar": item.has_custom_avatar,
+                    "avatarPhotoMetadataKnown": item.avatar_photo_metadata_known,
                     "membersJson": members_json,
                     "typingNames": "",
                     "profileId": profile_id
@@ -636,6 +677,7 @@ pub(super) async fn graph_profile_photo(
         .get(url)
         .bearer_auth(token)
         .header("Origin", CHAT_SERVICE_ORIGIN)
+        .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
         .map_err(|_| {
@@ -663,6 +705,7 @@ pub(super) async fn graph_profile_photo(
             .get(fallback)
             .bearer_auth(token)
             .header("Origin", CHAT_SERVICE_ORIGIN)
+            .timeout(std::time::Duration::from_secs(8))
             .send()
             .await
             .map_err(|_| {
@@ -721,12 +764,18 @@ pub(super) async fn graph_current_user_photo(
     token: &str,
 ) -> Result<Option<String>, AppError> {
     let url = graph_current_user_photo_url()?;
-    let response = http.get(url).bearer_auth(token).send().await.map_err(|_| {
-        AppError::new(
-            "graph_connection",
-            "Não foi possível consultar a foto da conta atual.",
-        )
-    })?;
+    let response = http
+        .get(url)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| {
+            AppError::new(
+                "graph_connection",
+                "Não foi possível consultar a foto da conta atual.",
+            )
+        })?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }

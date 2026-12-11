@@ -1,4 +1,4 @@
-use std::sync::mpsc::Receiver;
+use std::sync::{Arc, mpsc::Receiver};
 
 use ruopus::{Application, OpusDecoder, OpusEncoder};
 use superiorteams_media_application::ports::{
@@ -8,7 +8,10 @@ use superiorteams_media_application::ports::{
         VoiceCapture, VoicePacket, VoicePlayback, VoiceProcessingSettings,
     },
 };
-use superiorteams_media_core::audio::{AudioFormat, AudioFormatConverter};
+use superiorteams_media_core::{
+    audio::{AudioBlock, AudioFormat, AudioFormatConverter},
+    processing::{AudioProcessor, AudioRenderReferenceSink},
+};
 
 use super::{
     NativePlatformAdapters, core_audio_endpoint_id, noise_suppression::VoiceNoiseSuppressor,
@@ -39,6 +42,7 @@ struct CoreAudioVoiceCapture {
     system_pcm: Vec<f32>,
     system_position: usize,
     system_end: usize,
+    audio_processor: Option<Box<dyn AudioProcessor>>,
 }
 
 enum VoiceInput {
@@ -66,6 +70,8 @@ struct CoreAudioVoicePlayback {
     decoder: OpusDecoder,
     converter: AudioFormatConverter,
     frames_per_submission: usize,
+    render_reference_sink: Option<Arc<dyn AudioRenderReferenceSink>>,
+    render_sequence: u64,
 }
 
 impl CallAudioPort for NativePlatformAdapters {
@@ -111,6 +117,7 @@ impl CallAudioPort for NativePlatformAdapters {
             system_pcm: Vec::new(),
             system_position: 0,
             system_end: 0,
+            audio_processor: None,
         }))
     }
 
@@ -148,6 +155,7 @@ impl CallAudioPort for NativePlatformAdapters {
             system_pcm: Vec::new(),
             system_position: 0,
             system_end: 0,
+            audio_processor: None,
         }))
     }
 
@@ -171,6 +179,8 @@ impl CallAudioPort for NativePlatformAdapters {
             decoder: OpusDecoder::new(2),
             converter,
             frames_per_submission,
+            render_reference_sink: None,
+            render_sequence: 0,
         }))
     }
 }
@@ -189,8 +199,20 @@ impl VoiceCapture for CoreAudioVoiceCapture {
 
         let frame_end = self.position + FRAME_SAMPLES;
         self.mix_system_frame(self.position, frame_end)?;
-        self.noise_suppressor
-            .process(&mut self.pcm[self.position..frame_end]);
+        if let Some(processor) = self.audio_processor.as_mut() {
+            let mut block = AudioBlock::new(
+                self.next_timestamp as u64,
+                0,
+                opus_format(1),
+                self.pcm[self.position..frame_end].to_vec(),
+            )
+            .map_err(backend)?;
+            processor.process(&mut block).map_err(backend)?;
+            self.pcm[self.position..frame_end].copy_from_slice(block.samples());
+        } else {
+            self.noise_suppressor
+                .process(&mut self.pcm[self.position..frame_end]);
+        }
         let pcm = &self.pcm[self.position..frame_end];
         let rms = (pcm.iter().map(|sample| sample * sample).sum::<f32>() / FRAME_SAMPLES as f32)
             .sqrt()
@@ -242,6 +264,14 @@ impl VoiceCapture for CoreAudioVoiceCapture {
         self.system_device = Some(device);
         self.system_position = 0;
         self.system_end = 0;
+        Ok(())
+    }
+
+    fn set_audio_processor(
+        &mut self,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<(), CallAudioError> {
+        self.audio_processor = processor;
         Ok(())
     }
 }
@@ -351,6 +381,13 @@ impl VoicePlayback for CoreAudioVoicePlayback {
                 "decoded Opus packet exceeds the stereo frame budget",
             ));
         }
+        if let Some(sink) = &self.render_reference_sink
+            && let Ok(block) =
+                AudioBlock::new(self.render_sequence, 0, opus_format(2), pcm.to_vec())
+        {
+            self.render_sequence = self.render_sequence.wrapping_add(1);
+            sink.on_render_audio(&block);
+        }
         for chunk in pcm.chunks(self.frames_per_submission * 2) {
             let mut buffer = match self.device.try_acquire_buffer() {
                 Ok(buffer) => buffer,
@@ -367,6 +404,14 @@ impl VoicePlayback for CoreAudioVoicePlayback {
                 Err(error) => return Err(backend(error)),
             }
         }
+        Ok(())
+    }
+
+    fn set_render_reference_sink(
+        &mut self,
+        sink: Option<Arc<dyn AudioRenderReferenceSink>>,
+    ) -> Result<(), CallAudioError> {
+        self.render_reference_sink = sink;
         Ok(())
     }
 }

@@ -11,5 +11,6 @@ pub mod codec;
 pub mod frame;
 pub mod metrics;
 pub mod planner;
+pub mod processing;
 pub mod session;
 pub mod video_queue;

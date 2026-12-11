@@ -14,10 +14,11 @@ use gpui::{
 };
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -25,8 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 use superiorteams_media_engine::{
-    AudioPlaybackBufferPort, BufferedAudioPlaybackSessionPort, ManagedMediaSession,
-    ManagedMediaSessionPort, NativeMediaEngine,
+    AacAudioDecoderConfig, AudioFormat, AudioPlaybackBufferPort, BufferedAudioPlaybackSessionPort,
+    ManagedMediaSession, ManagedMediaSessionPort, NativeMediaEngine, StreamingAudioConverter,
+    StreamingAudioDecoder, StreamingPacketAudioDecoder,
 };
 
 mod media;
@@ -40,9 +42,9 @@ type IntentHandler = Rc<dyn Fn(MessageAttachmentPreviewDialogIntent)>;
 
 /// Modal preview shell for message attachments.
 ///
-/// PDF pages, GIF frames, and local MP4/H.264 video are decoded on blocking
-/// workers. Native media output and video decoding are provided by the local
-/// media engine; unsupported containers and codecs return an explicit preview error.
+/// PDF pages and GIF frames are rendered on blocking workers. Audio codecs,
+/// H.264 decoding, and native audio output are provided by the local media
+/// engine; unsupported containers and codecs return an explicit preview error.
 pub struct MessageAttachmentPreviewDialog {
     pub theme: Theme,
     pub locale: Locale,
@@ -72,15 +74,18 @@ pub struct MessageAttachmentPreviewDialog {
     audio_clock_generation: u64,
     audio_path: Option<String>,
     audio: Option<AudioPlayback>,
+    audio_load_cancel: Option<CancelOnDrop>,
     audio_loading: bool,
     audio_error: Option<String>,
     audio_position_ms: u64,
     audio_duration_ms: u64,
     video_generation: u64,
     video_clock_generation: u64,
+    video_seek_generation: u64,
     video_path: Option<String>,
-    video_frames: Vec<VideoFrame>,
-    video_frame_index: usize,
+    video_player: Option<VideoPlayback>,
+    video_current_frame: Option<VideoFrame>,
+    video_load_cancel: Option<CancelOnDrop>,
     video_loading: bool,
     video_error: Option<String>,
     video_playing: bool,
@@ -93,6 +98,14 @@ pub struct MessageAttachmentPreviewDialog {
     was_visible: bool,
     closing: bool,
     transition_generation: u64,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +138,7 @@ impl ImageFrameRect {
 
 struct AudioPlayback {
     position_frames: Arc<AtomicU64>,
+    seek_epoch: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     commands: mpsc::Sender<AudioPlaybackCommand>,
@@ -135,7 +149,7 @@ struct AudioPlayback {
 
 enum AudioPlaybackCommand {
     SetPlaying(bool),
-    Seek(u64),
+    Seek(u64, u64),
     Stop,
 }
 
@@ -164,13 +178,21 @@ impl AudioPlayback {
     }
 
     fn seek_ms(&self, position_ms: u64) {
-        let frames = (u128::from(position_ms) * u128::from(self.sample_rate) / 1_000)
-            .min(u128::from(self.duration_ms) * u128::from(self.sample_rate) / 1_000)
-            as u64;
+        let clamped_ms = if self.duration_ms > 0 {
+            position_ms.min(self.duration_ms)
+        } else {
+            position_ms
+        };
+        let frames = (u128::from(clamped_ms) * u128::from(self.sample_rate) / 1_000) as u64;
+        let epoch = self.seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.position_frames.store(frames, Ordering::Release);
-        self.finished
-            .store(position_ms >= self.duration_ms, Ordering::Release);
-        let _ = self.commands.send(AudioPlaybackCommand::Seek(position_ms));
+        self.finished.store(
+            self.duration_ms > 0 && clamped_ms >= self.duration_ms,
+            Ordering::Release,
+        );
+        let _ = self
+            .commands
+            .send(AudioPlaybackCommand::Seek(clamped_ms, epoch));
     }
 }
 
@@ -214,15 +236,18 @@ impl MessageAttachmentPreviewDialog {
             audio_clock_generation: 0,
             audio_path: None,
             audio: None,
+            audio_load_cancel: None,
             audio_loading: false,
             audio_error: None,
             audio_position_ms: 0,
             audio_duration_ms: 0,
             video_generation: 0,
             video_clock_generation: 0,
+            video_seek_generation: 0,
             video_path: None,
-            video_frames: Vec::new(),
-            video_frame_index: 0,
+            video_player: None,
+            video_current_frame: None,
+            video_load_cancel: None,
             video_loading: false,
             video_error: None,
             video_playing: false,
@@ -282,6 +307,7 @@ impl MessageAttachmentPreviewDialog {
         self.pdf_loading = pdf_path.is_some();
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.audio_clock_generation = self.audio_clock_generation.wrapping_add(1);
+        self.audio_load_cancel = None;
         self.audio_path = audio_path;
         self.audio = None;
         self.audio_loading = false;
@@ -290,9 +316,11 @@ impl MessageAttachmentPreviewDialog {
         self.audio_duration_ms = 0;
         self.video_generation = self.video_generation.wrapping_add(1);
         self.video_clock_generation = self.video_clock_generation.wrapping_add(1);
+        self.video_seek_generation = self.video_seek_generation.wrapping_add(1);
+        self.video_load_cancel = None;
         self.video_path = video_path.clone();
-        self.video_frames.clear();
-        self.video_frame_index = 0;
+        self.video_player = None;
+        self.set_video_current_frame(None, cx);
         self.video_loading = video_path.is_some();
         self.video_error = None;
         self.video_playing = false;
@@ -325,35 +353,40 @@ impl MessageAttachmentPreviewDialog {
         }
         if let Some(path) = video_path {
             let generation = self.video_generation;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            self.video_load_cancel = Some(CancelOnDrop(cancel_flag.clone()));
             cx.spawn(
                 async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     let decode_path = path.clone();
                     let result = cx
                         .background_executor()
-                        .spawn(async move { decode_mp4_video(&decode_path) })
+                        .spawn(async move { create_video_playback(&decode_path, cancel_flag) })
                         .await;
                     let _ = view.update(cx, |view, cx| {
-                        if view.video_generation != generation
+                        if !view.visible
+                            || view.closing
+                            || view.video_generation != generation
                             || view.video_path.as_deref() != Some(path.as_str())
                         {
+                            if let Ok(mut startup) = result {
+                                cx.drop_image(startup.initial_frame.image, None);
+                                startup.player.stop();
+                                drop(startup.audio);
+                            }
                             return;
                         }
+                        view.video_load_cancel = None;
                         view.video_loading = false;
                         match result {
-                            Ok(mut decoded) => {
-                                view.video_duration_ms = decoded.duration_ms;
-                                view.video_frames = decoded.frames;
-                                view.video_audio_error = decoded.audio_error;
-                                if let Some(audio) = decoded.audio.take() {
+                            Ok(mut startup) => {
+                                view.video_duration_ms = startup.duration_ms;
+                                view.set_video_current_frame(Some(startup.initial_frame), cx);
+                                view.video_player = Some(startup.player);
+                                view.video_audio_error = startup.audio_error;
+                                if let Some(audio) = startup.audio.take() {
                                     view.audio_duration_ms = audio.duration_ms();
+                                    audio.set_playing(false);
                                     view.audio = Some(audio);
-                                    if let Some(audio) = &view.audio {
-                                        audio.set_playing(false);
-                                    }
-                                }
-                                if view.video_frames.is_empty() {
-                                    view.video_error =
-                                        Some("Video has no decodable frames".to_owned());
                                 }
                             }
                             Err(error) => view.video_error = Some(error),
@@ -422,17 +455,33 @@ impl MessageAttachmentPreviewDialog {
         self.clear_raster_preview(cx);
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.audio_clock_generation = self.audio_clock_generation.wrapping_add(1);
+        self.audio_load_cancel = None;
         self.audio_path = None;
         self.audio = None;
         self.audio_loading = false;
+        self.audio_error = None;
+        self.audio_position_ms = 0;
+        self.audio_duration_ms = 0;
         self.video_generation = self.video_generation.wrapping_add(1);
         self.video_clock_generation = self.video_clock_generation.wrapping_add(1);
+        self.video_seek_generation = self.video_seek_generation.wrapping_add(1);
+        self.video_load_cancel = None;
         self.video_loading = false;
         self.video_playing = false;
         self.video_path = None;
-        self.video_frames.clear();
-        self.video_frame_index = 0;
+        self.video_player = None;
+        self.set_video_current_frame(None, cx);
+        self.video_error = None;
+        self.video_position_ms = 0;
+        self.video_duration_ms = 0;
+        self.video_audio_error = None;
         cx.notify();
+    }
+
+    fn set_video_current_frame(&mut self, next: Option<VideoFrame>, cx: &mut Context<Self>) {
+        if let Some(previous) = std::mem::replace(&mut self.video_current_frame, next) {
+            cx.drop_image(previous.image, None);
+        }
     }
 
     fn clear_raster_preview(&mut self, cx: &mut Context<Self>) {
@@ -811,6 +860,8 @@ impl MessageAttachmentPreviewDialog {
         }
         self.audio_generation = self.audio_generation.wrapping_add(1);
         let generation = self.audio_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.audio_load_cancel = Some(CancelOnDrop(cancel_flag.clone()));
         self.audio_loading = true;
         self.audio_error = None;
         self.audio_position_ms = 0;
@@ -820,12 +871,13 @@ impl MessageAttachmentPreviewDialog {
             async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { create_audio_playback(&path) })
+                    .spawn(async move { create_audio_playback(&path, cancel_flag) })
                     .await;
                 let _ = view.update(cx, |view, cx| {
-                    if view.audio_generation != generation {
+                    if !view.visible || view.closing || view.audio_generation != generation {
                         return;
                     }
+                    view.audio_load_cancel = None;
                     view.audio_loading = false;
                     match result {
                         Ok(audio) => {
@@ -912,17 +964,22 @@ impl MessageAttachmentPreviewDialog {
     }
 
     fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
-        if self.video_loading || self.video_frames.is_empty() {
+        if self.video_loading || self.video_player.is_none() {
             return;
         }
         self.video_playing = !self.video_playing;
         if self.video_playing {
-            if self.video_position_ms >= self.video_duration_ms {
+            if self.video_duration_ms > 0 && self.video_position_ms >= self.video_duration_ms {
                 self.video_position_ms = 0;
-                self.video_frame_index = 0;
+                if let Some(player) = &self.video_player {
+                    let epoch = player.seek_ms(0);
+                    self.spawn_video_seek_refresh(epoch, cx);
+                }
             }
             if let Some(audio) = &self.audio {
-                audio.seek_ms(self.video_position_ms);
+                if self.video_position_ms > 0 || audio.position_ms() != 0 {
+                    audio.seek_ms(self.video_position_ms);
+                }
                 audio.set_playing(true);
             }
             self.start_video_clock(cx);
@@ -936,8 +993,7 @@ impl MessageAttachmentPreviewDialog {
         self.video_clock_generation = self.video_clock_generation.wrapping_add(1);
         let generation = self.video_generation;
         let clock_generation = self.video_clock_generation;
-        let initial_position_ms = self.video_position_ms;
-        let started_at = Instant::now();
+        let mut last_tick = Instant::now();
         cx.spawn(
             async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| loop {
                 cx.background_executor()
@@ -946,28 +1002,48 @@ impl MessageAttachmentPreviewDialog {
                 let keep_playing = view
                     .update(cx, |view, cx| {
                         if !view.visible
+                            || view.closing
                             || view.video_generation != generation
                             || view.video_clock_generation != clock_generation
                             || !view.video_playing
-                            || view.video_frames.is_empty()
+                            || view.video_player.is_none()
                         {
                             return false;
                         }
-                        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                        let tick_elapsed_ms = last_tick.elapsed().as_millis() as u64;
+                        last_tick = Instant::now();
                         let audio_position_ms = view
                             .audio
                             .as_ref()
                             .filter(|audio| audio.is_playing())
                             .map(AudioPlayback::position_ms);
                         view.video_position_ms = audio_position_ms
-                            .unwrap_or_else(|| initial_position_ms.saturating_add(elapsed_ms));
-                        view.video_position_ms = view.video_position_ms.min(view.video_duration_ms);
-                        view.video_frame_index = view
-                            .video_frames
-                            .iter()
-                            .rposition(|frame| frame.timestamp_ms <= view.video_position_ms)
-                            .unwrap_or(0);
-                        if view.video_position_ms >= view.video_duration_ms {
+                            .unwrap_or_else(|| {
+                                view.video_position_ms.saturating_add(tick_elapsed_ms)
+                            })
+                            .min(view.video_duration_ms);
+                        let mut next_frame = None;
+                        let mut stream_error = None;
+                        let mut reached_eof = false;
+                        if let Some(player) = &view.video_player {
+                            next_frame = player.advance_to(view.video_position_ms);
+                            stream_error = player.take_error();
+                            reached_eof = player.is_eof() && !player.has_queued_frames();
+                        }
+                        if let Some(frame) = next_frame {
+                            view.set_video_current_frame(Some(frame), cx);
+                        }
+                        if let Some(error) = stream_error {
+                            view.video_error = Some(error);
+                            view.video_playing = false;
+                            if let Some(audio) = &view.audio {
+                                audio.set_playing(false);
+                            }
+                        } else if view.video_duration_ms > 0
+                            && view.video_position_ms >= view.video_duration_ms
+                            && (reached_eof
+                                || view.audio.as_ref().is_none_or(|audio| !audio.is_playing()))
+                        {
                             view.video_playing = false;
                             if let Some(audio) = &view.audio {
                                 audio.set_playing(false);
@@ -989,7 +1065,10 @@ impl MessageAttachmentPreviewDialog {
         self.video_playing = false;
         self.video_clock_generation = self.video_clock_generation.wrapping_add(1);
         self.video_position_ms = 0;
-        self.video_frame_index = 0;
+        if let Some(player) = &self.video_player {
+            let epoch = player.seek_ms(0);
+            self.spawn_video_seek_refresh(epoch, cx);
+        }
         if let Some(audio) = &self.audio {
             audio.set_playing(false);
             audio.seek_ms(0);
@@ -999,11 +1078,12 @@ impl MessageAttachmentPreviewDialog {
 
     fn seek_video_playback(&mut self, position_ms: u64, cx: &mut Context<Self>) {
         self.video_position_ms = position_ms.min(self.video_duration_ms);
-        self.video_frame_index = self
-            .video_frames
-            .iter()
-            .rposition(|frame| frame.timestamp_ms <= self.video_position_ms)
-            .unwrap_or(0);
+        if let Some(player) = &self.video_player {
+            let epoch = player.seek_ms(self.video_position_ms);
+            if !self.video_playing {
+                self.spawn_video_seek_refresh(epoch, cx);
+            }
+        }
         if let Some(audio) = &self.audio {
             audio.seek_ms(self.video_position_ms);
             if self.video_playing {
@@ -1014,6 +1094,41 @@ impl MessageAttachmentPreviewDialog {
             self.start_video_clock(cx);
         }
         cx.notify();
+    }
+
+    fn spawn_video_seek_refresh(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let Some(player) = &self.video_player else {
+            return;
+        };
+        self.video_seek_generation = self.video_seek_generation.wrapping_add(1);
+        let generation = self.video_generation;
+        let seek_generation = self.video_seek_generation;
+        let shared = player.shared();
+        cx.spawn(
+            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let frame = cx
+                    .background_executor()
+                    .spawn(async move { wait_for_seek_frame(&shared, epoch) })
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    if !view.visible
+                        || view.closing
+                        || view.video_generation != generation
+                        || view.video_seek_generation != seek_generation
+                    {
+                        if let Some(frame) = frame {
+                            cx.drop_image(frame.image, None);
+                        }
+                        return;
+                    }
+                    if let Some(frame) = frame {
+                        view.set_video_current_frame(Some(frame), cx);
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .detach();
     }
 }
 
@@ -1876,13 +1991,7 @@ impl Render for MessageAttachmentPreviewDialog {
             let is_video = content_type.starts_with("video/");
             let local_audio = is_audio && playable && self.audio_path.is_some();
             let local_video = is_video && playable && self.video_path.is_some();
-            let video_frame = self
-                .video_frames
-                .get(
-                    self.video_frame_index
-                        .min(self.video_frames.len().saturating_sub(1)),
-                )
-                .cloned();
+            let video_frame = self.video_current_frame.clone();
             let has_video_frame = video_frame.is_some();
             let video_audio_error = self.video_audio_error.clone();
             let media_unavailable = if is_video && self.video_loading {
@@ -2227,28 +2336,218 @@ impl Render for MessageAttachmentPreviewDialog {
     }
 }
 
-struct DecodedVideo {
-    frames: Vec<VideoFrame>,
+const MAX_VIDEO_PREFETCH_FRAMES: usize = 3;
+const MAX_VIDEO_PREFETCH_BYTES: usize = 48 * 1024 * 1024;
+const VIDEO_DECODER_QUEUE_CAPACITY: usize = 2;
+const AUDIO_STREAM_INPUT_FRAMES: usize = 2_048;
+const AUDIO_OUTPUT_CHUNK_FRAMES: usize = 960;
+
+fn video_prefetch_capacity(frame_bytes: usize) -> usize {
+    (MAX_VIDEO_PREFETCH_BYTES / frame_bytes.max(1)).clamp(1, MAX_VIDEO_PREFETCH_FRAMES)
+}
+
+struct VideoStartup {
+    player: VideoPlayback,
+    initial_frame: VideoFrame,
     duration_ms: u64,
     audio: Option<AudioPlayback>,
     audio_error: Option<String>,
 }
 
-/// Decode local H.264 MP4 attachments on a blocking worker. The file demuxer
-/// reads the container; the local media engine owns native H.264 decoding.
-fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
+struct VideoPrefetchState {
+    frames: VecDeque<VideoFrame>,
+    prefetch_capacity: usize,
+    pending_seek_ms: Option<u64>,
+    epoch: u64,
+    seek_in_progress: bool,
+    just_seeked: bool,
+    eof: bool,
+    stopped: bool,
+    error: Option<String>,
+}
+
+struct VideoShared {
+    state: Mutex<VideoPrefetchState>,
+    wake: Condvar,
+}
+
+impl VideoShared {
+    fn is_interrupted(&self, local_epoch: u64) -> bool {
+        let state = self.state.lock().expect("video prefetch mutex poisoned");
+        state.stopped || state.epoch != local_epoch || state.pending_seek_ms.is_some()
+    }
+}
+
+struct VideoPlayback {
+    shared: Arc<VideoShared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl VideoPlayback {
+    fn shared(&self) -> Arc<VideoShared> {
+        Arc::clone(&self.shared)
+    }
+
+    fn seek_ms(&self, position_ms: u64) -> u64 {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .expect("video prefetch mutex poisoned");
+        state.epoch = state.epoch.wrapping_add(1);
+        state.pending_seek_ms = Some(position_ms);
+        state.frames.clear();
+        state.seek_in_progress = true;
+        state.just_seeked = false;
+        state.eof = false;
+        state.error = None;
+        let epoch = state.epoch;
+        self.shared.wake.notify_all();
+        epoch
+    }
+
+    fn advance_to(&self, position_ms: u64) -> Option<VideoFrame> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .expect("video prefetch mutex poisoned");
+        if state.seek_in_progress {
+            return None;
+        }
+        if state.just_seeked {
+            if let Some(frame) = state.frames.pop_front() {
+                state.just_seeked = false;
+                self.shared.wake.notify_all();
+                return Some(frame);
+            }
+            state.just_seeked = false;
+        }
+        let mut selected = None;
+        while state
+            .frames
+            .front()
+            .is_some_and(|frame| frame.timestamp_ms <= position_ms)
+        {
+            selected = state.frames.pop_front();
+        }
+        if selected.is_some() {
+            self.shared.wake.notify_all();
+        }
+        selected
+    }
+
+    fn is_eof(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .expect("video prefetch mutex poisoned")
+            .eof
+    }
+
+    fn has_queued_frames(&self) -> bool {
+        !self
+            .shared
+            .state
+            .lock()
+            .expect("video prefetch mutex poisoned")
+            .frames
+            .is_empty()
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.shared
+            .state
+            .lock()
+            .expect("video prefetch mutex poisoned")
+            .error
+            .take()
+    }
+
+    fn stop(&mut self) {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .expect("video prefetch mutex poisoned");
+            state.stopped = true;
+            state.frames.clear();
+            self.shared.wake.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for VideoPlayback {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wait_for_seek_frame(shared: &VideoShared, target_epoch: u64) -> Option<VideoFrame> {
+    let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+    while !state.stopped
+        && state.epoch == target_epoch
+        && state.seek_in_progress
+        && state.error.is_none()
+    {
+        state = shared
+            .wake
+            .wait(state)
+            .expect("video prefetch mutex poisoned");
+    }
+    if state.stopped || state.epoch != target_epoch {
+        return None;
+    }
+    if state.just_seeked {
+        if let Some(frame) = state.frames.pop_front() {
+            state.just_seeked = false;
+            shared.wake.notify_all();
+            return Some(frame);
+        }
+        state.just_seeked = false;
+    }
+    None
+}
+
+struct Mp4VideoMetadata {
+    video_track_id: u32,
+    video_timescale: u32,
+    video_sample_count: u32,
+    duration_ms: u64,
+    stream_config: Arc<superiorteams_media_engine::core::codec::EncodedVideoStreamConfig>,
+    audio_track_id: Option<u32>,
+}
+
+fn open_mp4_reader(
+    path: &PathBuf,
+) -> Result<mp4::Mp4Reader<std::io::BufReader<std::fs::File>>, String> {
     use std::io::BufReader;
 
-    let path = resolve_media_path(source)?;
-    let file = std::fs::File::open(&path)
+    let file = std::fs::File::open(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
     let file_size = file
         .metadata()
         .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?
         .len();
-    let mut mp4 = mp4::Mp4Reader::read_header(BufReader::new(file), file_size)
-        .map_err(|error| format!("Could not demux MP4 video: {error}"))?;
-    let (video_track_id, video_timescale, video_duration_ticks, avc_config) = {
+    mp4::Mp4Reader::read_header(BufReader::new(file), file_size)
+        .map_err(|error| format!("Could not demux MP4 video: {error}"))
+}
+
+fn inspect_mp4_video(
+    path: &PathBuf,
+) -> Result<
+    (
+        mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+        Mp4VideoMetadata,
+    ),
+    String,
+> {
+    let mp4 = open_mp4_reader(path)?;
+    let (video_track_id, video_timescale, video_duration_ticks, stts_ticks, avc_config) = {
         let video_track = mp4
             .tracks()
             .values()
@@ -2269,14 +2568,15 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
             video_track.track_id(),
             video_track.timescale(),
             video_track.trak.mdia.mdhd.duration,
+            mp4_track_stts_duration_ticks(video_track),
             avc_config,
         )
     };
     if video_timescale == 0 {
         return Err("The H.264 MP4 track has an invalid time scale".to_owned());
     }
-    let video_duration_ms =
-        (u128::from(video_duration_ticks) * 1_000 / u128::from(video_timescale)) as u64;
+    let duration_ms = (u128::from(video_duration_ticks.max(stts_ticks)) * 1_000
+        / u128::from(video_timescale)) as u64;
     let video_sample_count = mp4
         .sample_count(video_track_id)
         .map_err(|error| format!("Could not inspect MP4 samples: {error}"))?;
@@ -2307,77 +2607,177 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
         superiorteams_media_engine::core::codec::EncodedVideoStreamConfig::from_h264_parameter_sets(
             nal_length_size as u8,
             parameter_sets,
-        );
-    let stream_config = stream_config
+        )
         .map(Arc::new)
         .map_err(|error| format!("Could not configure the native H.264 decoder: {error}"))?;
-    let video_io = NativeMediaEngine::for_host().realtime_video_io();
-    let mut decoder = video_io
-        .open_decoder(
-            stream_config,
-            superiorteams_media_engine::core::codec::HardwareAccelerationPolicy::PreferHardware,
-            8,
-        )
-        .map_err(|error| format!("Could not initialize native H.264 decoder: {error}"))?;
-    let mut frames = Vec::new();
-    let mut last_packet_timestamp_ns: Option<u64> = None;
-    let mut last_timestamp_ms = 0;
-    for sample_id in 1..=video_sample_count {
-        let Some(sample) = mp4
-            .read_sample(video_track_id, sample_id)
-            .map_err(|error| format!("Could not read MP4 video sample: {error}"))?
-        else {
-            continue;
-        };
-        let timestamp_ticks =
-            (i128::from(sample.start_time) + i128::from(sample.rendering_offset)).max(0) as u128;
-        let timestamp_ms = (timestamp_ticks * 1_000 / u128::from(video_timescale)) as u64;
-        last_timestamp_ms = last_timestamp_ms.max(timestamp_ms);
-        let raw_timestamp_ns = u64::try_from(
-            timestamp_ticks.saturating_mul(1_000_000_000) / u128::from(video_timescale),
-        )
-        .unwrap_or(u64::MAX);
-        let timestamp_ns = last_packet_timestamp_ns.map_or(raw_timestamp_ns, |previous| {
-            raw_timestamp_ns.max(previous.saturating_add(1))
-        });
-        last_packet_timestamp_ns = Some(timestamp_ns);
-        let duration_ns = (u128::from(sample.duration) * 1_000_000_000
-            / u128::from(video_timescale))
-        .max(1)
-        .min(u128::from(u64::MAX)) as u64;
-        let packet = superiorteams_media_engine::core::codec::EncodedVideoPacket::new(
-            superiorteams_media_engine::core::codec::EncodedVideoPacketMetadata {
-                sequence: u64::from(sample_id),
-                timestamp_ns,
-                duration_ns,
-                keyframe: Some(sample.is_sync),
-            },
-            sample.bytes.to_vec(),
-        )
-        .map_err(|error| format!("Could not build native video packet: {error}"))?;
-        decoder
-            .decode(&packet)
-            .map_err(|error| format!("Could not decode native H.264 frame: {error}"))?;
-        append_native_video_frames(&video_io, decoder.as_ref(), &mut frames)?;
-    }
-    decoder
-        .finish()
-        .map_err(|error| format!("Could not finish native H.264 decoding: {error}"))?;
-    append_native_video_frames(&video_io, decoder.as_ref(), &mut frames)?;
-    if frames.is_empty() {
-        return Err("The MP4 file contained no decodable H.264 frames".to_owned());
-    }
 
     let audio_track_id = mp4
         .tracks()
         .values()
         .find(|track| track.media_type().ok() == Some(mp4::MediaType::AAC))
         .map(|track| track.track_id());
-    let (audio, audio_error) = match audio_track_id {
+
+    let metadata = Mp4VideoMetadata {
+        video_track_id,
+        video_timescale,
+        video_sample_count,
+        duration_ms,
+        stream_config,
+        audio_track_id,
+    };
+    Ok((mp4, metadata))
+}
+
+fn mp4_track_stts_duration_ticks(track: &mp4::Mp4Track) -> u64 {
+    if !track.trafs.is_empty() {
+        return u64::from(track.sample_count()) * u64::from(track.default_sample_duration);
+    }
+    track
+        .trak
+        .mdia
+        .minf
+        .stbl
+        .stts
+        .entries
+        .iter()
+        .fold(0_u64, |acc, entry| {
+            acc.saturating_add(u64::from(entry.sample_count) * u64::from(entry.sample_delta))
+        })
+}
+
+fn mp4_sample_id_for_ticks(track: &mp4::Mp4Track, target_ticks: u64) -> u32 {
+    let sample_count = track.sample_count();
+    if sample_count == 0 {
+        return 1;
+    }
+    if !track.trafs.is_empty() {
+        if track.default_sample_duration == 0 {
+            return 1;
+        }
+        return ((target_ticks / u64::from(track.default_sample_duration)) + 1)
+            .clamp(1, u64::from(sample_count)) as u32;
+    }
+    let mut sample_id = 1_u32;
+    let mut elapsed = 0_u64;
+    for entry in &track.trak.mdia.minf.stbl.stts.entries {
+        let span = u64::from(entry.sample_count).saturating_mul(u64::from(entry.sample_delta));
+        if target_ticks < elapsed.saturating_add(span) {
+            let offset = if entry.sample_delta == 0 {
+                0
+            } else {
+                (target_ticks - elapsed) / u64::from(entry.sample_delta)
+            };
+            return sample_id
+                .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX))
+                .min(sample_count);
+        }
+        sample_id = sample_id.saturating_add(entry.sample_count);
+        elapsed = elapsed.saturating_add(span);
+    }
+    sample_count
+}
+
+fn mp4_sync_sample_at_or_before(track: &mp4::Mp4Track, target_sample_id: u32) -> u32 {
+    if !track.trafs.is_empty() {
+        let trafs = track.trafs.len() as u32;
+        let per_traf = (track.sample_count() / trafs.max(1)).max(1);
+        let candidate = (target_sample_id / per_traf) * per_traf;
+        return candidate.max(1).min(track.sample_count().max(1));
+    }
+    if let Some(stss) = &track.trak.mdia.minf.stbl.stss
+        && !stss.entries.is_empty()
+    {
+        let idx = stss.entries.partition_point(|&id| id <= target_sample_id);
+        return if idx == 0 {
+            stss.entries[0]
+        } else {
+            stss.entries[idx - 1]
+        };
+    }
+    target_sample_id.max(1)
+}
+
+fn convert_decoded_video_frame(
+    video_io: &superiorteams_media_engine::VideoIoService<
+        superiorteams_media_engine::NativePlatformAdapters,
+    >,
+    frame: &superiorteams_media_engine::core::frame::VideoFrame,
+) -> Result<(VideoFrame, usize), String> {
+    let timestamp_ms = frame.metadata().timestamp_ns / 1_000_000;
+    let preview = video_io
+        .copy_for_preview(frame)
+        .map_err(|error| format!("Could not copy native video frame for preview: {error}"))?;
+    let frame_bytes = (preview.width as usize)
+        .saturating_mul(preview.height as usize)
+        .saturating_mul(4)
+        .max(1);
+    let image = crate::ui::app::native_video_preview_to_render_image(preview)
+        .ok_or_else(|| "Native video frame has an invalid preview layout".to_owned())?;
+    Ok((
+        VideoFrame {
+            image,
+            timestamp_ms,
+        },
+        frame_bytes,
+    ))
+}
+
+fn decode_single_mp4_sample(
+    sample_id: u32,
+    sample: &mp4::Mp4Sample,
+    video_timescale: u32,
+    last_packet_timestamp_ns: &mut Option<u64>,
+    decoder: &mut dyn superiorteams_media_engine::RealtimeVideoDecoder,
+) -> Result<(), String> {
+    let timestamp_ticks =
+        (i128::from(sample.start_time) + i128::from(sample.rendering_offset)).max(0) as u128;
+    let raw_timestamp_ns =
+        u64::try_from(timestamp_ticks.saturating_mul(1_000_000_000) / u128::from(video_timescale))
+            .unwrap_or(u64::MAX);
+    let timestamp_ns = last_packet_timestamp_ns.map_or(raw_timestamp_ns, |previous| {
+        raw_timestamp_ns.max(previous.saturating_add(1))
+    });
+    *last_packet_timestamp_ns = Some(timestamp_ns);
+    let duration_ns = (u128::from(sample.duration) * 1_000_000_000 / u128::from(video_timescale))
+        .max(1)
+        .min(u128::from(u64::MAX)) as u64;
+    let packet = superiorteams_media_engine::core::codec::EncodedVideoPacket::new(
+        superiorteams_media_engine::core::codec::EncodedVideoPacketMetadata {
+            sequence: u64::from(sample_id),
+            timestamp_ns,
+            duration_ns,
+            keyframe: Some(sample.is_sync),
+        },
+        sample.bytes.to_vec(),
+    )
+    .map_err(|error| format!("Could not build native video packet: {error}"))?;
+    decoder
+        .decode(&packet)
+        .map_err(|error| format!("Could not decode native H.264 frame: {error}"))
+}
+
+/// Open a local H.264 MP4 attachment for progressive playback. Decodes only
+/// until the first preview frame is ready on the video worker, then continues
+/// prefetching inside a bounded window with backpressure.
+fn create_video_playback(source: &str, cancelled: Arc<AtomicBool>) -> Result<VideoStartup, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Video preview cancelled".to_owned());
+    }
+    let path = resolve_media_path(source)?;
+    let (mp4, metadata) = inspect_mp4_video(&path)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Video preview cancelled".to_owned());
+    }
+
+    let (audio, audio_error) = match metadata.audio_track_id {
         Some(track_id) => {
-            match decode_mp4_aac(&mut mp4, track_id)
-                .and_then(|decoded| create_audio_playback_from_decoded(decoded, false))
-            {
+            let audio_path = path.clone();
+            let audio_cancel = cancelled.clone();
+            match start_audio_playback_worker(
+                move || Mp4AacAudioSource::open(&audio_path, track_id).map(|s| Box::new(s) as _),
+                false,
+                audio_cancel,
+            ) {
                 Ok(audio) => (Some(audio), None),
                 Err(error) => (None, Some(error)),
             }
@@ -2385,189 +2785,738 @@ fn decode_mp4_video(source: &str) -> Result<DecodedVideo, String> {
         None => (None, None),
     };
 
-    Ok(DecodedVideo {
-        frames,
-        duration_ms: video_duration_ms.max(last_timestamp_ms),
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Video preview cancelled".to_owned());
+    }
+
+    let duration_ms = metadata.duration_ms;
+    let shared = Arc::new(VideoShared {
+        state: Mutex::new(VideoPrefetchState {
+            frames: VecDeque::new(),
+            prefetch_capacity: MAX_VIDEO_PREFETCH_FRAMES,
+            pending_seek_ms: None,
+            epoch: 0,
+            seek_in_progress: false,
+            just_seeked: false,
+            eof: false,
+            stopped: false,
+            error: None,
+        }),
+        wake: Condvar::new(),
+    });
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<VideoFrame, String>>(1);
+    let worker_shared = Arc::clone(&shared);
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker = thread::Builder::new()
+        .name("superior-attachment-video".into())
+        .spawn(move || {
+            run_attachment_video_worker_startup(
+                mp4,
+                metadata,
+                worker_shared,
+                worker_cancelled,
+                ready_tx,
+            );
+        })
+        .map_err(|error| format!("Could not start native video worker: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial_frame = loop {
+        if cancelled.load(Ordering::Acquire) {
+            let mut player = VideoPlayback {
+                shared,
+                worker: Some(worker),
+            };
+            player.stop();
+            return Err("Video preview cancelled".to_owned());
+        }
+        match ready_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(frame)) => break frame,
+            Ok(Err(error)) => {
+                let mut player = VideoPlayback {
+                    shared,
+                    worker: Some(worker),
+                };
+                player.stop();
+                return Err(error);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    let mut player = VideoPlayback {
+                        shared,
+                        worker: Some(worker),
+                    };
+                    player.stop();
+                    return Err("Native video decoder did not produce an initial frame".to_owned());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let mut player = VideoPlayback {
+                    shared,
+                    worker: Some(worker),
+                };
+                player.stop();
+                return Err("Native video worker exited before producing a frame".to_owned());
+            }
+        }
+    };
+
+    Ok(VideoStartup {
+        player: VideoPlayback {
+            shared,
+            worker: Some(worker),
+        },
+        duration_ms: duration_ms.max(initial_frame.timestamp_ms),
+        initial_frame,
         audio,
         audio_error,
     })
 }
 
-fn append_native_video_frames(
-    video_io: &superiorteams_media_engine::VideoIoService<
-        superiorteams_media_engine::NativePlatformAdapters,
-    >,
-    decoder: &dyn superiorteams_media_engine::RealtimeVideoDecoder,
-    output: &mut Vec<VideoFrame>,
-) -> Result<(), String> {
-    while let Some(frame) = decoder.try_next_frame() {
-        let timestamp_ms = frame.metadata().timestamp_ns / 1_000_000;
-        let preview = video_io
-            .copy_for_preview(&frame)
-            .map_err(|error| format!("Could not copy native video frame for preview: {error}"))?;
-        let image = crate::ui::app::native_video_preview_to_render_image(preview)
-            .ok_or_else(|| "Native video frame has an invalid preview layout".to_owned())?;
-        output.push(VideoFrame {
-            image,
-            timestamp_ms,
-        });
-    }
-    Ok(())
-}
-
-fn decode_mp4_aac(
-    mp4: &mut mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
-    track_id: u32,
-) -> Result<DecodedAudio, String> {
-    use symphonia::core::{
-        audio::{Channels, SampleBuffer},
-        codecs::{CODEC_TYPE_AAC, CodecParameters, DecoderOptions},
-        formats::Packet,
+fn run_attachment_video_worker_startup(
+    mut mp4: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    metadata: Mp4VideoMetadata,
+    shared: Arc<VideoShared>,
+    cancelled: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<Result<VideoFrame, String>>,
+) {
+    let video_io = NativeMediaEngine::for_host().realtime_video_io();
+    let mut decoder = match video_io.open_decoder(
+        metadata.stream_config.clone(),
+        superiorteams_media_engine::core::codec::HardwareAccelerationPolicy::PreferHardware,
+        VIDEO_DECODER_QUEUE_CAPACITY,
+    ) {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            let _ = ready_tx.send(Err(format!(
+                "Could not initialize native H.264 decoder: {error}"
+            )));
+            return;
+        }
     };
 
-    let (aac, sample_rate) = {
-        let track = mp4
-            .tracks()
-            .get(&track_id)
-            .ok_or_else(|| "The MP4 AAC track disappeared".to_owned())?;
-        let aac = track
-            .trak
-            .mdia
-            .minf
-            .stbl
-            .stsd
-            .mp4a
-            .as_ref()
-            .and_then(|mp4a| mp4a.esds.as_ref())
-            .map(|esds| esds.es_desc.dec_config.dec_specific.clone())
-            .ok_or_else(|| "The MP4 AAC track has no decoder configuration".to_owned())?;
-        let sample_rate = track
-            .sample_freq_index()
-            .map_err(|error| format!("Invalid AAC sample rate: {error}"))?
-            .freq();
-        (aac, sample_rate)
-    };
-    if aac.profile != 2 {
-        return Err(format!(
-            "AAC object type {} in video attachments is unsupported (AAC-LC required)",
-            aac.profile
-        ));
-    }
-    let channel_mask = match aac.chan_conf {
-        1 => Channels::FRONT_LEFT,
-        2 => Channels::FRONT_LEFT | Channels::FRONT_RIGHT,
-        3 => Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::FRONT_CENTRE,
-        4 => {
-            Channels::FRONT_LEFT
-                | Channels::FRONT_RIGHT
-                | Channels::FRONT_CENTRE
-                | Channels::REAR_CENTRE
+    let mut last_packet_timestamp_ns: Option<u64> = None;
+    let mut next_sample_id = 1_u32;
+    let mut initial_frame: Option<(VideoFrame, usize)> = None;
+    let mut prefetch_capacity: Option<usize> = None;
+    let mut overflow_frames: Vec<VideoFrame> = Vec::new();
+
+    while next_sample_id <= metadata.video_sample_count {
+        if cancelled.load(Ordering::Acquire) || shared.is_interrupted(0) {
+            let _ = decoder.finish();
+            let _ = ready_tx.send(Err("Video preview cancelled".to_owned()));
+            return;
         }
-        5 => {
-            Channels::FRONT_LEFT
-                | Channels::FRONT_RIGHT
-                | Channels::FRONT_CENTRE
-                | Channels::REAR_LEFT
-                | Channels::REAR_RIGHT
-        }
-        6 => {
-            Channels::FRONT_LEFT
-                | Channels::FRONT_RIGHT
-                | Channels::FRONT_CENTRE
-                | Channels::LFE1
-                | Channels::REAR_LEFT
-                | Channels::REAR_RIGHT
-        }
-        7 => {
-            Channels::FRONT_LEFT
-                | Channels::FRONT_RIGHT
-                | Channels::FRONT_CENTRE
-                | Channels::LFE1
-                | Channels::REAR_LEFT
-                | Channels::REAR_RIGHT
-                | Channels::SIDE_LEFT
-                | Channels::SIDE_RIGHT
-        }
-        _ => return Err("The MP4 AAC track has an unsupported channel layout".to_owned()),
-    };
-    let extra_data = Box::from([
-        (aac.profile << 3) | (aac.freq_index >> 1),
-        ((aac.freq_index & 1) << 7) | (aac.chan_conf << 3),
-    ]);
-    let mut codec_params = CodecParameters::new();
-    codec_params
-        .for_codec(CODEC_TYPE_AAC)
-        .with_sample_rate(sample_rate)
-        .with_channels(channel_mask)
-        .with_extra_data(extra_data);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
-        .map_err(|error| format!("Could not initialize MP4 AAC decoder: {error}"))?;
-    let sample_count = mp4
-        .sample_count(track_id)
-        .map_err(|error| format!("Could not inspect MP4 AAC samples: {error}"))?;
-    let mut samples = Vec::new();
-    let mut decoded_rate = sample_rate;
-    let mut decoded_channels = u16::from(aac.chan_conf);
-    for sample_id in 1..=sample_count {
-        let Some(sample) = mp4
-            .read_sample(track_id, sample_id)
-            .map_err(|error| format!("Could not read MP4 AAC sample: {error}"))?
-        else {
-            continue;
+        let sample_id = next_sample_id;
+        next_sample_id += 1;
+        let sample = match mp4.read_sample(metadata.video_track_id, sample_id) {
+            Ok(Some(sample)) => sample,
+            Ok(None) => continue,
+            Err(error) => {
+                let _ = decoder.finish();
+                let _ = ready_tx.send(Err(format!("Could not read MP4 video sample: {error}")));
+                return;
+            }
         };
-        let packet = Packet::new_from_slice(
+        if let Err(error) = decode_single_mp4_sample(
+            sample_id,
+            &sample,
+            metadata.video_timescale,
+            &mut last_packet_timestamp_ns,
+            decoder.as_mut(),
+        ) {
+            let _ = decoder.finish();
+            let _ = ready_tx.send(Err(error));
+            return;
+        }
+        while let Some(native_frame) = decoder.try_next_frame() {
+            if let Some(capacity) = prefetch_capacity
+                && overflow_frames.len() >= capacity
+            {
+                continue;
+            }
+            match convert_decoded_video_frame(&video_io, &native_frame) {
+                Ok((converted, bytes)) => {
+                    if initial_frame.is_none() {
+                        prefetch_capacity = Some(video_prefetch_capacity(bytes));
+                        initial_frame = Some((converted, bytes));
+                    } else {
+                        overflow_frames.push(converted);
+                    }
+                }
+                Err(error) => {
+                    let _ = decoder.finish();
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            }
+        }
+        if initial_frame.is_some() {
+            break;
+        }
+    }
+
+    if initial_frame.is_none() {
+        if let Err(error) = decoder.finish() {
+            let _ = ready_tx.send(Err(format!(
+                "Could not finish native H.264 decoding: {error}"
+            )));
+            return;
+        }
+        while let Some(native_frame) = decoder.try_next_frame() {
+            if let Some(capacity) = prefetch_capacity
+                && overflow_frames.len() >= capacity
+            {
+                continue;
+            }
+            match convert_decoded_video_frame(&video_io, &native_frame) {
+                Ok((converted, bytes)) => {
+                    if initial_frame.is_none() {
+                        prefetch_capacity = Some(video_prefetch_capacity(bytes));
+                        initial_frame = Some((converted, bytes));
+                    } else {
+                        overflow_frames.push(converted);
+                    }
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            }
+        }
+    }
+
+    let Some((initial_frame, frame_bytes)) = initial_frame else {
+        let _ = ready_tx.send(Err(
+            "The MP4 file contained no decodable H.264 frames".to_owned()
+        ));
+        return;
+    };
+
+    let prefetch_capacity =
+        prefetch_capacity.unwrap_or_else(|| video_prefetch_capacity(frame_bytes));
+    {
+        let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+        if state.stopped || cancelled.load(Ordering::Acquire) {
+            let _ = decoder.finish();
+            let _ = ready_tx.send(Err("Video preview cancelled".to_owned()));
+            return;
+        }
+        state.prefetch_capacity = prefetch_capacity;
+        for frame in overflow_frames.into_iter().take(prefetch_capacity) {
+            state.frames.push_back(frame);
+        }
+        state.eof = next_sample_id > metadata.video_sample_count;
+    }
+
+    if ready_tx.send(Ok(initial_frame)).is_err() {
+        let _ = decoder.finish();
+        return;
+    }
+
+    run_attachment_video_worker(
+        mp4,
+        metadata,
+        decoder,
+        next_sample_id,
+        last_packet_timestamp_ns,
+        shared,
+    );
+}
+
+fn push_video_frame_with_backpressure(
+    shared: &VideoShared,
+    local_epoch: u64,
+    frame: VideoFrame,
+    mark_seek_complete: bool,
+) -> bool {
+    let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+    loop {
+        if state.stopped || state.epoch != local_epoch || state.pending_seek_ms.is_some() {
+            return false;
+        }
+        if state.frames.len() < state.prefetch_capacity {
+            state.frames.push_back(frame);
+            if mark_seek_complete {
+                state.seek_in_progress = false;
+                state.just_seeked = true;
+            }
+            shared.wake.notify_all();
+            return true;
+        }
+        state = shared
+            .wake
+            .wait(state)
+            .expect("video prefetch mutex poisoned");
+    }
+}
+
+fn run_attachment_video_worker(
+    mut mp4: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    metadata: Mp4VideoMetadata,
+    mut decoder: Box<dyn superiorteams_media_engine::RealtimeVideoDecoder>,
+    mut next_sample_id: u32,
+    mut last_packet_timestamp_ns: Option<u64>,
+    shared: Arc<VideoShared>,
+) {
+    let video_io = NativeMediaEngine::for_host().realtime_video_io();
+    let mut local_epoch = 0_u64;
+    let mut seeking_target_ms: Option<u64> = None;
+    let mut last_preroll: Option<VideoFrame> = None;
+
+    loop {
+        let seek_request = {
+            let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+            loop {
+                if state.stopped {
+                    let _ = decoder.finish();
+                    return;
+                }
+                if let Some(target_ms) = state.pending_seek_ms.take() {
+                    local_epoch = state.epoch;
+                    break Some(target_ms);
+                }
+                if !state.eof && state.frames.len() < state.prefetch_capacity {
+                    break None;
+                }
+                state = shared
+                    .wake
+                    .wait(state)
+                    .expect("video prefetch mutex poisoned");
+            }
+        };
+
+        if let Some(target_ms) = seek_request {
+            let _ = decoder.finish();
+            last_preroll = None;
+            seeking_target_ms = Some(target_ms);
+            last_packet_timestamp_ns = None;
+            decoder = match video_io.open_decoder(
+                metadata.stream_config.clone(),
+                superiorteams_media_engine::core::codec::HardwareAccelerationPolicy::PreferHardware,
+                VIDEO_DECODER_QUEUE_CAPACITY,
+            ) {
+                Ok(new_decoder) => new_decoder,
+                Err(error) => {
+                    let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                    if state.epoch == local_epoch && !state.stopped {
+                        state.seek_in_progress = false;
+                        state.error =
+                            Some(format!("Could not reopen native H.264 decoder: {error}"));
+                        shared.wake.notify_all();
+                    }
+                    continue;
+                }
+            };
+            let target_ticks =
+                (u128::from(target_ms) * u128::from(metadata.video_timescale) / 1_000) as u64;
+            next_sample_id = mp4
+                .tracks()
+                .get(&metadata.video_track_id)
+                .map(|track| {
+                    let target_sample = mp4_sample_id_for_ticks(track, target_ticks);
+                    mp4_sync_sample_at_or_before(track, target_sample)
+                })
+                .unwrap_or(1);
+        }
+
+        if next_sample_id > metadata.video_sample_count {
+            if let Err(error) = decoder.finish() {
+                let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                if state.epoch == local_epoch && !state.stopped {
+                    state.seek_in_progress = false;
+                    state.error = Some(format!("Could not finish native H.264 decoding: {error}"));
+                    shared.wake.notify_all();
+                }
+                continue;
+            }
+            while let Some(native_frame) = decoder.try_next_frame() {
+                if shared.is_interrupted(local_epoch) {
+                    break;
+                }
+                match convert_decoded_video_frame(&video_io, &native_frame) {
+                    Ok((frame, _)) => {
+                        if let Some(target_ms) = seeking_target_ms {
+                            if frame.timestamp_ms < target_ms {
+                                last_preroll = Some(frame);
+                            } else {
+                                if frame.timestamp_ms > target_ms
+                                    && let Some(preroll) = last_preroll.take()
+                                    && !push_video_frame_with_backpressure(
+                                        &shared,
+                                        local_epoch,
+                                        preroll,
+                                        true,
+                                    )
+                                {
+                                    break;
+                                }
+                                let mark = seeking_target_ms.take().is_some();
+                                let _ = last_preroll.take();
+                                if !push_video_frame_with_backpressure(
+                                    &shared,
+                                    local_epoch,
+                                    frame,
+                                    mark,
+                                ) {
+                                    break;
+                                }
+                            }
+                        } else if !push_video_frame_with_backpressure(
+                            &shared,
+                            local_epoch,
+                            frame,
+                            false,
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                        if state.epoch == local_epoch && !state.stopped {
+                            state.seek_in_progress = false;
+                            state.error = Some(error);
+                            shared.wake.notify_all();
+                        }
+                        break;
+                    }
+                }
+            }
+            if !shared.is_interrupted(local_epoch) {
+                if seeking_target_ms.take().is_some()
+                    && let Some(preroll) = last_preroll.take()
+                {
+                    let _ = push_video_frame_with_backpressure(&shared, local_epoch, preroll, true);
+                }
+                let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                if state.epoch == local_epoch && !state.stopped {
+                    state.seek_in_progress = false;
+                    state.eof = true;
+                    shared.wake.notify_all();
+                }
+            }
+            continue;
+        }
+
+        if shared.is_interrupted(local_epoch) {
+            continue;
+        }
+        let sample_id = next_sample_id;
+        next_sample_id += 1;
+        let sample = match mp4.read_sample(metadata.video_track_id, sample_id) {
+            Ok(Some(sample)) => sample,
+            Ok(None) => continue,
+            Err(error) => {
+                let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                if state.epoch == local_epoch && !state.stopped {
+                    state.seek_in_progress = false;
+                    state.error = Some(format!("Could not read MP4 video sample: {error}"));
+                    shared.wake.notify_all();
+                }
+                continue;
+            }
+        };
+        if let Err(error) = decode_single_mp4_sample(
+            sample_id,
+            &sample,
+            metadata.video_timescale,
+            &mut last_packet_timestamp_ns,
+            decoder.as_mut(),
+        ) {
+            let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+            if state.epoch == local_epoch && !state.stopped {
+                state.seek_in_progress = false;
+                state.error = Some(error);
+                shared.wake.notify_all();
+            }
+            continue;
+        }
+        while let Some(native_frame) = decoder.try_next_frame() {
+            if shared.is_interrupted(local_epoch) {
+                break;
+            }
+            let (frame, _) = match convert_decoded_video_frame(&video_io, &native_frame) {
+                Ok(converted) => converted,
+                Err(error) => {
+                    let mut state = shared.state.lock().expect("video prefetch mutex poisoned");
+                    if state.epoch == local_epoch && !state.stopped {
+                        state.seek_in_progress = false;
+                        state.error = Some(error);
+                        shared.wake.notify_all();
+                    }
+                    break;
+                }
+            };
+            if let Some(target_ms) = seeking_target_ms {
+                if frame.timestamp_ms < target_ms {
+                    last_preroll = Some(frame);
+                    continue;
+                }
+                if frame.timestamp_ms > target_ms
+                    && let Some(preroll) = last_preroll.take()
+                {
+                    if !push_video_frame_with_backpressure(&shared, local_epoch, preroll, true) {
+                        break;
+                    }
+                    seeking_target_ms = None;
+                    if !push_video_frame_with_backpressure(&shared, local_epoch, frame, false) {
+                        break;
+                    }
+                    continue;
+                }
+                seeking_target_ms = None;
+                last_preroll = None;
+                if !push_video_frame_with_backpressure(&shared, local_epoch, frame, true) {
+                    break;
+                }
+            } else if !push_video_frame_with_backpressure(&shared, local_epoch, frame, false) {
+                break;
+            }
+        }
+    }
+}
+
+struct Mp4AacAudioSource {
+    mp4: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    track_id: u32,
+    timescale: u32,
+    sample_count: u32,
+    next_sample_id: u32,
+    duration_ms: u64,
+    decoder: Box<dyn StreamingPacketAudioDecoder>,
+    staging: Vec<f32>,
+    staging_offset: usize,
+    pending_skip_frames: usize,
+}
+
+impl Mp4AacAudioSource {
+    fn open(path: &PathBuf, track_id: u32) -> Result<Self, String> {
+        let mp4 = open_mp4_reader(path)?;
+        let (aac, sample_rate, timescale, mdhd_ticks, stts_ticks) = {
+            let track = mp4
+                .tracks()
+                .get(&track_id)
+                .ok_or_else(|| "The MP4 AAC track disappeared".to_owned())?;
+            let aac = track
+                .trak
+                .mdia
+                .minf
+                .stbl
+                .stsd
+                .mp4a
+                .as_ref()
+                .and_then(|mp4a| mp4a.esds.as_ref())
+                .map(|esds| esds.es_desc.dec_config.dec_specific.clone())
+                .ok_or_else(|| "The MP4 AAC track has no decoder configuration".to_owned())?;
+            let sample_rate = track
+                .sample_freq_index()
+                .map_err(|error| format!("Invalid AAC sample rate: {error}"))?
+                .freq();
+            (
+                aac,
+                sample_rate,
+                track.timescale().max(1),
+                track.trak.mdia.mdhd.duration,
+                mp4_track_stts_duration_ticks(track),
+            )
+        };
+        let sample_count = mp4
+            .sample_count(track_id)
+            .map_err(|error| format!("Could not inspect MP4 AAC samples: {error}"))?;
+        let duration_ms =
+            (u128::from(mdhd_ticks.max(stts_ticks)) * 1_000 / u128::from(timescale)) as u64;
+        let config = AacAudioDecoderConfig {
+            audio_object_type: aac.profile,
+            sampling_frequency_index: aac.freq_index,
+            channel_configuration: aac.chan_conf,
+            sample_rate_hz: sample_rate,
+        };
+        let decoder = NativeMediaEngine::for_host()
+            .audio_assets()
+            .open_aac_packet_decoder(&config)?;
+
+        let mut source = Self {
+            mp4,
             track_id,
-            sample.start_time,
-            u64::from(sample.duration),
-            sample.bytes.as_ref(),
-        );
-        let decoded = decoder
-            .decode(&packet)
-            .map_err(|error| format!("Could not decode MP4 AAC sample: {error}"))?;
-        let spec = *decoded.spec();
-        decoded_rate = spec.rate;
-        decoded_channels = spec.channels.count() as u16;
-        let mut packet_samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        packet_samples.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(packet_samples.samples());
+            timescale,
+            sample_count,
+            next_sample_id: 1,
+            duration_ms,
+            decoder,
+            staging: Vec::new(),
+            staging_offset: 0,
+            pending_skip_frames: 0,
+        };
+        if !source.decode_next_sample_into_staging()? {
+            return Err("MP4 AAC track contained no decodable samples".to_owned());
+        }
+        Ok(source)
     }
-    if samples.is_empty() {
-        return Err("MP4 AAC track contained no decodable samples".to_owned());
+
+    fn decode_next_sample_into_staging(&mut self) -> Result<bool, String> {
+        while self.next_sample_id <= self.sample_count {
+            let sample_id = self.next_sample_id;
+            self.next_sample_id += 1;
+            let Some(sample) = self
+                .mp4
+                .read_sample(self.track_id, sample_id)
+                .map_err(|error| format!("Could not read MP4 AAC sample: {error}"))?
+            else {
+                continue;
+            };
+            let decoded_len = {
+                let decoded = self.decoder.decode_packet(
+                    sample.start_time,
+                    u64::from(sample.duration),
+                    &sample.bytes,
+                )?;
+                self.staging.clear();
+                self.staging.extend_from_slice(decoded);
+                decoded.len()
+            };
+            let channels = usize::from(self.decoder.format().channels());
+            if decoded_len == 0 || channels == 0 {
+                continue;
+            }
+            let decoded_frames = decoded_len / channels;
+            if self.pending_skip_frames >= decoded_frames {
+                self.pending_skip_frames -= decoded_frames;
+                self.staging.clear();
+                continue;
+            }
+            self.staging_offset = self.pending_skip_frames * channels;
+            self.pending_skip_frames = 0;
+            return Ok(true);
+        }
+        Ok(false)
     }
-    Ok(DecodedAudio {
-        samples,
-        sample_rate: decoded_rate,
-        channels: decoded_channels,
-    })
 }
 
-fn create_audio_playback(source: &str) -> Result<AudioPlayback, String> {
-    let decoded = decode_audio_file(source)?;
-    create_audio_playback_from_decoded(decoded, true)
+impl StreamingAudioDecoder for Mp4AacAudioSource {
+    fn info(&self) -> superiorteams_media_engine::AudioStreamInfo {
+        superiorteams_media_engine::AudioStreamInfo {
+            format: self.decoder.format(),
+            duration_ms: self.duration_ms,
+        }
+    }
+
+    fn read_interleaved(&mut self, output: &mut [f32]) -> Result<usize, String> {
+        let channels = usize::from(self.decoder.format().channels());
+        let max_samples = (output.len() / channels) * channels;
+        if max_samples == 0 {
+            return Ok(0);
+        }
+        let mut written = 0;
+        while written < max_samples {
+            if self.staging_offset < self.staging.len() {
+                let available = self.staging.len() - self.staging_offset;
+                let take = ((available.min(max_samples - written)) / channels) * channels;
+                if take == 0 {
+                    break;
+                }
+                output[written..written + take].copy_from_slice(
+                    &self.staging[self.staging_offset..self.staging_offset + take],
+                );
+                self.staging_offset += take;
+                written += take;
+                continue;
+            }
+            if !self.decode_next_sample_into_staging()? {
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    fn seek_ms(&mut self, position_ms: u64) -> Result<u64, String> {
+        let clamped_ms = if self.duration_ms > 0 {
+            position_ms.min(self.duration_ms)
+        } else {
+            position_ms
+        };
+        self.staging.clear();
+        self.staging_offset = 0;
+        self.pending_skip_frames = 0;
+        self.decoder.reset();
+
+        if self.sample_count == 0 {
+            self.next_sample_id = 1;
+            return Ok(0);
+        }
+        let target_ticks = (u128::from(clamped_ms) * u128::from(self.timescale) / 1_000) as u64;
+        let target_sample_id = self
+            .mp4
+            .tracks()
+            .get(&self.track_id)
+            .map(|track| mp4_sample_id_for_ticks(track, target_ticks))
+            .unwrap_or(1);
+
+        // Prime AAC MDCT overlap with one preceding packet when seeking past
+        // the start, discarding that priming packet's output.
+        if target_sample_id > 1 {
+            self.next_sample_id = target_sample_id - 1;
+            if let Ok(Some(priming)) = self.mp4.read_sample(self.track_id, self.next_sample_id) {
+                let _ = self.decoder.decode_packet(
+                    priming.start_time,
+                    u64::from(priming.duration),
+                    &priming.bytes,
+                );
+            }
+        }
+        self.next_sample_id = target_sample_id;
+        Ok(clamped_ms)
+    }
 }
 
-fn create_audio_playback_from_decoded(
-    decoded: DecodedAudio,
-    start_playing: bool,
+fn create_audio_playback(
+    source: &str,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<AudioPlayback, String> {
+    let path = resolve_media_path(source)?;
+    start_audio_playback_worker(
+        move || {
+            NativeMediaEngine::for_host()
+                .audio_assets()
+                .open_file_decoder(&path)
+        },
+        true,
+        cancelled,
+    )
+}
+
+fn start_audio_playback_worker<F>(
+    open_source: F,
+    start_playing: bool,
+    cancelled: Arc<AtomicBool>,
+) -> Result<AudioPlayback, String>
+where
+    F: FnOnce() -> Result<Box<dyn StreamingAudioDecoder>, String> + Send + 'static,
+{
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Audio preview cancelled".to_owned());
+    }
     let position_frames = Arc::new(AtomicU64::new(0));
+    let seek_epoch = Arc::new(AtomicU64::new(0));
     let playing = Arc::new(AtomicBool::new(start_playing));
     let finished = Arc::new(AtomicBool::new(false));
     let (commands, command_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let worker_position = position_frames.clone();
+    let worker_seek_epoch = seek_epoch.clone();
     let worker_playing = playing.clone();
     let worker_finished = finished.clone();
+    let worker_cancelled = cancelled.clone();
     let worker = thread::Builder::new()
         .name("superior-attachment-audio".into())
         .spawn(move || {
             run_attachment_audio_worker(
-                decoded,
+                open_source,
                 start_playing,
+                worker_cancelled,
                 command_rx,
                 ready_tx,
                 worker_position,
+                worker_seek_epoch,
                 worker_playing,
                 worker_finished,
             );
@@ -2588,6 +3537,7 @@ fn create_audio_playback_from_decoded(
     };
     Ok(AudioPlayback {
         position_frames,
+        seek_epoch,
         playing,
         finished,
         commands,
@@ -2697,16 +3647,36 @@ fn open_attachment_audio_output() -> Result<Box<dyn AttachmentAudioOutputSession
     Err("Native media engine audio output is unavailable on this platform".into())
 }
 
-fn run_attachment_audio_worker(
-    decoded: DecodedAudio,
+fn run_attachment_audio_worker<F>(
+    open_source: F,
     start_playing: bool,
+    cancelled: Arc<AtomicBool>,
     commands: mpsc::Receiver<AudioPlaybackCommand>,
     ready: mpsc::SyncSender<Result<(u32, u64), String>>,
     position_frames: Arc<AtomicU64>,
+    seek_epoch: Arc<AtomicU64>,
     playing_state: Arc<AtomicBool>,
     finished_state: Arc<AtomicBool>,
-) {
-    let (mut output, mut samples) = match open_and_convert_attachment_audio(&decoded) {
+) where
+    F: FnOnce() -> Result<Box<dyn StreamingAudioDecoder>, String>,
+{
+    if cancelled.load(Ordering::Acquire) {
+        let _ = ready.send(Err("Audio preview cancelled".to_owned()));
+        return;
+    }
+    let mut source = match open_source() {
+        Ok(source) => source,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    if cancelled.load(Ordering::Acquire) {
+        let _ = ready.send(Err("Audio preview cancelled".to_owned()));
+        return;
+    }
+    let stream_info = source.info();
+    let mut output = match open_attachment_audio_output() {
         Ok(output) => output,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -2715,8 +3685,35 @@ fn run_attachment_audio_worker(
     };
     let mut sample_rate = output.sample_rate();
     let mut channels = usize::from(output.channels());
-    let mut total_frames = u64::try_from(samples.len() / channels.max(1)).unwrap_or(u64::MAX);
-    let duration_ms = (u128::from(total_frames) * 1_000 / u128::from(sample_rate.max(1))) as u64;
+    let Ok(target_format) = AudioFormat::new(sample_rate, output.channels()) else {
+        output.stop();
+        let _ = ready.send(Err(
+            "Native audio output reported an invalid format".to_owned()
+        ));
+        return;
+    };
+    let mut converter = match StreamingAudioConverter::try_new(
+        stream_info.format,
+        target_format,
+        AUDIO_STREAM_INPUT_FRAMES,
+    ) {
+        Ok(converter) => converter,
+        Err(error) => {
+            output.stop();
+            let _ = ready.send(Err(error.to_string()));
+            return;
+        }
+    };
+    let duration_ms = stream_info.duration_ms;
+    let mut total_output_frames =
+        (u128::from(duration_ms) * u128::from(sample_rate.max(1)) / 1_000) as u64;
+    let mut max_submit_frames = output
+        .maximum_frames_per_buffer()
+        .min(AUDIO_OUTPUT_CHUNK_FRAMES)
+        .max(1);
+    let mut submit_buf = vec![0.0_f32; max_submit_frames * channels];
+    let mut pending_samples = 0_usize;
+
     if ready.send(Ok((sample_rate, duration_ms))).is_err() {
         output.stop();
         return;
@@ -2724,48 +3721,21 @@ fn run_attachment_audio_worker(
 
     let mut cursor = 0_u64;
     let mut session_base_frame = 0_u64;
+    let mut local_seek_epoch = 0_u64;
     let mut playing = start_playing;
     playing_state.store(playing, Ordering::Release);
+
     loop {
         let mut stop_requested = false;
+        let mut latest_seek: Option<(u64, u64)> = None;
         while let Ok(command) = commands.try_recv() {
             match command {
                 AudioPlaybackCommand::SetPlaying(value) => {
                     playing = value;
                     playing_state.store(value, Ordering::Release);
                 }
-                AudioPlaybackCommand::Seek(position_ms) => {
-                    output.stop();
-                    let reopened = open_and_convert_attachment_audio(&decoded);
-                    match reopened {
-                        Ok((replacement, replacement_samples)) => {
-                            output = replacement;
-                            samples = replacement_samples;
-                            sample_rate = output.sample_rate();
-                            channels = usize::from(output.channels());
-                            total_frames =
-                                u64::try_from(samples.len() / channels.max(1)).unwrap_or(u64::MAX);
-                            let target = (u128::from(position_ms) * u128::from(sample_rate.max(1))
-                                / 1_000)
-                                .min(u128::from(total_frames))
-                                as u64;
-                            session_base_frame = target;
-                            cursor = target;
-                            position_frames.store(target, Ordering::Release);
-                            finished_state.store(target >= total_frames, Ordering::Release);
-                            if target >= total_frames {
-                                playing = false;
-                                playing_state.store(false, Ordering::Release);
-                            }
-                        }
-                        Err(_) => {
-                            playing = false;
-                            playing_state.store(false, Ordering::Release);
-                            finished_state.store(true, Ordering::Release);
-                            stop_requested = true;
-                            break;
-                        }
-                    }
+                AudioPlaybackCommand::Seek(position_ms, epoch) => {
+                    latest_seek = Some((position_ms, epoch));
                 }
                 AudioPlaybackCommand::Stop => {
                     stop_requested = true;
@@ -2777,32 +3747,119 @@ fn run_attachment_audio_worker(
             break;
         }
 
-        let played = session_base_frame
-            .saturating_add(output.frames_played())
-            .min(total_frames);
-        position_frames.store(played, Ordering::Release);
-        if playing {
-            if cursor >= total_frames && played >= cursor {
-                finished_state.store(true, Ordering::Release);
-                playing_state.store(false, Ordering::Release);
-                playing = false;
-            } else if cursor < total_frames && cursor <= played {
-                let maximum_frames = output.maximum_frames_per_buffer().min(960).max(1);
-                let frame_count = (total_frames - cursor).min(maximum_frames as u64) as usize;
-                let sample_start = cursor as usize * channels;
-                let sample_end = sample_start + frame_count * channels;
-                match output.try_submit(&samples[sample_start..sample_end]) {
-                    Ok(()) => cursor += frame_count as u64,
-                    Err(NativeAudioSubmitError::Backpressure) => {}
-                    Err(NativeAudioSubmitError::Failed(detail)) => {
-                        let _ = detail;
-                        finished_state.store(true, Ordering::Release);
-                        playing_state.store(false, Ordering::Release);
-                        playing = false;
+        if let Some((position_ms, epoch)) = latest_seek {
+            output.stop();
+            pending_samples = 0;
+            converter.reset();
+            match source
+                .seek_ms(position_ms)
+                .and_then(|landed| open_attachment_audio_output().map(|out| (landed, out)))
+            {
+                Ok((landed_ms, replacement)) => {
+                    output = replacement;
+                    sample_rate = output.sample_rate();
+                    channels = usize::from(output.channels());
+                    if let Ok(new_target) = AudioFormat::new(sample_rate, output.channels())
+                        && new_target != converter.target_format()
+                        && let Ok(rebuilt) = StreamingAudioConverter::try_new(
+                            stream_info.format,
+                            new_target,
+                            AUDIO_STREAM_INPUT_FRAMES,
+                        )
+                    {
+                        converter = rebuilt;
                     }
+                    total_output_frames =
+                        (u128::from(duration_ms) * u128::from(sample_rate.max(1)) / 1_000) as u64;
+                    max_submit_frames = output
+                        .maximum_frames_per_buffer()
+                        .min(AUDIO_OUTPUT_CHUNK_FRAMES)
+                        .max(1);
+                    let required_buf = max_submit_frames * channels;
+                    if submit_buf.len() != required_buf {
+                        submit_buf.resize(required_buf, 0.0);
+                    }
+                    let target =
+                        (u128::from(landed_ms) * u128::from(sample_rate.max(1)) / 1_000) as u64;
+                    let target = if total_output_frames > 0 {
+                        target.min(total_output_frames)
+                    } else {
+                        target
+                    };
+                    local_seek_epoch = epoch;
+                    session_base_frame = target;
+                    cursor = target;
+                    if local_seek_epoch == seek_epoch.load(Ordering::Acquire) {
+                        position_frames.store(target, Ordering::Release);
+                    }
+                    let at_end = duration_ms > 0 && landed_ms >= duration_ms;
+                    finished_state.store(at_end, Ordering::Release);
+                    if at_end {
+                        playing = false;
+                        playing_state.store(false, Ordering::Release);
+                    }
+                }
+                Err(_) => {
+                    playing_state.store(false, Ordering::Release);
+                    finished_state.store(true, Ordering::Release);
+                    break;
                 }
             }
         }
+
+        let played = session_base_frame.saturating_add(output.frames_played());
+        let clamped_played = if total_output_frames > 0 {
+            played.min(total_output_frames)
+        } else {
+            played
+        };
+        if local_seek_epoch == seek_epoch.load(Ordering::Acquire) {
+            position_frames.store(clamped_played, Ordering::Release);
+        }
+
+        if playing {
+            if pending_samples == 0 && !converter.is_drained() {
+                if let Err(_) = converter.fill_from(|buf| source.read_interleaved(buf)) {
+                    finished_state.store(true, Ordering::Release);
+                    playing_state.store(false, Ordering::Release);
+                    playing = false;
+                } else {
+                    pending_samples = converter.convert_into(&mut submit_buf);
+                    if pending_samples == 0 && !converter.is_eof() {
+                        if let Err(_) = converter.fill_from(|buf| source.read_interleaved(buf)) {
+                            finished_state.store(true, Ordering::Release);
+                            playing_state.store(false, Ordering::Release);
+                            playing = false;
+                        } else {
+                            pending_samples = converter.convert_into(&mut submit_buf);
+                        }
+                    }
+                }
+            }
+
+            if pending_samples > 0 {
+                if cursor.saturating_sub(played) < (max_submit_frames as u64 * 2) {
+                    match output.try_submit(&submit_buf[..pending_samples]) {
+                        Ok(()) => {
+                            cursor += (pending_samples / channels) as u64;
+                            pending_samples = 0;
+                        }
+                        Err(NativeAudioSubmitError::Backpressure) => {}
+                        Err(NativeAudioSubmitError::Failed(error)) => {
+                            eprintln!("[attachment-audio] native output submit failed: {error}");
+                            finished_state.store(true, Ordering::Release);
+                            playing_state.store(false, Ordering::Release);
+                            playing = false;
+                        }
+                    }
+                }
+            } else if converter.is_drained() && played >= cursor {
+                finished_state.store(true, Ordering::Release);
+                playing_state.store(false, Ordering::Release);
+                playing = false;
+            }
+        }
+
         thread::sleep(if playing {
             Duration::from_millis(2)
         } else {
@@ -2810,164 +3867,6 @@ fn run_attachment_audio_worker(
         });
     }
     output.stop();
-}
-
-fn open_and_convert_attachment_audio(
-    decoded: &DecodedAudio,
-) -> Result<(Box<dyn AttachmentAudioOutputSession>, Vec<f32>), String> {
-    let output = open_attachment_audio_output()?;
-    let samples = convert_audio_format(
-        &decoded.samples,
-        decoded.sample_rate,
-        decoded.channels,
-        output.sample_rate(),
-        output.channels(),
-    )?;
-    Ok((output, samples))
-}
-
-fn convert_audio_format(
-    source: &[f32],
-    source_rate: u32,
-    source_channels: u16,
-    target_rate: u32,
-    target_channels: u16,
-) -> Result<Vec<f32>, String> {
-    if source_rate == 0 || target_rate == 0 || source_channels == 0 || target_channels == 0 {
-        return Err("Audio stream has an invalid sample rate or channel count".into());
-    }
-    let source_channels = usize::from(source_channels);
-    let target_channels = usize::from(target_channels);
-    let source_frames = source.len() / source_channels;
-    if source_frames == 0 {
-        return Err("Audio stream contains no samples".into());
-    }
-    let target_frames = usize::try_from(
-        (source_frames as u128 * u128::from(target_rate)).div_ceil(u128::from(source_rate)),
-    )
-    .map_err(|_| "Decoded audio is too large".to_owned())?;
-    let capacity = target_frames
-        .checked_mul(target_channels)
-        .ok_or_else(|| "Decoded audio is too large".to_owned())?;
-    let mut target = Vec::with_capacity(capacity);
-    for frame in 0..target_frames {
-        let source_position = frame as f64 * f64::from(source_rate) / f64::from(target_rate);
-        let first = (source_position.floor() as usize).min(source_frames - 1);
-        let second = (first + 1).min(source_frames - 1);
-        let weight = (source_position - first as f64) as f32;
-        for channel in 0..target_channels {
-            let sample = if target_channels == 1 && source_channels > 1 {
-                let mut mixed = 0.0;
-                for source_channel in 0..source_channels {
-                    let a = source[first * source_channels + source_channel];
-                    let b = source[second * source_channels + source_channel];
-                    mixed += a + (b - a) * weight;
-                }
-                mixed / source_channels as f32
-            } else {
-                let source_channel = if source_channels == 1 {
-                    0
-                } else {
-                    channel.min(source_channels - 1)
-                };
-                let a = source[first * source_channels + source_channel];
-                let b = source[second * source_channels + source_channel];
-                a + (b - a) * weight
-            };
-            target.push(sample);
-        }
-    }
-    Ok(target)
-}
-
-struct DecodedAudio {
-    samples: Vec<f32>,
-    sample_rate: u32,
-    channels: u16,
-}
-
-fn decode_audio_file(source: &str) -> Result<DecodedAudio, String> {
-    use symphonia::core::{
-        audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
-        formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
-    };
-
-    let path = resolve_media_path(source)?;
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-        hint.with_extension(extension);
-    }
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|error| format!("Could not inspect audio file: {error}"))?;
-    let mut format = probed.format;
-    let track = format
-        .default_track()
-        .ok_or_else(|| "Audio file has no default track".to_owned())?;
-    let track_id = track.id;
-    let codec_params = track.codec_params.clone();
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
-        .map_err(|error| format!("Unsupported audio codec: {error}"))?;
-    let mut samples = Vec::new();
-    let mut sample_rate = codec_params.sample_rate.unwrap_or_default();
-    let mut channels = codec_params
-        .channels
-        .map(|channels| channels.count() as u16);
-
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                return Err("Chained audio streams are not supported".to_owned());
-            }
-            Err(error) => return Err(format!("Could not read audio packet: {error}")),
-        };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let decoded = match decoder.decode(&packet) {
-            Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(error) => return Err(format!("Could not decode audio packet: {error}")),
-        };
-        let spec = *decoded.spec();
-        if sample_rate == 0 {
-            sample_rate = spec.rate;
-        }
-        if channels.is_none() {
-            channels = Some(spec.channels.count() as u16);
-        }
-        if sample_rate != spec.rate || channels != Some(spec.channels.count() as u16) {
-            return Err("Audio format changes within the selected track".to_owned());
-        }
-        let mut packet_samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        packet_samples.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(packet_samples.samples());
-    }
-
-    let channels = channels.unwrap_or_default();
-    if sample_rate == 0 || channels == 0 || samples.is_empty() {
-        return Err("Audio file contains no decodable samples".to_owned());
-    }
-    Ok(DecodedAudio {
-        samples,
-        sample_rate,
-        channels,
-    })
 }
 
 fn resolve_media_path(source: &str) -> Result<PathBuf, String> {

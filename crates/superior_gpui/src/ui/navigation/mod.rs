@@ -2,10 +2,7 @@ mod account_menu;
 mod app_rail;
 mod app_top_bar;
 
-pub use account_menu::{
-    AccountMenuIntent, AccountMenuPage, AccountMenuView, localized_presence_label,
-    normalize_presence,
-};
+pub use account_menu::{AccountMenuIntent, AccountMenuPage, AccountMenuView};
 pub use app_rail::{AppRailView, NavigationIntent, NavigationTarget};
 #[cfg(target_os = "macos")]
 pub(crate) use app_top_bar::mac_titlebar_double_click_action;

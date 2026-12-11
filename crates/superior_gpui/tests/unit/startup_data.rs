@@ -23,6 +23,7 @@ fn chat_presence_ids_cover_users_beyond_the_photo_hydration_cap() {
                 display_name: None,
             }],
             has_custom_avatar: false,
+            avatar_photo_metadata_known: false,
             avatar_photo_ref: None,
             activity_moves_chat: None,
         })

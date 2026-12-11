@@ -24,9 +24,9 @@ use superiorteams_media_engine::core::codec::{
     HardwareAccelerationPolicy, VideoCodec, VideoCodecProfile, VideoEncoderConfig,
 };
 use superiorteams_media_engine::{
-    NativeMediaEngine, RealtimeVideoDecoder, VideoCaptureRequest, VideoCaptureSession,
-    VideoPreviewFrame, VideoSourceId, VideoSourceInfo, VoiceCapture, VoicePacket,
-    VoicePlayback, VoiceProcessingSettings,
+    MAX_VIDEO_PREVIEW_PIXELS, NativeMediaEngine, RealtimeVideoDecoder, VideoCaptureRequest,
+    VideoCaptureSession, VideoPreviewFrame, VideoSourceId, VideoSourceInfo, VoiceCapture,
+    VoicePacket, VoicePlayback, VoiceProcessingSettings, video_preview_pixels,
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
@@ -110,6 +110,7 @@ impl LocalVideoWorker {
         source: VideoSourceId,
         events: mpsc::Sender<LocalVideoEvent>,
         failures: mpsc::UnboundedSender<LocalVideoFailure>,
+        media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -128,6 +129,12 @@ impl LocalVideoWorker {
                         return;
                     }
                 };
+                if kind == LocalVideoKind::Camera
+                    && let Some(effects) = media_effects.as_ref()
+                    && let Ok(processor) = effects.create_video_pipeline()
+                {
+                    let _ = encoder.set_video_processor(Some(Box::new(processor)));
+                }
                 if ready_tx.send(Ok(())).is_err() {
                     let _ = capture.stop();
                     let _ = encoder.finish();
@@ -346,10 +353,13 @@ async fn start_local_video_worker(
     source: VideoSourceId,
     events: mpsc::Sender<LocalVideoEvent>,
     failures: mpsc::UnboundedSender<LocalVideoFailure>,
+    media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
 ) -> Result<LocalVideoWorker, String> {
-    tokio::task::spawn_blocking(move || LocalVideoWorker::start(kind, source, events, failures))
-        .await
-        .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(move || {
+        LocalVideoWorker::start(kind, source, events, failures, media_effects)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub fn discover_screen_share_sources() -> Result<Vec<VideoSourceInfo>, String> {
@@ -823,6 +833,7 @@ impl MeetingCall {
         mut self,
         mut commands: mpsc::UnboundedReceiver<MeetingCallCommand>,
         updates: MeetingCallUpdateSender,
+        media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
     ) -> Result<(), AppError> {
         let _ = updates.send(MeetingCallUpdate {
             kind: "state".into(),
@@ -876,6 +887,7 @@ impl MeetingCall {
                 source,
                 video_events_tx.clone(),
                 video_failures_tx.clone(),
+                media_effects.clone(),
             )
             .await
             {
@@ -942,6 +954,7 @@ impl MeetingCall {
                                 source,
                                 video_events_tx.clone(),
                                 video_failures_tx.clone(),
+                                media_effects.clone(),
                             )
                             .await
                             {
@@ -996,6 +1009,7 @@ impl MeetingCall {
                             source,
                             video_events_tx.clone(),
                             video_failures_tx.clone(),
+                            None,
                         )
                         .await
                         .map(|worker| {
@@ -1624,8 +1638,17 @@ fn screen_decoder_worker(
                 latest_parameter_sets.clone(),
             );
             decoder = match stream_config
-                .map(Arc::new)
                 .map_err(|error| error.to_string())
+                .and_then(|config| {
+                    if video_preview_pixels(config.width(), config.height()).is_none() {
+                        return Err(format!(
+                            "meeting video stream {}x{} exceeds the {MAX_VIDEO_PREVIEW_PIXELS} pixel preview limit",
+                            config.width(),
+                            config.height()
+                        ));
+                    }
+                    Ok(Arc::new(config))
+                })
                 .and_then(|config| {
                     video_io
                         .open_decoder(config, HardwareAccelerationPolicy::PreferHardware, 1)
@@ -1636,6 +1659,10 @@ fn screen_decoder_worker(
                     Some(decoder)
                 }
                 Err(_) => {
+                    if let Some(mut active_decoder) = decoder.take() {
+                        let _ = active_decoder.finish();
+                    }
+                    configured_parameter_sets.clear();
                     let _ = updates.send(MeetingCallUpdate {
                         kind: "issue".into(),
                         data: json!({"code":"meeting_request"}),

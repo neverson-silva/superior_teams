@@ -1,6 +1,7 @@
 use crate::ports::video_io::{
-    RealtimeVideoDecoder, RealtimeVideoEncoder, VideoCaptureRequest, VideoCaptureSession,
-    VideoIoError, VideoIoPort, VideoPreviewFrame, VideoPreviewProcessor, VideoSourceInfo,
+    MAX_VIDEO_PREVIEW_PIXELS, RealtimeVideoDecoder, RealtimeVideoEncoder, VideoCaptureRequest,
+    VideoCaptureSession, VideoIoError, VideoIoPort, VideoPreviewFrame, VideoPreviewProcessor,
+    VideoSourceInfo, video_preview_pixels,
 };
 use std::sync::Arc;
 use superiorteams_media_core::{
@@ -48,6 +49,18 @@ impl<P> VideoIoService<P> {
     where
         P: VideoIoPort,
     {
+        let format = &frame.metadata().format;
+        if format.width == 0 || format.height == 0 {
+            return Err(VideoIoError::InvalidRequest(
+                "preview frame dimensions must be positive".into(),
+            ));
+        }
+        if video_preview_pixels(format.width, format.height).is_none() {
+            return Err(VideoIoError::InvalidRequest(format!(
+                "preview frame dimensions {}x{} exceed the {MAX_VIDEO_PREVIEW_PIXELS} pixel preview limit",
+                format.width, format.height
+            )));
+        }
         self.port.copy_for_preview(frame)
     }
 

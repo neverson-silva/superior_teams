@@ -422,6 +422,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                         muted: false,
                         avatar_members: Vec::new(),
                         has_custom_avatar: false,
+                        avatar_photo_metadata_known: false,
                         avatar_photo_ref: None,
                         activity_moves_chat: None,
                     };
@@ -435,19 +436,12 @@ impl<R: MessageRemote> MessageEngine<R> {
                     chats.push(self_chat);
                     continue;
                 }
-                // Section snapshots can outlive the chat-list catalog. Hidden
-                // chats and meeting history are not eligible for ordinary
-                // sidebar hydration; the dedicated Meetings filter owns that
-                // history, while active meetings arrive through the catalog.
-                if id.to_ascii_lowercase().starts_with("19:meeting_")
-                    || self.database.conversation_is_hidden(id.clone()).await?
-                {
+                // A section snapshot can reference chats outside the current
+                // catalog page, including meetings pinned by the user.
+                if self.database.conversation_is_hidden(id.clone()).await? {
                     continue;
                 }
                 if let Some(cached) = self.database.conversation_by_id(id.clone()).await? {
-                    if cached.chat_type.trim().eq_ignore_ascii_case("meeting") {
-                        continue;
-                    }
                     chats.push(cached);
                     continue;
                 }
@@ -481,10 +475,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                 };
                 match result {
                     Ok(Ok(chat)) => {
-                        if chat.chat_type.trim().eq_ignore_ascii_case("meeting")
-                            || chat.id.to_ascii_lowercase().starts_with("19:meeting_")
-                            || self.database.conversation_is_hidden(id.clone()).await?
-                        {
+                        if self.database.conversation_is_hidden(id.clone()).await? {
                             continue;
                         }
                         self.database.save_conversations(vec![chat.clone()]).await?;
@@ -507,6 +498,9 @@ impl<R: MessageRemote> MessageEngine<R> {
                         .await
                         {
                             Ok(Ok(chat)) => {
+                                if self.database.conversation_is_hidden(id.clone()).await? {
+                                    continue;
+                                }
                                 self.database.save_conversations(vec![chat.clone()]).await?;
                                 chats.push(chat);
                             }

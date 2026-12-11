@@ -1,8 +1,72 @@
 use crate::ui::{
     i18n::{Locale, tr},
-    theme::Theme,
+    theme::{Theme, chat_layout},
 };
-use gpui::{Context, FocusHandle, KeyDownEvent, Render, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FocusHandle, KeyDownEvent, Render, SharedString, TextRun, Window, div, prelude::*, px,
+    rgb,
+};
+
+pub(super) fn input_metrics(
+    draft: &str,
+    input_width: f32,
+    minimum_height: f32,
+    window: &Window,
+) -> (f32, f32) {
+    let text_system = window.text_system();
+    let style = window.text_style();
+    let font = style.font();
+    let font_id = text_system.resolve_font(&font);
+    let font_size = px(chat_layout::COMPOSER_FONT_SIZE);
+    let line_height = (text_system.ascent(font_id, font_size)
+        + text_system.descent(font_id, font_size).abs())
+    .ceil()
+    .max(px(chat_layout::COMPOSER_MIN_LINE_HEIGHT));
+    let content_height = if draft.is_empty() {
+        line_height
+    } else {
+        let run = TextRun {
+            len: draft.len(),
+            font,
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let wrap_width = (input_width - 2. * chat_layout::COMPOSER_INPUT_PADDING_X).max(1.);
+        text_system
+            .shape_text(
+                SharedString::from(draft),
+                font_size,
+                &[run],
+                Some(px(wrap_width)),
+                None,
+            )
+            .ok()
+            .map_or(line_height, |lines| {
+                lines.iter().map(|line| line.size(line_height).height).sum()
+            })
+    };
+    let input_height = (content_height / px(1.) + 2. * chat_layout::COMPOSER_INPUT_PADDING_Y)
+        .clamp(minimum_height, chat_layout::COMPOSER_MAX_INPUT_HEIGHT);
+    (line_height / px(1.), input_height)
+}
+
+pub(super) fn focus_indicator(theme: Theme) -> impl IntoElement {
+    div()
+        .absolute()
+        .left_0()
+        .bottom_0()
+        .w_full()
+        .px(px(chat_layout::COMPOSER_RADIUS))
+        .child(
+            div()
+                .w_full()
+                .h(px(chat_layout::COMPOSER_FOCUS_HEIGHT))
+                .rounded_full()
+                .bg(rgb(theme.brand_bright)),
+        )
+}
 
 /// Composer state used by main and detached conversation views.
 pub struct MessageComposer {

@@ -7,9 +7,9 @@ use gpui::{
     Animation, AnimationExt, Context, Entity, InteractiveElement, MouseButton, ObjectFit, Render,
     RenderImage, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
-use superiorteams_media_engine::{VideoSourceInfo, VideoSourceKind};
 use std::time::Duration;
 use std::{rc::Rc, sync::Arc};
+use superiorteams_media_engine::{VideoSourceInfo, VideoSourceKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MeetingPanel {
@@ -59,7 +59,9 @@ pub enum MeetingLiveAction {
     SelectNoiseSuppression(String),
     SetMusicMode(bool),
     SetBackground(String),
+    LoadCustomBackground,
     SetCameraAdjustment { name: String, enabled: bool },
+    SetSoftFocusStrength(u8),
 }
 
 pub struct MeetingLive {
@@ -333,8 +335,10 @@ impl MeetingLive {
             let selected_background = background
                 .map(str::to_owned)
                 .unwrap_or_else(|| self.background_choice.clone());
+            let camera_on = self.camera_on;
             panel.update(cx, move |panel, cx| {
                 panel.selected_background = selected_background;
+                panel.camera_enabled = camera_on;
                 panel.open();
                 cx.notify();
             });
@@ -717,7 +721,11 @@ impl MeetingLive {
             .screen_sources
             .iter()
             .filter(|source| {
-                source.available && matches!(source.kind, VideoSourceKind::Display | VideoSourceKind::Window)
+                source.available
+                    && matches!(
+                        source.kind,
+                        VideoSourceKind::Display | VideoSourceKind::Window
+                    )
             })
             .cloned()
             .map(|source| self.screen_source_row(source, cx))
@@ -776,10 +784,13 @@ impl MeetingLive {
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00000099))
-            .on_mouse_up(cx.listener(|this, _, _, cx| {
-                this.screen_source_picker_open = false;
-                cx.notify();
-            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.screen_source_picker_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(440.))
@@ -793,6 +804,7 @@ impl MeetingLive {
                     .border_color(rgb(t.line))
                     .bg(rgb(t.surface))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -833,7 +845,7 @@ impl MeetingLive {
             .p(px(10.))
             .rounded_sm()
             .bg(rgb(self.theme.surface2))
-            .hover(|style| style.bg(rgb(self.theme.surface3)))
+            .hover(|style| style.bg(rgb(self.theme.surface)))
             .cursor_pointer()
             .on_mouse_up(
                 MouseButton::Left,

@@ -16,6 +16,7 @@ use super::{
 use crate::domain::message::reaction_unicode;
 use crate::ui::{
     assets::fluent_icon,
+    i18n::tr,
     theme::{ThemeVariant, chat_layout},
 };
 
@@ -291,6 +292,11 @@ impl ChatView {
         let row_id = SharedString::from(format!("chat-message-row-{index}"));
 
         if group_chat && let Some(event) = meeting_event(message) {
+            let body = if message.body == crate::domain::message::MEETING_MEMBER_JOINED_LABEL {
+                tr(locale, "chat-preview.meetingMemberJoined", &message.body).to_string()
+            } else {
+                message.body.clone()
+            };
             let detail = event.get("detail").and_then(serde_json::Value::as_object);
             let call = event.get("kind").and_then(serde_json::Value::as_str) == Some("call");
             let body_lower = message.body.to_lowercase();
@@ -337,7 +343,7 @@ impl ChatView {
                         .child(fluent_icon(icon, tone, 14.)),
                 )
                 .child(div().flex_shrink_0().child(message.time.clone()))
-                .child(div().flex_1().min_w(px(0.)).child(message.body.clone()))
+                .child(div().flex_1().min_w(px(0.)).child(body))
                 .into_any_element();
         }
 

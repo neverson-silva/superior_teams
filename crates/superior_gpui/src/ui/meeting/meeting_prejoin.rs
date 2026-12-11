@@ -1,5 +1,5 @@
 use crate::ui::{
-    assets::{app_rail_image, fluent_icon},
+    assets::{app_rail_image, fluent_icon, image as app_image},
     chat::avatar_image_source,
     i18n::{Locale, tr},
     shared::StyledToolTip,
@@ -111,6 +111,9 @@ pub enum MeetingPrejoinAction {
     TestAudio(bool),
     OpenEffects,
     SelectBackground(String),
+    LoadCustomBackground,
+    SetCameraAdjustment { name: String, enabled: bool },
+    SetSoftFocusStrength(u8),
     SetWindowTopmost(bool),
 }
 
@@ -149,6 +152,7 @@ pub struct MeetingPrejoin {
     /// captured during prepaint so popovers anchor directly to their trigger.
     device_trigger_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
     device_popover_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    effects_trigger_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     focus_handle: Option<FocusHandle>,
     window_activation_subscription: Option<gpui::Subscription>,
     window_was_active: bool,
@@ -205,6 +209,7 @@ impl Default for MeetingPrejoin {
             devices_discovered: false,
             device_trigger_bounds: Rc::new(RefCell::new([None; 3])),
             device_popover_bounds: Rc::new(RefCell::new(None)),
+            effects_trigger_bounds: Rc::new(RefCell::new(None)),
             focus_handle: None,
             window_activation_subscription: None,
             window_was_active: false,
@@ -447,6 +452,12 @@ impl MeetingPrejoin {
         } else {
             CameraPreviewState::Off
         };
+        if let Some(panel) = &self.effects_panel {
+            let camera_on = self.camera_on;
+            panel.update(cx, |panel, cx| {
+                panel.set_camera_enabled(camera_on, cx);
+            });
+        }
         self.dispatch(MeetingPrejoinAction::ToggleCamera(self.camera_on), cx);
     }
     fn microphone_toggle(&mut self, cx: &mut Context<Self>) {
@@ -886,8 +897,14 @@ impl MeetingPrejoin {
         };
 
         let menu_body = div()
-            .min_w(px(DEVICE_MENU_MIN_WIDTH))
-            .max_w(px(DEVICE_MENU_MAX_WIDTH))
+            .map(|body| match menu {
+                MediaDeviceMenu::Camera => body
+                    .min_w(px(DEVICE_MENU_MIN_WIDTH))
+                    .max_w(px(DEVICE_MENU_MAX_WIDTH)),
+                MediaDeviceMenu::Microphone | MediaDeviceMenu::Speaker => {
+                    body.w(trigger_bounds.size.width.max(px(DEVICE_MENU_MIN_WIDTH)))
+                }
+            })
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -1074,10 +1091,12 @@ impl MeetingPrejoin {
     fn open_effects_panel(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.effects_panel {
             let selected_background = self.background_choice.clone();
+            let camera_on = self.camera_on;
+            let anchor_bounds = *self.effects_trigger_bounds.borrow();
             panel.update(cx, move |panel, cx| {
                 panel.selected_background = selected_background;
-                panel.open();
-                cx.notify();
+                panel.camera_enabled = camera_on;
+                panel.open_anchored(anchor_bounds, cx);
             });
         }
         self.dispatch(MeetingPrejoinAction::OpenEffects, cx);
@@ -1151,10 +1170,34 @@ impl Render for MeetingPrejoin {
         } else {
             "VideoRegular"
         };
-        let effects_label = match self.background_choice.as_str() {
-            "none" => "",
-            "blur" => "blur",
-            _ => "custom",
+        let effects_label: String = match self.background_choice.as_str() {
+            "none" | "" => String::new(),
+            "blur" => tr(self.locale, "meeting.backgroundSelectedBlur", "Desfoque").to_string(),
+            "custom" => tr(
+                self.locale,
+                "meeting.backgroundCustom",
+                "Imagem personalizada",
+            )
+            .to_string(),
+            id => self
+                .effects_panel
+                .as_ref()
+                .and_then(|panel| {
+                    panel
+                        .read(cx)
+                        .backgrounds
+                        .iter()
+                        .find(|bg| bg.id == id)
+                        .map(|bg| bg.name.clone())
+                })
+                .unwrap_or_else(|| {
+                    tr(
+                        self.locale,
+                        "meeting.backgroundCustom",
+                        "Imagem personalizada",
+                    )
+                    .to_string()
+                }),
         };
         let preview_image = self.camera_preview_image.clone();
         let initials = user_initials(&self.authenticated_user_name);
@@ -1277,13 +1320,28 @@ impl Render for MeetingPrejoin {
             .child(
                 div()
                     .min_w(px(0.))
-                    .text_size(px(12.))
-                    .text_ellipsis()
-                    .child(format!(
-                        "{} | {}",
-                        tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
-                        self.meeting_title
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .child(app_image("logo_st.png", 20.)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_ellipsis()
+                            .child(format!(
+                                "{} | {}",
+                                tr(self.locale, "meeting.windowTitle", "Ingresso na reunião"),
+                                self.meeting_title
+                            )),
+                    ),
             );
 
         let camera_panel = div()
@@ -1428,60 +1486,71 @@ impl Render for MeetingPrejoin {
                             .flex_none()
                             .bg(rgb(theme.color_rgb("meetingPrejoinDivider"))),
                     )
-                    .child(
+                    .child({
+                        let bounds_slot = Rc::clone(&self.effects_trigger_bounds);
                         div()
-                            .id("prejoin-effects-button")
-                            .h(px(CAMERA_SELECTOR_HEIGHT))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .px(px(8.))
-                            .rounded(px(4.))
-                            .hover(|style| {
-                                style.bg(rgb(theme.color_rgb("meetingPrejoinControlHover")))
+                            .flex_none()
+                            .on_children_prepainted(move |children, _, _| {
+                                if let Some(bounds) = children.first() {
+                                    *bounds_slot.borrow_mut() = Some(*bounds);
+                                }
                             })
-                            .active(|style| {
-                                style.bg(rgb(theme.color_rgb("meetingPrejoinControlPressed")))
-                            })
-                            .cursor_pointer()
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.open_effects_panel(cx)),
-                            )
                             .child(
                                 div()
-                                    .size(px(16.))
-                                    .flex_none()
+                                    .id("prejoin-effects-button")
+                                    .h(px(CAMERA_SELECTOR_HEIGHT))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(fluent_icon(
-                                        "SparkleRegular",
-                                        if theme.is_dark { "muted" } else { "light" },
-                                        16.,
-                                    )),
+                                    .gap(px(7.))
+                                    .px(px(8.))
+                                    .rounded(px(4.))
+                                    .hover(|style| {
+                                        style.bg(rgb(theme.color_rgb("meetingPrejoinControlHover")))
+                                    })
+                                    .active(|style| {
+                                        style.bg(rgb(
+                                            theme.color_rgb("meetingPrejoinControlPressed")
+                                        ))
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| this.open_effects_panel(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(fluent_icon(
+                                                "SparkleRegular",
+                                                if theme.is_dark { "muted" } else { "light" },
+                                                16.,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .child(tr(
+                                                self.locale,
+                                                "meeting.effectsAndAvatars",
+                                                "Efeitos e avatares",
+                                            )),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child(tr(
-                                        self.locale,
-                                        "meeting.effectsAndAvatars",
-                                        "Efeitos e avatares",
-                                    )),
-                            ),
-                    )
+                    })
                     .child(div().flex_grow(1.))
-                    .child(if effects_label.is_empty() {
-                        div()
-                    } else {
-                        div().text_size(px(11.)).text_color(rgb(theme.muted)).child(
-                            if effects_label == "blur" {
-                                tr(self.locale, "meeting.backgroundSelectedBlur", "Desfoque")
-                            } else {
-                                tr(self.locale, "meeting.backgroundCustom", "Personalizado")
-                            },
+                    .when(!effects_label.is_empty(), |toolbar| {
+                        toolbar.child(
+                            div()
+                                .max_w(px(140.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.muted))
+                                .truncate()
+                                .child(effects_label),
                         )
                     }),
             );

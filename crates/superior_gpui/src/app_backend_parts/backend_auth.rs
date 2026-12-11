@@ -1,5 +1,16 @@
 use super::*;
 
+fn take_startup_presence_plan(
+    result: &mut Result<Option<crate::startup_data::StartupBootstrap>, AuthError>,
+) -> Option<StartupPresencePlan> {
+    let bootstrap = result.as_mut().ok()?.as_mut()?;
+    Some(StartupPresencePlan {
+        local_snapshot_ready: bootstrap.local_snapshot_ready,
+        initial_presence_ids: std::mem::take(&mut bootstrap.initial_presence_refresh_ids),
+        user_id: bootstrap.profile.id.clone(),
+    })
+}
+
 pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
     if this.rust().initialized {
         return;
@@ -68,7 +79,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
         *engine_slot.lock().await = None;
         *database_slot.lock().await = None;
         *user_id_slot.lock().await = None;
-        let result = match auth.restore_session().await {
+        let mut result = match auth.restore_session().await {
             Ok(true) => {
                 crate::startup_trace::event(
                     "session_restored",
@@ -99,6 +110,10 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
             }
             Err(error) => Err(error),
         };
+        let presence_plan = take_startup_presence_plan(&mut result);
+        let local_ready = presence_plan
+            .as_ref()
+            .is_some_and(|plan| plan.local_snapshot_ready && plan.initial_presence_ids.is_empty());
         let refresh_engine = engine_slot.lock().await.clone();
         let calendar_database = database_slot.lock().await.clone();
         let refresh_thread = ui_dispatcher.clone();
@@ -145,9 +160,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_chat_custom_avatars_json(String::from(bootstrap.custom_avatars_json));
                     object
                         .as_mut()
-                        .set_chat_presence_updates_json(String::from(
-                            bootstrap.presence_updates_json,
-                        ));
+                        .queue_chat_presence_updates(bootstrap.presence_updates_json);
                     object
                         .as_mut()
                         .set_current_user_photo(String::from(bootstrap.current_user_photo));
@@ -166,10 +179,8 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                     object.as_mut().set_sync_ready(true);
                     object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_startup_stage(2);
-                    object
-                        .as_mut()
-                        .set_startup_ready(bootstrap.local_snapshot_ready);
-                    if bootstrap.local_snapshot_ready {
+                    object.as_mut().set_startup_ready(local_ready);
+                    if local_ready {
                         crate::startup_trace::event(
                             "startup_ready",
                             expected_generation,
@@ -205,7 +216,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 }
             }
         });
-        if let Some(engine) = refresh_engine {
+        if let (Some(engine), Some(presence_plan)) = (refresh_engine, presence_plan) {
             refresh_catalog_in_background(
                 auth.clone(),
                 engine,
@@ -219,6 +230,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 selection_generation,
                 background_sync_abort,
                 realtime_stop,
+                presence_plan,
             )
             .await;
         }
@@ -338,7 +350,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
             "",
         );
         teams_media_token_cache.clear().await;
-        let result = match auth.complete_sign_in(&callback).await {
+        let mut result = match auth.complete_sign_in(&callback).await {
             Ok(()) => {
                 crate::startup_trace::event(
                     "sign_in_exchange_completed",
@@ -370,6 +382,10 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
             }
             Err(error) => Err(error),
         };
+        let presence_plan = take_startup_presence_plan(&mut result);
+        let local_ready = presence_plan
+            .as_ref()
+            .is_some_and(|plan| plan.local_snapshot_ready && plan.initial_presence_ids.is_empty());
         let refresh_engine = engine_slot.lock().await.clone();
         let calendar_database = database_slot.lock().await.clone();
         let refresh_thread = ui_dispatcher.clone();
@@ -399,7 +415,10 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                     ));
                     object
                         .as_mut()
-                        .set_chat_presence_updates_json(String::from("{}"));
+                        .clear_chat_presence_updates();
+                    object
+                        .as_mut()
+                        .queue_chat_presence_updates(bootstrap.presence_updates_json);
                     object
                         .as_mut()
                         .set_messages_json(String::from(messages_json(
@@ -415,10 +434,8 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                     object.as_mut().set_sync_ready(true);
                     object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_startup_stage(2);
-                    object
-                        .as_mut()
-                        .set_startup_ready(bootstrap.local_snapshot_ready);
-                    if bootstrap.local_snapshot_ready {
+                    object.as_mut().set_startup_ready(local_ready);
+                    if local_ready {
                         crate::startup_trace::event(
                             "startup_ready",
                             expected_generation,
@@ -453,7 +470,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 }
             }
         });
-        if let Some(engine) = refresh_engine {
+        if let (Some(engine), Some(presence_plan)) = (refresh_engine, presence_plan) {
             refresh_catalog_in_background(
                 auth.clone(),
                 engine,
@@ -467,6 +484,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 selection_generation,
                 background_sync_abort,
                 realtime_stop,
+                presence_plan,
             )
             .await;
         }
@@ -545,6 +563,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
         this.set_auth_error_code(1);
         return;
     };
+    let pending_chat_selection_save = this.as_mut().rust_mut().pending_chat_selection_save.take();
     runtime.spawn(async move {
         if let Some(stop) = realtime_stop
             .lock()
@@ -555,6 +574,9 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
         }
         let engine = engine.lock().await.clone();
         let result = tokio::time::timeout(SIGN_OUT_DEADLINE, async {
+            if let Some(pending) = pending_chat_selection_save {
+                let _ = pending.await;
+            }
             if let Some(engine) = engine {
                 engine
                     .clear_local_account_data()
@@ -615,6 +637,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
         }
         let _ = ui_dispatcher.queue(move |mut object| {
             object.as_mut().set_busy(false);
+            object.as_mut().set_account_action_busy(false);
             match result {
                 Ok(()) => {
                     object.as_mut().set_conversations_json(String::from("[]"));
@@ -625,12 +648,11 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                     object.as_mut().set_current_user_photo(String::from(""));
                     object
                         .as_mut()
-                        .set_chat_presence_updates_json(String::from("{}"));
+                        .clear_chat_presence_updates();
                     object
                         .as_mut()
                         .set_account_presence_json(String::from("{}"));
                     object.as_mut().set_account_action_issue(String::from(""));
-                    object.as_mut().set_account_action_busy(false);
                     object.as_mut().set_selected_chat_id(String::from(""));
                     object.as_mut().set_messages_json(String::from("[]"));
                     object.as_mut().set_message_media_json(String::from("{}"));

@@ -167,6 +167,9 @@ impl AccountMenuView {
             return;
         }
         self.theme = theme;
+        if self.locale != locale {
+            self.presence_label = localized_presence_label(locale, &self.presence);
+        }
         self.locale = locale;
         self.status_field.update(cx, |field, cx| {
             field.set_theme_locale(theme, locale, cx);
@@ -179,8 +182,6 @@ impl AccountMenuView {
         name: String,
         email: String,
         photo: &str,
-        presence: String,
-        presence_label: String,
         status_message: String,
         authenticated: bool,
         cx: &mut Context<Self>,
@@ -192,11 +193,22 @@ impl AccountMenuView {
         };
         self.name = name;
         self.email = email;
-        self.presence = presence;
-        self.presence_label = presence_label;
         self.status_message = status_message;
         self.authenticated = authenticated;
         cx.notify();
+    }
+
+    pub fn set_presence(&mut self, presence: &str, cx: &mut Context<Self>) {
+        let presence = if presence.is_empty() {
+            "unknown"
+        } else {
+            presence
+        };
+        if self.presence != presence {
+            presence.clone_into(&mut self.presence);
+            self.presence_label = localized_presence_label(self.locale, presence);
+            cx.notify();
+        }
     }
 
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
@@ -334,9 +346,8 @@ impl AccountMenuView {
                 )))
             })
             .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                // Guarda a posição do clique para ancorar o submenu à linha.
                 view.last_click_y = event.position().y / px(1.);
-                action(view, cx)
+                action(view, cx);
             }))
             .into_any_element()
     }
@@ -383,8 +394,9 @@ impl AccountMenuView {
             .px(px(6.))
             .rounded(px(4.))
             .bg(fill)
-            .hover(|style| style.bg(hover_fill))
-            .cursor_pointer()
+            .when(!self.busy, |this| {
+                this.hover(|style| style.bg(hover_fill)).cursor_pointer()
+            })
             .child(div().w(px(20.)).flex_none().child(icon))
             .child(
                 div()
@@ -402,9 +414,10 @@ impl AccountMenuView {
                 )))
             })
             .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                // Guarda a posição do clique para ancorar o submenu à linha.
-                view.last_click_y = event.position().y / px(1.);
-                action(view, cx)
+                if !view.busy {
+                    view.last_click_y = event.position().y / px(1.);
+                    action(view, cx);
+                }
             }))
             .into_any_element()
     }
@@ -928,6 +941,26 @@ impl AccountMenuView {
                     .w_full()
                     .px(px(8.))
                     .py(px(6.))
+                    .when(self.busy, |this| {
+                        this.child(
+                            div()
+                                .px(px(6.))
+                                .pb(px(6.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.muted))
+                                .child(tr(locale, "top-bar.savingChange", "Salvando alteração…")),
+                        )
+                    })
+                    .when(!self.issue.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .px(px(6.))
+                                .pb(px(6.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.danger))
+                                .child(self.issue.clone()),
+                        )
+                    })
                     .when(self.page == AccountMenuPage::Presence, |this| {
                         this.child(
                             div()
@@ -1092,32 +1125,6 @@ impl AccountMenuView {
                                     )),
                             )
                         })
-                    })
-                    .when(self.busy, |this| {
-                        this.child(
-                            div()
-                                .mt(px(8.))
-                                .px(px(8.))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.muted))
-                                .child(tr(
-                                    locale,
-                                    "top-bar.savingChange",
-                                    "Salvando alteração…",
-                                )),
-                        )
-                    })
-                    .children(if self.issue.trim().is_empty() {
-                        None
-                    } else {
-                        Some(
-                            div()
-                                .mt(px(8.))
-                                .px(px(2.))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.danger))
-                                .child(self.issue.clone()),
-                        )
                     }),
             )
     }
@@ -1171,44 +1178,8 @@ impl Render for AccountMenuView {
     }
 }
 
-/// Normaliza `availability`/`activity` do Graph para o estado usado pelo badge
-/// e pelo catálogo `presence.status.*`, com a mesma tabela da versão Tauri.
-pub fn normalize_presence(availability: &str, activity: &str, out_of_office: bool) -> String {
-    let state = availability.trim().to_ascii_lowercase();
-    let activity = activity.trim().to_ascii_lowercase();
-    if out_of_office || state == "outofoffice" || activity == "outofoffice" {
-        return if matches!(activity.as_str(), "inacall" | "inconferencecall") {
-            "out-of-office-in-call".to_owned()
-        } else if state == "available" || activity == "available" {
-            "out-of-office-available".to_owned()
-        } else {
-            "out-of-office".to_owned()
-        };
-    }
-    match presence_key(&state) {
-        "available" => "online".to_owned(),
-        "busy" => "busy".to_owned(),
-        "donotdisturb" => "dnd".to_owned(),
-        "away" => {
-            if activity == "berightback" || state == "berightback" {
-                "be-right-back".to_owned()
-            } else {
-                "away".to_owned()
-            }
-        }
-        "offline" => {
-            if activity == "offwork" || state == "offwork" {
-                "appear-offline".to_owned()
-            } else {
-                "offline".to_owned()
-            }
-        }
-        _ => "unknown".to_owned(),
-    }
-}
-
 /// Rótulo localizado para um estado normalizado de presença.
-pub fn localized_presence_label(locale: Locale, state: &str) -> String {
+fn localized_presence_label(locale: Locale, state: &str) -> String {
     tr(
         locale,
         &format!("presence.status.{state}"),
@@ -1240,8 +1211,8 @@ fn presence_key(value: &str) -> &'static str {
         "available" | "online" => "available",
         "busy" | "in-call" | "in-meeting" | "inacall" | "inconferencecall" | "inameeting" => "busy",
         "dnd" | "donotdisturb" | "presenting" | "focusing" => "donotdisturb",
-        "away" | "berightback" | "be-right-back" | "availableidle" | "available-idle"
-        | "inactive" => "away",
+        "berightback" | "be-right-back" => "berightback",
+        "away" | "availableidle" | "available-idle" | "inactive" => "away",
         "offline" | "offwork" | "appear-offline" => "offline",
         _ => "unknown",
     }

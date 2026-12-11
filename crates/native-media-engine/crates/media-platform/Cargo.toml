@@ -13,6 +13,7 @@ test-fault-injection = []
 superiorteams-media-application = { path = "../media-application" }
 superiorteams-media-core = { path = "../media-core" }
 serde.workspace = true
+symphonia = { version = "=0.5.5", features = ["all"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 deep_filter = { path = "../../vendor/deep_filter" }

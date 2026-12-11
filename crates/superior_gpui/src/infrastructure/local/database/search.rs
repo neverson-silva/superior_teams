@@ -1,6 +1,188 @@
 use super::*;
 
 impl Database {
+    pub async fn count_global_cached_messages(
+        &self,
+        query: String,
+        category: String,
+        sender: Option<String>,
+        after: Option<String>,
+        before: Option<String>,
+    ) -> Result<usize, AppError> {
+        let query = query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
+            return Err(AppError::new(
+                "search_query_invalid",
+                "A pesquisa está vazia ou contém caracteres inválidos.",
+            ));
+        }
+        let sender = sender
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if sender
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 100 || value.chars().any(char::is_control))
+        {
+            return Err(AppError::new(
+                "search_filter_invalid",
+                "O filtro de remetente é inválido.",
+            ));
+        }
+        for boundary in [after.as_deref(), before.as_deref()].into_iter().flatten() {
+            if boundary.chars().count() > 40 || boundary.chars().any(char::is_control) {
+                return Err(AppError::new(
+                    "search_filter_invalid",
+                    "O filtro de data é inválido.",
+                ));
+            }
+            chrono::DateTime::parse_from_rfc3339(boundary).map_err(|_| {
+                AppError::new("search_filter_invalid", "O filtro de data é inválido.")
+            })?;
+        }
+        let normalized_sender = sender.as_deref().map(normalize_search_text);
+        let Some(fts_query) = global_fts_query(&query) else {
+            return Ok(0);
+        };
+        let filter = match category.as_str() {
+            "files" => {
+                "(CASE WHEN json_valid(m.content_json) THEN json_array_length(COALESCE(json_extract(m.content_json,'$.attachments'),'[]')) ELSE 0 END > 0 OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1))"
+            }
+            "images" => {
+                "(EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.blocks') b WHERE json_extract(b.value,'$.kind')='image' AND COALESCE(json_extract(b.value,'$.inlineEmoji'),0)<>1) OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.content_json) THEN m.content_json ELSE '{}' END,'$.attachments') a WHERE lower(COALESCE(json_extract(a.value,'$.contentType'),json_extract(a.value,'$.mimeType'),'')) LIKE 'image/%'))"
+            }
+            "messages" | "all" => "1=1",
+            _ => {
+                return Err(AppError::new(
+                    "search_category_invalid",
+                    "A categoria de pesquisa não é válida.",
+                ));
+            }
+        };
+        self.run(move |connection| {
+            let has_account: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_metadata WHERE key='current_user_id' AND trim(value)<>'')",
+                (),
+                |row| row.get(0),
+            )?;
+            if !has_account {
+                return Ok(0);
+            }
+            let count: i64 = connection.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM messages m
+                     JOIN conversations c ON c.id=m.chat_id
+                     WHERE c.is_hidden=0 AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1)
+                       AND {filter} AND m.delivery_state='sent'
+                       AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
+                       AND (?2 IS NULL OR instr(m.search_sender_name,?2)>0)
+                       AND (?3 IS NULL OR m.created_at>=?3)
+                       AND (?4 IS NULL OR m.created_at<?4)"
+                ),
+                params![fts_query, normalized_sender, after, before],
+                |row| row.get(0),
+            )?;
+            usize::try_from(count).map_err(|_| {
+                AppError::new("search_count_invalid", "A contagem local da pesquisa é inválida.")
+            })
+        })
+        .await
+    }
+
+    /// Returns remote hit IDs that already match the local query plus the
+    /// local title/type/hidden projection for their conversations. A cached
+    /// hit is deduplicated only if it would have appeared in the local result
+    /// set; this preserves remote hits whose full payload was not indexed yet.
+    pub async fn global_search_remote_cache_projection(
+        &self,
+        message_keys: Vec<(String, String)>,
+        chat_ids: Vec<String>,
+        query: String,
+        sender: Option<String>,
+        after: Option<String>,
+        before: Option<String>,
+    ) -> Result<
+        (
+            Vec<(String, String)>,
+            HashMap<String, (String, String, bool)>,
+        ),
+        AppError,
+    > {
+        let query = query.trim().to_owned();
+        let fts_query = global_fts_query(&query);
+        let sender = sender
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let normalized_sender = sender.as_deref().map(normalize_search_text);
+        self.run(move |connection| {
+            let cached_keys = match fts_query {
+                Some(fts_query) if !message_keys.is_empty() => {
+                let predicate = std::iter::repeat_n("(m.chat_id=? AND m.id=?)", message_keys.len())
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let mut values = Vec::with_capacity(message_keys.len() * 2 + 4);
+                values.push(Value::Text(fts_query));
+                for (chat_id, message_id) in message_keys {
+                    values.push(Value::Text(chat_id));
+                    values.push(Value::Text(message_id));
+                }
+                let sender_param = values.len() + 1;
+                values.push(normalized_sender.map(Value::Text).unwrap_or(Value::Null));
+                let after_param = values.len() + 1;
+                values.push(after.map(Value::Text).unwrap_or(Value::Null));
+                let before_param = values.len() + 1;
+                values.push(before.map(Value::Text).unwrap_or(Value::Null));
+                let mut statement = connection.prepare(&format!(
+                    "SELECT m.chat_id,m.id FROM messages m
+                     JOIN conversations c ON c.id=m.chat_id
+                     WHERE ({predicate}) AND c.is_hidden=0
+                       AND fts_match(m.search_sender_name,m.search_body,m.search_content_json,?1)
+                       AND m.delivery_state='sent' AND {CHAT_TIMELINE_EVENT_VISIBILITY_FILTER}
+                       AND (?{sender_param} IS NULL OR instr(m.search_sender_name,?{sender_param})>0)
+                       AND (?{after_param} IS NULL OR m.created_at>=?{after_param})
+                       AND (?{before_param} IS NULL OR m.created_at<?{before_param})"
+                ))?;
+                statement
+                    .query_map(params_from_iter(values), |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                }
+                _ => Vec::new(),
+            };
+
+            let chat_ids = chat_ids
+                .into_iter()
+                .filter(|id| !id.trim().is_empty())
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let conversations = if chat_ids.is_empty() {
+                HashMap::new()
+            } else {
+                let placeholders = std::iter::repeat_n("?", chat_ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let values = chat_ids.into_iter().map(Value::Text).collect::<Vec<_>>();
+                let mut statement = connection.prepare(&format!(
+                    "SELECT id,title,chat_type,is_hidden FROM conversations WHERE id IN ({placeholders})"
+                ))?;
+                statement
+                    .query_map(params_from_iter(values), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                        ))
+                    })?
+                    .map(|row| row.map(|(id, title, chat_type, hidden)| (id, (title, chat_type, hidden))))
+                    .collect::<Result<HashMap<_, _>, _>>()?
+            };
+            Ok((cached_keys, conversations))
+        })
+        .await
+    }
+
     pub async fn search_messages_in_chat(
         &self,
         chat_id: String,

@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::{StreamExt, stream};
 
 impl StartupData {
     /// Fetches the same short Teams profile used by the Tauri client for
@@ -221,6 +222,10 @@ impl StartupData {
                 map_chat_service_conversation(record, chat_service_user_id, index)
             })
             .collect::<Vec<_>>();
+        if cursor.is_none() {
+            self.fill_recent_meeting_previews(&mut conversations, chat_service_user_id)
+                .await;
+        }
         self.fill_chat_service_conversation_names(&mut conversations)
             .await;
         let raw_backward_link = body
@@ -269,11 +274,72 @@ impl StartupData {
         })
     }
 
+    async fn fill_recent_meeting_previews(
+        &self,
+        conversations: &mut [Conversation],
+        current_user_id: &str,
+    ) {
+        // Meet Now threads can be returned without a populated lastMessage.
+        // Check a small number of rows on the newest catalog page only.
+        const MAX_MEETINGS: usize = 8;
+        const MESSAGE_LIMIT: usize = 8;
+        const CONCURRENT_REQUESTS: usize = 4;
+        let candidates = conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, chat)| chat.chat_type == "meeting" && chat.preview.trim().is_empty())
+            .take(MAX_MEETINGS)
+            .map(|(index, chat)| (index, chat.id.clone()))
+            .collect::<Vec<_>>();
+        let requested = candidates.len();
+        let mut filled = 0;
+        let mut results = stream::iter(candidates)
+            .map(|(index, id)| async move {
+                let page = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.chat_service_messages_page(&id, current_user_id, None, MESSAGE_LIMIT),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                let latest = page.messages.iter().max_by(|left, right| {
+                    left.created_at
+                        .cmp(&right.created_at)
+                        .then_with(|| left.id.cmp(&right.id))
+                })?;
+                Some((index, latest.created_at.clone(), latest.sidebar_preview()))
+            })
+            .buffer_unordered(CONCURRENT_REQUESTS);
+        while let Some(result) = results.next().await {
+            let Some((index, timestamp, preview)) = result else {
+                continue;
+            };
+            let chat = &mut conversations[index];
+            if chat.last_message_at.as_ref().is_none_or(|previous| &timestamp >= previous) {
+                chat.last_message_at = Some(timestamp.clone());
+                chat.preview = preview;
+                filled += 1;
+            }
+            if chat.effective_activity_at.as_ref().is_none_or(|previous| &timestamp > previous) {
+                chat.effective_activity_at = Some(timestamp);
+            }
+        }
+        if requested != 0 && crate::startup_trace::enabled() {
+            crate::startup_trace::event(
+                "recent_meeting_previews",
+                crate::startup_trace::generation(),
+                &crate::startup_trace::next_operation("meeting-previews"),
+                &format!("requested={requested} filled={filled}"),
+            );
+        }
+    }
+
     pub(super) async fn chat_service_messages_page(
         &self,
         chat_id: &str,
         current_user_id: &str,
         cursor: Option<&str>,
+        page_size: usize,
     ) -> Result<RemoteMessagePage, AppError> {
         let route = chat_service_messages_route(chat_id)?;
         let url = match cursor {
@@ -289,7 +355,7 @@ impl StartupData {
                     .push(chat_id)
                     .push("messages");
                 url.query_pairs_mut()
-                    .append_pair("pageSize", &CHAT_PAGE_SIZE.to_string());
+                    .append_pair("pageSize", &page_size.to_string());
                 url.to_string()
             }
         };

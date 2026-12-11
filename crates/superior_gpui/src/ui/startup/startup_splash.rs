@@ -168,8 +168,7 @@ impl Render for StartupSplashView {
         let viewport_width = viewport.width / px(1.);
         let viewport_height = viewport.height / px(1.);
         let glow_opacity = if theme.is_dark { 0.075 } else { 0.055 };
-        let logo_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/microsoft-teams-startup.png");
+        let logo_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/logo_st.png");
         let content = div()
             .size_full()
             .relative()
