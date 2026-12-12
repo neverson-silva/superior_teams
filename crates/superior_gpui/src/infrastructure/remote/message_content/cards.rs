@@ -187,7 +187,12 @@ impl CardBody {
             self.blocks.last(),
             Some(MessageBlock::Text { .. } | MessageBlock::Link { .. })
         ) {
-            self.blocks.push(MessageBlock::Text { text: "\n".into() });
+            // Each Adaptive Card TextBlock is a paragraph with its own
+            // spacing semantics. Keep the break explicit in the durable
+            // native representation instead of flattening adjacent blocks.
+            self.blocks.push(MessageBlock::Text {
+                text: "\n\n".into(),
+            });
         }
         let mut remaining = text.as_str();
         while self.blocks.len() + 2 < MAX_CARD_NODES {
@@ -310,4 +315,71 @@ fn items(value: &Value) -> &[Value] {
 fn card_text(value: &Value) -> Option<String> {
     let text = value.as_str()?.trim();
     (!text.is_empty()).then(|| text.chars().take(4096).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_card_keeps_paragraphs_actions_and_original_payload() {
+        let attachment = serde_json::json!({
+            "id": "fixture-card",
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "futureHostProperty": {"preserved": true},
+                "body": [
+                    {"type": "TextBlock", "text": "Aviso importante", "weight": "Bolder", "size": "Large", "wrap": true},
+                    {"type": "TextBlock", "text": "Primeiro parágrafo do comunicado.", "wrap": true},
+                    {"type": "TextBlock", "text": "Segundo parágrafo do comunicado.", "wrap": true}
+                ],
+                "actions": [
+                    {"type": "Action.OpenUrl", "title": "Abrir formulário", "url": "https://example.com/form"}
+                ]
+            }
+        });
+
+        let duplicated_fallback = "Aviso importantePrimeiro parágrafo do comunicado.Segundo parágrafo do comunicado.Abrir formulário".repeat(2);
+        let content = super::super::parse_message_content(
+            &duplicated_fallback,
+            vec![attachment.clone()],
+            Vec::new(),
+        );
+
+        assert_eq!(content.attachments, vec![attachment]);
+        assert_eq!(
+            content.attachments[0]["content"]["futureHostProperty"]["preserved"],
+            true
+        );
+        assert_eq!(
+            content.blocks.len(),
+            1,
+            "duplicate fallback must not be a second bubble"
+        );
+        let Some(MessageBlock::Card {
+            title,
+            blocks,
+            actions,
+        }) = content.blocks.first()
+        else {
+            panic!("expected an Adaptive Card block");
+        };
+        assert_eq!(title, "Aviso importante");
+        let paragraph_text = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            paragraph_text,
+            "Primeiro parágrafo do comunicado.\n\nSegundo parágrafo do comunicado."
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].label, "Abrir formulário");
+        assert_eq!(actions[0].url, "https://example.com/form");
+    }
 }

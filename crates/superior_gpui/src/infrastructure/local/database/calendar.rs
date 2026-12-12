@@ -2,12 +2,10 @@ use super::*;
 use crate::domain::calendar::CalendarEvent;
 
 fn canonical_utc_rfc3339(raw: &str) -> Option<String> {
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| {
-            dt.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        })
+    chrono::DateTime::parse_from_rfc3339(raw).ok().map(|dt| {
+        dt.with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
 }
 
 impl Database {
@@ -381,8 +379,72 @@ impl Database {
                     canonical_utc_rfc3339(&window_start).unwrap_or_else(|| window_start.clone());
                 let window_end_utc =
                     canonical_utc_rfc3339(&window_end).unwrap_or_else(|| window_end.clone());
-                for event in &upserts {
-                    let data_json = serde_json::to_string(event)
+                for mut event in upserts {
+                    if crate::domain::calendar::calendar_event_title_needs_fallback(&event.title)
+                        && !matches!(
+                            event.sensitivity.to_ascii_lowercase().as_str(),
+                            "private" | "confidential"
+                        )
+                    {
+                        let previous_delta_json = transaction
+                            .query_row(
+                                "SELECT data_json FROM calendar_delta_events WHERE account_id=?1 AND event_id=?2",
+                                params![account_id, event.id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?;
+                        let previous_delta_event = previous_delta_json
+                            .and_then(|json| serde_json::from_str::<CalendarEvent>(&json).ok())
+                            .filter(|previous| {
+                                !matches!(
+                                    previous.sensitivity.to_ascii_lowercase().as_str(),
+                                    "private" | "confidential"
+                                ) && !crate::domain::calendar::calendar_event_title_needs_fallback(
+                                    &previous.title,
+                                )
+                            });
+                        let previous_cached_title = if let Some(previous) = previous_delta_event {
+                            Some(previous.title)
+                        } else {
+                            transaction
+                                .query_row(
+                                    "SELECT cache.data_json
+                                     FROM calendar_search_entries AS entries
+                                     JOIN calendar_range_cache AS cache
+                                       ON cache.account_id=entries.account_id
+                                      AND cache.starts_at=entries.range_start
+                                      AND cache.ends_at=entries.range_end
+                                     WHERE entries.account_id=?1 AND entries.event_id=?2
+                                     ORDER BY cache.saved_at DESC
+                                     LIMIT 1",
+                                    params![account_id, event.id],
+                                    |row| row.get::<_, String>(0),
+                                )
+                                .optional()?
+                                .and_then(|json| {
+                                    serde_json::from_str::<crate::domain::calendar::CalendarRange>(
+                                        &json,
+                                    )
+                                    .ok()
+                                })
+                                .and_then(|range| {
+                                    range.events.into_iter().find(|cached| cached.id == event.id)
+                                })
+                                .filter(|cached| {
+                                    !matches!(
+                                        cached.sensitivity.to_ascii_lowercase().as_str(),
+                                        "private" | "confidential"
+                                    ) && !crate::domain::calendar::calendar_event_title_needs_fallback(
+                                        &cached.title,
+                                    )
+                                })
+                                .map(|cached| cached.title)
+                        };
+                        if let Some(title) = previous_cached_title {
+                            event.title = title;
+                        }
+                    }
+                    let data_json = serde_json::to_string(&event)
                         .map_err(|error| AppError::new("calendar_delta", error.to_string()))?;
                     let ev_start_utc = canonical_utc_rfc3339(&event.starts_at)
                         .unwrap_or_else(|| event.starts_at.clone());
@@ -545,16 +607,19 @@ mod delta_tests {
 
     #[tokio::test]
     async fn calendar_delta_applies_upserts_tombstones_and_computes_next_reminder() {
-        let db_path = std::env::temp_dir().join(format!(
-            "superior-cal-delta-{}.db",
-            uuid::Uuid::new_v4()
-        ));
+        let db_path =
+            std::env::temp_dir().join(format!("superior-cal-delta-{}.db", uuid::Uuid::new_v4()));
         let db = Database::open(&db_path).await.unwrap();
         db.save_current_user_id("acc-1".into()).await.unwrap();
 
         let w0 = "2026-12-01T00:00:00Z".to_owned();
         let w1 = "2026-12-31T23:59:59Z".to_owned();
-        let ev1 = sample_event("e1", "Standup", "2026-12-11T15:00:00Z", "2026-12-11T15:30:00Z");
+        let ev1 = sample_event(
+            "e1",
+            "Standup",
+            "2026-12-11T15:00:00Z",
+            "2026-12-11T15:30:00Z",
+        );
         let ev2 = sample_event("e2", "1:1", "2026-12-11T16:00:00Z", "2026-12-11T16:30:00Z");
 
         let seeded = db
@@ -563,14 +628,21 @@ mod delta_tests {
                 w1.clone(),
                 vec![ev1, ev2],
                 vec![],
-                Some("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=d1".into()),
+                Some(
+                    "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=d1".into(),
+                ),
             )
             .await
             .unwrap();
         assert_eq!(seeded.events.len(), 2);
 
         // Incremental delta: update e1, remove e2, add e3
-        let ev1_upd = sample_event("e1", "Standup (Moved)", "2026-12-11T15:15:00Z", "2026-12-11T15:45:00Z");
+        let ev1_upd = sample_event(
+            "e1",
+            "Standup (Moved)",
+            "2026-12-11T15:15:00Z",
+            "2026-12-11T15:45:00Z",
+        );
         let ev3 = sample_event("e3", "Demo", "2026-12-11T17:00:00Z", "2026-12-11T18:00:00Z");
         let merged = db
             .apply_calendar_delta(
@@ -578,7 +650,9 @@ mod delta_tests {
                 w1.clone(),
                 vec![ev1_upd, ev3],
                 vec!["e2".into()],
-                Some("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=d2".into()),
+                Some(
+                    "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=d2".into(),
+                ),
             )
             .await
             .unwrap();
@@ -587,7 +661,11 @@ mod delta_tests {
         assert_eq!(merged.events[0].title, "Standup (Moved)");
         assert_eq!(merged.events[1].id, "e3");
 
-        let state = db.calendar_delta_state().await.unwrap().expect("delta state");
+        let state = db
+            .calendar_delta_state()
+            .await
+            .unwrap()
+            .expect("delta state");
         assert!(state.2.ends_with("d2"));
 
         // Delta-backed range read serves directly from `calendar_delta_events`

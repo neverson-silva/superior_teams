@@ -3,7 +3,10 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{App, AppContext as _, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource, Window, hash};
+use gpui::{
+    App, AppContext as _, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage,
+    Resource, Window, hash,
+};
 
 /// Bounded LRU implementation of [`gpui::ImageCache`] that unloads evicted
 /// [`RenderImage`]s from both CPU memory and the GPUI window sprite atlas via
@@ -40,7 +43,10 @@ impl BoundedLruImageCache {
                 self.order.retain(|existing| *existing != key);
                 self.order.push_back(key);
             }
-            return self.entries.get(&key).and_then(|item| item.use_image(window));
+            return self
+                .entries
+                .get(&key)
+                .and_then(|item| item.use_image(window));
         }
 
         let item = ImageCacheItem::new(resource, cx);
@@ -56,7 +62,9 @@ impl BoundedLruImageCache {
                 cx.drop_image(image, Some(window));
             }
         }
-        self.entries.get(&key).and_then(|item| item.use_image(window))
+        self.entries
+            .get(&key)
+            .and_then(|item| item.use_image(window))
     }
 
     pub fn remove_resource(

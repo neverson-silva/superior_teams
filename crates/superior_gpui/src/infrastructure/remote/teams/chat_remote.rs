@@ -2,7 +2,7 @@ use super::*;
 use crate::domain::message_content::is_teams_card_attachment;
 use crate::infrastructure::remote::message_content::recover_card_blocks;
 
-fn restore_missing_card_attachments(current: &mut Message, graph: Message) {
+fn restore_missing_card_attachments(current: &mut Message, graph: Message) -> usize {
     if current.delivery_state != "sent"
         || graph.delivery_state != "sent"
         || !same_provider_message(current, &graph)
@@ -12,18 +12,57 @@ fn restore_missing_card_attachments(current: &mut Message, graph: Message) {
             .iter()
             .any(is_teams_card_attachment)
     {
-        return;
+        return 0;
     }
     // ChatSvc's epoch-millisecond IDs are not Graph message IDs. Match the
     // same cross-provider message by sender, arrival time, and body instead.
-    current.content.attachments.extend(
-        graph
-            .content
-            .attachments
-            .into_iter()
-            .filter(is_teams_card_attachment),
-    );
+    let cards = graph
+        .content
+        .attachments
+        .into_iter()
+        .filter(is_teams_card_attachment)
+        .collect::<Vec<_>>();
+    let restored = cards.len();
+    current.content.attachments.extend(cards);
     recover_card_blocks(&mut current.content);
+    restored
+}
+
+fn same_provider_sender(left: &str, right: &str) -> bool {
+    if same_user(left, right) {
+        return true;
+    }
+    // ChatSvc exposes app identities as `28:<app-id>`, while Graph's
+    // `from.application.id` is the bare app id. Compare these only when one
+    // side carries the application namespace.
+    let left_application = left
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"));
+    let right_application = right
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"));
+    if left_application == right_application {
+        return false;
+    }
+    fn bare_id(id: &str) -> &str {
+        let id = id.trim();
+        if id
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"))
+        {
+            &id[3..]
+        } else if id
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
+        {
+            &id[8..]
+        } else {
+            id
+        }
+    }
+    let left_id = bare_id(left);
+    let right_id = bare_id(right);
+    !left_id.is_empty() && left_id.eq_ignore_ascii_case(right_id)
 }
 
 fn same_provider_message(current: &Message, graph: &Message) -> bool {
@@ -33,7 +72,7 @@ fn same_provider_message(current: &Message, graph: &Message) -> bool {
     if let (Some(left), Some(right)) = (
         current.sender_id.as_deref(),
         graph.sender_id.as_deref(),
-    ) && !same_user(left, right)
+    ) && !same_provider_sender(left, right)
     {
         return false;
     }
@@ -599,46 +638,191 @@ impl MessageRemote for StartupData {
             if !fill_sparse_page && !recover_cards {
                 return Ok(page);
             }
+            let pending_before = page
+                .messages
+                .iter()
+                .filter(|message| needs_card_recovery(message))
+                .count();
+            let recovery_started = std::time::Instant::now();
+            // Local history is already published before this remote refresh.
+            // Give pending rich cards a bounded enrichment window without
+            // holding the first chat-list or conversation frame.
+            let page_timeout = if recover_cards { 6 } else { 2 };
+            let total_timeout = if recover_cards { 8 } else { 2 };
+            let deadline = recovery_started + std::time::Duration::from_secs(total_timeout);
             let graph_page = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(page_timeout),
                 self.graph_messages_page(&chat_id, &current_user_id),
             )
             .await;
-            if let Ok(Ok(graph_page)) = graph_page {
-                let mut matched = std::collections::HashSet::new();
-                for message in graph_page.messages {
-                    let exact = page
+            match graph_page {
+                Ok(Ok(graph_page)) => {
+                    let graph_message_count = graph_page.messages.len();
+                    let graph_card_count = graph_page
                         .messages
                         .iter()
-                        .enumerate()
-                        .filter(|(_, current)| {
-                            current.id == message.id && !matched.contains(&current.id)
+                        .map(|message| {
+                            message
+                                .content
+                                .attachments
+                                .iter()
+                                .filter(|attachment| is_teams_card_attachment(attachment))
+                                .count()
                         })
-                        .map(|(index, _)| index)
-                        .collect::<Vec<_>>();
-                    let candidates = if exact.is_empty() {
-                        page.messages
+                        .sum::<usize>();
+                    let mut matched = std::collections::HashSet::new();
+                    let mut matched_message_count = 0usize;
+                    let mut recovered_card_count = 0usize;
+                    let mut ambiguous_match_count = 0usize;
+                    let mut sparse_message_count = 0usize;
+                    let mut detail_requests = 0usize;
+                    let mut detail_successes = 0usize;
+                    let mut detail_card_count = 0usize;
+                    let mut detail_errors = 0usize;
+                    let mut detail_timeouts = 0usize;
+                    let mut detail_error_codes = std::collections::BTreeMap::<String, usize>::new();
+                    for mut message in graph_page.messages {
+                        let exact = page
+                            .messages
                             .iter()
                             .enumerate()
                             .filter(|(_, current)| {
-                                !matched.contains(&current.id)
-                                    && same_provider_message(current, &message)
+                                current.id == message.id && !matched.contains(&current.id)
                             })
                             .map(|(index, _)| index)
-                            .collect::<Vec<_>>()
-                    } else {
-                        exact
-                    };
-                    if candidates.len() == 1 {
-                        let index = candidates[0];
-                        restore_missing_card_attachments(&mut page.messages[index], message);
-                        matched.insert(page.messages[index].id.clone());
-                    } else if fill_sparse_page && candidates.is_empty() {
-                        page.messages.push(message);
+                            .collect::<Vec<_>>();
+                        let candidates = if exact.is_empty() {
+                            page.messages
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, current)| {
+                                    !matched.contains(&current.id)
+                                        && same_provider_message(current, &message)
+                                })
+                                .map(|(index, _)| index)
+                                .collect::<Vec<_>>()
+                        } else {
+                            exact
+                        };
+                        if candidates.len() == 1 {
+                            let index = candidates[0];
+                            matched_message_count += 1;
+                            let current_needs_card = needs_card_recovery(&page.messages[index]);
+                            let graph_has_card = message
+                                .content
+                                .attachments
+                                .iter()
+                                .any(is_teams_card_attachment);
+                            if current_needs_card && !graph_has_card && detail_requests < 16 {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if !remaining.is_zero() {
+                                    detail_requests += 1;
+                                    let graph_message_id = message.id.clone();
+                                    match tokio::time::timeout(
+                                        remaining,
+                                        self.graph_message_details(
+                                            &chat_id,
+                                            &graph_message_id,
+                                            &current_user_id,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(detail)) => {
+                                            detail_successes += 1;
+                                            detail_card_count += detail
+                                                .content
+                                                .attachments
+                                                .iter()
+                                                .filter(|attachment| {
+                                                    is_teams_card_attachment(attachment)
+                                                })
+                                                .count();
+                                            message = detail;
+                                        }
+                                        Ok(Err(error)) => {
+                                            detail_errors += 1;
+                                            *detail_error_codes.entry(error.code).or_default() += 1;
+                                        }
+                                        Err(_) => detail_timeouts += 1,
+                                    }
+                                }
+                            }
+                            recovered_card_count += restore_missing_card_attachments(
+                                &mut page.messages[index],
+                                message,
+                            );
+                            matched.insert(page.messages[index].id.clone());
+                        } else if candidates.len() > 1 {
+                            ambiguous_match_count += 1;
+                        } else if fill_sparse_page {
+                            page.messages.push(message);
+                            sparse_message_count += 1;
+                        }
                     }
+                    if fill_sparse_page {
+                        page.next_link = graph_page.next_link.or(page.next_link);
+                    }
+                    let pending_after = page
+                        .messages
+                        .iter()
+                        .filter(|message| needs_card_recovery(message))
+                        .count();
+                    let detail_error_summary = detail_error_codes
+                        .iter()
+                        .map(|(code, count)| format!("{code}:{count}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if recover_cards {
+                        eprintln!(
+                            "[chat-card-recovery] result=ok pending_before={pending_before} pending_after={pending_after} graph_messages={graph_message_count} graph_cards={graph_card_count} matched={matched_message_count} detail_requests={detail_requests} detail_successes={detail_successes} detail_cards={detail_card_count} detail_errors={detail_errors} detail_error_codes={} detail_timeouts={detail_timeouts} restored={recovered_card_count} ambiguous={ambiguous_match_count} elapsed_ms={}",
+                            if detail_error_summary.is_empty() { "none" } else { &detail_error_summary },
+                            recovery_started.elapsed().as_millis()
+                        );
+                    }
+                    crate::startup_trace::event(
+                        "chat.card_attachment_recovery",
+                        crate::startup_trace::generation(),
+                        "latest-messages",
+                        &format!(
+                            "result=ok pending_before={pending_before} pending_after={pending_after} graph_messages={graph_message_count} graph_cards={graph_card_count} matched={matched_message_count} detail_requests={detail_requests} detail_successes={detail_successes} detail_cards={detail_card_count} detail_errors={detail_errors} detail_error_codes={} detail_timeouts={detail_timeouts} restored={recovered_card_count} ambiguous={ambiguous_match_count} sparse_added={sparse_message_count} elapsed_us={}",
+                            if detail_error_summary.is_empty() { "none" } else { &detail_error_summary },
+                            recovery_started.elapsed().as_micros()
+                        ),
+                    );
                 }
-                if fill_sparse_page {
-                    page.next_link = graph_page.next_link.or(page.next_link);
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "[chat-card-recovery] result=error pending_before={pending_before} code={} elapsed_ms={}",
+                        error.code,
+                        recovery_started.elapsed().as_millis()
+                    );
+                    crate::startup_trace::event(
+                        "chat.card_attachment_recovery",
+                        crate::startup_trace::generation(),
+                        "latest-messages",
+                        &format!(
+                            "result=error pending_before={pending_before} code={} elapsed_us={}",
+                            error.code,
+                            recovery_started.elapsed().as_micros()
+                        ),
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "[chat-card-recovery] result=timeout pending_before={pending_before} page_timeout_seconds={page_timeout} total_timeout_seconds={total_timeout} elapsed_ms={}",
+                        recovery_started.elapsed().as_millis()
+                    );
+                    crate::startup_trace::event(
+                        "chat.card_attachment_recovery",
+                        crate::startup_trace::generation(),
+                        "latest-messages",
+                        &format!(
+                            "result=timeout pending_before={pending_before} page_timeout_seconds={page_timeout} total_timeout_seconds={total_timeout} elapsed_us={}",
+                            recovery_started.elapsed().as_micros()
+                        ),
+                    );
                 }
             }
             Ok(page)
@@ -678,5 +862,95 @@ impl MessageRemote for StartupData {
                 next_link,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod card_recovery_tests {
+    use super::*;
+
+    fn chat_service_message() -> Message {
+        let body = "Mensagem do aplicativoMensagem do aplicativo";
+        let mut content = crate::domain::message_content::MessageContent {
+            blocks: vec![crate::domain::message_content::MessageBlock::Text {
+                text: body.to_owned(),
+            }],
+            ..Default::default()
+        };
+        crate::infrastructure::remote::message_content::mark_card_attachment_pending(&mut content);
+        Message {
+            id: "chat-service-epoch-id".into(),
+            chat_id: "local-chat-key".into(),
+            sender_id: Some("28:app-guid".into()),
+            sender_name: "Comunicados".into(),
+            body: "Mensagem do aplicativo".into(),
+            created_at: "2026-12-11T12:00:00Z".into(),
+            is_mine: false,
+            delivery_state: "sent".into(),
+            read_receipt_state: None,
+            is_important: false,
+            is_urgent: false,
+            reactions: Vec::new(),
+            content,
+            modified_at: None,
+        }
+    }
+
+    #[test]
+    fn graph_application_message_restores_card_from_chat_service_fallback() {
+        let mut current = chat_service_message();
+        assert!(current.content.card_attachment_pending);
+        assert_eq!(current.content.blocks.len(), 1);
+
+        let attachment = serde_json::json!({
+            "id": "fixture-card",
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "body": [
+                    {"type": "TextBlock", "text": "Aviso estruturado", "weight": "Bolder"},
+                    {"type": "TextBlock", "text": "Corpo completo do comunicado."}
+                ],
+                "actions": [
+                    {"type": "Action.OpenUrl", "title": "Abrir", "url": "https://example.com"}
+                ]
+            }
+        });
+        let graph = GraphMessage {
+            id: "graph-message-id".into(),
+            created_date_time: Some("2026-12-11T12:00:00Z".into()),
+            last_modified_date_time: None,
+            deleted_date_time: None,
+            from: Some(GraphFrom {
+                user: None,
+                application: Some(GraphApplication {
+                    id: Some("app-guid".into()),
+                    display_name: Some("Comunicados".into()),
+                }),
+            }),
+            body: Some(GraphBody {
+                content: Some("Mensagem do aplicativo".into()),
+                content_type: Some("text".into()),
+            }),
+            message_type: None,
+            importance: None,
+            attachments: Some(vec![attachment.clone()]),
+            mentions: Some(Vec::new()),
+            reactions: Vec::new(),
+        }
+        .into_domain("local-chat-key", "current-user");
+
+        assert_eq!(graph.sender_id.as_deref(), Some("app-guid"));
+        assert_eq!(graph.sender_name, "Comunicados");
+        assert!(same_provider_sender("28:app-guid", "app-guid"));
+        assert_eq!(restore_missing_card_attachments(&mut current, graph), 1);
+        assert!(!current.content.card_attachment_pending);
+        assert!(current.content.attachments.contains(&attachment));
+        assert!(current.content.blocks.iter().any(|block| matches!(
+            block,
+            crate::domain::message_content::MessageBlock::Card { title, .. }
+                if title == "Aviso estruturado"
+        )));
     }
 }

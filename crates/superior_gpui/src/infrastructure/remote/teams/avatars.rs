@@ -207,6 +207,104 @@ impl StartupData {
 
         let cache_account = cache_account_id.map(str::to_owned);
         let mut tasks = tokio::task::JoinSet::new();
+        // Bot/application profiles use ChatSvc while human avatars use Graph.
+        // Resolve them concurrently: previously the bot lookup started only
+        // after every Graph photo request had drained the JoinSet, so a slow
+        // batch could hit the startup timeout before the app icon was fetched.
+        let bot_fetch_task = (!bot_ids.is_empty()).then(|| {
+            let startup_data = self.clone();
+            let requested_bot_ids = bot_ids.clone();
+            let cache_account = cache_account.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let profiles = startup_data
+                    .chat_service_profiles(requested_bot_ids.clone())
+                    .await?;
+                let profile_count = profiles.len();
+                let image_url_count = requested_bot_ids
+                    .iter()
+                    .filter(|id| {
+                        profiles
+                            .get(*id)
+                            .and_then(|profile| profile.image_url.as_deref())
+                            .is_some()
+                    })
+                    .count();
+                let trusted_url_count = requested_bot_ids
+                    .iter()
+                    .filter(|id| {
+                        profiles
+                            .get(*id)
+                            .and_then(|profile| profile.image_url.as_deref())
+                            .is_some_and(|url| validated_bot_profile_image_url(url).is_some())
+                    })
+                    .count();
+                let fetched = futures_util::stream::iter(requested_bot_ids.iter().cloned())
+                    .map(|id| {
+                        let image_url = profiles
+                            .get(&id)
+                            .and_then(|profile| profile.image_url.clone());
+                        let startup_data = startup_data.clone();
+                        let cache_account = cache_account.clone();
+                        async move {
+                            let (photo, failure) = match image_url {
+                                Some(url) => {
+                                    startup_data
+                                        .fetch_bot_profile_photo(
+                                            &url,
+                                            cache_account.as_deref(),
+                                            &id,
+                                        )
+                                        .await
+                                }
+                                None => (None, Some("profile_image_missing".to_owned())),
+                            };
+                            (id, photo, failure)
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await;
+                let photo_count = fetched
+                    .iter()
+                    .filter(|(_, photo, _)| photo.is_some())
+                    .count();
+                let mut failure_counts = std::collections::BTreeMap::<String, usize>::new();
+                for (_, _, failure) in &fetched {
+                    if let Some(failure) = failure {
+                        *failure_counts.entry(failure.clone()).or_default() += 1;
+                    }
+                }
+                let failure_summary = failure_counts
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if crate::startup_trace::enabled() {
+                    crate::startup_trace::event(
+                        "avatar.bot_profile_batch",
+                        crate::startup_trace::generation(),
+                        "bot-avatar-batch",
+                        &format!(
+                            "requested={} profiles={} image_urls={} trusted_urls={} photos={} fetch_outcomes={} elapsed_us={}",
+                            requested_bot_ids.len(),
+                            profile_count,
+                            image_url_count,
+                            trusted_url_count,
+                            photo_count,
+                            if failure_summary.is_empty() { "none" } else { &failure_summary },
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                }
+                Ok::<_, AppError>(
+                    fetched
+                        .into_iter()
+                        .map(|(id, photo, _)| (id, photo))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        });
         if let Some(id) = current_user_id {
             let startup_data = self.clone();
             let http = self.http.clone();
@@ -286,41 +384,27 @@ impl StartupData {
                 });
             }
         }
-        if !bot_ids.is_empty() {
-            match self.chat_service_profiles(bot_ids.clone()).await {
-                Ok(profiles) => {
-                    let fetched = futures_util::stream::iter(bot_ids.iter().cloned())
-                        .map(|id| {
-                            let image_url = profiles
-                                .get(&id)
-                                .and_then(|profile| profile.image_url.clone());
-                            let startup_data = self.clone();
-                            let cache_account = cache_account.clone();
-                            async move {
-                                let photo = match image_url {
-                                    Some(url) => {
-                                        startup_data
-                                            .fetch_bot_profile_photo(
-                                                &url,
-                                                cache_account.as_deref(),
-                                                &id,
-                                            )
-                                            .await
-                                    }
-                                    None => None,
-                                };
-                                (id, photo)
-                            }
-                        })
-                        .buffer_unordered(4)
-                        .collect::<Vec<_>>()
-                        .await;
-                    for (id, photo) in fetched {
-                        photos.insert(id, photo);
+        if let Some(bot_fetch_task) = bot_fetch_task {
+            match bot_fetch_task.await {
+                Ok(Ok(fetched)) => photos.extend(fetched),
+                Ok(Err(error)) => {
+                    if crate::startup_trace::enabled() {
+                        crate::startup_trace::event(
+                            "avatar.bot_profile_batch_failed",
+                            crate::startup_trace::generation(),
+                            "bot-avatar-batch",
+                            &format!("code={}", error.code),
+                        );
                     }
-                }
-                Err(error) => {
                     request_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    request_error.get_or_insert_with(|| {
+                        AppError::new(
+                            "teams_profile_unavailable",
+                            "Não foi possível carregar as informações do perfil pelo Teams.",
+                        )
+                    });
                 }
             }
         }
@@ -359,18 +443,28 @@ impl StartupData {
         image_url: &str,
         cache_account_id: Option<&str>,
         key: &str,
-    ) -> Option<String> {
-        let _permit = CHAT_AVATAR_DOWNLOADS.acquire().await.ok()?;
-        let url = validated_bot_profile_image_url(image_url)?;
-        let response = self
+    ) -> (Option<String>, Option<String>) {
+        let Ok(_permit) = CHAT_AVATAR_DOWNLOADS.acquire().await else {
+            return (None, Some("download_permit_closed".into()));
+        };
+        let Some(url) = validated_bot_profile_image_url(image_url) else {
+            return (None, Some("image_url_untrusted".into()));
+        };
+        let response = match self
             .media_http
             .get(url)
             .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
             .send()
             .await
-            .ok()?;
+        {
+            Ok(response) => response,
+            Err(_) => return (None, Some("image_request_failed".into())),
+        };
         if !response.status().is_success() {
-            return None;
+            return (
+                None,
+                Some(format!("image_http_{}", response.status().as_u16())),
+            );
         }
         let mime = response
             .headers()
@@ -386,15 +480,20 @@ impl StartupData {
             mime.as_str(),
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
         ) {
-            return None;
+            return (None, Some("image_content_type".into()));
         }
-        let bytes = read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES)
-            .await
-            .ok()??;
+        let bytes = match read_bounded_media_body(response, CUSTOM_AVATAR_MAX_BYTES).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return (None, Some("image_body_missing".into())),
+            Err(_) => return (None, Some("image_body_invalid".into())),
+        };
         if bytes.is_empty() || !valid_avatar_image(&bytes) {
-            return None;
+            return (None, Some("image_decode_invalid".into()));
         }
-        persist_fetched_avatar(cache_account_id, key, &mime, &bytes)
+        match persist_fetched_avatar(cache_account_id, key, &mime, &bytes) {
+            Some(photo) => (Some(photo), None),
+            None => (None, Some("image_persist_failed".into())),
+        }
     }
 
     pub(super) async fn current_user_photo_for_cache(
@@ -759,7 +858,8 @@ pub fn presence_updates_json(
                 "presence": presence,
                 "presenceActivity": snapshot.activity,
                 "outOfOffice": has_out_of_office,
-                "presenceObservedAt": snapshot.observed_at
+                "presenceObservedAt": snapshot.observed_at,
+                "lastSeenAt": snapshot.last_seen_at
             }),
         );
     }

@@ -92,6 +92,7 @@ pub async fn set_presence(
         activity: Some(activity.to_owned()),
         out_of_office: false,
         observed_at,
+        last_seen_at: None,
     };
 
     if write_graph_presence(auth, &id, graph_availability, activity, duration).await? {

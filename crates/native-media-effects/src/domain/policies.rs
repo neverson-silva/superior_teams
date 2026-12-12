@@ -98,15 +98,16 @@ pub fn select_backend_candidates(
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
         ],
-        // Adaptive selects the unified cross-platform SIMD neural segmenter across
-        // macOS, Windows, and Linux so all OSes run identical segmentation logic.
+        // Adaptive selects hardware/OS-native segmentation (Apple Vision / ANE / NPU)
+        // first, seamlessly falling back to the cross-platform pure-Rust SIMD neural
+        // segmenter on Windows/Linux or whenever NPU/Vision is unavailable.
         (WorkloadKind::VideoAiSegmentation, _) => vec![
-            HardwareBackend::CpuSimd,
-            HardwareBackend::CpuScalar,
             HardwareBackend::AppleVision,
             HardwareBackend::AppleNeuralEngine,
             HardwareBackend::OpenVinoNpu,
             HardwareBackend::QualcommQnn,
+            HardwareBackend::CpuSimd,
+            HardwareBackend::CpuScalar,
             HardwareBackend::DirectMl,
             HardwareBackend::Cuda,
             HardwareBackend::OpenVinoGpu,

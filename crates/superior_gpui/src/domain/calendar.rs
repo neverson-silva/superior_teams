@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 
+pub const UNTITLED_CALENDAR_EVENT_TITLE_MARKER: &str = "⟪i18n:calls.meetingUntitled⟫";
+
+pub fn calendar_event_title_needs_fallback(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty() || title == UNTITLED_CALENDAR_EVENT_TITLE_MARKER
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {

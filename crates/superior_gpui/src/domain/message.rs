@@ -69,6 +69,37 @@ pub struct ConversationParticipant {
     pub display_name: Option<String>,
 }
 
+/// Semantic identity class derived from the provider's stable identity form.
+/// Teams bot MRIs use the `28:` namespace; unknown values remain unknown so a
+/// missing user UUID is never treated as proof of a human participant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationParticipantKind {
+    Human,
+    Application,
+    Unknown,
+}
+
+impl ConversationParticipantKind {
+    pub fn from_provider_id(id: &str) -> Self {
+        let id = id.trim();
+        if id.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:")) {
+            return Self::Application;
+        }
+        if id.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
+            || uuid::Uuid::parse_str(id).is_ok()
+        {
+            return Self::Human;
+        }
+        Self::Unknown
+    }
+}
+
+impl ConversationParticipant {
+    pub fn identity_kind(&self) -> ConversationParticipantKind {
+        ConversationParticipantKind::from_provider_id(&self.user_id)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTab {

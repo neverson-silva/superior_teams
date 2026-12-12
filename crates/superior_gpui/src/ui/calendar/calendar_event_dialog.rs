@@ -795,7 +795,12 @@ impl Render for CalendarEventDialog {
                                             .line_height(px(24.))
                                             .text_size(px(19.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(event.title.clone()),
+                                            .child(
+                                                super::calendar_page::localize_calendar_event_title(
+                                                    &event.title,
+                                                    self.locale,
+                                                ),
+                                            ),
                                     )
                                     .child(
                                         keyboard_button(

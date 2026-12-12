@@ -374,7 +374,9 @@ impl AppRoot {
 
     pub(super) fn open_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
         let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-        let title = prejoin.read_with(cx, |view, _| self.meeting_prejoin_title(&view.meeting_title));
+        let title = prejoin.read_with(cx, |view, _| {
+            self.meeting_prejoin_title(&view.meeting_title)
+        });
         self.refresh_prejoin_devices(cx);
         self.meeting.update(cx, |view, cx| view.show_prejoin(cx));
         let view = self.meeting.clone();

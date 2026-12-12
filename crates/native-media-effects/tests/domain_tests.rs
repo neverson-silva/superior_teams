@@ -152,14 +152,20 @@ fn backend_selection_respects_per_workload_preferences() {
         select_backend_candidates(WorkloadKind::AudioDsp, ComputePreference::Adaptive, &caps);
     assert_eq!(audio_candidates[0], HardwareBackend::CpuSimd);
 
-    // Video AI segmentation under Adaptive uses unified cross-platform SIMD
-    // neural inference first so macOS, Windows, and Linux run identically.
+    // Video AI segmentation under Adaptive prefers OS-native Vision/NPU backends
+    // when available (macOS AppleVision) and falls back to cross-platform SIMD
+    // neural segmentation on Windows/Linux or hosts without Vision/NPU.
     let seg_candidates = select_backend_candidates(
         WorkloadKind::VideoAiSegmentation,
         ComputePreference::Adaptive,
         &caps,
     );
-    assert_eq!(seg_candidates[0], HardwareBackend::CpuSimd);
+    if cfg!(target_os = "macos") {
+        assert_eq!(seg_candidates[0], HardwareBackend::AppleVision);
+    } else {
+        assert_eq!(seg_candidates[0], HardwareBackend::CpuSimd);
+    }
+    assert!(seg_candidates.contains(&HardwareBackend::CpuSimd));
     assert!(seg_candidates.contains(&HardwareBackend::AppleVision));
     assert!(seg_candidates.contains(&HardwareBackend::Metal));
 

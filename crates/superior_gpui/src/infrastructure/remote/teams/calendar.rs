@@ -637,6 +637,93 @@ impl StartupData {
         Ok(json!({"schedules": schedules}))
     }
 
+    /// Reads one person's calendar summary for the profile hover card. Keep
+    /// the Graph response bounded to the next 24 hours and normalize event
+    /// instants to UTC before they reach the UI.
+    pub async fn profile_calendar_schedule(
+        &self,
+        address: &str,
+    ) -> Result<CalendarSchedule, AppError> {
+        let address = address.trim();
+        if address.len() > 254
+            || !address
+                .split_once('@')
+                .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'))
+            || address
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control() || matches!(character, '<' | '>'))
+        {
+            return Err(AppError::new(
+                "calendar_attendees",
+                "O perfil não possui um endereço de calendário válido.",
+            ));
+        }
+
+        let starts_at = Utc::now() - chrono::Duration::minutes(1);
+        let ends_at = starts_at + chrono::Duration::hours(24);
+        let payload = json!({
+            "schedules": [address],
+            "startTime": {"dateTime": starts_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"},
+            "endTime": {"dateTime": ends_at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"},
+            "availabilityViewInterval": 30
+        });
+        let result: Value = self
+            .post_json("/me/calendar/getSchedule", payload, "Calendars.ReadBasic")
+            .await?;
+        let schedule = result
+            .get("value")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .ok_or_else(|| {
+                AppError::new(
+                    "calendar_schedule_unavailable",
+                    "A agenda desse perfil não foi retornada.",
+                )
+            })?;
+
+        let conflicts = schedule
+            .get("scheduleItems")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let starts_at = graph_schedule_instant(item.pointer("/start/dateTime")?)?;
+                let ends_at = graph_schedule_instant(item.pointer("/end/dateTime")?)?;
+                let status = item.get("status")?.as_str()?.to_owned();
+                Some(CalendarScheduleConflict {
+                    status,
+                    starts_at,
+                    ends_at,
+                })
+            })
+            .collect();
+        let working_hours = schedule.get("workingHours").and_then(|hours| {
+            Some(CalendarWorkingHours {
+                days_of_week: hours
+                    .get("daysOfWeek")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                start_time: hours.get("startTime")?.as_str()?.to_owned(),
+                end_time: hours.get("endTime")?.as_str()?.to_owned(),
+                time_zone: hours
+                    .pointer("/timeZone/name")
+                    .and_then(Value::as_str)
+                    .or_else(|| hours.get("timeZone").and_then(Value::as_str))
+                    .map(str::to_owned),
+            })
+        });
+
+        Ok(CalendarSchedule {
+            email: address.to_owned(),
+            conflicts,
+            working_hours,
+        })
+    }
+
     pub async fn calendar_categories(&self) -> Result<Vec<Value>, AppError> {
         let value: Value = self
             .get_json(
@@ -816,4 +903,14 @@ impl StartupData {
             )),
         }
     }
+}
+
+fn graph_schedule_instant(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
+        return Some(parsed.with_timezone(&Utc).to_rfc3339());
+    }
+    chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
+        .ok()
+        .map(|parsed| parsed.and_utc().to_rfc3339())
 }

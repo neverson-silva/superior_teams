@@ -233,6 +233,104 @@ fn studio_gpu_blur_has_zero_foreground_halo_bleed_and_replaces_virtual_image_on_
     assert_eq!(diag.cpu_fallbacks, 0);
 }
 
+#[test]
+fn studio_gpu_wide_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
+    use native_media_effects::adapters::outbound::video::wgpu_compositor::WgpuVideoCompositor;
+    use native_media_effects::application::ports::outbound::{
+        SegmentationMask, VideoCompositorPort,
+    };
+    use native_media_effects::domain::video::{BackgroundMode, BlurIntensity, VideoEffectsConfig};
+
+    // High-res frame (960x540 -> wide blur stride = 2 active) with bright beige wall (225, 222, 215)
+    // and two dark foreground "fingers" (25, 20, 18) separated by a 16px clear gap.
+    let w = 960u32;
+    let h = 540u32;
+    let mw = 240u32;
+    let mh = 135u32;
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = (y * w as usize + x) * 4;
+            let in_finger_a = (400..448).contains(&x) && (120..480).contains(&y);
+            let in_finger_b = (464..512).contains(&x) && (120..480).contains(&y);
+            if in_finger_a || in_finger_b {
+                data[off] = 25;
+                data[off + 1] = 20;
+                data[off + 2] = 18;
+            } else {
+                data[off] = 225;
+                data[off + 1] = 222;
+                data[off + 2] = 215;
+            }
+            data[off + 3] = 255;
+        }
+    }
+    let mut mask_data = vec![0u8; (mw * mh) as usize];
+    for my in 0..mh as usize {
+        for mx in 0..mw as usize {
+            let x = mx * 4;
+            let y = my * 4;
+            let in_finger_a = (400..448).contains(&x) && (120..480).contains(&y);
+            let in_finger_b = (464..512).contains(&x) && (120..480).contains(&y);
+            if in_finger_a || in_finger_b {
+                mask_data[my * mw as usize + mx] = 255;
+            }
+        }
+    }
+    let format = VideoFormat {
+        pixel_format: PixelFormat::Rgba8,
+        width: w,
+        height: h,
+        planes: vec![VideoPlaneLayout {
+            offset: Some(0),
+            row_stride: (w * 4) as usize,
+            rows: h as usize,
+        }],
+        colorimetry: Colorimetry::default(),
+        bit_depth: 8,
+    };
+    let meta = VideoFrameMetadata {
+        sequence: 1,
+        timestamp_ns: 1_000_000,
+        clock_domain: TimestampClockDomain::SystemMonotonic,
+        format,
+    };
+    let frame = VideoFrame::from_cpu(meta, Arc::from(data)).unwrap();
+    let mask = SegmentationMask {
+        width: mw,
+        height: mh,
+        timestamp_ns: 1_000_000,
+        data: mask_data,
+    };
+
+    let mut compositor = WgpuVideoCompositor::new();
+    let blur_cfg = VideoEffectsConfig {
+        background: BackgroundMode::Blur(BlurIntensity::High),
+        ..Default::default()
+    };
+    let out = compositor.compose(frame, Some(&mask), &blur_cfg).unwrap();
+    let bytes = out.cpu_bytes().unwrap();
+
+    // Gap pixel between the two dark fingers must stay bright beige (~225), not smeared dark.
+    let gap_px = (300 * w as usize + 456) * 4;
+    assert!(
+        bytes[gap_px] >= 205 && bytes[gap_px + 1] >= 202,
+        "wide blur leaked dark foreground halo into finger gap: RGB=({}, {}, {})",
+        bytes[gap_px],
+        bytes[gap_px + 1],
+        bytes[gap_px + 2]
+    );
+    // Finger interior stays sharp dark foreground.
+    let finger_px = (300 * w as usize + 424) * 4;
+    assert!(
+        bytes[finger_px] <= 30,
+        "foreground finger got blurred/washed out: RGB=({}, {}, {})",
+        bytes[finger_px],
+        bytes[finger_px + 1],
+        bytes[finger_px + 2]
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn real_macos_apple_vision_person_segmentation_executes_on_host() {

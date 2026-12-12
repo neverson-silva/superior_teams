@@ -179,11 +179,7 @@ impl ChatConversationWindow {
         self.messages = messages;
     }
 
-    pub fn set_typing_preview(
-        &mut self,
-        typing_preview: String,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn set_typing_preview(&mut self, typing_preview: String, cx: &mut Context<Self>) -> bool {
         if self.typing_preview == typing_preview {
             return false;
         }
@@ -257,6 +253,7 @@ impl ChatConversationWindow {
             mine: true,
             important: self.important_draft,
             reaction: None,
+            reactions: Vec::new(),
             has_attachment: false,
             delivery_state: "sent".into(),
             read_receipt_state: String::new(),
@@ -420,179 +417,178 @@ impl Render for ChatConversationWindow {
         })
         .collect::<Vec<_>>();
 
-        let messages = self.messages.iter().map(|message| {
-            let own = message.mine;
-            let bubble_min_width = if message.has_attachment {
-                230.0f32.min(bubble_max_width)
-            } else {
-                0.0
-            };
-            let content = super::message_content_view::MessageContentView {
-                theme: t,
-                locale: l,
-                body: message.body.clone(),
-                message_id: message.id.clone(),
-                content_json: message.content_json.clone(),
-                outgoing: own,
-                attachment_names: if message.has_attachment {
-                    vec![message.body.clone()]
-                } else {
-                    Vec::new()
-                },
-                quote: None,
-                edited: false,
-            }
-            .render_with_parsed_media_in_cache(
-                cx,
-                &self.chat_id,
-                &self.message_media,
-                Some(
-                    self.message_image_cache
-                        .get_or_insert_with(|| {
-                            super::lru_image_cache::BoundedLruImageCache::new(48, cx)
-                        })
-                        .clone(),
-                ),
-                |this, url, cx| {
-                    this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
-                    cx.notify();
-                },
-                |this, user_id, display_name, cx| {
-                    this.emit(
-                        ChatConversationWindowIntent::OpenProfile {
-                            user_id,
-                            display_name,
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                },
-                |this, message_id, cx| {
-                    this.navigate_to_quoted_message(message_id, cx);
-                },
-                |_, _, _| {},
-                |this, request, cx| {
-                    if let Some(dialog) = &this.preview_dialog {
-                        dialog.update(cx, |view, cx| view.open(request.clone(), cx));
-                    } else {
-                        this.emit(
-                            ChatConversationWindowIntent::OpenAttachmentPreview { request },
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                },
-                |this, request, cx| {
-                    this.emit(
-                        ChatConversationWindowIntent::LoadMessageImage {
-                            request,
-                            retry: true,
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                },
-            )
-            .into_any_element();
-            let sender_avatar = div()
-                .size(px(30.))
-                .rounded_full()
-                .bg(rgb(message.tint))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(9.))
-                .text_color(rgb(0xffffff))
-                .child(message.initials.clone());
-            let sender_line = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(t.color_rgb("chatMessageSender")))
-                        .child(message.author.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(9.))
-                        .text_color(rgb(t.muted))
-                        .child(message.time.clone()),
-                );
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_start()
-                .max_w(px(bubble_max_width))
-                .when(own, |element| element.items_end())
-                .when(!own, |element| {
-                    element.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .pb(px(3.))
-                            .child(sender_avatar)
-                            .child(sender_line),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w(px(bubble_min_width))
-                        .max_w(px(bubble_max_width))
-                        .px(px(15.))
-                        .py(px(9.))
-                        .rounded(px(6.))
-                        .bg(rgb(if own {
-                            t.color_rgb("messageOutgoing")
-                        } else {
-                            t.color_rgb("messageIncoming")
-                        }))
-                        .text_size(px(14.))
-                        .child(content),
-                )
-                .when(message.important, |element| {
-                    element.child(div().text_size(px(9.)).text_color(rgb(t.warning)).child(tr(
-                        l,
-                        "message-important.label",
-                        "Importante",
-                    )))
-                })
-                .when(
-                    message
-                        .reaction
-                        .as_deref()
-                        .is_some_and(|reaction| !reaction.is_empty()),
-                    |element| {
-                        element.child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .text_size(px(10.))
-                                .text_color(rgb(t.muted))
-                                .child(message.reaction.clone().unwrap_or_default()),
-                        )
-                    },
-                )
-                .child(super::message_delivery_status::render(
-                    t,
-                    l,
-                    &message.delivery_state,
-                    &message.read_receipt_state,
-                    own,
-                ))
-        });
-
         let detached_image_cache = self
             .message_image_cache
             .get_or_insert_with(|| super::lru_image_cache::BoundedLruImageCache::new(48, cx))
             .clone();
+        let chat_id = self.chat_id.clone();
+        let message_media = self.message_media.clone();
+        let messages = self
+            .messages
+            .iter()
+            .map(|message| {
+                let own = message.mine;
+                let bubble_min_width = if message.has_attachment {
+                    230.0f32.min(bubble_max_width)
+                } else {
+                    0.0
+                };
+                let content = super::message_content_view::MessageContentView {
+                    theme: t,
+                    locale: l,
+                    body: message.body.clone(),
+                    message_id: message.id.clone(),
+                    content_json: message.content_json.clone(),
+                    outgoing: own,
+                    attachment_names: if message.has_attachment {
+                        vec![message.body.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                    quote: None,
+                    edited: false,
+                }
+                .render_with_parsed_media_in_cache(
+                    cx,
+                    &chat_id,
+                    &message_media,
+                    Some(detached_image_cache.clone()),
+                    |this, url, cx| {
+                        this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
+                        cx.notify();
+                    },
+                    |this, user_id, display_name, cx| {
+                        this.emit(
+                            ChatConversationWindowIntent::OpenProfile {
+                                user_id,
+                                display_name,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    },
+                    |this, message_id, cx| {
+                        this.navigate_to_quoted_message(message_id, cx);
+                    },
+                    |_, _, _| {},
+                    |this, request, cx| {
+                        if let Some(dialog) = &this.preview_dialog {
+                            dialog.update(cx, |view, cx| view.open(request.clone(), cx));
+                        } else {
+                            this.emit(
+                                ChatConversationWindowIntent::OpenAttachmentPreview { request },
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    },
+                    |this, request, cx| {
+                        this.emit(
+                            ChatConversationWindowIntent::LoadMessageImage {
+                                request,
+                                retry: true,
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    },
+                )
+                .into_any_element();
+                let sender_avatar = div()
+                    .size(px(30.))
+                    .rounded_full()
+                    .bg(rgb(message.tint))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.))
+                    .text_color(rgb(0xffffff))
+                    .child(message.initials.clone());
+                let sender_line = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.color_rgb("chatMessageSender")))
+                            .child(message.author.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(t.muted))
+                            .child(message.time.clone()),
+                    );
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .max_w(px(bubble_max_width))
+                    .when(own, |element| element.items_end())
+                    .when(!own, |element| {
+                        element.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .pb(px(3.))
+                                .child(sender_avatar)
+                                .child(sender_line),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w(px(bubble_min_width))
+                            .max_w(px(bubble_max_width))
+                            .px(px(15.))
+                            .py(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(if own {
+                                t.color_rgb("messageOutgoing")
+                            } else {
+                                t.color_rgb("messageIncoming")
+                            }))
+                            .text_size(px(14.))
+                            .child(content),
+                    )
+                    .when(message.important, |element| {
+                        element.child(div().text_size(px(9.)).text_color(rgb(t.warning)).child(tr(
+                            l,
+                            "message-important.label",
+                            "Importante",
+                        )))
+                    })
+                    .when(
+                        message
+                            .reaction
+                            .as_deref()
+                            .is_some_and(|reaction| !reaction.is_empty()),
+                        |element| {
+                            element.child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.muted))
+                                    .child(message.reaction.clone().unwrap_or_default()),
+                            )
+                        },
+                    )
+                    .child(super::message_delivery_status::render(
+                        t,
+                        l,
+                        &message.delivery_state,
+                        &message.read_receipt_state,
+                        own,
+                    ))
+            })
+            .collect::<Vec<_>>();
         let chat_body = div()
-            .id("detached-chat-messages")
             .image_cache(detached_image_cache)
+            .id("detached-chat-messages")
             .flex()
             .flex_col_reverse()
             .flex_1()

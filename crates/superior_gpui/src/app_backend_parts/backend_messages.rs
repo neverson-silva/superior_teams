@@ -20,6 +20,100 @@ fn message_send_result_json(
     .to_string()
 }
 
+fn message_reaction_result_json(
+    chat_id: &str,
+    message_id: &str,
+    reaction_type: &str,
+    revision: u64,
+    result: Result<crate::domain::message::Message, AppError>,
+) -> String {
+    let (message, issue) = match result {
+        Ok(message) => {
+            let rows = messages_json(std::slice::from_ref(&message));
+            let row = serde_json::from_str::<serde_json::Value>(&rows)
+                .ok()
+                .and_then(|rows| rows.as_array()?.first().cloned());
+            (row, String::new())
+        }
+        Err(error) => (None, error.ui_issue_json()),
+    };
+    serde_json::json!({
+        "chatId": chat_id,
+        "messageId": message_id,
+        "reactionType": reaction_type,
+        "revision": revision,
+        "message": message,
+        "issue": issue,
+    })
+    .to_string()
+}
+
+pub(super) fn change_message_reaction(
+    mut this: Pin<&mut backend_model::AppBackend>,
+    chat_id: String,
+    message_id: String,
+    reaction_type: String,
+    remove: bool,
+    revision: u64,
+) {
+    let engine_slot = this.rust().message_engine.clone();
+    let ui_dispatcher = this.ui_dispatcher();
+    let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        let payload = message_reaction_result_json(
+            &chat_id,
+            &message_id,
+            &reaction_type,
+            revision,
+            Err(AppError::new(
+                "chat_list_busy",
+                crate::errors::ui_issue_json("chat_list_busy"),
+            )),
+        );
+        this.as_mut().queue_message_reaction_updates(payload);
+        return;
+    };
+
+    runtime.spawn(async move {
+        let engine = engine_slot.lock().await.clone();
+        let result = match engine {
+            Some(engine) => match engine
+                .change_message_reaction(
+                    chat_id.clone(),
+                    message_id.clone(),
+                    reaction_type.clone(),
+                    remove,
+                )
+                .await
+            {
+                Ok(message) => Ok(message),
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "message_cache_update_failed"
+                            | "write_interrupted"
+                            | "connection_lost"
+                            | "browser_protocol"
+                    ) =>
+                {
+                    engine
+                        .refresh_chat_message_from_server(chat_id.clone(), message_id.clone())
+                        .await
+                }
+                Err(error) => Err(error),
+            },
+            None => Err(AppError::new(
+                "chat_engine_unavailable",
+                crate::errors::ui_issue_json("chat_list_busy"),
+            )),
+        };
+        let payload =
+            message_reaction_result_json(&chat_id, &message_id, &reaction_type, revision, result);
+        let _ = ui_dispatcher.queue(move |mut object| {
+            object.as_mut().queue_message_reaction_updates(payload);
+        });
+    });
+}
+
 pub(super) fn send_message(
     mut this: Pin<&mut backend_model::AppBackend>,
     chat_id: String,

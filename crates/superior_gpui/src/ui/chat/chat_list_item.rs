@@ -1,4 +1,5 @@
 use super::ChatAvatarMember;
+use crate::ui::assets::fluent_icon;
 use crate::ui::i18n::{Locale, tr};
 use crate::ui::shared::StyledToolTip;
 use crate::ui::theme::Theme;
@@ -183,6 +184,7 @@ pub(super) fn render_row_with_avatar_data(
     typing_preview: &str,
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
+    application_identity: bool,
     custom_avatar: Option<&str>,
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
@@ -206,6 +208,7 @@ pub(super) fn render_row_with_avatar_data(
         &typing_preview,
         members,
         profile_photo,
+        application_identity,
         custom_avatar,
         false,
         |_, _, _| {},
@@ -236,6 +239,7 @@ pub(super) fn render_row_with_profile_hover(
     typing_preview: &str,
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
+    application_identity: bool,
     custom_avatar: Option<&str>,
     has_profile_hover: bool,
     on_profile_avatar_hover: impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static,
@@ -274,6 +278,12 @@ pub(super) fn render_row_with_profile_hover(
             ),
             GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
         }
+    } else if application_identity {
+        let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
+        application_avatar(
+            configured_photo.or(profile_photo).unwrap_or_default(),
+            tint,
+        )
     } else {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
         let source = configured_photo.or(profile_photo).unwrap_or_default();
@@ -292,7 +302,7 @@ pub(super) fn render_row_with_profile_hover(
                     .absolute()
                     .right_0()
                     .bottom_0()
-                    .when(!muted, |element| {
+                    .when(!muted && !application_identity, |element| {
                         element.child(super::presence_badge::badge(
                             theme,
                             presence,
@@ -343,6 +353,7 @@ pub(super) fn render_conversation_avatar(
     group: bool,
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
+    application_identity: bool,
     custom_avatar: Option<&str>,
     chat_id: &str,
 ) -> AnyElement {
@@ -356,6 +367,12 @@ pub(super) fn render_conversation_avatar(
             }
             GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
         }
+    } else if application_identity {
+        let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
+        application_avatar(
+            configured_photo.or(profile_photo).unwrap_or_default(),
+            tint,
+        )
     } else {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
         photo_avatar_shape(
@@ -853,13 +870,9 @@ pub(crate) fn format_typing_indicator_text(
     };
     if !is_group || names.len() == 1 {
         let first = resolve(names[0]);
-        tr(
-            locale,
-            "chat-screen.typingOne",
-            "{name} está digitando...",
-        )
-        .to_string()
-        .replace("{name}", &first)
+        tr(locale, "chat-screen.typingOne", "{name} está digitando...")
+            .to_string()
+            .replace("{name}", &first)
     } else if names.len() == 2 {
         let first = resolve(names[0]);
         let second = resolve(names[1]);
@@ -1212,6 +1225,31 @@ fn photo_avatar_shape(
                     .size_full()
                     .when(circle, |photo| photo.rounded_full())
                     .when(!circle, |photo| photo.rounded(px(8.)))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(|| div().into_any_element()),
+            )
+        })
+        .into_any_element()
+}
+
+fn application_avatar(source: &str, tint: u32) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(AVATAR_SIZE))
+        .rounded(px(8.))
+        .bg(rgb(tint))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(fluent_icon("Apps24Regular", "muted", 18.))
+        .when_some(avatar_image_source(source), |element, image| {
+            element.child(
+                img(image)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(px(8.))
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(|| div().into_any_element()),
             )

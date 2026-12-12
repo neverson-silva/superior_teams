@@ -68,6 +68,17 @@ impl RowStamp {
         } else {
             hash(&message.id)
         };
+        let reaction_layout = message
+            .reactions
+            .iter()
+            .map(|reaction| {
+                (
+                    reaction.reaction_type.as_str(),
+                    reaction.count,
+                    reaction.is_mine,
+                )
+            })
+            .collect::<Vec<_>>();
         let layout = hash((
             &message.created_at,
             &message.date,
@@ -78,7 +89,7 @@ impl RowStamp {
             &message.content_json,
             message.mine,
             message.has_attachment,
-            &message.reaction,
+            (&message.reaction, reaction_layout),
             &message.delivery_state,
             &message.read_receipt_state,
         ));
@@ -269,7 +280,7 @@ pub(super) fn show_outgoing_time(previous: Option<&ChatMessage>, message: &ChatM
 
 impl ChatView {
     pub(super) fn render_timeline_row(
-        &self,
+        &mut self,
         index: usize,
         group_chat: bool,
         max_width: f32,
@@ -277,21 +288,26 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(message) = self.messages.get(index) else {
+        let Some(message) = self.messages.get(index).cloned() else {
             return div().into_any_element();
         };
-        let previous = index.checked_sub(1).and_then(|i| self.messages.get(i));
-        let next = self.messages.get(index + 1);
-        let continues_previous = previous.is_some_and(|row| continues(row, message));
-        let continues_next = next.is_some_and(|row| continues(message, row));
-        let gap = row_gap(message, next, continues_next);
+        let previous = index
+            .checked_sub(1)
+            .and_then(|i| self.messages.get(i).cloned());
+        let next = self.messages.get(index + 1).cloned();
+        let continues_previous = previous
+            .as_ref()
+            .is_some_and(|row| continues(row, &message));
+        let continues_next = next.as_ref().is_some_and(|row| continues(&message, row));
+        let gap = row_gap(&message, next.as_ref(), continues_next);
         let theme = self.theme;
         let locale = self.locale;
         let show_header = !message.mine && !continues_previous;
-        let show_time = show_outgoing_time(previous, message);
+        let show_time = show_outgoing_time(previous.as_ref(), &message);
+        let can_react = message.delivery_state == "sent";
         let row_id = SharedString::from(format!("chat-message-row-{index}"));
 
-        if group_chat && let Some(event) = meeting_event(message) {
+        if group_chat && let Some(event) = meeting_event(&message) {
             let body = if message.body == crate::domain::message::MEETING_MEMBER_JOINED_LABEL {
                 tr(locale, "chat-preview.meetingMemberJoined", &message.body).to_string()
             } else {
@@ -358,7 +374,7 @@ impl ChatView {
             quote: None,
             edited: false,
         };
-        let (media_only, intrinsic_width) = body_view.layout_metrics(window);
+        let (media_only, standalone_card, intrinsic_width) = body_view.layout_metrics(window);
         let text_color = theme.color(if message.mine {
             "messageOutgoingText"
         } else {
@@ -369,16 +385,18 @@ impl ChatView {
         } else {
             "messageIncoming"
         });
-        let bubble_width = if media_only {
+        let bubble_width = if media_only || standalone_card {
             intrinsic_width
         } else {
             intrinsic_width + 30.
         }
-        .max(if message.has_attachment && !media_only {
-            230.
-        } else {
-            0.
-        })
+        .max(
+            if message.has_attachment && !media_only && !standalone_card {
+                230.
+            } else {
+                0.
+            },
+        )
         .min(max_width);
         let message_image_cache = self.message_image_cache.clone();
         let body = body_view
@@ -418,7 +436,7 @@ impl ChatView {
             .text_color(text_color)
             .text_size(px(14.))
             .line_height(px(20.))
-            .when(!media_only, |element| {
+            .when(!media_only && !standalone_card, |element| {
                 element
                     .px(px(15.))
                     .pt(px(6.))
@@ -474,65 +492,84 @@ impl ChatView {
                         .child(message.time.clone()),
                 )
             })
-            .child(
+            .child({
+                let hover = cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.message_hovered_index = Some(index);
+                    } else if this.message_hovered_index == Some(index) {
+                        this.message_hovered_index = None;
+                    }
+                    cx.notify();
+                });
                 div()
                     .relative()
+                    .w(px(bubble_width))
                     .max_w(px(max_width))
+                    .flex_shrink_0()
                     .child(bubble)
-                    .when(self.message_hovered_index == Some(index), |element| {
-                        element.child(self.render_message_reactions(index, &message.id, cx))
-                    }),
-            )
-            .when_some(
-                message
-                    .reaction
-                    .as_ref()
-                    .filter(|reaction| !reaction.is_empty()),
-                |element, reaction| {
-                    let chips = parse_reaction_groups(reaction);
-                    element.child(
-                        div()
-                            .pl(px(7.))
-                            .pt(px(2.))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
-                            .children(chips.into_iter().enumerate().map(
-                                |(chip_index, (reaction, count))| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "message-{index}-reaction-chip-{chip_index}"
-                                        )))
-                                        .h(px(24.))
-                                        .min_w(px(34.))
-                                        .px(px(7.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(4.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(rgb(theme.line))
-                                        .bg(rgb(theme.surface2))
-                                        .text_color(rgb(theme.muted))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.))
-                                                .line_height(px(16.))
-                                                .child(reaction_unicode(&reaction).to_owned()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .line_height(px(12.))
-                                                .child(count.to_string()),
-                                        )
-                                },
-                            )),
+                    .when(
+                        self.message_hovered_index == Some(index)
+                            || self.reaction_picker_message_index == Some(index),
+                        |element| element.child(self.render_message_reactions(index, &message, cx)),
                     )
-                },
-            );
+                    .id(SharedString::from(format!("message-hover-bubble-{index}")))
+                    .on_hover(hover)
+            })
+            .when(can_react, |element| {
+                element.when_some(
+                    message
+                        .reaction
+                        .as_ref()
+                        .filter(|reaction| !reaction.is_empty() && message.reactions.is_empty()),
+                    |element, reaction| {
+                        let chips = parse_reaction_groups(reaction);
+                        element.child(
+                            div()
+                                .pl(px(7.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .children(chips.into_iter().enumerate().map(
+                                    |(chip_index, (reaction, count))| {
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "message-{index}-reaction-chip-{chip_index}"
+                                            )))
+                                            .h(px(24.))
+                                            .min_w(px(34.))
+                                            .px(px(7.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(4.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgb(theme.line))
+                                            .bg(rgb(theme.surface2))
+                                            .text_color(rgb(theme.muted))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .line_height(px(16.))
+                                                    .child(reaction_unicode(&reaction).to_owned()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .line_height(px(12.))
+                                                    .child(count.to_string()),
+                                            )
+                                    },
+                                )),
+                        )
+                    },
+                )
+            })
+            .when(can_react && !message.reactions.is_empty(), |element| {
+                element.child(self.render_message_reaction_chips(index, &message, cx))
+            });
 
         let sender_photo = show_header
             .then(|| {
@@ -598,14 +635,6 @@ impl ChatView {
                 ))
             })
             .when(!message.mine, |element| element.child(div().flex_1()))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.message_hovered_index = Some(index);
-                } else if this.message_hovered_index == Some(index) {
-                    this.message_hovered_index = None;
-                }
-                cx.notify();
-            }))
             .into_any_element()
     }
 }

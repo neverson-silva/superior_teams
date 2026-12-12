@@ -104,7 +104,7 @@ impl MessageContentView {
     /// Qt sizes the bubble from unwrapped content measured in the platform's
     /// font, then wraps the selected width. Use GPUI's text shaping for that
     /// measurement so this follows the same font actually used for rendering.
-    pub(super) fn layout_metrics(&self, window: &gpui::Window) -> (bool, f32) {
+    pub(super) fn layout_metrics(&self, window: &gpui::Window) -> (bool, bool, f32) {
         let content = serde_json::from_str::<Value>(&self.content_json).unwrap_or(Value::Null);
         let media_only = Self::media_only(&content);
         let mut widest: f32 = 0.;
@@ -113,6 +113,10 @@ impl MessageContentView {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let standalone_card = !blocks.is_empty()
+            && blocks
+                .iter()
+                .all(|block| block.get("kind").and_then(Value::as_str) == Some("card"));
         let measure = |text: &str| measure_text(text, 14., FontWeight::NORMAL, None, window);
         let mut index = 0;
         while let Some(block) = blocks.get(index) {
@@ -204,12 +208,7 @@ impl MessageContentView {
                     }
                 }
                 "code" => 390.,
-                "card" => 296.0_f32.max(measure(
-                    block
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                )),
+                "card" => card_intrinsic_width(block, window),
                 "list" => block
                     .get("items")
                     .and_then(Value::as_array)
@@ -264,7 +263,7 @@ impl MessageContentView {
         {
             widest = widest.max(230.);
         }
-        (media_only, widest.ceil().clamp(40., 800.))
+        (media_only, standalone_card, widest.ceil().clamp(40., 800.))
     }
 
     pub fn new(theme: Theme, locale: Locale, body: impl Into<String>) -> Self {
@@ -397,7 +396,7 @@ impl MessageContentView {
         on_open_preview: impl Fn(&mut T, MessageAttachmentPreviewRequest, &mut Context<T>) + 'static,
         on_retry_protected_image: impl Fn(&mut T, ProtectedMessageImageRequest, &mut Context<T>)
         + 'static,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let content = serde_json::from_str::<Value>(&self.content_json).unwrap_or(Value::Null);
         let actions = MessageContentActions {
             open_link: Rc::new(on_open_link),
@@ -408,7 +407,7 @@ impl MessageContentView {
             retry_image: Rc::new(on_retry_protected_image),
             image_cache,
         };
-        self.render_content(cx, chat_id, media_urls, &content, &actions, true)
+        self.render_content(cx, chat_id, media_urls, &content, &actions, true, false)
     }
 
     fn render_content<T: 'static>(
@@ -419,6 +418,7 @@ impl MessageContentView {
         content: &Value,
         actions: &MessageContentActions<T>,
         top_level: bool,
+        card_body: bool,
     ) -> AnyElement {
         let theme = self.theme;
         let locale = self.locale;
@@ -442,7 +442,8 @@ impl MessageContentView {
                     .get("title")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let body = self.render_content(cx, chat_id, media_urls, block, actions, false);
+                let body =
+                    self.render_content(cx, chat_id, media_urls, block, actions, false, true);
                 let buttons = block
                     .get("actions")
                     .and_then(Value::as_array)
@@ -466,12 +467,12 @@ impl MessageContentView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .px(px(9.))
-                                .py(px(4.))
+                                .px(px(12.))
+                                .py(px(8.))
                                 .rounded(px(5.))
                                 .border_1()
                                 .border_color(rgb(theme.line))
-                                .text_size(px(12.))
+                                .text_size(px(14.))
                                 .text_color(rgb(theme.brand_bright))
                                 .hover(|button| button.bg(theme.color("surface3")))
                                 .child(label)
@@ -504,8 +505,8 @@ impl MessageContentView {
                         .min_w(px(0.))
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .p(px(12.))
+                        .gap(px(10.))
+                        .p(px(16.))
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(theme.line))
@@ -513,6 +514,8 @@ impl MessageContentView {
                         .when(!heading.is_empty(), |card| {
                             card.child(
                                 div()
+                                    .text_size(px(19.))
+                                    .line_height(px(25.))
                                     .text_color(rgb(theme.text))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(localize_backend_text(locale, heading)),
@@ -554,7 +557,8 @@ impl MessageContentView {
                     } else {
                         "•".to_owned()
                     };
-                    let body = self.render_content(cx, chat_id, media_urls, item, actions, false);
+                    let body = self
+                        .render_content(cx, chat_id, media_urls, item, actions, false, card_body);
                     div()
                         .id(("message-list-item", item_index))
                         .flex()
@@ -752,7 +756,7 @@ impl MessageContentView {
             } else {
                 let rendered = div()
                     .id(("message-content-block", index))
-                    .child(render_block(block, theme, locale, self.outgoing));
+                    .child(render_block(block, theme, locale, self.outgoing, card_body));
                 let url = block.get("url").and_then(Value::as_str).unwrap_or_default();
                 if (youtube_preview
                     || block.get("kind").and_then(Value::as_str) == Some("richPreview"))
@@ -1032,6 +1036,7 @@ impl MessageContentView {
                     theme,
                     locale,
                     self.outgoing,
+                    card_body,
                 )
             });
 
@@ -1039,8 +1044,8 @@ impl MessageContentView {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .text_size(px(if card_body { 15. } else { 14. }))
+            .line_height(px(if card_body { 22. } else { 20. }))
             .text_color(theme.color(if self.outgoing {
                 "messageOutgoingText"
             } else {
@@ -1767,7 +1772,38 @@ fn measure_text(
         .fold(0., f32::max)
 }
 
-fn render_block(block: &Value, theme: Theme, locale: Locale, outgoing: bool) -> AnyElement {
+fn card_intrinsic_width(block: &Value, window: &gpui::Window) -> f32 {
+    fn collect(block: &Value, window: &gpui::Window, widest: &mut f32) {
+        for (field, size, weight) in [
+            ("title", 19., FontWeight::SEMIBOLD),
+            ("text", 15., FontWeight::NORMAL),
+            ("label", 14., FontWeight::MEDIUM),
+        ] {
+            if let Some(text) = block.get(field).and_then(Value::as_str) {
+                *widest = (*widest).max(measure_text(text, size, weight, None, window));
+            }
+        }
+        for field in ["blocks", "actions", "items"] {
+            if let Some(children) = block.get(field).and_then(Value::as_array) {
+                for child in children {
+                    collect(child, window, widest);
+                }
+            }
+        }
+    }
+
+    let mut widest = 0.;
+    collect(block, window, &mut widest);
+    (widest + 40.).ceil().clamp(520., 760.)
+}
+
+fn render_block(
+    block: &Value,
+    theme: Theme,
+    locale: Locale,
+    outgoing: bool,
+    card_body: bool,
+) -> AnyElement {
     let text_color = theme.color(if outgoing {
         "messageOutgoingText"
     } else {
@@ -1783,14 +1819,14 @@ fn render_block(block: &Value, theme: Theme, locale: Locale, outgoing: bool) -> 
         .unwrap_or_default();
     match kind {
         "text" => div()
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .text_size(px(if card_body { 15. } else { 14. }))
+            .line_height(px(if card_body { 22. } else { 20. }))
             .text_color(text_color)
             .child(localize_backend_text(locale, text))
             .into_any_element(),
         "mention" => div()
-            .text_size(px(14.))
-            .line_height(px(20.))
+            .text_size(px(if card_body { 15. } else { 14. }))
+            .line_height(px(if card_body { 22. } else { 20. }))
             .text_color(rgb(theme.brand_bright))
             .font_weight(gpui::FontWeight::MEDIUM)
             .child(localize_backend_text(locale, text))

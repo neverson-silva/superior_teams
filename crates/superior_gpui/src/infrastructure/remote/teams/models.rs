@@ -102,6 +102,7 @@ pub(super) struct GraphViewpoint {
 #[derive(Deserialize)]
 pub(super) struct GraphFrom {
     pub(super) user: Option<GraphUser>,
+    pub(super) application: Option<GraphApplication>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +110,37 @@ pub(super) struct GraphUser {
     pub(super) id: Option<String>,
     #[serde(rename = "displayName")]
     pub(super) display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GraphApplication {
+    pub(super) id: Option<String>,
+    pub(super) display_name: Option<String>,
+}
+
+impl GraphFrom {
+    pub(super) fn identity_id(&self) -> Option<&str> {
+        self.user
+            .as_ref()
+            .and_then(|user| user.id.as_deref())
+            .or_else(|| {
+                self.application
+                    .as_ref()
+                    .and_then(|application| application.id.as_deref())
+            })
+    }
+
+    pub(super) fn display_name(&self) -> Option<&str> {
+        self.user
+            .as_ref()
+            .and_then(|user| user.display_name.as_deref())
+            .or_else(|| {
+                self.application
+                    .as_ref()
+                    .and_then(|application| application.display_name.as_deref())
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,6 +174,7 @@ pub(super) struct GraphReaction {
     pub(super) user: Option<GraphFrom>,
     pub(super) display_name: Option<String>,
     pub(super) created_date_time: Option<String>,
+    pub(super) reaction_content_url: Option<String>,
 }
 
 #[derive(Debug)]

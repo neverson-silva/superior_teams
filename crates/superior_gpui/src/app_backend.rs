@@ -255,6 +255,7 @@ pub struct AppBackendRust {
     pub(crate) chat_avatar_roster_updates: Vec<String>,
     pub(crate) chat_sync_updates_json: Arc<str>,
     pub(crate) chat_profile_updates: Vec<String>,
+    pub(crate) message_reaction_updates: Vec<String>,
     pub(crate) current_user_photo: Arc<str>,
     pub(crate) chat_presence_updates: Vec<String>,
     pub(crate) typing_snapshot: Arc<crate::application::typing_manager::TypingStateSnapshot>,
@@ -268,6 +269,7 @@ pub struct AppBackendRust {
     pub(crate) account_action_revision: i32,
     pub(crate) chat_user_profile_json: Arc<str>,
     pub(crate) chat_user_profile_issue: Arc<str>,
+    pub(crate) profile_hover_details_json: Arc<str>,
     pub(crate) selected_chat_id: String,
     pub(crate) next_conversations_json: Arc<str>,
     pub(crate) messages_json: Arc<str>,
@@ -331,8 +333,9 @@ pub struct AppBackendRust {
     pub(crate) visible_chat_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) background_chat_sync_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) realtime_stop: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
-    pub(crate) realtime_hub:
-        Arc<std::sync::Mutex<Option<crate::infrastructure::remote::teams_realtime::RealtimeHubHandle>>>,
+    pub(crate) realtime_hub: Arc<
+        std::sync::Mutex<Option<crate::infrastructure::remote::teams_realtime::RealtimeHubHandle>>,
+    >,
     pub(crate) authz_cache: crate::infrastructure::remote::teams::AuthzRegionCache,
     pub(crate) presence_manager:
         Arc<std::sync::Mutex<crate::application::presence_manager::PresenceManager>>,
@@ -354,6 +357,7 @@ pub struct AppBackendRust {
     pub(crate) startup_generation: Arc<AtomicU64>,
     pub(crate) members_generation: Arc<AtomicU64>,
     pub(crate) chat_user_profile_generation: Arc<AtomicU64>,
+    pub(crate) profile_hover_details_generation: Arc<AtomicU64>,
     pub(crate) calendar_generation: Arc<AtomicU64>,
     pub(crate) meeting_generation: Arc<AtomicU64>,
     pub(crate) meeting_call_generation: Arc<AtomicU64>,
@@ -388,6 +392,7 @@ impl Default for AppBackendRust {
             chat_avatar_roster_updates: Vec::new(),
             chat_sync_updates_json: shared_empty_array_json(),
             chat_profile_updates: Vec::new(),
+            message_reaction_updates: Vec::new(),
             current_user_photo: shared_empty_str(),
             chat_presence_updates: Vec::new(),
             typing_snapshot: Arc::new(std::collections::HashMap::new()),
@@ -401,6 +406,7 @@ impl Default for AppBackendRust {
             account_action_revision: 0,
             chat_user_profile_json: shared_empty_object_json(),
             chat_user_profile_issue: shared_empty_str(),
+            profile_hover_details_json: shared_empty_object_json(),
             selected_chat_id: String::from(""),
             next_conversations_json: shared_empty_array_json(),
             messages_json: shared_empty_array_json(),
@@ -483,14 +489,21 @@ impl Default for AppBackendRust {
             startup_generation: Arc::new(AtomicU64::new(0)),
             members_generation: Arc::new(AtomicU64::new(0)),
             chat_user_profile_generation: Arc::new(AtomicU64::new(0)),
+            profile_hover_details_generation: Arc::new(AtomicU64::new(0)),
             calendar_generation: Arc::new(AtomicU64::new(0)),
             meeting_generation: Arc::new(AtomicU64::new(0)),
             meeting_call_generation: Arc::new(AtomicU64::new(0)),
             meeting_camera_preview_generation: Arc::new(AtomicU64::new(0)),
-            media_effects: Arc::new(
-                native_media_effects::NativeMediaEffects::new()
-                    .expect("native-media-effects initialization"),
-            ),
+            media_effects: Arc::new({
+                let fx = native_media_effects::NativeMediaEffects::new()
+                    .expect("native-media-effects initialization");
+                let _ = fx.video().set_mask_policy(native_media_effects::MaskPolicy {
+                    max_mask_age_ms: 0,
+                    temporal_smoothing: 0.25,
+                    fail_closed: false,
+                });
+                fx
+            }),
             meeting_call_commands: Arc::new(std::sync::Mutex::new(None)),
             calendar_attendees_generation: Arc::new(AtomicU64::new(0)),
             calendar_search_generation: Arc::new(AtomicU64::new(0)),
@@ -668,6 +681,10 @@ pub mod backend_model {
             self.get_mut().rust.chat_profile_updates.push(value);
         }
 
+        pub fn queue_message_reaction_updates(self: Pin<&mut Self>, value: String) {
+            self.get_mut().rust.message_reaction_updates.push(value);
+        }
+
         pub fn current_user_photo(&self) -> &str {
             &self.rust.current_user_photo
         }
@@ -770,6 +787,13 @@ pub mod backend_model {
 
         pub fn set_chat_user_profile_json(self: Pin<&mut Self>, value: String) {
             set_shared_str_field(&mut self.get_mut().rust.chat_user_profile_json, value);
+        }
+
+        pub fn set_profile_hover_details_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(
+                &mut self.get_mut().rust.profile_hover_details_json,
+                value,
+            );
         }
 
         pub fn chat_user_profile_issue(&self) -> &str {
@@ -1512,7 +1536,9 @@ async fn publish_startup_first_frame(
     );
     let chat_unread_count = chat_unread_count.ok().and_then(Result::ok);
     let hidden_ids = hidden_ids.ok().and_then(Result::ok);
-    let saved_is_hidden = hidden_ids.as_ref().is_some_and(|ids| ids.contains(saved_chat_id));
+    let saved_is_hidden = hidden_ids
+        .as_ref()
+        .is_some_and(|ids| ids.contains(saved_chat_id));
     let mut selected_chat_id = saved_chat_id.to_owned();
     let mut deferred_selection = None;
     let remote_has_more = catalog.as_ref().map(|page| page.has_more);
@@ -1521,7 +1547,11 @@ async fn publish_startup_first_frame(
             || (saved_chat_id != "48:notes"
                 && !page.items.iter().any(|chat| chat.id == saved_chat_id))
         {
-            selected_chat_id = page.items.first().map(|chat| chat.id.clone()).unwrap_or_default();
+            selected_chat_id = page
+                .items
+                .first()
+                .map(|chat| chat.id.clone())
+                .unwrap_or_default();
             if !saved_chat_id.is_empty() && !saved_is_hidden && page.has_more {
                 deferred_selection = Some(saved_chat_id.to_owned());
             }
@@ -1594,7 +1624,11 @@ async fn publish_startup_first_frame(
             backend.as_mut().sync_visible_chat(selected_chat_id);
         }
     });
-    (remote_has_more, deferred_selection, activity_bell_count.is_some())
+    (
+        remote_has_more,
+        deferred_selection,
+        activity_bell_count.is_some(),
+    )
 }
 
 async fn refresh_catalog_in_background(
@@ -2007,7 +2041,10 @@ async fn refresh_catalog_in_background(
     if !selected_chat_id.is_empty()
         && !conversations.iter().any(|chat| chat.id == selected_chat_id)
         && let Ok(Some(selected)) = engine.cached_chat(selected_chat_id.clone()).await
-        && !engine.chat_is_hidden(selected.id.clone()).await.unwrap_or(true)
+        && !engine
+            .chat_is_hidden(selected.id.clone())
+            .await
+            .unwrap_or(true)
     {
         extra_selected_conversations.push(selected.clone());
         conversations.push(selected);
@@ -2344,9 +2381,7 @@ async fn refresh_catalog_in_background(
                 &crate::startup_trace::next_operation("section-projection"),
                 &format!(
                     "base_count={} assigned_missing={} final_count={}",
-                    base_conversation_count,
-                    assigned_missing_count,
-                    base_conversation_count
+                    base_conversation_count, assigned_missing_count, base_conversation_count
                 ),
             );
             return;
@@ -2432,9 +2467,7 @@ async fn refresh_catalog_in_background(
                 if let Some(ids) = hidden_chat_ids {
                     object.as_mut().set_hidden_chat_ids(ids);
                 }
-                object
-                    .as_mut()
-                    .set_next_conversations_json(rows_json);
+                object.as_mut().set_next_conversations_json(rows_json);
                 object.as_mut().queue_chat_presence_updates(presence_json);
                 object
                     .as_mut()
@@ -2480,8 +2513,7 @@ async fn refresh_catalog_in_background(
                     .cached_profile_photos(avatar_ids)
                     .await
                     .unwrap_or_default();
-                let profiles_json =
-                    crate::startup_data::chat_profiles_json(&extra_chats, &photos);
+                let profiles_json = crate::startup_data::chat_profiles_json(&extra_chats, &photos);
                 let custom_keys = extra_chats
                     .iter()
                     .filter(|chat| chat.has_custom_avatar)
@@ -2520,7 +2552,9 @@ async fn refresh_catalog_in_background(
                 object.as_mut().set_next_conversations_json(rows);
             }
         }
-        object.as_mut().queue_chat_presence_updates(cached_presence_updates);
+        object
+            .as_mut()
+            .queue_chat_presence_updates(cached_presence_updates);
         if let Some(profiles) = offline_profiles_json {
             object.as_mut().queue_chat_profile_updates(profiles);
         }
@@ -2622,7 +2656,10 @@ async fn refresh_catalog_in_background(
         let custom_account_id = photo_account_id.clone();
         tokio::spawn(async move {
             let photos = match custom_account_id.as_deref() {
-                Some(acct) => data.chat_custom_avatar_photos_to_disk(acct, &conversations).await,
+                Some(acct) => {
+                    data.chat_custom_avatar_photos_to_disk(acct, &conversations)
+                        .await
+                }
                 None => data.chat_custom_avatar_photos(&conversations).await,
             };
             let Ok(photos) = photos else { return };
@@ -2661,18 +2698,25 @@ async fn refresh_catalog_in_background(
         // never hold the current-user avatar behind a slower peer request.
         hydrate_set.remove(current_user_photo_id);
     }
-    let mut priority_wave: Vec<String> = Vec::new();
-    for id in crate::startup_data::chat_avatar_ids_all(&conversations) {
-        if priority_wave.len() >= 16 {
-            break;
-        }
-        if hydrate_set.contains(&id) && !priority_wave.contains(&id) {
-            priority_wave.push(id);
-        }
-    }
+    let all_avatar_ids = crate::startup_data::chat_avatar_ids_all(&conversations);
+    // App identities have a separate profile service. Resolve the first
+    // visible app identities in their own task so slow human Graph photos can
+    // never delay a bot icon update.
+    let application_wave = all_avatar_ids
+        .iter()
+        .filter(|id| id.starts_with("28:") && hydrate_set.contains(*id))
+        .take(8)
+        .cloned()
+        .collect::<Vec<_>>();
+    let priority_wave: Vec<String> = all_avatar_ids
+        .iter()
+        .filter(|id| !id.starts_with("28:") && hydrate_set.contains(*id))
+        .take(16)
+        .cloned()
+        .collect();
     let mut background_ids: Vec<String> = hydrate_set
         .into_iter()
-        .filter(|id| !priority_wave.contains(id))
+        .filter(|id| !priority_wave.contains(id) && !application_wave.contains(id))
         .collect();
     background_ids.sort_unstable();
     crate::startup_trace::event(
@@ -2680,93 +2724,231 @@ async fn refresh_catalog_in_background(
         expected_generation,
         &startup_operation,
         &format!(
-            "priority={} background={}",
+            "priority_human={} priority_application={} background={}",
             priority_wave.len(),
+            application_wave.len(),
             background_ids.len()
         ),
     );
-    if !priority_wave.is_empty() {
-        let photo_hydration = async {
-            match photo_account_id.as_deref() {
-                Some(acct) => {
-                    startup_data
-                        .chat_avatar_photos_to_disk(acct, priority_wave)
-                        .await
-                }
-                None => startup_data.chat_avatar_photos_for_account(priority_wave, None).await,
-            }
-        };
-        match tokio::time::timeout(std::time::Duration::from_secs(8), photo_hydration).await {
-            Ok(Ok(fetched)) if !fetched.is_empty() => {
-                let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
-                eprintln!(
-                    "[chat-avatar] startup hydration resolved={} with_photos={photo_count}",
-                    fetched.len()
-                );
-                if startup_generation_for_photo_task.load(Ordering::Acquire) == expected_generation
-                {
-                    let updates_json =
-                        crate::startup_data::chat_profile_photo_updates_json(&fetched);
-                    let current_user_photo_update = current_photo_user_id
-                        .as_deref()
-                        .and_then(|id| {
-                            let bare = id
-                                .trim()
-                                .strip_prefix("8:orgid:")
-                                .unwrap_or(id.trim())
-                                .to_ascii_lowercase();
-                            fetched.get(&bare).and_then(Option::as_deref)
-                        })
-                        .map(str::to_owned);
-                    if let Some(account_id) = photo_account_id.clone() {
-                        match engine_for_photo_refresh
-                            .save_account_profile_photos(account_id.clone(), fetched)
+    if !application_wave.is_empty() {
+        let application_data = startup_data.clone();
+        let application_engine = engine.clone();
+        let application_dispatcher = ui_dispatcher.clone();
+        let application_generation = startup_generation.clone();
+        let application_account = photo_account_id.clone();
+        let application_operation = startup_operation.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let hydration = async {
+                match application_account.as_deref() {
+                    Some(account_id) => {
+                        application_data
+                            .chat_avatar_photos_to_disk(account_id, application_wave)
                             .await
-                        {
-                            Ok(()) if !account_photo_hydration_complete => {
-                                if let Err(error) = engine_for_photo_refresh
-                                    .mark_account_profile_photo_hydration_complete(account_id)
-                                    .await
-                                {
-                                    eprintln!(
-                                        "[chat-avatar] could not mark startup hydration: {}",
-                                        error.message
-                                    );
-                                }
-                            }
-                            Ok(()) => {}
-                            Err(error) => eprintln!(
-                                "[chat-avatar] could not persist startup photos: {}",
-                                error.message
-                            ),
-                        }
-                    } else {
-                        eprintln!("[chat-avatar] account identity unavailable for photo cache");
                     }
-                    if updates_json != "{}" || current_user_photo_update.is_some() {
-                        let update_gen = startup_generation_for_photo_task.clone();
-                        let _ = ui_dispatcher_for_photo_refresh.queue(move |mut object| {
-                            if update_gen.load(Ordering::Acquire) == expected_generation {
-                                if updates_json != "{}" {
+                    None => {
+                        application_data
+                            .chat_avatar_photos_for_account(application_wave, None)
+                            .await
+                    }
+                }
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(45), hydration).await {
+                Ok(Ok(fetched)) if !fetched.is_empty() => {
+                    let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
+                    crate::startup_trace::event(
+                        "avatar.application_hydration_done",
+                        expected_generation,
+                        &application_operation,
+                        &format!(
+                            "resolved={} with_photos={} elapsed_us={}",
+                            fetched.len(),
+                            photo_count,
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                    if application_generation.load(Ordering::Acquire) == expected_generation {
+                        if let Some(account_id) = application_account.clone() {
+                            if let Err(error) = application_engine
+                                .save_account_profile_photos(account_id, fetched.clone())
+                                .await
+                            {
+                                crate::startup_trace::event(
+                                    "avatar.application_hydration_persist_failed",
+                                    expected_generation,
+                                    &application_operation,
+                                    &format!("code={}", error.code),
+                                );
+                            }
+                        } else if let Err(error) =
+                            application_engine.save_profile_photos(fetched.clone()).await
+                        {
+                            crate::startup_trace::event(
+                                "avatar.application_hydration_persist_failed",
+                                expected_generation,
+                                &application_operation,
+                                &format!("code={}", error.code),
+                            );
+                        }
+                        let updates_json =
+                            crate::startup_data::chat_profile_photo_updates_json(&fetched);
+                        if updates_json != "{}" {
+                            let generation = application_generation.clone();
+                            let _ = application_dispatcher.queue(move |mut object| {
+                                if generation.load(Ordering::Acquire) == expected_generation {
                                     object.as_mut().queue_chat_profile_updates(updates_json);
                                 }
-                                if let Some(photo) = current_user_photo_update {
-                                    object.as_mut().set_current_user_photo(photo);
-                                }
-                            }
-                        });
+                            });
+                        }
                     }
                 }
+                Ok(Ok(_)) => crate::startup_trace::event(
+                    "avatar.application_hydration_empty",
+                    expected_generation,
+                    &application_operation,
+                    &format!("elapsed_us={}", started.elapsed().as_micros()),
+                ),
+                Ok(Err(error)) => crate::startup_trace::event(
+                    "avatar.application_hydration_failed",
+                    expected_generation,
+                    &application_operation,
+                    &format!(
+                        "code={} elapsed_us={}",
+                        error.code,
+                        started.elapsed().as_micros()
+                    ),
+                ),
+                Err(_) => crate::startup_trace::event(
+                    "avatar.application_hydration_timeout",
+                    expected_generation,
+                    &application_operation,
+                    &format!("timeout_ms=45000 elapsed_us={}", started.elapsed().as_micros()),
+                ),
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                eprintln!(
-                    "[chat-avatar] startup photo hydration failed: {}",
-                    error.message
-                );
+        });
+    }
+    if !priority_wave.is_empty() {
+        let photo_startup_data = startup_data.clone();
+        let photo_engine = engine_for_photo_refresh.clone();
+        let photo_dispatcher = ui_dispatcher_for_photo_refresh.clone();
+        let photo_generation = startup_generation_for_photo_task.clone();
+        let photo_account = photo_account_id.clone();
+        let photo_user_id = current_photo_user_id.clone();
+        let photo_operation = startup_operation.clone();
+        let photo_ids = priority_wave;
+        tokio::spawn(async move {
+            let hydration_started = std::time::Instant::now();
+            let photo_hydration = async {
+                match photo_account.as_deref() {
+                    Some(acct) => {
+                        photo_startup_data
+                            .chat_avatar_photos_to_disk(acct, photo_ids)
+                            .await
+                    }
+                    None => {
+                        photo_startup_data
+                            .chat_avatar_photos_for_account(photo_ids, None)
+                            .await
+                    }
+                }
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(8), photo_hydration).await {
+                Ok(Ok(fetched)) if !fetched.is_empty() => {
+                    let photo_count = fetched.values().filter(|photo| photo.is_some()).count();
+                    crate::startup_trace::event(
+                        "avatar.priority_hydration_done",
+                        expected_generation,
+                        &photo_operation,
+                        &format!(
+                            "resolved={} with_photos={} elapsed_us={}",
+                            fetched.len(),
+                            photo_count,
+                            hydration_started.elapsed().as_micros()
+                        ),
+                    );
+                    if photo_generation.load(Ordering::Acquire) == expected_generation {
+                        let updates_json =
+                            crate::startup_data::chat_profile_photo_updates_json(&fetched);
+                        let current_user_photo_update = photo_user_id
+                            .as_deref()
+                            .and_then(|id| {
+                                let bare = id
+                                    .trim()
+                                    .strip_prefix("8:orgid:")
+                                    .unwrap_or(id.trim())
+                                    .to_ascii_lowercase();
+                                fetched.get(&bare).and_then(Option::as_deref)
+                            })
+                            .map(str::to_owned);
+                        if let Some(account_id) = photo_account.clone() {
+                            match photo_engine
+                                .save_account_profile_photos(account_id.clone(), fetched)
+                                .await
+                            {
+                                Ok(()) if !account_photo_hydration_complete => {
+                                    if let Err(error) = photo_engine
+                                        .mark_account_profile_photo_hydration_complete(account_id)
+                                        .await
+                                    {
+                                        crate::startup_trace::event(
+                                            "avatar.priority_hydration_marker_failed",
+                                            expected_generation,
+                                            &photo_operation,
+                                            &format!("code={}", error.code),
+                                        );
+                                    }
+                                }
+                                Ok(()) => {}
+                                Err(error) => crate::startup_trace::event(
+                                    "avatar.priority_hydration_persist_failed",
+                                    expected_generation,
+                                    &photo_operation,
+                                    &format!("code={}", error.code),
+                                ),
+                            }
+                        }
+                        if updates_json != "{}" || current_user_photo_update.is_some() {
+                            let update_gen = photo_generation.clone();
+                            let _ = photo_dispatcher.queue(move |mut object| {
+                                if update_gen.load(Ordering::Acquire) == expected_generation {
+                                    if updates_json != "{}" {
+                                        object.as_mut().queue_chat_profile_updates(updates_json);
+                                    }
+                                    if let Some(photo) = current_user_photo_update {
+                                        object.as_mut().set_current_user_photo(photo);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                Ok(Ok(_)) => crate::startup_trace::event(
+                    "avatar.priority_hydration_empty",
+                    expected_generation,
+                    &photo_operation,
+                    &format!("elapsed_us={}", hydration_started.elapsed().as_micros()),
+                ),
+                Ok(Err(error)) => crate::startup_trace::event(
+                    "avatar.priority_hydration_failed",
+                    expected_generation,
+                    &photo_operation,
+                    &format!(
+                        "code={} elapsed_us={}",
+                        error.code,
+                        hydration_started.elapsed().as_micros()
+                    ),
+                ),
+                Err(_) => crate::startup_trace::event(
+                    "avatar.priority_hydration_timeout",
+                    expected_generation,
+                    &photo_operation,
+                    &format!(
+                        "timeout_ms=8000 elapsed_us={}",
+                        hydration_started.elapsed().as_micros()
+                    ),
+                ),
             }
-            Err(_) => eprintln!("[chat-avatar] startup photo hydration timed out"),
-        }
+        });
     }
     if !background_ids.is_empty() {
         let background_engine = engine.clone();
@@ -2780,16 +2962,22 @@ async fn refresh_catalog_in_background(
                     return;
                 }
                 let fetched = match background_photo_account.as_deref() {
-                    Some(acct) => tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        background_startup_data.chat_avatar_photos_to_disk(acct, chunk.to_vec()),
-                    )
-                    .await,
-                    None => tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        background_startup_data.chat_avatar_photos_for_account(chunk.to_vec(), None),
-                    )
-                    .await,
+                    Some(acct) => {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            background_startup_data
+                                .chat_avatar_photos_to_disk(acct, chunk.to_vec()),
+                        )
+                        .await
+                    }
+                    None => {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            background_startup_data
+                                .chat_avatar_photos_for_account(chunk.to_vec(), None),
+                        )
+                        .await
+                    }
                 };
                 match fetched {
                     Ok(Ok(fetched)) if !fetched.is_empty() => {
@@ -2822,8 +3010,6 @@ async fn refresh_catalog_in_background(
             }
         });
     }
-
-
 }
 
 async fn preload_startup_calendar(
@@ -3014,7 +3200,11 @@ fn spawn_calendar_reminder_worker(
                 break;
             }
             let now_ms = chrono::Utc::now().timestamp_millis().max(cursor_ms);
-            let next = database.next_upcoming_reminder_ms(now_ms).await.ok().flatten();
+            let next = database
+                .next_upcoming_reminder_ms(now_ms)
+                .await
+                .ok()
+                .flatten();
             match next {
                 Some((event, trigger_ms)) => {
                     let wait_ms = trigger_ms.saturating_sub(now_ms).max(0) as u64;
@@ -3096,7 +3286,10 @@ async fn run_calendar_delta_sync(
     {
         Ok(batch) => batch,
         Err(error) => {
-            eprintln!("[calendar-delta] incremental sync failed code={}", error.code);
+            eprintln!(
+                "[calendar-delta] incremental sync failed code={}",
+                error.code
+            );
             return;
         }
     };
@@ -3206,8 +3399,9 @@ async fn start_realtime_listener(
         let live_meeting_monitor = Arc::new(tokio::sync::Mutex::new(
             crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
         ));
-        let live_meeting_in_flight =
-            Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::<String>::new()));
+        let live_meeting_in_flight = Arc::new(tokio::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
         let ring_state = Arc::new(tokio::sync::Mutex::new(
             crate::infrastructure::remote::teams::incoming_call::RingStateMachine::new(),
         ));
@@ -3909,6 +4103,7 @@ async fn start_realtime_listener(
                                     .unwrap_or_default()
                                     .as_millis()
                                     .min(u64::MAX as u128) as u64,
+                                last_seen_at: None,
                             };
                             if let Err(error) = engine.save_presence(vec![snapshot.clone()]).await {
                                 eprintln!("[teams-presence] cache update failed: {}", error.code);
@@ -4328,12 +4523,12 @@ fn start_background_chat_sync(
             }
 
             let hidden_chat_ids = outcome.hidden_chat_ids;
-            let chat_unread_count = if !changed_conversations.is_empty() || hidden_chat_ids.is_some()
-            {
-                engine.unread_non_muted_chat_count().await.ok()
-            } else {
-                None
-            };
+            let chat_unread_count =
+                if !changed_conversations.is_empty() || hidden_chat_ids.is_some() {
+                    engine.unread_non_muted_chat_count().await.ok()
+                } else {
+                    None
+                };
             if !changed_conversations.is_empty() || hidden_chat_ids.is_some() {
                 let rows = (!changed_conversations.is_empty())
                     .then(|| conversations_json(&changed_conversations));
@@ -4564,6 +4759,10 @@ impl backend_model::AppBackend {
         backend_chats::load_chat_user_profile(self, user_id);
     }
 
+    pub fn load_profile_hover_details(self: Pin<&mut Self>, user_id: String) {
+        backend_chats::load_profile_hover_details(self, user_id);
+    }
+
     pub fn load_chat_avatar_members(self: Pin<&mut Self>, chat_id: String) {
         backend_chats::load_chat_avatar_members(self, chat_id);
     }
@@ -4587,6 +4786,24 @@ impl backend_model::AppBackend {
             mentions_json,
             important,
             client_message_id,
+        );
+    }
+
+    pub fn change_message_reaction(
+        mut self: Pin<&mut Self>,
+        chat_id: String,
+        message_id: String,
+        reaction_type: String,
+        remove: bool,
+        revision: u64,
+    ) {
+        backend_messages::change_message_reaction(
+            self,
+            chat_id,
+            message_id,
+            reaction_type,
+            remove,
+            revision,
         );
     }
 
@@ -4892,7 +5109,10 @@ impl backend_model::AppBackend {
     /// Dismisses a live meeting started banner from the UI list.
     pub fn dismiss_live_meeting_banner(mut self: Pin<&mut Self>, thread_id: String) {
         let current = self.rust().live_meetings_json.clone();
-        if let Ok(mut items) = serde_json::from_str::<Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>>(&current) {
+        if let Ok(mut items) = serde_json::from_str::<
+            Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>,
+        >(&current)
+        {
             items.retain(|m| m.thread_id != thread_id);
             let next = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
             self.as_mut().set_live_meetings_json(next);

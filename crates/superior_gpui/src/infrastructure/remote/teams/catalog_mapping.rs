@@ -897,6 +897,8 @@ fn add_chat_service_reaction(
     person: Option<ReactionPerson>,
     count: u32,
     current_user_id: &str,
+    custom_content_id: Option<String>,
+    display_name: Option<String>,
 ) {
     if count == 0 {
         return;
@@ -909,8 +911,8 @@ fn add_chat_service_reaction(
             reaction_type: reaction_type.clone(),
             count: 0,
             is_mine: false,
-            custom_content_id: None,
-            display_name: None,
+            custom_content_id: custom_content_id.clone(),
+            display_name: display_name.clone(),
             people: Vec::new(),
         });
         reactions.len() - 1
@@ -930,7 +932,12 @@ fn add_chat_service_reaction(
     reaction.count = reaction.count.saturating_add(count);
 }
 
-fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<MessageReaction> {
+fn chat_service_message_reactions(
+    value: &Value,
+    chat_id: &str,
+    message_id: &str,
+    current_user_id: &str,
+) -> Vec<MessageReaction> {
     let properties = chat_service_value_ci(value, "properties");
     let graph_reactions = chat_service_value_ci(value, "reactions")
         .filter(|reactions| !reactions.is_null())
@@ -943,11 +950,32 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
 
     if let Some(items) = graph_reactions.and_then(chat_service_array) {
         for item in items {
-            let Some(reaction_type) = chat_service_value_ci(&item, "reactionType")
-                .and_then(Value::as_str)
-                .and_then(chat_service_reaction_glyph)
+            let Some(raw_reaction_type) =
+                chat_service_value_ci(&item, "reactionType").and_then(Value::as_str)
             else {
                 continue;
+            };
+            let (reaction_type, custom_content_id) = if raw_reaction_type
+                .eq_ignore_ascii_case("custom")
+            {
+                let Some(custom_content_id) = chat_service_value_ci(&item, "reactionContentUrl")
+                    .and_then(Value::as_str)
+                    .and_then(|url| {
+                        crate::infrastructure::remote::message_content::
+                            hosted_content_id_for_message(url, chat_id, message_id)
+                    })
+                else {
+                    continue;
+                };
+                (
+                    format!("custom:{custom_content_id}"),
+                    Some(custom_content_id),
+                )
+            } else {
+                let Some(reaction_type) = chat_service_reaction_glyph(raw_reaction_type) else {
+                    continue;
+                };
+                (reaction_type, None)
             };
             let identity = chat_service_value_ci(&item, "user");
             let identity = identity
@@ -959,7 +987,20 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            add_chat_service_reaction(&mut reactions, reaction_type, person, 1, current_user_id);
+            let display_name = custom_content_id
+                .as_ref()
+                .and_then(|_| chat_service_value_ci(&item, "displayName"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            add_chat_service_reaction(
+                &mut reactions,
+                reaction_type,
+                person,
+                1,
+                current_user_id,
+                custom_content_id,
+                display_name,
+            );
         }
         return reactions;
     }
@@ -982,7 +1023,15 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
                 .and_then(Value::as_u64)
                 .unwrap_or_default()
                 .min(u32::MAX as u64) as u32;
-            add_chat_service_reaction(&mut reactions, reaction_type, None, count, current_user_id);
+            add_chat_service_reaction(
+                &mut reactions,
+                reaction_type,
+                None,
+                count,
+                current_user_id,
+                None,
+                None,
+            );
         } else {
             for user in users {
                 add_chat_service_reaction(
@@ -991,6 +1040,8 @@ fn chat_service_message_reactions(value: &Value, current_user_id: &str) -> Vec<M
                     chat_service_person(&user),
                     1,
                     current_user_id,
+                    None,
+                    None,
                 );
             }
         }
@@ -1107,12 +1158,10 @@ pub(super) fn map_chat_service_message(
             || lower_message_type.contains("announcement")
             || raw_body.to_ascii_lowercase().contains("<attachment"))
     {
-        crate::infrastructure::remote::message_content::mark_card_attachment_pending(
-            &mut content,
-        );
+        crate::infrastructure::remote::message_content::mark_card_attachment_pending(&mut content);
     }
     Some(Message {
-        id,
+        id: id.clone(),
         chat_id: chat_id.to_owned(),
         is_mine: sender_id
             .as_deref()
@@ -1125,7 +1174,7 @@ pub(super) fn map_chat_service_message(
         read_receipt_state: None,
         is_important: value["properties"]["importance"].as_str() == Some("high"),
         is_urgent: value["properties"]["importance"].as_str() == Some("urgent"),
-        reactions: chat_service_message_reactions(value, current_user_id),
+        reactions: chat_service_message_reactions(value, chat_id, &id, current_user_id),
         content,
         modified_at: chat_service_timestamp(value.get("lasteditedtime")),
     })

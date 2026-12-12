@@ -41,7 +41,7 @@ impl Locale {
         Self::PtBr
     }
 
-    fn resolved(self) -> Self {
+    pub(crate) fn resolved(self) -> Self {
         match self {
             Self::System => Self::from_system(),
             locale => locale,
@@ -94,7 +94,7 @@ pub fn tr_args<'a>(
     message.into()
 }
 
-/// Resolve the backend text markers used by the Qt UI before rendering text.
+/// Resolve backend issue payloads and text markers before rendering them.
 /// Markers may include a plural count, for example `key|count=2`.
 pub fn localize_backend_text(locale: Locale, value: &str) -> String {
     if let Some(issue) = localize_issue_payload(locale, value) {

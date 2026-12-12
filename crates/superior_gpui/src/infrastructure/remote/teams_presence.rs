@@ -114,6 +114,7 @@ pub(super) async fn graph_current_user_presence(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         observed_at,
+        last_seen_at: None,
     })
 }
 
@@ -438,9 +439,33 @@ fn parse_presence_rows(rows: &[Value], observed_at: u64) -> Vec<CachedPresence> 
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 observed_at,
+                last_seen_at: ["lastActiveTime", "lastSeenTime", "lastActivityTime", "lastSeen"]
+                    .iter()
+                    .find_map(|key| presence.get(*key).or_else(|| row.get(*key)))
+                    .and_then(parse_presence_timestamp),
             })
         })
         .collect()
+}
+
+fn parse_presence_timestamp(value: &Value) -> Option<u64> {
+    if let Some(timestamp) = value.as_u64() {
+        return Some(if timestamp < 10_000_000_000 {
+            timestamp.saturating_mul(1_000)
+        } else {
+            timestamp
+        });
+    }
+    let value = value.as_str()?.trim();
+    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_millis().max(0) as u64);
+    }
+    let timestamp = value.parse::<u64>().ok()?;
+    Some(if timestamp < 10_000_000_000 {
+        timestamp.saturating_mul(1_000)
+    } else {
+        timestamp
+    })
 }
 
 fn http_client() -> reqwest::Client {

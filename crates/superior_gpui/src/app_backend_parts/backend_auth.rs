@@ -423,7 +423,9 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 Ok(Some(bootstrap)) => {
                     let bootstrap_activity_unread = bootstrap.activity_feed_snapshot.bell_count();
                     let bootstrap_chat_unread = bootstrap.chat_unread_count;
-                    object.as_mut().set_hidden_chat_ids(bootstrap.hidden_chat_ids);
+                    object
+                        .as_mut()
+                        .set_hidden_chat_ids(bootstrap.hidden_chat_ids);
                     let bootstrap_sections = serde_json::to_string(&bootstrap.chat_sections)
                         .unwrap_or_else(|_| "[]".into());
                     object.as_mut().set_selected_chat_id(String::from(
@@ -437,12 +439,16 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                     object
                         .as_mut()
                         .set_chat_sections_json(String::from(bootstrap_sections));
-                    object.as_mut().queue_chat_profile_updates(bootstrap.profiles_json);
-                    object.as_mut().queue_chat_custom_avatar_updates(bootstrap.custom_avatars_json);
-                    object.as_mut().set_current_user_photo(bootstrap.current_user_photo);
                     object
                         .as_mut()
-                        .clear_chat_presence_updates();
+                        .queue_chat_profile_updates(bootstrap.profiles_json);
+                    object
+                        .as_mut()
+                        .queue_chat_custom_avatar_updates(bootstrap.custom_avatars_json);
+                    object
+                        .as_mut()
+                        .set_current_user_photo(bootstrap.current_user_photo);
+                    object.as_mut().clear_chat_presence_updates();
                     object.as_mut().clear_typing_snapshot();
                     object
                         .as_mut()
@@ -709,9 +715,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                         .as_mut()
                         .set_chat_sync_updates_json(String::from("[]"));
                     object.as_mut().set_current_user_photo(String::from(""));
-                    object
-                        .as_mut()
-                        .clear_chat_presence_updates();
+                    object.as_mut().clear_chat_presence_updates();
                     object.as_mut().clear_typing_snapshot();
                     object
                         .as_mut()

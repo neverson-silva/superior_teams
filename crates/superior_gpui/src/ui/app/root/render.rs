@@ -240,7 +240,8 @@ impl Render for AppRoot {
                         )
                     })
                     .when(
-                        self.active_incoming_call.is_some() || !self.active_live_meetings.is_empty(),
+                        self.active_incoming_call.is_some()
+                            || !self.active_live_meetings.is_empty(),
                         |element| {
                             let incoming = self.active_incoming_call.clone();
                             let live_meetings = self.active_live_meetings.clone();
@@ -427,11 +428,7 @@ impl AppRoot {
         } else {
             data.caller_name.clone()
         };
-        if let Some(thread) = data
-            .thread_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-        {
+        if let Some(thread) = data.thread_id.as_deref().filter(|id| !id.trim().is_empty()) {
             let join_url = format!(
                 "https://teams.microsoft.com/l/meetup-join/{}/0",
                 percent_encoding::utf8_percent_encode(thread, percent_encoding::NON_ALPHANUMERIC)

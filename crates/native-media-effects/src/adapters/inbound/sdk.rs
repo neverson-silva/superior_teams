@@ -15,7 +15,9 @@ use crate::domain::compute::{
     CapabilityReport, ComputePreference, EffectStatus, PowerProfile, QualityProfile,
 };
 use crate::domain::errors::EffectsError;
-use crate::domain::video::{BackgroundMode, BlurIntensity, ColorAdjustments, VideoEffectsConfig};
+use crate::domain::video::{
+    BackgroundMode, BlurIntensity, ColorAdjustments, MaskPolicy, VideoEffectsConfig,
+};
 
 /// Builder for [`NativeMediaEffects`].
 #[derive(Debug, Clone, Default)]
@@ -252,6 +254,12 @@ impl VideoEffectsHandle {
     pub fn set_fail_closed(&self, fail_closed: bool) -> Result<(), EffectsError> {
         let mut cfg = self.config();
         cfg.mask_policy.fail_closed = fail_closed;
+        self.apply_config(cfg)
+    }
+
+    pub fn set_mask_policy(&self, policy: MaskPolicy) -> Result<(), EffectsError> {
+        let mut cfg = self.config();
+        cfg.mask_policy = policy;
         self.apply_config(cfg)
     }
 

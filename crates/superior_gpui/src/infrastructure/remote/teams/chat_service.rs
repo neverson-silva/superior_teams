@@ -274,6 +274,39 @@ impl StartupData {
         })
     }
 
+    /// Builds the richer payload used only after a person avatar is hovered.
+    /// The profile remains useful if their calendar is private or unavailable.
+    pub async fn chat_profile_hover_details(&self, user_id: &str) -> Result<Value, AppError> {
+        let profile = self.chat_user_profile(user_id).await?;
+        let address = profile
+            .mail
+            .as_deref()
+            .or(profile.user_principal_name.as_deref())
+            .map(str::trim)
+            .filter(|address| address.contains('@'));
+        let schedule = match address {
+            Some(address) => self.profile_calendar_schedule(address).await.ok(),
+            None => None,
+        };
+        let mut value = serde_json::to_value(profile).map_err(|_| {
+            AppError::new(
+                "teams_profile_unavailable",
+                "Não foi possível preparar as informações desse perfil.",
+            )
+        })?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "schedule".to_owned(),
+                serde_json::to_value(schedule).unwrap_or(Value::Null),
+            );
+            object.insert(
+                "retrievedAt".to_owned(),
+                json!(chrono::Utc::now().timestamp_millis().max(0) as u64),
+            );
+        }
+        Ok(value)
+    }
+
     async fn fill_recent_meeting_previews(
         &self,
         conversations: &mut [Conversation],
@@ -511,7 +544,11 @@ fn parse_chat_service_profiles(
         .flatten()
         .filter_map(|profile| {
             let mri = profile.get("mri").and_then(Value::as_str);
-            let raw_id = if profile.get("type").and_then(Value::as_str) == Some("BOT") {
+            let is_bot = profile
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("BOT"));
+            let raw_id = if is_bot {
                 mri?
             } else {
                 profile
@@ -577,5 +614,26 @@ mod tests {
         assert_eq!(beto.display_name.as_deref(), Some("Beto Example"));
         assert_eq!(beto.mail, None);
         assert_eq!(profiles.len(), 2);
+    }
+
+    #[test]
+    fn parses_bot_profiles_without_case_sensitive_type_matching() {
+        let profiles = parse_chat_service_profiles(&json!({
+            "value": [{
+                "type": "bot",
+                "mri": "28:ABCDEF01-2345-6789-ABCD-EF0123456789",
+                "displayName": "Application Example",
+                "imageUri": "https://teams.microsoft.com/profile/image.png"
+            }]
+        }));
+
+        let profile = profiles
+            .get("28:abcdef01-2345-6789-abcd-ef0123456789")
+            .expect("bot profile is retained");
+        assert_eq!(profile.display_name.as_deref(), Some("Application Example"));
+        assert_eq!(
+            profile.image_url.as_deref(),
+            Some("https://teams.microsoft.com/profile/image.png")
+        );
     }
 }

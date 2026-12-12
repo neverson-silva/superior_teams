@@ -131,6 +131,7 @@ impl Database {
                 activity TEXT,
                 out_of_office INTEGER NOT NULL DEFAULT 0,
                 observed_at INTEGER NOT NULL,
+                last_seen_at INTEGER,
                 PRIMARY KEY(account_id, user_id)
             );
             CREATE TABLE IF NOT EXISTS notification_receipts (
@@ -507,6 +508,16 @@ impl Database {
                     &format!("op={label} wait_us={wait_us} exec_us={exec_us}"),
                 );
             }
+        let has_last_seen_at = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('presence_snapshots') WHERE name='last_seen_at')",
+            (),
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_last_seen_at {
+            connection.execute_batch(
+                "ALTER TABLE presence_snapshots ADD COLUMN last_seen_at INTEGER;",
+            )?;
+        }
             result
         })
         .await

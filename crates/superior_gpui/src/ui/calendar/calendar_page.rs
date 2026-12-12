@@ -3015,7 +3015,10 @@ impl CalendarPage {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(localize_calendar_event_title(&event.title, self.locale)),
+                                    .child(localize_calendar_event_title(
+                                        &event.title,
+                                        self.locale,
+                                    )),
                             )
                             .when(is_live, |row| {
                                 row.child(
@@ -3528,9 +3531,13 @@ fn short_month(locale: Locale, month: u32) -> &'static str {
     names[(month.saturating_sub(1) as usize).min(11)]
 }
 
-fn localize_calendar_event_title(title: &str, locale: Locale) -> String {
+pub(super) fn localize_calendar_event_title(title: &str, locale: Locale) -> String {
     let fallback = tr(locale, "calls.meetingUntitled", "Reunião sem título").to_string();
-    title.replace("⟪i18n:calls.meetingUntitled⟫", &fallback)
+    if crate::domain::calendar::calendar_event_title_needs_fallback(title) {
+        fallback
+    } else {
+        title.to_owned()
+    }
 }
 
 fn calendar_event_patterned(event: &CalendarEvent) -> bool {

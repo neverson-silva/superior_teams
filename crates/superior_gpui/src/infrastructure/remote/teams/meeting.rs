@@ -40,6 +40,21 @@ impl StartupData {
     /// contract as the desktop client. The caller receives only the validated
     /// join URL and the meeting coordinates needed by the signaling layer.
     pub async fn create_instant_meeting(&self, title: &str) -> Result<InstantMeeting, AppError> {
+        let operation = crate::startup_trace::next_operation("meeting-create");
+        self.create_instant_meeting_traced(
+            title,
+            crate::startup_trace::generation(),
+            &operation,
+        )
+        .await
+    }
+
+    pub async fn create_instant_meeting_traced(
+        &self,
+        title: &str,
+        generation: u64,
+        operation: &str,
+    ) -> Result<InstantMeeting, AppError> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 250 {
             return Err(AppError::new(
@@ -48,32 +63,170 @@ impl StartupData {
             ));
         }
 
-        let (mut skype_token, mut middle_tier) = self.meet_now_skype_token(false).await?;
-        let mut aad_token = self
+        let authz_started = std::time::Instant::now();
+        let authz_result = self.meet_now_skype_token(false).await;
+        match &authz_result {
+            Ok(_) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_authorization elapsed_us={} outcome=ok",
+                    authz_started.elapsed().as_micros()
+                ),
+            ),
+            Err(error) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_authorization elapsed_us={} outcome=error error_code={}",
+                    authz_started.elapsed().as_micros(),
+                    error.code
+                ),
+            ),
+        }
+        let (mut skype_token, mut middle_tier) = authz_result?;
+
+        let token_started = std::time::Instant::now();
+        let aad_token_result = self
             .auth
             .access_token(TEAMS_SPACES_RESOURCE, "user_impersonation")
             .await
-            .map_err(auth_app_error)?;
-        let mut response = self
+            .map_err(auth_app_error);
+        match &aad_token_result {
+            Ok(_) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_access_token elapsed_us={} outcome=ok",
+                    token_started.elapsed().as_micros()
+                ),
+            ),
+            Err(error) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_access_token elapsed_us={} outcome=error error_code={}",
+                    token_started.elapsed().as_micros(),
+                    error.code
+                ),
+            ),
+        }
+        let mut aad_token = aad_token_result?;
+
+        let request_started = std::time::Instant::now();
+        let request_result = self
             .request_meet_now(&middle_tier, &aad_token, &skype_token, title)
-            .await?;
+            .await;
+        Self::trace_meet_now_request(
+            generation,
+            operation,
+            1,
+            request_started,
+            &request_result,
+        );
+        let mut response = request_result?;
         if response.status().as_u16() == 401 {
             // A 401 can be the short-lived Skype token being rejected after
             // the AAD token was accepted. Refresh both audiences and retry
             // this single idempotency-free create request once.
-            (skype_token, middle_tier) = self.meet_now_skype_token(true).await?;
-            aad_token = self
+            let refresh_authz_started = std::time::Instant::now();
+            let refresh_authz_result = self.meet_now_skype_token(true).await;
+            match &refresh_authz_result {
+                Ok(_) => crate::startup_trace::event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_authorization_refresh elapsed_us={} outcome=ok",
+                        refresh_authz_started.elapsed().as_micros()
+                    ),
+                ),
+                Err(error) => crate::startup_trace::event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_authorization_refresh elapsed_us={} outcome=error error_code={}",
+                        refresh_authz_started.elapsed().as_micros(),
+                        error.code
+                    ),
+                ),
+            }
+            (skype_token, middle_tier) = refresh_authz_result?;
+
+            let refresh_token_started = std::time::Instant::now();
+            let refresh_token_result = self
                 .auth
                 .refresh_access_token(TEAMS_SPACES_RESOURCE, "user_impersonation")
                 .await
-                .map_err(auth_app_error)?;
-            response = self
+                .map_err(auth_app_error);
+            match &refresh_token_result {
+                Ok(_) => crate::startup_trace::event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_access_token_refresh elapsed_us={} outcome=ok",
+                        refresh_token_started.elapsed().as_micros()
+                    ),
+                ),
+                Err(error) => crate::startup_trace::event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_access_token_refresh elapsed_us={} outcome=error error_code={}",
+                        refresh_token_started.elapsed().as_micros(),
+                        error.code
+                    ),
+                ),
+            }
+            aad_token = refresh_token_result?;
+
+            let retry_started = std::time::Instant::now();
+            let retry_result = self
                 .request_meet_now(&middle_tier, &aad_token, &skype_token, title)
-                .await?;
+                .await;
+            Self::trace_meet_now_request(
+                generation,
+                operation,
+                2,
+                retry_started,
+                &retry_result,
+            );
+            response = retry_result?;
         }
 
         let status = response.status();
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        let body_started = std::time::Instant::now();
+        let body_result = response.json::<Value>().await;
+        match &body_result {
+            Ok(_) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_response_body elapsed_us={} status={} outcome=ok",
+                    body_started.elapsed().as_micros(),
+                    status.as_u16()
+                ),
+            ),
+            Err(_) => crate::startup_trace::event(
+                "meeting_phase",
+                generation,
+                operation,
+                &format!(
+                    "phase=meeting_create_response_body elapsed_us={} status={} outcome=invalid_json",
+                    body_started.elapsed().as_micros(),
+                    status.as_u16()
+                ),
+            ),
+        }
+        let body = body_result.unwrap_or(Value::Null);
         if !status.is_success() {
             let error = body.get("error").unwrap_or(&body);
             let detail = error
@@ -168,6 +321,42 @@ impl StartupData {
             attendee_count: 0,
             attendee_list_loaded: false,
         })
+    }
+
+    fn trace_meet_now_request(
+        generation: u64,
+        operation: &str,
+        attempt: u8,
+        started: std::time::Instant,
+        result: &Result<reqwest::Response, AppError>,
+    ) {
+        match result {
+            Ok(response) => crate::startup_trace::event(
+                "meeting_create_http",
+                generation,
+                operation,
+                &format!(
+                    "attempt={attempt} status={} elapsed_us={} outcome={}",
+                    response.status().as_u16(),
+                    started.elapsed().as_micros(),
+                    if response.status().is_success() {
+                        "response_received"
+                    } else {
+                        "http_error"
+                    }
+                ),
+            ),
+            Err(error) => crate::startup_trace::event(
+                "meeting_create_http",
+                generation,
+                operation,
+                &format!(
+                    "attempt={attempt} status=none elapsed_us={} outcome=transport_error error_code={}",
+                    started.elapsed().as_micros(),
+                    error.code
+                ),
+            ),
+        }
     }
 
     pub(super) async fn meet_now_skype_token(

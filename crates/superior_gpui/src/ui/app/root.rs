@@ -240,6 +240,7 @@ pub struct AppRoot {
     active_chat_profile_id: String,
     last_chat_profile_json: Arc<str>,
     last_chat_profile_issue: Arc<str>,
+    last_profile_hover_details_json: Arc<str>,
     pending_members_chat_id: String,
     last_splash_state: Option<(bool, bool, usize, bool)>,
     last_meeting_result_json: Arc<str>,
@@ -263,19 +264,8 @@ pub struct AppRoot {
     last_top_bar_key: Option<(Theme, Locale, String, String, String, i32, String)>,
     last_account_menu_presence: String,
     last_chat_meta_key: Option<(
-        i32,
-        String,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        Arc<str>,
-        bool,
-        Arc<str>,
-        bool,
-        bool,
+        (i32, String, bool, bool, bool, bool, bool),
+        (bool, Arc<str>, bool, Arc<str>, bool, bool),
     )>,
     prejoin_devices_generation: u64,
     pending_meeting_action: Option<PendingMeetingAction>,
@@ -376,6 +366,7 @@ struct BackendSnapshot {
     account_action_revision: i32,
     chat_user_profile_json: Arc<str>,
     chat_user_profile_issue: Arc<str>,
+    profile_hover_details_json: Arc<str>,
     chat_members_json: Arc<str>,
     chat_sections_saving: bool,
     chat_sections_issue: Arc<str>,
@@ -502,6 +493,8 @@ struct AppPreferences {
     show_chat_previews: Option<bool>,
     chat_list_width: Option<f32>,
     calendar_view: Option<String>,
+    #[serde(default)]
+    reaction_recent_emojis: Vec<String>,
     meeting_camera_enabled: Option<bool>,
     meeting_microphone_enabled: Option<bool>,
     window_geometry_saved: Option<bool>,
@@ -522,7 +515,8 @@ impl AppRoot {
             || self.is_opening_window(WindowRole::LoginBrowser)
         {
             Some(WindowRole::LoginBrowser)
-        } else if WindowRole::MeetingPrejoin.relationship().modality == WindowModality::ApplicationModal
+        } else if WindowRole::MeetingPrejoin.relationship().modality
+            == WindowModality::ApplicationModal
             && (self.meeting_prejoin_window.is_some()
                 || self.is_opening_window(WindowRole::MeetingPrejoin))
         {
@@ -552,6 +546,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let preferences = load_preferences();
+        let reaction_recent_emojis = preferences.reaction_recent_emojis.clone();
         let locale_preference = preferences.locale.unwrap_or_else(|| "Sistema".into());
         let locale = locale_from_code(&locale_preference);
         let theme_variant = theme_from_choice(preferences.theme.as_deref().unwrap_or("dark"));
@@ -590,6 +585,7 @@ impl AppRoot {
             let mut view = ChatView::with_action_handler(theme, locale, move |action| {
                 let _ = chat_sender.send(AppIntent::Chat(action));
             });
+            view.set_recent_reactions(reaction_recent_emojis);
             view.set_chat_list_width(chat_list_width, cx);
             view
         });
@@ -836,6 +832,7 @@ impl AppRoot {
             active_chat_profile_id: String::new(),
             last_chat_profile_json: crate::app_backend::shared_empty_str(),
             last_chat_profile_issue: crate::app_backend::shared_empty_str(),
+            last_profile_hover_details_json: crate::app_backend::shared_empty_str(),
             pending_members_chat_id: String::new(),
             last_splash_state: None,
             last_meeting_result_json: crate::app_backend::shared_empty_str(),

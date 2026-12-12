@@ -39,6 +39,8 @@ pub struct CachedPresence {
     pub activity: Option<String>,
     pub out_of_office: bool,
     pub observed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<u64>,
 }
 
 pub const PRESENCE_DISPLAY_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -49,7 +51,7 @@ pub struct Database {
     connection: Arc<Mutex<Connection>>,
 }
 
-const LOCAL_SCHEMA_VERSION: i64 = 4;
+const LOCAL_SCHEMA_VERSION: i64 = 5;
 const LOCALLY_CLEARED_CHAT_HISTORIES_KEY: &str = "locally_cleared_chat_histories";
 
 const CONVERSATION_SELECT_COLUMNS: &str = r#"
@@ -874,6 +876,68 @@ mod qt_migration_tests {
             .expect("read messages");
         assert_eq!(messages.items.len(), 1);
         assert_eq!(messages.items[0].body, "hello");
+
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn rich_card_attachment_survives_local_database_reopen() {
+        let path = temporary_database_path();
+        let database = Database::open(&path).await.expect("open Turso database");
+        let attachment = serde_json::json!({
+            "id": "card-fixture",
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "type": "AdaptiveCard",
+                "version": "1.4",
+                "futureProperty": {"kept": true},
+                "body": [{"type": "TextBlock", "text": "Persisted card body"}]
+            }
+        });
+        let expected_content = MessageContent {
+            blocks: vec![crate::domain::message_content::MessageBlock::Card {
+                title: "Persisted card title".into(),
+                blocks: vec![crate::domain::message_content::MessageBlock::Text {
+                    text: "Persisted card body".into(),
+                }],
+                actions: vec![],
+            }],
+            attachments: vec![attachment],
+            ..Default::default()
+        };
+        database
+            .save_graph_messages(vec![Message {
+                id: "card-message".into(),
+                chat_id: "card-chat".into(),
+                sender_id: Some("28:app-fixture".into()),
+                sender_name: "Application".into(),
+                body: "Persisted card body".into(),
+                created_at: "2026-12-11T12:00:00Z".into(),
+                is_mine: false,
+                delivery_state: "sent".into(),
+                read_receipt_state: None,
+                is_important: false,
+                is_urgent: false,
+                reactions: vec![],
+                content: expected_content.clone(),
+                modified_at: None,
+            }])
+            .await
+            .expect("persist card message");
+        drop(database);
+
+        let reopened = Database::open(&path).await.expect("reopen Turso database");
+        let messages = reopened
+            .latest_messages("card-chat".into(), 20)
+            .await
+            .expect("read card message");
+        assert_eq!(messages.items.len(), 1);
+        assert_eq!(messages.items[0].content, expected_content);
+        assert_eq!(
+            messages.items[0].content.attachments[0]["content"]["futureProperty"]["kept"],
+            true
+        );
 
         drop(reopened);
         let _ = std::fs::remove_file(path);

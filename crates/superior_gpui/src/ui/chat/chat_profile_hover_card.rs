@@ -1,12 +1,14 @@
 use crate::ui::{
     assets::fluent_icon,
-    i18n::{Locale, tr},
+    i18n::{Locale, tr, tr_args},
     theme::Theme,
 };
 use gpui::{
     Context, FocusHandle, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render, SharedString,
     Window, div, img, prelude::*, px, rgb,
 };
+use chrono::{DateTime, Local, Utc};
+use serde_json::Value;
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub struct HoverProfile {
     pub photo: Option<Arc<str>>,
     pub presence: String,
     pub presence_text: String,
+    pub last_seen_text: String,
     pub busy_until_text: String,
     pub working_hours_text: String,
     pub department: String,
@@ -26,6 +29,152 @@ pub struct HoverProfile {
     pub email: String,
     pub local_time: String,
     pub local_time_label: String,
+}
+
+pub(crate) fn profile_schedule_labels(
+    locale: Locale,
+    presence: &str,
+    last_seen_at: Option<u64>,
+    details: Option<&Value>,
+) -> (String, String, String, String) {
+    let now = Utc::now();
+    let schedule = details.and_then(|value| value.get("schedule"));
+    let working_hours = schedule.and_then(|value| value.get("workingHours"));
+    let time_zone_name = working_hours
+        .and_then(|hours| hours.get("timeZone"))
+        .and_then(Value::as_str);
+    let time_zone = time_zone_name
+        .and_then(crate::calendar_timezone::normalize_windows_time_zone)
+        .or_else(|| time_zone_name.and_then(|name| name.parse::<chrono_tz::Tz>().ok()));
+
+    let last_seen = last_seen_at
+        .filter(|timestamp| *timestamp <= now.timestamp_millis().max(0) as u64)
+        .filter(|_| matches!(presence, "away" | "be-right-back" | "offline" | "appear-offline" | "inactive" | "available-idle"))
+        .map(|timestamp| last_seen_label(locale, now.timestamp_millis().max(0) as u64 - timestamp));
+    let busy_until = schedule
+        .and_then(|schedule| profile_busy_until(schedule, now))
+        .map(|timestamp| available_at_label(locale, timestamp, time_zone));
+    let summary = match (last_seen, busy_until) {
+        (Some(last_seen), Some(available)) => format!("{last_seen} • {available}"),
+        (Some(last_seen), None) => last_seen,
+        (None, Some(available)) => available,
+        (None, None) => String::new(),
+    };
+
+    let working_hours_text = working_hours.and_then(|hours| {
+        let start = hours.get("startTime")?.as_str()?;
+        let end = hours.get("endTime")?.as_str()?;
+        let start = start.get(..5).unwrap_or(start);
+        let end = end.get(..5).unwrap_or(end);
+        Some(
+            tr_args(
+                locale,
+                "profile-hover.workingHours",
+                "Horário de trabalho: {start}–{end}",
+                [("start", start), ("end", end)],
+            )
+            .to_string(),
+        )
+    }).unwrap_or_default();
+
+    let local_time = time_zone
+        .map(|zone| now.with_timezone(&zone).format("%H:%M").to_string())
+        .unwrap_or_else(|| Local::now().format("%H:%M").to_string());
+    let local_time_label = tr(
+        locale,
+        "profile-hover.localTime",
+        "{time} · Seu horário local",
+    )
+    .replace("{time}", &local_time)
+    .to_string();
+
+    (summary, working_hours_text, local_time, local_time_label)
+}
+
+fn profile_busy_until(schedule: &Value, now: DateTime<Utc>) -> Option<u64> {
+    let mut periods = schedule
+        .get("conflicts")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|item| {
+            item.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| matches!(status.to_ascii_lowercase().as_str(), "busy" | "oof"))
+        })
+        .filter_map(|item| {
+            let start = schedule_instant(item.get("startsAt")?.as_str()?)?;
+            let end = schedule_instant(item.get("endsAt")?.as_str()?)?;
+            (end > start && end > now).then_some((start, end))
+        })
+        .collect::<Vec<_>>();
+    periods.sort_unstable_by_key(|(start, _)| *start);
+    let mut busy_until = now;
+    for (start, end) in periods {
+        if start > busy_until {
+            break;
+        }
+        if end > busy_until {
+            busy_until = end;
+        }
+    }
+    (busy_until > now).then_some(busy_until.timestamp_millis().max(0) as u64)
+}
+
+fn schedule_instant(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date| date.with_timezone(&Utc))
+}
+
+fn last_seen_label(locale: Locale, elapsed_ms: u64) -> String {
+    let minutes = elapsed_ms / 60_000;
+    let hours = elapsed_ms / 3_600_000;
+    let days = elapsed_ms / 86_400_000;
+    let (amount, unit) = if days > 0 {
+        (days, "day")
+    } else if hours > 0 {
+        (hours, "hour")
+    } else if minutes > 0 {
+        (minutes, "minute")
+    } else {
+        (0, "now")
+    };
+    match (locale.resolved(), unit) {
+        (_, "now") => match locale.resolved() {
+            Locale::PtBr => "Última aparição agora".into(),
+            Locale::Es => "Visto ahora".into(),
+            Locale::Fr => "Vu à l’instant".into(),
+            _ => "Last seen just now".into(),
+        },
+        (Locale::PtBr, "minute") => format!("Última aparição há {amount} min"),
+        (Locale::PtBr, "hour") => format!("Última aparição há {amount} h"),
+        (Locale::PtBr, _) => format!("Última aparição há {amount} d"),
+        (Locale::Es, "minute") => format!("Visto hace {amount} min"),
+        (Locale::Es, "hour") => format!("Visto hace {amount} h"),
+        (Locale::Es, _) => format!("Visto hace {amount} d"),
+        (Locale::Fr, "minute") => format!("Vu il y a {amount} min"),
+        (Locale::Fr, "hour") => format!("Vu il y a {amount} h"),
+        (Locale::Fr, _) => format!("Vu il y a {amount} j"),
+        (_, "minute") => format!("Last seen {amount} min ago"),
+        (_, "hour") => format!("Last seen {amount} hr ago"),
+        _ => format!("Last seen {amount} d ago"),
+    }
+}
+
+fn available_at_label(locale: Locale, timestamp: u64, zone: Option<chrono_tz::Tz>) -> String {
+    let date = DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
+        .map(|date| {
+            zone.map(|zone| date.with_timezone(&zone))
+                .map(|date| date.format("%d/%m").to_string())
+                .unwrap_or_else(|| date.with_timezone(&Local).format("%d/%m").to_string())
+        })
+        .unwrap_or_default();
+    match locale.resolved() {
+        Locale::PtBr => format!("Disponível em {date}"),
+        Locale::Es => format!("Disponible el {date}"),
+        Locale::Fr => format!("Disponible le {date}"),
+        _ => format!("Available {date}"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -641,12 +790,16 @@ fn presence_detail(
         )
         .replace("{time}", &profile.local_time)
     } else {
-        tr(
-            locale,
-            "profile-hover.localTime",
-            "{time} · Seu horário local",
-        )
-        .replace("{time}", "09:41")
+        String::new()
+    };
+    let availability_summary = match (
+        profile.last_seen_text.is_empty(),
+        profile.busy_until_text.is_empty(),
+    ) {
+        (false, false) => format!("{} • {}", profile.last_seen_text, profile.busy_until_text),
+        (false, true) => profile.last_seen_text.clone(),
+        (true, false) => profile.busy_until_text.clone(),
+        (true, true) => String::new(),
     };
     div()
         .flex()
@@ -680,12 +833,12 @@ fn presence_detail(
                                 .text_color(rgb(theme.color_rgb("chatRowUnread")))
                                 .child(presence_text),
                         )
-                        .when(!profile.busy_until_text.is_empty(), |element| {
+                        .when(!availability_summary.is_empty(), |element| {
                             element.child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme.muted))
-                                    .child(profile.busy_until_text.clone()),
+                                    .child(availability_summary.clone()),
                             )
                         })
                         .when(!profile.working_hours_text.is_empty(), |element| {
@@ -698,6 +851,7 @@ fn presence_detail(
                         })
                         .when(
                             profile.busy_until_text.is_empty()
+                                && profile.last_seen_text.is_empty()
                                 && profile.working_hours_text.is_empty()
                                 && !profile.presence.is_empty()
                                 && profile.presence != "offline",
@@ -715,8 +869,7 @@ fn presence_detail(
                         ),
                 ),
         )
-        .child(div().h(px(1.)).bg(rgb(theme.line)))
-        .child(
+        .when(!local_time.is_empty(), |element| element.child(div().h(px(1.)).bg(rgb(theme.line))).child(
             div()
                 .flex()
                 .items_center()
@@ -730,7 +883,7 @@ fn presence_detail(
                         .text_color(rgb(theme.text))
                         .child(local_time),
                 ),
-        )
+        ))
 }
 
 fn quick_message_input(

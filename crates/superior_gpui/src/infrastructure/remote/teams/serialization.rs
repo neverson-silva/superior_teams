@@ -33,6 +33,7 @@ pub fn messages_json(items: &[Message]) -> String {
             "contentJson": content,
             "mine": item.is_mine,
             "reaction": item.reactions.iter().map(|reaction| format!("{} {}", reaction.reaction_type, reaction.count)).collect::<Vec<_>>().join("  "),
+            "reactions": item.reactions,
             "hasAttachment": !item.content.attachments.is_empty(),
             "important": item.is_important
         })

@@ -55,4 +55,23 @@ impl StartupData {
             next_link,
         })
     }
+
+    /// Fetches the authoritative body and attachment fields for one Graph
+    /// message. List responses can be sparse for rich content, so this is
+    /// called only after a ChatSvc fallback message was matched and its card
+    /// attachment is still absent.
+    pub(super) async fn graph_message_details(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        current_user_id: &str,
+    ) -> Result<Message, AppError> {
+        let path = format!(
+            "/chats/{}/messages/{}?$select=id,from,body,attachments,createdDateTime,lastModifiedDateTime,deletedDateTime,messageType,importance,mentions,reactions",
+            urlencoding_segment(chat_id),
+            urlencoding_segment(message_id)
+        );
+        let message: GraphMessage = self.get_json(&path, "Chat.Read").await?;
+        Ok(message.into_domain(chat_id, current_user_id))
+    }
 }

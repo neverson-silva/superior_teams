@@ -56,6 +56,18 @@ pub(super) fn save_chat_list_width(width: f32) {
     write_preferences(preferences);
 }
 
+pub(super) fn save_reaction_recent(reaction: &str) {
+    let mut preferences = load_preferences();
+    preferences
+        .reaction_recent_emojis
+        .retain(|item| item != reaction);
+    preferences
+        .reaction_recent_emojis
+        .insert(0, reaction.to_owned());
+    preferences.reaction_recent_emojis.truncate(48);
+    write_preferences(preferences);
+}
+
 impl AppRoot {
     pub(super) fn sync_chat_list_width(&mut self, width: f32, cx: &mut Context<Self>) {
         let width = width.clamp(280.0, 500.0);

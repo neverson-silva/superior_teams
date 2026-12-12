@@ -397,8 +397,13 @@ impl ChatCatalog {
         self.replace_base_preserving_selection(base_json, None);
     }
 
-    pub fn replace_base_preserving_selection(&mut self, base_json: &str, selected_chat_id: Option<&str>) {
-        let mut base_rows = serde_json::from_str::<Vec<RawCatalogRow>>(base_json).unwrap_or_default();
+    pub fn replace_base_preserving_selection(
+        &mut self,
+        base_json: &str,
+        selected_chat_id: Option<&str>,
+    ) {
+        let mut base_rows =
+            serde_json::from_str::<Vec<RawCatalogRow>>(base_json).unwrap_or_default();
         if selected_chat_id.is_some() {
             for row in base_rows.iter_mut().filter(|row| row.group) {
                 let Some(&index) = self.index_by_id.get(&row.chat_id) else {
@@ -420,7 +425,9 @@ impl ChatCatalog {
         let mut retained_extra = Vec::new();
         for (model, entry) in self.models.drain(..).zip(self.meta.drain(..)) {
             if selected_chat_id.is_some() && !model.chat_id.is_empty() {
-                if missing_rosters.contains(model.chat_id.as_str()) && !entry.avatar_members.is_empty() {
+                if missing_rosters.contains(model.chat_id.as_str())
+                    && !entry.avatar_members.is_empty()
+                {
                     previous_rosters.insert(model.chat_id.clone(), entry.avatar_members.clone());
                 }
                 if entry.source == CatalogRowSource::ExtraPage
@@ -436,7 +443,8 @@ impl ChatCatalog {
         self.meta.reserve(base_rows.len() + retained_extra.len());
         for raw in base_rows {
             let (model, mut entry) = catalog_row_from_raw(raw, CatalogRowSource::Base);
-            if model.group && entry.avatar_members.is_empty()
+            if model.group
+                && entry.avatar_members.is_empty()
                 && let Some(roster) = previous_rosters.remove(&model.chat_id)
             {
                 entry.avatar_members = roster;
@@ -630,15 +638,21 @@ impl ChatCatalog {
         };
         let mut metadata_changed = false;
         if let Some(has_custom) = roster.get("hasCustomAvatar").and_then(Value::as_bool)
-            && let Some(known) = roster.get("avatarPhotoMetadataKnown").and_then(Value::as_bool)
+            && let Some(known) = roster
+                .get("avatarPhotoMetadataKnown")
+                .and_then(Value::as_bool)
         {
             let model = Arc::make_mut(&mut self.models[index]);
-            metadata_changed = model.has_custom_avatar != has_custom
-                || model.avatar_photo_metadata_known != known;
+            metadata_changed =
+                model.has_custom_avatar != has_custom || model.avatar_photo_metadata_known != known;
             model.has_custom_avatar = has_custom;
             model.avatar_photo_metadata_known = known;
         }
-        let Some(members) = roster.get("members").and_then(Value::as_array).filter(|members| !members.is_empty()) else {
+        let Some(members) = roster
+            .get("members")
+            .and_then(Value::as_array)
+            .filter(|members| !members.is_empty())
+        else {
             return metadata_changed;
         };
         let parsed = members
@@ -701,10 +715,12 @@ impl ChatCatalog {
             } else {
                 raw_presence
             };
+            let last_seen_at = profiles.last_seen_at(&profile_id);
             if !members.is_empty()
                 || profile_photo.is_some()
                 || custom_avatar.is_some()
                 || !presence.is_empty()
+                || last_seen_at.is_some()
             {
                 projected.insert(
                     model.chat_id.clone(),
@@ -713,6 +729,7 @@ impl ChatCatalog {
                         profile_photo,
                         custom_avatar,
                         presence: presence.to_owned(),
+                        last_seen_at,
                     },
                 );
             }
@@ -725,12 +742,14 @@ impl ChatCatalog {
         if has_self_chat {
             let profile_photo = profiles.photo(&profiles.account_id).cloned();
             let presence = profiles.presence(&profiles.account_id).to_owned();
-            if profile_photo.is_some() || !presence.is_empty() {
+            let last_seen_at = profiles.last_seen_at(&profiles.account_id);
+            if profile_photo.is_some() || !presence.is_empty() || last_seen_at.is_some() {
                 projected.insert(
                     "48:notes".into(),
                     ChatAvatarData {
                         profile_photo,
                         presence,
+                        last_seen_at,
                         ..ChatAvatarData::default()
                     },
                 );
@@ -766,6 +785,7 @@ struct ChatProfile {
     user_principal_name: String,
     presence: String,
     presence_observed_at: Option<u64>,
+    last_seen_at: Option<u64>,
     revision: u64,
 }
 
@@ -877,6 +897,11 @@ impl ChatProfileCache {
                 presence.clone_into(&mut profile.presence);
                 profile.presence_observed_at = observed_at;
             }
+            if let Some(last_seen_at) = update.get("lastSeenAt").and_then(Value::as_u64)
+                && observed_at >= profile.presence_observed_at
+            {
+                profile.last_seen_at = Some(last_seen_at);
+            }
             if presence_only {
                 continue;
             }
@@ -970,6 +995,12 @@ impl ChatProfileCache {
         self.profiles
             .get(chat_user_key(user_id).as_ref())
             .map_or("", |profile| profile.presence.as_str())
+    }
+
+    pub fn last_seen_at(&self, user_id: &str) -> Option<u64> {
+        self.profiles
+            .get(chat_user_key(user_id).as_ref())
+            .and_then(|profile| profile.last_seen_at)
     }
 
     fn photo(&self, user_id: &str) -> Option<&Arc<str>> {
@@ -1086,6 +1117,11 @@ pub(super) fn project_messages(json: &str) -> Vec<ChatMessage> {
         .map(|row| {
             let author = string(row, "author");
             let reaction = string(row, "reaction");
+            let reactions = row
+                .get("reactions")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
             ChatMessage {
                 id: value_string(row, &["messageId", "id"]),
                 created_at: string(row, "createdAt"),
@@ -1107,6 +1143,7 @@ pub(super) fn project_messages(json: &str) -> Vec<ChatMessage> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 reaction: (!reaction.is_empty()).then_some(reaction),
+                reactions,
                 has_attachment: row
                     .get("hasAttachment")
                     .and_then(Value::as_bool)

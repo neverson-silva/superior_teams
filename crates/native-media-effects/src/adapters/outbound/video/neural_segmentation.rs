@@ -425,12 +425,12 @@ impl PersonSegmentationPort for TractNeuralSegmenter {
             )));
         }
 
-        // Suppress faint background haze (< 0.12) and lock solid person interior (> 0.94)
-        // while keeping fine hair/edge alpha intact for the GPU Joint Bilateral refiner.
+        // Gently suppress faint background haze (< 0.05) while preserving soft
+        // anti-aliased hair/finger transitions for the GPU Joint Bilateral refiner.
         let mut mask_data = Vec::with_capacity(expected);
         for &raw in alpha_slice {
             let p = if raw.is_finite() {
-                ((raw.clamp(0.0, 1.0) - 0.12) / 0.82).clamp(0.0, 1.0)
+                ((raw.clamp(0.0, 1.0) - 0.05) / 0.90).clamp(0.0, 1.0)
             } else {
                 0.0
             };

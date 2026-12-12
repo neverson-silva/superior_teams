@@ -19,9 +19,9 @@ impl BlurIntensity {
     pub fn radius_px(self) -> u32 {
         match self {
             Self::Off => 0,
-            Self::Low => 7,
-            Self::Medium => 15,
-            Self::High => 27,
+            Self::Low => 5,
+            Self::Medium => 11,
+            Self::High => 19,
         }
     }
 }
@@ -123,7 +123,7 @@ impl Default for MaskPolicy {
     fn default() -> Self {
         Self {
             max_mask_age_ms: 100,
-            temporal_smoothing: 0.45,
+            temporal_smoothing: 0.25,
             fail_closed: false,
         }
     }

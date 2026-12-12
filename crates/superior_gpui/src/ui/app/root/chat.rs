@@ -233,6 +233,9 @@ impl AppRoot {
                 self.chat
                     .update(cx, |view, cx| view.dismiss_profile_hover_for(&chat_id, cx));
             }
+            ChatAction::LoadProfileHoverDetails { user_id } => {
+                Pin::new(&mut self.backend).load_profile_hover_details(user_id);
+            }
             ChatAction::OpenProfile {
                 user_id,
                 display_name,
@@ -405,7 +408,16 @@ impl AppRoot {
             ChatAction::MarkRead { .. } | ChatAction::MarkUnread { .. } => {
                 self.sync_local_rail_badges(cx);
             }
-            ChatAction::AddReaction { .. } | ChatAction::RemoveHistory { .. } => {}
+            ChatAction::AddReaction {
+                chat_id,
+                message_id,
+                reaction,
+                remove,
+                revision,
+            } => Pin::new(&mut self.backend)
+                .change_message_reaction(chat_id, message_id, reaction, remove, revision),
+            ChatAction::RememberReaction { reaction } => save_reaction_recent(&reaction),
+            ChatAction::RemoveHistory { .. } => {}
         }
     }
 

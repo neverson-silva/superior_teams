@@ -368,7 +368,9 @@ impl RenderOnce for CachedMessageImageTile {
         let mut natural_height = self.natural_height;
         let image = image_resource(&self.tile.source_url)
             .and_then(|resource| match &self.image_cache {
-                Some(cache) => cache.update(cx, |cache, cx| cache.load_resource(&resource, window, cx)),
+                Some(cache) => {
+                    cache.update(cx, |cache, cx| cache.load_resource(&resource, window, cx))
+                }
                 None => window.use_asset::<gpui::ImgResourceLoader>(&resource, cx),
             })
             .and_then(Result::ok)

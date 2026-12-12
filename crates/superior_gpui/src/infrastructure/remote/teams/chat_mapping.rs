@@ -16,8 +16,7 @@ impl GraphChat {
         let sender_id = preview
             .from
             .as_ref()
-            .and_then(|from| from.user.as_ref())
-            .and_then(|user| user.id.as_deref());
+            .and_then(GraphFrom::identity_id);
         if sender_id.is_some_and(|sender| same_user(sender, current_user_id)) {
             return Some(false);
         }
@@ -73,14 +72,14 @@ impl GraphChat {
             .last_message_preview
             .as_ref()
             .and_then(|preview| preview.from.as_ref())
-            .and_then(|from| from.user.as_ref())
-            .and_then(|user| user.id.clone());
+            .and_then(GraphFrom::identity_id)
+            .map(str::to_owned);
         let last_sender_name = self
             .last_message_preview
             .as_ref()
             .and_then(|preview| preview.from.as_ref())
-            .and_then(|from| from.user.as_ref())
-            .and_then(|user| user.display_name.clone());
+            .and_then(GraphFrom::display_name)
+            .map(str::to_owned);
         let mut members = self
             .members
             .into_iter()
@@ -154,7 +153,10 @@ impl GraphChat {
         // preserves a picture and flag already learned from ChatSvc.
         Conversation {
             id: self.id,
-            provider_hidden: self.viewpoint.as_ref().and_then(|viewpoint| viewpoint.is_hidden),
+            provider_hidden: self
+                .viewpoint
+                .as_ref()
+                .and_then(|viewpoint| viewpoint.is_hidden),
             title,
             preview,
             effective_activity_at: last_message_at.clone(),
@@ -175,11 +177,17 @@ impl GraphChat {
 
 impl GraphMessage {
     pub(super) fn into_domain(self, chat_id: &str, current_user_id: &str) -> Message {
-        let sender = self.from.and_then(|from| from.user);
-        let sender_id = sender.as_ref().and_then(|user| user.id.clone());
-        let sender_name = sender
-            .and_then(|user| user.display_name)
-            .unwrap_or_else(|| "Microsoft Teams".into());
+        let sender_id = self
+            .from
+            .as_ref()
+            .and_then(GraphFrom::identity_id)
+            .map(str::to_owned);
+        let sender_name = self
+            .from
+            .as_ref()
+            .and_then(GraphFrom::display_name)
+            .unwrap_or("Microsoft Teams")
+            .to_owned();
         let body_text = self
             .body
             .as_ref()
@@ -209,33 +217,67 @@ impl GraphMessage {
                 parse_message_content(body_text, attachments, mentions)
             }
         };
-        let reactions = self
-            .reactions
-            .into_iter()
-            .filter_map(|reaction| {
-                let kind = reaction.reaction_type?;
-                let user = reaction.user.and_then(|from| from.user);
-                Some(crate::domain::message::MessageReaction {
-                    reaction_type: kind,
-                    count: 1,
-                    is_mine: user
-                        .as_ref()
-                        .and_then(|person| person.id.as_deref())
-                        .is_some_and(|id| same_user(id, current_user_id)),
-                    custom_content_id: None,
-                    display_name: reaction.display_name,
-                    people: user
-                        .map(|person| {
-                            vec![crate::domain::message::ReactionPerson {
-                                id: person.id.unwrap_or_default(),
-                                display_name: person.display_name,
-                                reacted_at: reaction.created_date_time,
-                            }]
-                        })
-                        .unwrap_or_default(),
-                })
-            })
-            .collect();
+        let mut reactions = Vec::<crate::domain::message::MessageReaction>::new();
+        for reaction in self.reactions {
+            let Some(kind) = reaction.reaction_type else {
+                continue;
+            };
+            let (reaction_type, custom_content_id) = if kind.eq_ignore_ascii_case("custom") {
+                let Some(custom_content_id) =
+                    reaction.reaction_content_url.as_deref().and_then(|url| {
+                        crate::infrastructure::remote::message_content::
+                            hosted_content_id_for_message(url, chat_id, &self.id)
+                    })
+                else {
+                    continue;
+                };
+                (
+                    format!("custom:{custom_content_id}"),
+                    Some(custom_content_id),
+                )
+            } else {
+                (
+                    crate::domain::message::reaction_unicode(&kind).to_owned(),
+                    None,
+                )
+            };
+            let Some(user) = reaction.user.and_then(|from| from.user) else {
+                continue;
+            };
+            let Some(user_id) = user.id.filter(|id| !id.trim().is_empty()) else {
+                continue;
+            };
+            let is_mine = same_user(&user_id, current_user_id);
+            let index = reactions
+                .iter()
+                .position(|existing| existing.reaction_type == reaction_type)
+                .unwrap_or_else(|| {
+                    reactions.push(crate::domain::message::MessageReaction {
+                        reaction_type: reaction_type.clone(),
+                        count: 0,
+                        is_mine: false,
+                        custom_content_id: custom_content_id.clone(),
+                        display_name: reaction.display_name.clone(),
+                        people: Vec::new(),
+                    });
+                    reactions.len() - 1
+                });
+            let group = &mut reactions[index];
+            if group
+                .people
+                .iter()
+                .any(|person| same_user(&person.id, &user_id))
+            {
+                continue;
+            }
+            group.is_mine |= is_mine;
+            group.people.push(crate::domain::message::ReactionPerson {
+                id: user_id,
+                display_name: user.display_name,
+                reacted_at: reaction.created_date_time,
+            });
+            group.count = group.count.saturating_add(1);
+        }
         let is_system = self
             .message_type
             .as_deref()

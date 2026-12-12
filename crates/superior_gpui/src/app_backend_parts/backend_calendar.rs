@@ -434,7 +434,7 @@ pub(super) fn create_instant_meeting(
     runtime.spawn(async move {
         let result = StartupData::new(auth)
             .with_authz_cache(authz_cache)
-            .create_instant_meeting(&title)
+            .create_instant_meeting_traced(&title, expected, &operation)
             .await;
         match &result {
             Ok(_) => crate::startup_trace::event(
@@ -1148,13 +1148,13 @@ pub(super) fn set_meeting_custom_background_path(
             if BACKGROUND_SELECT_GENERATION.load(Ordering::Acquire) == expected
                 && let Ok(Ok((width, height, rgba))) = loaded
             {
-                let _ = effects.video().set_virtual_background(
-                    BackgroundMode::ImageRgba {
+                let _ = effects
+                    .video()
+                    .set_virtual_background(BackgroundMode::ImageRgba {
                         width,
                         height,
                         rgba: rgba.into(),
-                    },
-                );
+                    });
             }
         });
     }

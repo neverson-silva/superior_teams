@@ -187,25 +187,29 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let center_m = sample_mask_bilinear(gid.x, gid.y);
     // Fast path for deep interior foreground or deep exterior background.
-    if (center_m <= 0.015 || center_m >= 0.985) {
-        refined_mask[idx] = center_m;
+    if (center_m <= 0.004 || center_m >= 0.996) {
+        refined_mask[idx] = select(0.0, 1.0, center_m >= 0.5);
         return;
     }
 
     let center_rgb = unpack_src(src_pixels[idx]).rgb;
-    let inv_2_sigma_c = 1.0 / (2.0 * 0.14 * 0.14);
-    let inv_2_sigma_s = 1.0 / (2.0 * 2.0 * 2.0);
+    let step = i32(clamp(u.width / max(u.mask_width, 1u), 1u, 2u));
+    let inv_2_sigma_c = 1.0 / (2.0 * 0.085 * 0.085);
+    let sigma_s = f32(step) * 2.2;
+    let inv_2_sigma_s = 1.0 / (2.0 * sigma_s * sigma_s);
 
     var acc = 0.0;
     var wsum = 0.0;
-    for (var dy = -2; dy <= 2; dy = dy + 1) {
-        let ny = u32(clamp(i32(gid.y) + dy, 0, i32(u.height) - 1));
-        for (var dx = -2; dx <= 2; dx = dx + 1) {
-            let nx = u32(clamp(i32(gid.x) + dx, 0, i32(u.width) - 1));
+    for (var dy = -3; dy <= 3; dy = dy + 1) {
+        let ny = u32(clamp(i32(gid.y) + dy * step, 0, i32(u.height) - 1));
+        for (var dx = -3; dx <= 3; dx = dx + 1) {
+            let nx = u32(clamp(i32(gid.x) + dx * step, 0, i32(u.width) - 1));
             let nrgb = unpack_src(src_pixels[ny * u.width + nx]).rgb;
             let nm = sample_mask_bilinear(nx, ny);
             let diff = nrgb - center_rgb;
-            let dist2 = f32(dx * dx + dy * dy);
+            let sdx = f32(dx * step);
+            let sdy = f32(dy * step);
+            let dist2 = sdx * sdx + sdy * sdy;
             let color2 = dot(diff, diff);
             let w = exp(-dist2 * inv_2_sigma_s - color2 * inv_2_sigma_c);
             acc = acc + nm * w;
@@ -213,10 +217,9 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let guided = acc / max(wsum, 1e-5);
-    // Clean subtle S-curve shaping that eliminates faint background haze
-    // without crushing fine semi-transparent hair alpha.
-    let shaped = clamp((guided - 0.04) / 0.92, 0.0, 1.0);
-    refined_mask[idx] = shaped;
+    // C1-smooth S-curve removes residual background haze (<0.08) and locks
+    // interior solids (>0.92) without jagged staircase edges.
+    refined_mask[idx] = smoothstep(0.08, 0.92, guided);
 }
 
 // Pass 2A: Horizontal foreground-aware (halo-free) Gaussian bokeh blur.
@@ -236,9 +239,9 @@ fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         let nx = u32(clamp(i32(gid.x) + dx, 0, i32(u.width) - 1));
         let nidx = gid.y * u.width + nx;
         let m = refined_mask[nidx];
-        // Foreground-aware exclusion: pixels belonging to the person contribute
-        // near-zero weight to the background bokeh, eliminating halos completely.
-        let bg_w = max(1.0 - smoothstep(0.15, 0.75, m), 0.0005);
+        // Strict foreground exclusion: exclude pixels above 25% person coverage
+        // so skin, dark hair, glasses, and clothing never tint the background.
+        let bg_w = max(1.0 - smoothstep(0.02, 0.25, m), 0.00005);
         let g_w = exp(-f32(dx * dx) * inv_2_sigma2);
         let w = g_w * bg_w;
         rgb_acc = rgb_acc + unpack_src(src_pixels[nidx]).rgb * w;
@@ -270,8 +273,9 @@ fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
 }
 
-// Pass 2C: Wide strided horizontal Gaussian bokeh on the already halo-free
-// background (`blur_out` -> `blur_tmp`) for aggressive Teams-grade optical blur.
+// Pass 2C: Wide strided horizontal foreground-aware Gaussian bokeh on `blur_out`.
+// Also excludes foreground mask pixels so dark hair/skin inside `blur_out`
+// never smears outward onto bright background walls or between fingers.
 @compute @workgroup_size(8, 8, 1)
 fn blur_wide_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) {
@@ -287,16 +291,20 @@ fn blur_wide_h(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var k = -r; k <= r; k = k + 1) {
         let nx = u32(clamp(i32(gid.x) + k * stride, 0, i32(u.width) - 1));
-        let sample = blur_out[gid.y * u.width + nx];
+        let nidx = gid.y * u.width + nx;
+        let m = refined_mask[nidx];
+        let bg_w = max(1.0 - smoothstep(0.02, 0.25, m), 0.00005);
+        let sample = blur_out[nidx];
         let d = f32(k);
         let g_w = exp(-(d * d) * inv_2_sigma2);
-        rgb_acc = rgb_acc + sample.rgb * g_w;
-        w_acc = w_acc + g_w;
+        let w = g_w * bg_w;
+        rgb_acc = rgb_acc + sample.rgb * w;
+        w_acc = w_acc + w;
     }
-    blur_tmp[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
+    blur_tmp[idx] = vec4<f32>(rgb_acc, w_acc);
 }
 
-// Pass 2D: Wide strided vertical Gaussian bokeh (`blur_tmp` -> `blur_out`).
+// Pass 2D: Wide strided vertical foreground-aware Gaussian bokeh (`blur_tmp` -> `blur_out`).
 @compute @workgroup_size(8, 8, 1)
 fn blur_wide_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) {
@@ -316,7 +324,7 @@ fn blur_wide_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         let d = f32(k);
         let g_w = exp(-(d * d) * inv_2_sigma2);
         rgb_acc = rgb_acc + sample.rgb * g_w;
-        w_acc = w_acc + g_w;
+        w_acc = w_acc + sample.w * g_w;
     }
     blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
 }
@@ -898,43 +906,34 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             run_wide_blur,
         ) = match &config.background {
             BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off => {
-                let (r1, s1, r2, s2, stride) = match intensity {
-                    BlurIntensity::Off => (0, 1.0, 0, 1.0, 1),
+                let (r1, s1, r2, s2, stride, run_wide) = match intensity {
+                    BlurIntensity::Off => (0, 1.0, 0, 1.0, 1, false),
                     BlurIntensity::Low => (
-                        (10.0 * res_scale).round().clamp(4.0, 16.0) as u32,
-                        (5.0 * res_scale).clamp(2.0, 8.0),
-                        (10.0 * res_scale).round().clamp(4.0, 16.0) as u32,
-                        (5.5 * res_scale).clamp(2.5, 9.0),
-                        if w >= 640 { 2 } else { 1 },
+                        (6.0 * res_scale).round().clamp(3.0, 10.0) as u32,
+                        (3.0 * res_scale).clamp(1.5, 5.0),
+                        0,
+                        1.0,
+                        1,
+                        false,
                     ),
                     BlurIntensity::Medium => (
-                        (14.0 * res_scale).round().clamp(6.0, 22.0) as u32,
-                        (7.0 * res_scale).clamp(3.0, 11.0),
-                        (18.0 * res_scale).round().clamp(6.0, 24.0) as u32,
-                        (9.5 * res_scale).clamp(3.5, 13.0),
-                        if w >= 960 {
-                            3
-                        } else if w >= 480 {
-                            2
-                        } else {
-                            1
-                        },
+                        (8.0 * res_scale).round().clamp(4.0, 12.0) as u32,
+                        (4.0 * res_scale).clamp(2.0, 6.5),
+                        (8.0 * res_scale).round().clamp(4.0, 11.0) as u32,
+                        (4.5 * res_scale).clamp(2.0, 6.5),
+                        if w >= 960 { 2 } else { 1 },
+                        true,
                     ),
                     BlurIntensity::High => (
-                        (18.0 * res_scale).round().clamp(8.0, 26.0) as u32,
-                        (9.5 * res_scale).clamp(4.0, 14.0),
-                        (24.0 * res_scale).round().clamp(8.0, 28.0) as u32,
-                        (13.0 * res_scale).clamp(4.5, 16.0),
-                        if w >= 960 {
-                            4
-                        } else if w >= 480 {
-                            3
-                        } else {
-                            1
-                        },
+                        (11.0 * res_scale).round().clamp(5.0, 16.0) as u32,
+                        (5.5 * res_scale).clamp(2.5, 8.5),
+                        (12.0 * res_scale).round().clamp(5.0, 15.0) as u32,
+                        (6.5 * res_scale).clamp(2.5, 8.5),
+                        if w >= 960 { 2 } else { 1 },
+                        true,
                     ),
                 };
-                (1u32, r1, s1, r2, s2, stride, 0.0, 0.0, 0.0, true, true)
+                (1u32, r1, s1, r2, s2, stride, 0.0, 0.0, 0.0, true, run_wide)
             }
             BackgroundMode::SolidColor { r, g, b } => (
                 2u32,

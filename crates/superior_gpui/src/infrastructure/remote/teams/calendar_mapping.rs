@@ -164,7 +164,7 @@ pub(super) fn graph_calendar_event(value: Value) -> Option<CalendarEvent> {
             .get("subject")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("⟪i18n:calls.meetingUntitled⟫")
+            .unwrap_or(crate::domain::calendar::UNTITLED_CALENDAR_EVENT_TITLE_MARKER)
             .to_owned(),
         starts_at,
         ends_at,
