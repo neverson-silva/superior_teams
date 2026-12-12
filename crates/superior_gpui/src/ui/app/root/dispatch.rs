@@ -183,6 +183,9 @@ impl AppRoot {
             AppIntent::Meeting(action) => self.handle_meeting(action, cx),
             AppIntent::Authentication(intent) => match intent {
                 AuthenticationIntent::SignIn => Pin::new(&mut self.backend).sign_in(),
+                AuthenticationIntent::Reauthenticate => {
+                    Pin::new(&mut self.backend).reauthenticate()
+                }
                 AuthenticationIntent::RetryStartup => Pin::new(&mut self.backend).retry_startup(),
                 AuthenticationIntent::OpenLoginBrowser(url) => {
                     self.open_login_browser_window(url, cx)

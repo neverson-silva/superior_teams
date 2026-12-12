@@ -15,6 +15,7 @@ use crate::ui::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthenticationIntent {
     SignIn,
+    Reauthenticate,
     RetryStartup,
     OpenLoginBrowser(String),
     CancelSignIn,

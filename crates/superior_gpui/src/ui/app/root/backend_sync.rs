@@ -41,6 +41,9 @@ impl AppRoot {
             auth_state: rust.auth_state,
             auth_error_code: rust.auth_error_code,
             auth_url: Arc::clone(&rust.auth_url),
+            reauth_required: rust.reauth_required,
+            reauth_in_progress: rust.reauth_in_progress,
+            teams_connectivity_banner_visible: rust.teams_connectivity_banner_visible,
             busy: rust.busy,
             startup_ready: rust.startup_ready,
             startup_stage: rust.startup_stage,
@@ -94,6 +97,7 @@ impl AppRoot {
             calendar_search_json: Arc::clone(&rust.calendar_search_json),
             calendar_revision: rust.calendar_action_revision,
             meeting_call_state: Arc::clone(&rust.meeting_call_state),
+            meeting_call_request_id: rust.meeting_call_request_id.clone(),
             meeting_call_issue: Arc::clone(&rust.meeting_call_issue),
             meeting_call_roster_json: Arc::clone(&rust.meeting_call_roster_json),
             meeting_call_network_json: Arc::clone(&rust.meeting_call_network_json),
@@ -102,14 +106,20 @@ impl AppRoot {
             meeting_microphone_enabled: rust.meeting_call_microphone_enabled,
             meeting_camera_enabled: rust.meeting_call_camera_enabled,
             meeting_video_frame: rust.meeting_call_video_frame.clone(),
+            meeting_participant_video_frames: rust.meeting_call_participant_video_frames.clone(),
             meeting_camera_preview_state: Arc::clone(&rust.meeting_camera_preview_state),
             meeting_camera_preview_issue: Arc::clone(&rust.meeting_camera_preview_issue),
             meeting_camera_preview_image: rust.meeting_camera_preview_image.clone(),
             meeting_result_json: Arc::clone(&rust.meeting_result_json),
             meeting_issue: Arc::clone(&rust.meeting_issue),
+            meeting_request_id: rust.meeting_request_id.clone(),
+            meeting_generation: rust
+                .meeting_generation
+                .load(std::sync::atomic::Ordering::Acquire),
             meeting_busy: rust.meeting_busy,
             incoming_call_json: Arc::clone(&rust.incoming_call_json),
             live_meetings_json: Arc::clone(&rust.live_meetings_json),
+            other_device_call_json: Arc::clone(&rust.other_device_call_json),
             calendar_reminder_json: Arc::clone(&rust.calendar_reminder_json),
             calendar_invalidation_revision: rust.calendar_invalidation_revision,
             typing_snapshot: Arc::clone(&rust.typing_snapshot),
@@ -211,29 +221,40 @@ impl AppRoot {
             _ => WindowScreen::Authentication,
         };
 
+        self.reauth_required = state.auth_state == AUTHENTICATED && state.reauth_required;
+        self.reauth_in_progress = state.auth_state == AUTHENTICATED && state.reauth_in_progress;
+        self.teams_connectivity_banner_visible =
+            state.auth_state == AUTHENTICATED && state.teams_connectivity_banner_visible;
+
         let auth_url_changed = arc_str_changed(&state.auth_url, &self.last_auth_url);
         let theme = self.theme;
         let locale = self.locale;
-        let auth_ui_key = (
-            state.auth_error_code,
-            state.busy,
-            Arc::clone(&state.startup_error),
-            Arc::clone(&state.auth_url),
-        );
-        if self.last_auth_ui_key.as_ref() != Some(&auth_ui_key) {
-            self.last_auth_ui_key = Some(auth_ui_key);
-            self.auth.update(cx, |view, cx| {
-                view.auth_error_code = state.auth_error_code;
-                view.set_startup_state(
-                    state.busy,
-                    state.auth_error_code,
-                    non_empty_str(&state.startup_error),
-                    cx,
-                );
-                if auth_url_changed {
-                    view.set_auth_url(non_empty_str(&state.auth_url), cx);
-                }
-            });
+        if state.auth_state == AUTHENTICATED {
+            if auth_url_changed && !state.auth_url.is_empty() {
+                self.open_login_browser_window(state.auth_url.to_string(), cx);
+            }
+        } else {
+            let auth_ui_key = (
+                state.auth_error_code,
+                state.busy,
+                Arc::clone(&state.startup_error),
+                Arc::clone(&state.auth_url),
+            );
+            if self.last_auth_ui_key.as_ref() != Some(&auth_ui_key) {
+                self.last_auth_ui_key = Some(auth_ui_key);
+                self.auth.update(cx, |view, cx| {
+                    view.auth_error_code = state.auth_error_code;
+                    view.set_startup_state(
+                        state.busy,
+                        state.auth_error_code,
+                        non_empty_str(&state.startup_error),
+                        cx,
+                    );
+                    if auth_url_changed {
+                        view.set_auth_url(non_empty_str(&state.auth_url), cx);
+                    }
+                });
+            }
         }
         if auth_url_changed {
             sync_arc_str(&mut self.last_auth_url, &state.auth_url);
@@ -333,6 +354,23 @@ impl AppRoot {
                     })
             };
         }
+        if arc_str_changed(
+            &state.other_device_call_json,
+            &self.last_other_device_call_json,
+        ) {
+            sync_arc_str(
+                &mut self.last_other_device_call_json,
+                &state.other_device_call_json,
+            );
+            self.active_other_device_call = if state.other_device_call_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<crate::application::other_device_call::OtherDeviceCall>(
+                    &state.other_device_call_json,
+                )
+                .ok()
+            };
+        }
         if arc_str_changed(&state.live_meetings_json, &self.last_live_meetings_json) {
             sync_arc_str(&mut self.last_live_meetings_json, &state.live_meetings_json);
             self.active_live_meetings = serde_json::from_str::<
@@ -355,6 +393,44 @@ impl AppRoot {
         if arc_str_changed(&state.meeting_result_json, &self.last_meeting_result_json)
             || arc_str_changed(&state.meeting_issue, &self.last_meeting_issue)
         {
+            let operation = if state.meeting_request_id.is_empty() {
+                "meeting-ui-no-request".to_owned()
+            } else {
+                format!(
+                    "meeting-create-{}",
+                    crate::startup_trace::short_hash(&state.meeting_request_id)
+                )
+            };
+            let pending_action = match self.pending_meeting_action.as_ref() {
+                Some(PendingMeetingAction::Prejoin) => "prejoin",
+                Some(PendingMeetingAction::JoinAfterCreate { .. }) => "join_after_create",
+                Some(PendingMeetingAction::ShareLink) => "share_link",
+                None => "none",
+            };
+            let outcome = if !state.meeting_result_json.is_empty() {
+                "success"
+            } else if !state.meeting_issue.is_empty() {
+                "error"
+            } else if state.meeting_busy {
+                "pending"
+            } else {
+                "empty"
+            };
+            let issue_key = serde_json::from_str::<Value>(&state.meeting_issue)
+                .ok()
+                .and_then(|value| value.get("key").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "none".to_owned());
+            crate::startup_trace::meeting_event(
+                "meeting_flow",
+                state.meeting_generation,
+                &operation,
+                &format!(
+                    "phase=ui_snapshot outcome={outcome} pending_action={pending_action} busy={} result_present={} issue_present={} issue_key={issue_key}",
+                    state.meeting_busy,
+                    !state.meeting_result_json.is_empty(),
+                    !state.meeting_issue.is_empty(),
+                ),
+            );
             if !state.meeting_result_json.is_empty() {
                 let result: Value =
                     serde_json::from_str(&state.meeting_result_json).unwrap_or(Value::Null);
@@ -386,9 +462,65 @@ impl AppRoot {
                         }
                         let url = self.meeting_join_url.clone();
                         self.meeting.update(cx, |view, cx| {
+                            view.set_prejoin_join_status(cx, false, String::new());
                             view.set_prejoin_data(cx, title, url);
+                            view.set_prejoin_create_on_join(cx, false);
                             view.show_prejoin(cx);
                         });
+                    }
+                    Some(PendingMeetingAction::JoinAfterCreate {
+                        camera_enabled,
+                        microphone_enabled,
+                        audio_mode,
+                    }) => {
+                        self.meeting_join_url = string(&result, "joinUrl");
+                        if self.meeting_join_url.trim().is_empty() {
+                            crate::startup_trace::meeting_event(
+                                "meeting_flow",
+                                state.meeting_generation,
+                                &operation,
+                                "phase=join_url_validation outcome=error error_code=meeting_join_url_missing",
+                            );
+                            self.meeting.update(cx, |view, cx| {
+                                view.set_prejoin_join_status(
+                                    cx,
+                                    false,
+                                    crate::errors::ui_issue_json_retryable("meeting_request"),
+                                );
+                            });
+                        } else {
+                            self.meeting_data_json = result
+                                .get("meetingData")
+                                .map(Value::to_string)
+                                .unwrap_or_else(|| "{}".into());
+                            let title = string(&result, "title");
+                            let title = if title.is_empty() {
+                                "Reunião instantânea".to_owned()
+                            } else {
+                                title
+                            };
+                            if let Some(handle) = self.meeting_prejoin_window {
+                                let window_title = self.meeting_prejoin_title(&title);
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.set_window_title(&window_title);
+                                });
+                            }
+                            let url = self.meeting_join_url.clone();
+                            self.meeting.update(cx, |view, cx| {
+                                view.set_prejoin_data(cx, title, url);
+                                view.set_prejoin_create_on_join(cx, false);
+                                view.set_prejoin_join_status(cx, true, String::new());
+                                view.set_invite_on_join(true);
+                            });
+                            self.handle_meeting(
+                                MeetingViewAction::Prejoin(MeetingPrejoinAction::Join {
+                                    camera_enabled,
+                                    microphone_enabled,
+                                    audio_mode,
+                                }),
+                                cx,
+                            );
+                        }
                     }
                     None => {}
                 }
@@ -402,8 +534,28 @@ impl AppRoot {
                         })
                     }
                     Some(PendingMeetingAction::Prejoin) => self.meeting.update(cx, |view, cx| {
+                        crate::startup_trace::meeting_event(
+                            "meeting_flow",
+                            state.meeting_generation,
+                            &operation,
+                            &format!("phase=prejoin_error_displayed issue_key={issue_key}"),
+                        );
                         view.set_prejoin_join_status(cx, false, issue);
                     }),
+                    Some(PendingMeetingAction::JoinAfterCreate { .. }) => {
+                        self.meeting.update(cx, |view, cx| {
+                            crate::startup_trace::meeting_event(
+                                "meeting_flow",
+                                state.meeting_generation,
+                                &operation,
+                                &format!(
+                                    "phase=prejoin_create_error_displayed issue_key={issue_key}"
+                                ),
+                            );
+                            view.set_prejoin_join_status(cx, false, issue);
+                            view.show_prejoin(cx);
+                        });
+                    }
                     None => {}
                 };
             }
@@ -423,13 +575,35 @@ impl AppRoot {
             state.meeting_screen_share_active,
             state.meeting_busy,
             Arc::clone(&state.meeting_issue),
+            state.meeting_call_request_id.clone(),
+            state.meeting_call_busy,
         );
         if self.last_meeting_live_key.as_ref() != Some(&meeting_live_key) {
             self.last_meeting_live_key = Some(meeting_live_key);
+            let pending_join_matches = self.pending_meeting_join.as_deref()
+                == Some(state.meeting_call_request_id.as_str());
+            let enter_live =
+                pending_join_matches && state.meeting_call_state.as_ref() == "connected";
+            let join_failed = pending_join_matches
+                && matches!(
+                    state.meeting_call_state.as_ref(),
+                    "failed" | "ended" | "idle"
+                );
+            if enter_live {
+                self.pending_meeting_join = None;
+                // Initialize the live view first, then apply the confirmed
+                // state and roster in this same UI update before opening it.
+                self.meeting.update(cx, |view, cx| view.show_live(cx));
+            } else if join_failed {
+                self.pending_meeting_join = None;
+            }
             let participants = if &*state.meeting_call_roster_json == "{\"participants\":{}}" {
                 Vec::new()
             } else {
-                project_meeting_participants(&state.meeting_call_roster_json)
+                project_meeting_participants(
+                    &state.meeting_call_roster_json,
+                    &self.chat_profile_cache,
+                )
             };
             let network = project_meeting_network(&state.meeting_call_network_json);
             self.meeting.update(cx, |view, cx| {
@@ -443,8 +617,34 @@ impl AppRoot {
                     state.meeting_screen_share_active,
                 );
                 view.set_live_network_stats(cx, network);
-                view.set_prejoin_join_status(cx, state.meeting_busy, state.meeting_issue.as_ref());
+                if pending_join_matches {
+                    let issue = if join_failed && state.meeting_call_issue.is_empty() {
+                        crate::errors::ui_issue_json("meeting_request")
+                    } else {
+                        state.meeting_call_issue.to_string()
+                    };
+                    view.set_prejoin_join_status(cx, !enter_live && !join_failed, issue);
+                }
             });
+            if enter_live {
+                crate::startup_trace::meeting_event(
+                    "prejoin_transition",
+                    crate::startup_trace::generation(),
+                    &format!(
+                        "meeting-join-{}",
+                        crate::startup_trace::short_hash(&state.meeting_call_request_id)
+                    ),
+                    "phase=live_ready call_state=connected",
+                );
+                self.finish_meeting_prejoin(cx);
+            } else if join_failed {
+                let is_prejoin = self.meeting.read_with(cx, |view, _| {
+                    view.screen == crate::ui::meeting::MeetingScreen::Prejoin
+                });
+                if is_prejoin {
+                    self.resume_prejoin_camera(cx);
+                }
+            }
         }
         let meeting_video_frame_id = state.meeting_video_frame.as_ref().map(|image| image.id.0);
         if meeting_video_frame_id != self.last_meeting_video_frame_id {
@@ -457,6 +657,18 @@ impl AppRoot {
                 });
             });
             self.last_meeting_video_frame_id = meeting_video_frame_id;
+        }
+        let participant_video_frame_ids = state
+            .meeting_participant_video_frames
+            .iter()
+            .map(|(participant_id, image)| (participant_id.clone(), image.id.0))
+            .collect::<HashMap<_, _>>();
+        if participant_video_frame_ids != self.last_meeting_participant_video_frame_ids {
+            let frames = state.meeting_participant_video_frames.clone();
+            self.meeting.update(cx, |view, cx| {
+                view.set_live_participant_video_frames(cx, frames)
+            });
+            self.last_meeting_participant_video_frame_ids = participant_video_frame_ids;
         }
         let camera_preview_state = match state.meeting_camera_preview_state.as_ref() {
             "requesting" => CameraPreviewState::Requesting,
@@ -1000,9 +1212,7 @@ impl AppRoot {
                         let message = result
                             .get("message")
                             .filter(|message| !message.is_null())
-                            .and_then(|message| {
-                                serde_json::to_string(&vec![message.clone()]).ok()
-                            })
+                            .and_then(|message| serde_json::to_string(&vec![message.clone()]).ok())
                             .and_then(|json| project_messages(&json).into_iter().next());
                         let issue = string(&result, "issue");
                         let issue = (!issue.trim().is_empty())
@@ -1361,6 +1571,7 @@ impl AppRoot {
                 view.set_theme_locale(theme, locale, cx);
                 view.set_prejoin_authenticated_user(
                     cx,
+                    current_user_id.clone(),
                     current_user_name.clone(),
                     photo.to_owned(),
                 );

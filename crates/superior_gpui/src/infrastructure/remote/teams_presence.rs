@@ -439,10 +439,15 @@ fn parse_presence_rows(rows: &[Value], observed_at: u64) -> Vec<CachedPresence> 
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 observed_at,
-                last_seen_at: ["lastActiveTime", "lastSeenTime", "lastActivityTime", "lastSeen"]
-                    .iter()
-                    .find_map(|key| presence.get(*key).or_else(|| row.get(*key)))
-                    .and_then(parse_presence_timestamp),
+                last_seen_at: [
+                    "lastActiveTime",
+                    "lastSeenTime",
+                    "lastActivityTime",
+                    "lastSeen",
+                ]
+                .iter()
+                .find_map(|key| presence.get(*key).or_else(|| row.get(*key)))
+                .and_then(parse_presence_timestamp),
             })
         })
         .collect()

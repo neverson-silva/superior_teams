@@ -13,10 +13,7 @@ impl GraphChat {
             return Some(false);
         }
         let created_at = preview.created_date_time.as_deref()?;
-        let sender_id = preview
-            .from
-            .as_ref()
-            .and_then(GraphFrom::identity_id);
+        let sender_id = preview.from.as_ref().and_then(GraphFrom::identity_id);
         if sender_id.is_some_and(|sender| same_user(sender, current_user_id)) {
             return Some(false);
         }
@@ -177,7 +174,7 @@ impl GraphChat {
 
 impl GraphMessage {
     pub(super) fn into_domain(self, chat_id: &str, current_user_id: &str) -> Message {
-        let sender_id = self
+        let graph_sender_id = self
             .from
             .as_ref()
             .and_then(GraphFrom::identity_id)
@@ -193,8 +190,37 @@ impl GraphMessage {
             .as_ref()
             .and_then(|body| body.content.as_deref())
             .unwrap_or_default();
+        let message_type = self.message_type.as_deref().unwrap_or("message");
+        let is_system_message =
+            !message_type.eq_ignore_ascii_case("message") || self.event_detail.is_some();
+        let event_detail = self.event_detail.clone().or_else(|| {
+            is_system_message.then(|| {
+                json!({
+                    "@odata.type": "#microsoft.graph.eventMessageDetail",
+                    "providerMessageType": message_type,
+                })
+            })
+        });
+        let event_type = event_detail
+            .as_ref()
+            .and_then(|detail| detail.get("@odata.type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let meeting_started = event_type.ends_with("callStartedEventMessageDetail");
+        let event_actor_id = event_detail.as_ref().and_then(|detail| {
+            detail
+                .pointer("/initiator/user/id")
+                .or_else(|| detail.pointer("/initiator/application/id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let sender_id = event_actor_id.or(graph_sender_id);
         let body = if self.deleted_date_time.is_some() {
             crate::domain::message::DELETED_MESSAGE_LABEL.into()
+        } else if meeting_started {
+            crate::domain::message::MEETING_STARTED_LABEL.to_owned()
+        } else if is_system_message {
+            crate::domain::message::SYSTEM_EVENT_LABEL.to_owned()
         } else {
             self.body.as_ref().map(GraphBody::text).unwrap_or_default()
         };
@@ -202,7 +228,7 @@ impl GraphMessage {
             .created_date_time
             .or(self.last_modified_date_time)
             .unwrap_or_default();
-        let content = if self.deleted_date_time.is_some() {
+        let mut content = if self.deleted_date_time.is_some() {
             MessageContent::default()
         } else {
             let attachments = self.attachments.unwrap_or_default();
@@ -217,6 +243,17 @@ impl GraphMessage {
                 parse_message_content(body_text, attachments, mentions)
             }
         };
+        if self.deleted_date_time.is_none()
+            && let Some(detail) = event_detail.as_ref()
+            && is_system_message
+        {
+            let kind = graph_event_kind(detail);
+            content.meeting_event = Some(json!({
+                "kind": kind,
+                "detail": detail,
+                "providerBody": body_text,
+            }));
+        }
         let mut reactions = Vec::<crate::domain::message::MessageReaction>::new();
         for reaction in self.reactions {
             let Some(kind) = reaction.reaction_type else {
@@ -278,16 +315,38 @@ impl GraphMessage {
             });
             group.count = group.count.saturating_add(1);
         }
-        let is_system = self
-            .message_type
-            .as_deref()
-            .is_some_and(|kind| kind != "message");
+        let is_system = is_system_message;
         Message {
             id: self.id,
             chat_id: chat_id.into(),
             sender_id: sender_id.clone(),
             sender_name: if is_system {
-                String::new()
+                event_detail
+                    .as_ref()
+                    .and_then(|detail| {
+                        detail
+                            .pointer("/initiator/user/displayName")
+                            .or_else(|| detail.pointer("/initiator/application/displayName"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        event_detail
+                            .as_ref()
+                            .and_then(|detail| detail.pointer("/member/displayName"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        let name = sender_name.trim();
+                        (!name.is_empty() && !name.eq_ignore_ascii_case("Microsoft Teams"))
+                            .then(|| name.to_owned())
+                    })
+                    .unwrap_or_default()
             } else {
                 sender_name
             },

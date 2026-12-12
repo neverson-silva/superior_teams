@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 // resolves these tokens against the active MessageCatalog at render time.
 pub const DELETED_MESSAGE_LABEL: &str = "⟪i18n:chat-preview.deleted⟫";
 pub(crate) const MEETING_MEMBER_JOINED_LABEL: &str = "⟪i18n:chat-preview.meetingMemberJoined⟫";
+pub(crate) const MEETING_STARTED_LABEL: &str = "⟪i18n:chat-preview.meetingStartedGeneric⟫";
+pub(crate) const MEETING_ENDED_LABEL: &str = "⟪i18n:chat-preview.meetingEnded⟫";
+pub(crate) const SYSTEM_EVENT_LABEL: &str = "⟪i18n:chat-preview.systemEventGeneric⟫";
 
 pub(crate) fn is_meeting_chat_id(id: &str) -> bool {
     id.get(.."19:meeting_".len())

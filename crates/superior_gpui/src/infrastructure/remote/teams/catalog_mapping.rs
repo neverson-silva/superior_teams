@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain::message::{
-    MEETING_MEMBER_JOINED_LABEL, is_meeting_chat_id, is_meeting_join_activity,
+    MEETING_MEMBER_JOINED_LABEL, MEETING_STARTED_LABEL, is_meeting_chat_id,
+    is_meeting_join_activity,
 };
 
 pub(super) fn choose_startup_chat_id(
@@ -533,6 +534,7 @@ pub(super) fn map_chat_service_conversation(
     }
     let last_message = &value["lastMessage"];
     let last_sender = last_message.get("from").and_then(chat_service_sender_id);
+    let automated_sender = chat_service_sender_is_automated(last_message);
     if direct {
         participants.retain(|member| !same_user(&member.user_id, current_user_id));
         if let Some(sender_id) = last_sender
@@ -561,7 +563,45 @@ pub(super) fn map_chat_service_conversation(
         }
     }
     let participants = avatar_members(participants, current_user_id, direct);
-    let preview = if chat_type == "meeting" && is_member_joined_activity(last_message) {
+    let has_application_member = participants.iter().any(|member| {
+        member.identity_kind() == crate::domain::message::ConversationParticipantKind::Application
+    });
+    if crate::startup_trace::enabled() && (automated_sender || has_application_member) {
+        let application_members = participants
+            .iter()
+            .filter(|member| {
+                member.identity_kind()
+                    == crate::domain::message::ConversationParticipantKind::Application
+            })
+            .count();
+        let sender_is_application = last_sender.as_deref().is_some_and(|sender| {
+            sender
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"))
+        });
+        let sender_in_roster = last_sender.as_deref().is_some_and(|sender| {
+            participants
+                .iter()
+                .any(|member| same_user(&member.user_id, sender))
+        });
+        crate::startup_trace::event(
+            "chat.application_identity_mapping",
+            crate::startup_trace::generation(),
+            "chat-service",
+            &format!(
+                "type={chat_type} automated_sender={automated_sender} sender_is_application={sender_is_application} roster_members={} application_members={application_members} sender_in_roster={sender_in_roster} profile_candidate={}",
+                participants.len(),
+                direct
+                    && participants.first().is_some_and(|member| {
+                        member.identity_kind()
+                            == crate::domain::message::ConversationParticipantKind::Application
+                    })
+            ),
+        );
+    }
+    let preview = if is_call_ended_activity(last_message) {
+        crate::domain::message::MEETING_ENDED_LABEL.to_owned()
+    } else if chat_type == "meeting" && is_member_joined_activity(last_message) {
         MEETING_MEMBER_JOINED_LABEL.to_owned()
     } else {
         let message_content = last_message["content"].as_str().unwrap_or_default();
@@ -617,7 +657,7 @@ pub(super) fn map_chat_service_conversation(
                     .and_then(|_| chat_service_sender_name(last_message).map(str::to_owned))
             })
             .or_else(|| {
-                chat_service_sender_is_automated(last_message)
+                automated_sender
                     .then(|| chat_service_sender_name(last_message).map(str::to_owned))
                     .flatten()
             })
@@ -1068,10 +1108,671 @@ fn chat_service_message_arrival(value: &Value) -> Option<DateTime<Utc>> {
         })
 }
 
+/// ChatSvc stores Adaptive Card attachments either in the normalized
+/// `attachments` array or in the message's `properties.cards` metadata. Promote
+/// the latter without discarding provider fields so both wire shapes share the
+/// same durable message-content parser.
+fn chat_service_message_attachments(value: &Value) -> (Vec<Value>, usize) {
+    let mut attachments = chat_service_value_ci(value, "attachments")
+        .and_then(chat_service_array)
+        .unwrap_or_default();
+    let property_cards = chat_service_value_ci(value, "properties")
+        .and_then(|properties| chat_service_value_ci(properties, "cards"))
+        .and_then(chat_service_array)
+        .unwrap_or_default();
+    let property_card_count = property_cards.len();
+
+    for mut card in property_cards {
+        let Some(content) = chat_service_value_ci(&card, "content")
+            .filter(|content| !content.is_null())
+            .cloned()
+        else {
+            continue;
+        };
+        let content_type = chat_service_value_ci(&card, "contentType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|content_type| !content_type.is_empty())
+            .unwrap_or("application/vnd.microsoft.card.adaptive")
+            .to_owned();
+        let provider_id = chat_service_value_ci(&card, "id")
+            .or_else(|| chat_service_value_ci(&card, "cardClientId"))
+            .filter(|id| !id.is_null())
+            .cloned();
+        let app_id = chat_service_value_ci(&card, "appId")
+            .filter(|app_id| !app_id.is_null())
+            .cloned();
+        let card_id = provider_id
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let Some(object) = card.as_object_mut() else {
+            continue;
+        };
+        if object.get("content").is_none_or(Value::is_null) {
+            object.insert("content".to_owned(), content);
+        }
+        if object.get("contentType").is_none_or(Value::is_null) {
+            object.insert("contentType".to_owned(), Value::String(content_type));
+        }
+        if object.get("id").is_none_or(Value::is_null)
+            && let Some(id) = provider_id
+        {
+            object.insert("id".to_owned(), id);
+        }
+        if object.get("teamsAppId").is_none_or(Value::is_null)
+            && let Some(app_id) = app_id
+        {
+            object.insert("teamsAppId".to_owned(), app_id);
+        }
+
+        let already_present = card_id.as_deref().is_some_and(|card_id| {
+            attachments.iter().any(|attachment| {
+                chat_service_value_ci(attachment, "id").and_then(Value::as_str) == Some(card_id)
+            })
+        });
+        if !already_present {
+            attachments.push(card);
+        }
+    }
+
+    (attachments, property_card_count)
+}
+
+/// ChatSvc can encode a `RichText/Media_Card` card collection inside a
+/// `<Swift b64="…">` marker instead of exposing it in `attachments` or
+/// `properties.cards`. Keep the provider attachment shape, then let the same
+/// durable card parser handle all three representations.
+fn chat_service_swift_card_attachments(raw_body: &str) -> Vec<Value> {
+    use base64::Engine as _;
+
+    const MARKER: &str = "<Swift b64=\"";
+    const MAX_ENCODED_BYTES: usize = 180 * 1024;
+    const MAX_DECODED_BYTES: usize = 128 * 1024;
+    const MAX_ATTACHMENTS: usize = 16;
+
+    let Some(start) = raw_body.find(MARKER).map(|start| start + MARKER.len()) else {
+        return Vec::new();
+    };
+    let Some(encoded) = raw_body[start..].split('\"').next() else {
+        return Vec::new();
+    };
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_BYTES {
+        return Vec::new();
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return Vec::new();
+    };
+    if decoded.len() > MAX_DECODED_BYTES {
+        return Vec::new();
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&decoded) else {
+        return Vec::new();
+    };
+
+    payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_ATTACHMENTS)
+        .enumerate()
+        .filter_map(|(index, source)| {
+            let mut attachment = source.as_object()?.clone();
+            let content = attachment.get("content")?.clone();
+            if content.is_null() {
+                return None;
+            }
+            attachment
+                .entry("id".to_owned())
+                .or_insert_with(|| Value::String(format!("swift-{index}")));
+            let content_type = attachment
+                .get("contentType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (content.get("type").and_then(Value::as_str) == Some("AdaptiveCard"))
+                        .then(|| "application/vnd.microsoft.card.adaptive".to_owned())
+                })?;
+            attachment.insert("contentType".to_owned(), Value::String(content_type));
+            Some(Value::Object(attachment))
+        })
+        .collect()
+}
+
+fn chat_service_attachment_content(value: &Value) -> Option<Value> {
+    let content = chat_service_value_ci(value, "content")?;
+    Some(match content {
+        Value::String(text) => {
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()))
+        }
+        value => value.clone(),
+    })
+}
+
+fn chat_service_same_card_payload(left: &Value, right: &Value) -> bool {
+    let left_type = chat_service_value_ci(left, "contentType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let right_type = chat_service_value_ci(right, "contentType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    left_type.eq_ignore_ascii_case(right_type)
+        && chat_service_attachment_content(left).is_some()
+        && chat_service_attachment_content(left) == chat_service_attachment_content(right)
+}
+
+fn chat_service_event_message_type(value: &Value) -> Option<&str> {
+    let message_type = chat_service_value_ci(value, "messagetype")
+        .or_else(|| chat_service_value_ci(value, "messageType"))
+        .and_then(Value::as_str)?
+        .trim();
+    chat_service_event_odata_type(message_type).map(|_| message_type)
+}
+
+fn is_call_ended_activity(value: &Value) -> bool {
+    chat_service_event_message_type(value)
+        .and_then(chat_service_event_odata_type)
+        .is_some_and(|detail_type| detail_type.ends_with("callEndedEventMessageDetail"))
+}
+
+fn chat_service_event_odata_type(message_type: &str) -> Option<&'static str> {
+    let normalized = message_type.trim().to_ascii_lowercase();
+    let suffix = normalized
+        .strip_prefix("event/")
+        .or_else(|| normalized.strip_prefix("threadactivity/"));
+    match normalized.as_str() {
+        "event/call" | "event/callstarted" => {
+            Some("#microsoft.graph.callStartedEventMessageDetail")
+        }
+        "event/callended" => Some("#microsoft.graph.callEndedEventMessageDetail"),
+        "event/callrecording" | "richtext/media_callrecording" => {
+            Some("#microsoft.graph.callRecordingEventMessageDetail")
+        }
+        "event/calltranscript" | "richtext/media_calltranscript" => {
+            Some("#microsoft.graph.callTranscriptEventMessageDetail")
+        }
+        "event/membersadded" | "threadactivity/addmember" => {
+            Some("#microsoft.graph.membersAddedEventMessageDetail")
+        }
+        "event/membersdeleted" | "threadactivity/deletemember" => {
+            Some("#microsoft.graph.membersDeletedEventMessageDetail")
+        }
+        "event/membersjoined" | "threadactivity/memberjoined" => {
+            Some("#microsoft.graph.membersJoinedEventMessageDetail")
+        }
+        "event/membersleft" | "threadactivity/memberleft" => {
+            Some("#microsoft.graph.membersLeftEventMessageDetail")
+        }
+        "event/chatrenamed" | "threadactivity/topicupdate" => {
+            Some("#microsoft.graph.chatRenamedEventMessageDetail")
+        }
+        "event/conversationmemberroleupdated" => {
+            Some("#microsoft.graph.conversationMemberRoleUpdatedEventMessageDetail")
+        }
+        "event/meetingpolicyupdated" => {
+            Some("#microsoft.graph.meetingPolicyUpdatedEventMessageDetail")
+        }
+        "event/channeladded" => Some("#microsoft.graph.channelAddedEventMessageDetail"),
+        "event/channeldeleted" => Some("#microsoft.graph.channelDeletedEventMessageDetail"),
+        "event/channeldescriptionupdated" => {
+            Some("#microsoft.graph.channelDescriptionUpdatedEventMessageDetail")
+        }
+        "event/channelrenamed" => Some("#microsoft.graph.channelRenamedEventMessageDetail"),
+        "event/channelsharingupdated" => {
+            Some("#microsoft.graph.channelSharingUpdatedEventMessageDetail")
+        }
+        "event/channelsetasfavoritebydefault" => {
+            Some("#microsoft.graph.channelSetAsFavoriteByDefaultEventMessageDetail")
+        }
+        "event/channelunsetasfavoritebydefault" => {
+            Some("#microsoft.graph.channelUnsetAsFavoriteByDefaultEventMessageDetail")
+        }
+        "event/messagepinned" | "threadactivity/pinneditemsupdate" => {
+            Some("#microsoft.graph.messagePinnedEventMessageDetail")
+        }
+        "event/messageunpinned" => Some("#microsoft.graph.messageUnpinnedEventMessageDetail"),
+        "event/tabupdated" => Some("#microsoft.graph.tabUpdatedEventMessageDetail"),
+        "event/teamarchived" => Some("#microsoft.graph.teamArchivedEventMessageDetail"),
+        "event/teamcreated" => Some("#microsoft.graph.teamCreatedEventMessageDetail"),
+        "event/teamdescriptionupdated" => {
+            Some("#microsoft.graph.teamDescriptionUpdatedEventMessageDetail")
+        }
+        "event/teamjoiningdisabled" => {
+            Some("#microsoft.graph.teamJoiningDisabledEventMessageDetail")
+        }
+        "event/teamjoiningenabled" => Some("#microsoft.graph.teamJoiningEnabledEventMessageDetail"),
+        "event/teamrenamed" => Some("#microsoft.graph.teamRenamedEventMessageDetail"),
+        "event/teamunarchived" => Some("#microsoft.graph.teamUnarchivedEventMessageDetail"),
+        "event/teamsappinstalled" => Some("#microsoft.graph.teamsAppInstalledEventMessageDetail"),
+        "event/teamsappremoved" => Some("#microsoft.graph.teamsAppRemovedEventMessageDetail"),
+        "event/teamsappupgraded" => Some("#microsoft.graph.teamsAppUpgradedEventMessageDetail"),
+        _ if suffix.is_some() => Some("#microsoft.graph.eventMessageDetail"),
+        _ => None,
+    }
+}
+
+pub(super) fn chat_service_event_initiator_id(value: &Value) -> Option<String> {
+    chat_service_event_message_type(value)?;
+    let content = chat_service_event_content(value)?;
+    let initiator = chat_service_event_field(&content, "initiator")?;
+    normalize_chat_service_event_actor_id(&initiator)
+}
+
+pub(super) fn chat_service_event_participant_ids(value: &Value) -> Vec<String> {
+    if chat_service_event_message_type(value).is_none() {
+        return Vec::new();
+    }
+    let Some(content) = chat_service_event_content(value) else {
+        return Vec::new();
+    };
+    let mut ids = chat_service_event_initiator_id(value)
+        .into_iter()
+        .collect::<Vec<_>>();
+    for field in ["target", "member", "members", "participant"] {
+        ids.extend(
+            chat_service_event_values(&content, field)
+                .iter()
+                .filter_map(|target| normalize_chat_service_event_actor_id(target)),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn chat_service_event_content(value: &Value) -> Option<String> {
+    let content = chat_service_value_ci(value, "content")?;
+    match content {
+        Value::String(content) => Some(content.clone()),
+        Value::Null => None,
+        content => serde_json::to_string(content).ok(),
+    }
+}
+
+fn chat_service_event_field(content: &str, field: &str) -> Option<String> {
+    chat_service_event_values(content, field).into_iter().next()
+}
+
+fn chat_service_event_values(content: &str, field: &str) -> Vec<String> {
+    if content.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(content) {
+        if let Some(field_value) = chat_service_value_ci(&value, field) {
+            let values = field_value
+                .as_array()
+                .map(|items| items.iter().collect::<Vec<_>>())
+                .unwrap_or_else(|| vec![field_value]);
+            let parsed = values
+                .into_iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.pointer("/user/id").and_then(Value::as_str))
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+
+    let lower = content.to_ascii_lowercase();
+    let field = field.to_ascii_lowercase();
+    let tag_prefix = format!("<{field}");
+    let close = format!("</{field}>");
+    let mut search_from = 0;
+    let mut values = Vec::new();
+    while search_from < lower.len() {
+        let Some(start) = lower[search_from..]
+            .find(&tag_prefix)
+            .map(|offset| offset + search_from)
+        else {
+            break;
+        };
+        let Some(boundary) = lower.as_bytes().get(start + tag_prefix.len()).copied() else {
+            break;
+        };
+        if !matches!(boundary, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+            search_from = start + tag_prefix.len();
+            continue;
+        }
+        let Some(value_start) = content[start..].find('>').map(|offset| offset + start + 1) else {
+            break;
+        };
+        let Some(value_end) = lower[value_start..]
+            .find(&close)
+            .map(|offset| offset + value_start)
+        else {
+            break;
+        };
+        let value = content[value_start..value_end].trim();
+        if !value.is_empty() {
+            values.push(value.to_owned());
+        }
+        search_from = value_end + close.len();
+    }
+    values
+}
+
+fn normalize_chat_service_event_actor_id(value: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(value).decode_utf8_lossy();
+    let value = decoded.trim().rsplit('/').next()?.trim();
+    let value = value
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
+        .map(|_| &value[8..])
+        .unwrap_or(value)
+        .trim();
+    if let Ok(id) = uuid::Uuid::parse_str(value) {
+        return Some(id.to_string());
+    }
+    value
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("28:"))
+        .map(|_| value.to_ascii_lowercase())
+        .filter(|id| {
+            id.len() <= 260
+                && id[3..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+}
+
+fn chat_service_event_profile_name<'a>(
+    event_names: &'a HashMap<String, String>,
+    user_id: &str,
+) -> Option<&'a String> {
+    let normalized = normalize_chat_service_event_actor_id(user_id)?;
+    event_names.get(&normalized)
+}
+
+pub(super) fn graph_event_kind(detail: &Value) -> &'static str {
+    let event_type = detail
+        .get("@odata.type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .rsplit('.')
+        .next()
+        .unwrap_or_default();
+    match event_type {
+        "callStartedEventMessageDetail" | "callEndedEventMessageDetail" => "call",
+        "callRecordingEventMessageDetail" => "recording",
+        "callTranscriptEventMessageDetail" => "transcript",
+        "membersAddedEventMessageDetail" => "membersAdded",
+        "membersDeletedEventMessageDetail" => "membersRemoved",
+        "membersJoinedEventMessageDetail" => "membersJoined",
+        "membersLeftEventMessageDetail" => "memberLeft",
+        "chatRenamedEventMessageDetail" => "renamed",
+        "conversationMemberRoleUpdatedEventMessageDetail" => "memberRoleUpdated",
+        "meetingPolicyUpdatedEventMessageDetail" => "meetingPolicyUpdated",
+        "channelAddedEventMessageDetail" => "channelAdded",
+        "channelDeletedEventMessageDetail" => "channelDeleted",
+        "channelDescriptionUpdatedEventMessageDetail" => "channelDescriptionUpdated",
+        "channelRenamedEventMessageDetail" => "channelRenamed",
+        "channelSharingUpdatedEventMessageDetail" => "channelSharingUpdated",
+        "channelSetAsFavoriteByDefaultEventMessageDetail" => "channelSetFavoriteDefault",
+        "channelUnsetAsFavoriteByDefaultEventMessageDetail" => "channelUnsetFavoriteDefault",
+        "messagePinnedEventMessageDetail" => "messagePinned",
+        "messageUnpinnedEventMessageDetail" => "messageUnpinned",
+        "tabUpdatedEventMessageDetail" => "tabUpdated",
+        "teamArchivedEventMessageDetail" => "teamArchived",
+        "teamCreatedEventMessageDetail" => "teamCreated",
+        "teamDescriptionUpdatedEventMessageDetail" => "teamDescriptionUpdated",
+        "teamJoiningDisabledEventMessageDetail" => "teamJoiningDisabled",
+        "teamJoiningEnabledEventMessageDetail" => "teamJoiningEnabled",
+        "teamRenamedEventMessageDetail" => "teamRenamed",
+        "teamUnarchivedEventMessageDetail" => "teamUnarchived",
+        "teamsAppInstalledEventMessageDetail" => "teamsAppInstalled",
+        "teamsAppRemovedEventMessageDetail" => "teamsAppRemoved",
+        "teamsAppUpgradedEventMessageDetail" => "teamsAppUpgraded",
+        _ => "activity",
+    }
+}
+
+pub(super) fn graph_event_participant_ids(detail: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for pointer in [
+        "/initiator/user/id",
+        "/initiator/application/id",
+        "/member/id",
+    ] {
+        if let Some(id) = detail.pointer(pointer).and_then(Value::as_str)
+            && let Some(id) = normalize_chat_service_event_actor_id(id)
+        {
+            ids.push(id);
+        }
+    }
+    ids.extend(
+        detail
+            .get("members")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|member| member.get("id").and_then(Value::as_str))
+            .filter_map(normalize_chat_service_event_actor_id),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(super) fn enrich_graph_event_names(detail: &mut Value, event_names: &HashMap<String, String>) {
+    for (id_pointer, name_pointer, parent_pointer) in [
+        (
+            "/initiator/user/id",
+            "/initiator/user/displayName",
+            "/initiator/user",
+        ),
+        (
+            "/initiator/application/id",
+            "/initiator/application/displayName",
+            "/initiator/application",
+        ),
+        ("/member/id", "/member/displayName", "/member"),
+    ] {
+        let Some(id) = detail.pointer(id_pointer).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(id) = normalize_chat_service_event_actor_id(id) else {
+            continue;
+        };
+        if detail
+            .pointer(name_pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(name) = event_names.get(&id)
+            && let Some(person) = detail
+                .pointer_mut(parent_pointer)
+                .and_then(Value::as_object_mut)
+        {
+            person.insert("displayName".to_owned(), json!(name));
+        }
+    }
+    if let Some(members) = detail.get_mut("members").and_then(Value::as_array_mut) {
+        for member in members {
+            let Some(id) = member.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(id) = normalize_chat_service_event_actor_id(id) else {
+                continue;
+            };
+            if member
+                .get("displayName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                continue;
+            }
+            if let Some(name) = event_names.get(&id)
+                && let Some(member) = member.as_object_mut()
+            {
+                member.insert("displayName".to_owned(), json!(name));
+            }
+        }
+    }
+}
+
+fn chat_service_event_payload_name(content: &str, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| chat_service_event_field(content, name))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn map_chat_service_system_event(
+    id: String,
+    chat_id: &str,
+    current_user_id: &str,
+    value: &Value,
+    created_at: String,
+    sender_id: Option<String>,
+    sender_name: String,
+    event_names: &HashMap<String, String>,
+) -> Message {
+    const GENERIC_DETAIL: &str = "#microsoft.graph.eventMessageDetail";
+
+    let message_type = chat_service_value_ci(value, "messagetype")
+        .or_else(|| chat_service_value_ci(value, "messageType"))
+        .and_then(Value::as_str)
+        .unwrap_or("Event/Unknown");
+    let detail_type = chat_service_event_odata_type(message_type).unwrap_or(GENERIC_DETAIL);
+    let raw_content = chat_service_event_content(value).unwrap_or_default();
+    let initiator_id = chat_service_event_initiator_id(value);
+    let payload_name = chat_service_event_payload_name(
+        &raw_content,
+        &["initiatorDisplayName", "initiatorName", "actorDisplayName"],
+    );
+    let initiator_name = initiator_id
+        .as_deref()
+        .and_then(|id| chat_service_event_profile_name(event_names, id))
+        .cloned()
+        .or(payload_name)
+        .or_else(|| {
+            let name = sender_name.trim();
+            (!name.is_empty() && !name.eq_ignore_ascii_case("Microsoft Teams"))
+                .then(|| name.to_owned())
+        });
+
+    let mut detail = json!({
+        "@odata.type": detail_type,
+        "providerMessageType": message_type,
+    });
+    if raw_content.len() <= 64 * 1024 && !raw_content.is_empty() {
+        detail["providerContent"] = json!(raw_content);
+    }
+    if let Some(initiator_id) = initiator_id.as_deref() {
+        let mut user = json!({"id": initiator_id});
+        if let Some(name) = initiator_name.as_deref() {
+            user["displayName"] = json!(name);
+        }
+        detail["initiator"] = json!({"user": user});
+    }
+
+    let mut members = Vec::new();
+    for raw_id in ["target", "member", "members", "participant"]
+        .into_iter()
+        .flat_map(|field| chat_service_event_values(&raw_content, field))
+    {
+        let Some(member_id) = normalize_chat_service_event_actor_id(&raw_id) else {
+            continue;
+        };
+        let mut member = json!({"id": member_id.as_str()});
+        if let Some(name) = chat_service_event_payload_name(
+            &raw_content,
+            &["targetDisplayName", "memberDisplayName", "displayName"],
+        ) {
+            member["displayName"] = json!(name);
+        } else if let Some(name) = event_names.get(&member_id) {
+            member["displayName"] = json!(name);
+        }
+        if !members.iter().any(|existing: &Value| {
+            existing.get("id").and_then(Value::as_str) == Some(member_id.as_str())
+        }) {
+            members.push(member);
+        }
+    }
+    if !members.is_empty() {
+        detail["members"] = json!(members);
+        if members.len() == 1 {
+            detail["member"] = members[0].clone();
+        }
+    }
+
+    if detail_type.ends_with("callStartedEventMessageDetail") {
+        detail["callEventType"] = json!(
+            chat_service_event_field(&raw_content, "callEventType")
+                .unwrap_or_else(|| "meeting".to_owned())
+        );
+    }
+    if let Some(call_id) = chat_service_event_payload_name(&raw_content, &["callId", "meetingId"]) {
+        detail["callId"] = json!(call_id);
+    }
+    for (field, aliases) in [
+        ("oldName", &["oldName", "oldTopic"][..]),
+        ("newName", &["newName", "newTopic", "topic", "title"][..]),
+        ("reason", &["reason", "callEndReason"][..]),
+        ("role", &["role", "newRole"][..]),
+    ] {
+        if let Some(value) = chat_service_event_payload_name(&raw_content, aliases) {
+            detail[field] = json!(value);
+        }
+    }
+
+    let event_sender_id = initiator_id.or(sender_id);
+    let event_kind = graph_event_kind(&detail);
+    let is_meeting_start = detail_type.ends_with("callStartedEventMessageDetail");
+    Message {
+        id,
+        chat_id: chat_id.to_owned(),
+        sender_id: event_sender_id.clone(),
+        sender_name: initiator_name.unwrap_or_default(),
+        body: if is_meeting_start {
+            MEETING_STARTED_LABEL.to_owned()
+        } else {
+            crate::domain::message::SYSTEM_EVENT_LABEL.to_owned()
+        },
+        created_at,
+        is_mine: event_sender_id
+            .as_deref()
+            .is_some_and(|sender| same_user(sender, current_user_id)),
+        delivery_state: "system".to_owned(),
+        read_receipt_state: None,
+        is_important: false,
+        is_urgent: false,
+        reactions: Vec::new(),
+        content: MessageContent {
+            meeting_event: Some(json!({"kind": event_kind, "detail": detail})),
+            ..MessageContent::default()
+        },
+        modified_at: None,
+    }
+}
+
 pub(super) fn map_chat_service_message(
     chat_id: &str,
     current_user_id: &str,
     value: &Value,
+) -> Option<Message> {
+    map_chat_service_message_with_event_names(chat_id, current_user_id, value, &HashMap::new())
+}
+
+pub(super) fn map_chat_service_message_with_event_names(
+    chat_id: &str,
+    current_user_id: &str,
+    value: &Value,
+    event_names: &HashMap<String, String>,
 ) -> Option<Message> {
     let id = value.get("id").and_then(|id| match id {
         Value::String(id) => Some(id.clone()),
@@ -1082,6 +1783,11 @@ pub(super) fn map_chat_service_message(
     let sender_name = chat_service_sender_name(value)
         .unwrap_or("Microsoft Teams")
         .to_owned();
+    let sender_is_application = sender_id.as_deref().is_some_and(|sender| {
+        sender
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"))
+    });
     let message_type = value
         .get("messagetype")
         .or_else(|| value.get("messageType"))
@@ -1110,8 +1816,17 @@ pub(super) fn map_chat_service_message(
             modified_at: None,
         });
     }
-    if message_type.starts_with("ThreadActivity/") || message_type.starts_with("Event/") {
-        return None;
+    if chat_service_event_message_type(value).is_some() {
+        return Some(map_chat_service_system_event(
+            id,
+            chat_id,
+            current_user_id,
+            value,
+            created_at,
+            sender_id,
+            sender_name,
+            event_names,
+        ));
     }
     let deleted = value["properties"]["deletetime"]
         .as_i64()
@@ -1132,11 +1847,26 @@ pub(super) fn map_chat_service_message(
     } else {
         plain_text_with_inline_emoji(raw_body)
     };
-    let attachments = value
-        .get("attachments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let (mut attachments, property_card_count) = chat_service_message_attachments(value);
+    let swift_attachment_count = if message_type.eq_ignore_ascii_case("RichText/Media_Card") {
+        let swift_attachments = chat_service_swift_card_attachments(raw_body);
+        let count = swift_attachments.len();
+        for attachment in swift_attachments {
+            let duplicate = attachments.iter().any(|known| {
+                let known_id = chat_service_value_ci(known, "id").and_then(Value::as_str);
+                let attachment_id =
+                    chat_service_value_ci(&attachment, "id").and_then(Value::as_str);
+                known_id.is_some() && known_id == attachment_id
+                    || chat_service_same_card_payload(known, &attachment)
+            });
+            if !duplicate {
+                attachments.push(attachment);
+            }
+        }
+        count
+    } else {
+        0
+    };
     let mentions = value
         .get("mentions")
         .and_then(Value::as_array)
@@ -1159,6 +1889,47 @@ pub(super) fn map_chat_service_message(
             || raw_body.to_ascii_lowercase().contains("<attachment"))
     {
         crate::infrastructure::remote::message_content::mark_card_attachment_pending(&mut content);
+    }
+    if crate::startup_trace::enabled()
+        && (lower_message_type.contains("card")
+            || lower_message_type.contains("announcement")
+            || raw_body.to_ascii_lowercase().contains("<attachment")
+            || sender_is_application
+            || content
+                .attachments
+                .iter()
+                .any(crate::domain::message_content::is_teams_card_attachment))
+    {
+        let lower_body = raw_body.to_ascii_lowercase();
+        let inline_card_marker = lower_body.contains("application/vnd.microsoft.card.")
+            || lower_body.contains("application/vnd.microsoft.teams.card.")
+            || lower_body.contains("application/vnd.microsoft.teams.messaging-announcementbanner");
+        let card_attachments = content
+            .attachments
+            .iter()
+            .filter(|attachment| {
+                crate::domain::message_content::is_teams_card_attachment(attachment)
+            })
+            .count();
+        crate::startup_trace::event(
+            "chat.message_card_wire_shape",
+            crate::startup_trace::generation(),
+            "chat-service",
+            &format!(
+                "text_message={} sender_is_application={sender_is_application} body_bytes={} attachments={} property_card_records={property_card_count} swift_card_records={swift_attachment_count} card_attachments={card_attachments} inline_card_marker={inline_card_marker} parsed_card_blocks={} detail_pending={}",
+                message_type == "Text",
+                raw_body.len(),
+                content.attachments.len(),
+                content
+                    .leaf_blocks()
+                    .filter(|block| matches!(
+                        block,
+                        crate::domain::message_content::MessageBlock::Card { .. }
+                    ))
+                    .count(),
+                content.card_attachment_pending
+            ),
+        );
     }
     Some(Message {
         id: id.clone(),

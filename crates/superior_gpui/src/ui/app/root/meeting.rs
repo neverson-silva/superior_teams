@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::meeting::MeetingCompanionAction;
 
 impl AppRoot {
     pub(super) fn handle_meeting(&mut self, action: MeetingViewAction, cx: &mut Context<Self>) {
@@ -15,6 +16,24 @@ impl AppRoot {
                 microphone_enabled,
                 audio_mode,
             }) => {
+                if self.pending_meeting_join.is_some() {
+                    return;
+                }
+                let create_on_join = self.meeting.read_with(cx, |view, cx| {
+                    let prejoin = view.prejoin();
+                    prejoin.read_with(cx, |prejoin, _| {
+                        prejoin.create_on_join && prejoin.join_url.trim().is_empty()
+                    })
+                });
+                if create_on_join {
+                    self.create_instant_meeting_for_join(
+                        camera_enabled,
+                        microphone_enabled,
+                        audio_mode,
+                        cx,
+                    );
+                    return;
+                }
                 self.meeting_audio_test_generation
                     .fetch_add(1, Ordering::AcqRel);
                 Pin::new(&mut self.backend).stop_meeting_camera_preview();
@@ -26,7 +45,6 @@ impl AppRoot {
                 self.meeting.update(cx, |view, cx| {
                     view.set_prejoin_join_status(cx, true, String::new())
                 });
-                self.meeting.update(cx, |view, cx| view.show_live(cx));
                 let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
                 let (camera_id, microphone_id, speaker_id) = prejoin.read_with(cx, |view, _| {
                     let camera = view
@@ -43,6 +61,8 @@ impl AppRoot {
                         .map(|device| device.id.clone());
                     (camera, microphone, speaker)
                 });
+                let request_id = uuid::Uuid::new_v4().to_string();
+                self.pending_meeting_join = Some(request_id.clone());
                 Pin::new(&mut self.backend).join_meeting(
                     self.meeting_join_url.clone(),
                     self.meeting_data_json.clone(),
@@ -52,29 +72,26 @@ impl AppRoot {
                     microphone_enabled,
                     microphone_id,
                     speaker_id,
-                    uuid::Uuid::new_v4().to_string(),
+                    false,
+                    request_id,
                 );
-                self.close_meeting_prejoin_window(cx);
-                if let Some(main_window) = self.main_window {
-                    // Floating windows inherit the currently focused parent on
-                    // Linux. Close prejoin before requesting Main's activation
-                    // so live cannot become a child of the disposed prejoin.
-                    cx.defer(move |cx| {
-                        let _ = main_window.update(cx, |root, window, cx| {
-                            window.activate_window();
-                            root.open_live_meeting_window(cx);
-                        });
-                    });
-                } else {
-                    self.open_live_meeting_window(cx);
-                }
+            }
+            MeetingViewAction::Prejoin(MeetingPrejoinAction::RetryCreate) => {
+                self.retry_prejoin_meeting("prejoin_retry_button", cx);
             }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::Cancel) => {
+                if self.pending_meeting_join.take().is_some() {
+                    Pin::new(&mut self.backend).leave_meeting();
+                }
                 self.meeting_audio_test_generation
                     .fetch_add(1, Ordering::AcqRel);
                 Pin::new(&mut self.backend).stop_meeting_camera_preview();
                 Pin::new(&mut self.backend).reset_meeting_video_effects();
-                self.meeting.update(cx, |view, cx| view.reset_effects(cx));
+                self.meeting.update(cx, |view, cx| {
+                    view.set_prejoin_join_status(cx, false, String::new());
+                    view.set_invite_on_join(false);
+                    view.reset_effects(cx);
+                });
                 self.close_meeting_prejoin_window(cx);
             }
             MeetingViewAction::Prejoin(MeetingPrejoinAction::ToggleCamera(enabled)) => {
@@ -269,6 +286,128 @@ impl AppRoot {
             MeetingViewAction::Live(MeetingLiveAction::StopScreenShare) => {
                 Pin::new(&mut self.backend).stop_meeting_screen_share()
             }
+            MeetingViewAction::Live(MeetingLiveAction::SearchInvitePeople(query)) => {
+                let auth = self.backend.rust().auth.clone();
+                let live = self
+                    .meeting
+                    .read_with(cx, |view, _| view.live())
+                    .downgrade();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    let query_is_current = live
+                        .update(cx, |view, _| view.invite_search_is_current(&query))
+                        .unwrap_or(false);
+                    if !query_is_current {
+                        return;
+                    }
+                    let query_for_search = query.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::infrastructure::remote::teams::StartupData::new(auth)
+                                .search_directory_people(&query_for_search)
+                                .await
+                                .map_err(|_| String::from("directory_search_failed"))
+                        })
+                        .await;
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_invite_search_result(&query, result, cx);
+                    });
+                })
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::InviteParticipants(people)) => {
+                let live = self
+                    .meeting
+                    .read_with(cx, |view, _| view.live())
+                    .downgrade();
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_invite_submission_result(false, cx);
+                    });
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(
+                        crate::application::meeting_call::MeetingCallCommand::InviteParticipants(
+                            people, reply,
+                        ),
+                    )
+                    .is_err()
+                {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_invite_submission_result(false, cx);
+                    });
+                    return;
+                }
+                let _ = live.update(cx, |view, cx| view.set_invite_submission_pending(cx));
+                cx.spawn(async move |_, cx| {
+                    let success = response.await.is_ok_and(|result| result.is_ok());
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_invite_submission_result(success, cx);
+                    });
+                })
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::AdmitParticipant(participant_id)) => {
+                let live = self
+                    .meeting
+                    .read_with(cx, |view, _| view.live())
+                    .downgrade();
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_admission_submission_result(&participant_id, false, cx);
+                    });
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(
+                        crate::application::meeting_call::MeetingCallCommand::AdmitParticipant(
+                            participant_id.clone(),
+                            reply,
+                        ),
+                    )
+                    .is_err()
+                {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_admission_submission_result(&participant_id, false, cx);
+                    });
+                    return;
+                }
+                cx.spawn(async move |_, cx| {
+                    let success = response.await.is_ok_and(|result| result.is_ok());
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_admission_submission_result(&participant_id, success, cx);
+                    });
+                    if success {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(15))
+                            .await;
+                        let _ = live.update(cx, |view, cx| {
+                            view.expire_admission_submission(&participant_id, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
             MeetingViewAction::Live(MeetingLiveAction::SelectScreenShareSource { id, kind }) => {
                 let source = match kind {
                     superiorteams_media_engine::VideoSourceKind::Display => id
@@ -289,7 +428,122 @@ impl AppRoot {
                 Pin::new(&mut self.backend).set_meeting_video_background(choice);
             }
             MeetingViewAction::Live(_) => {}
+            MeetingViewAction::Companion(MeetingCompanionAction::SelectAddDevice) => {
+                self.join_companion_meeting(false, cx);
+            }
+            MeetingViewAction::Companion(MeetingCompanionAction::SelectTransferDevice) => {
+                self.join_companion_meeting(true, cx);
+            }
+            MeetingViewAction::Companion(MeetingCompanionAction::Cancel) => {
+                if self.pending_meeting_join.take().is_some() {
+                    Pin::new(&mut self.backend).leave_meeting();
+                }
+                self.meeting.update(cx, |view, cx| {
+                    view.set_companion_join_status(cx, false, String::new());
+                });
+                self.close_meeting_prejoin_window(cx);
+            }
         }
+    }
+
+    fn join_companion_meeting(&mut self, transfer_other_devices: bool, cx: &mut Context<Self>) {
+        if self.pending_meeting_join.is_some() {
+            return;
+        }
+        let (mode, camera_enabled, microphone_enabled) = if transfer_other_devices {
+            (
+                "computer",
+                self.meeting_camera_enabled,
+                self.meeting_microphone_enabled,
+            )
+        } else {
+            ("none", false, false)
+        };
+        let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+        let (camera_id, microphone_id, speaker_id) = if transfer_other_devices {
+            prejoin.read_with(cx, |view, _| {
+                let camera = view
+                    .camera_devices
+                    .get(view.selected_camera)
+                    .map(|device| device.id.clone());
+                let microphone = view
+                    .microphone_devices
+                    .get(view.selected_microphone)
+                    .map(|device| device.id.clone());
+                let speaker = view
+                    .speaker_devices
+                    .get(view.selected_speaker)
+                    .map(|device| device.id.clone());
+                (camera, microphone, speaker)
+            })
+        } else {
+            (None, None, None)
+        };
+        self.meeting.update(cx, |view, cx| {
+            view.set_companion_join_status(cx, true, String::new());
+        });
+        let request_id = uuid::Uuid::new_v4().to_string();
+        self.pending_meeting_join = Some(request_id.clone());
+        Pin::new(&mut self.backend).join_meeting(
+            self.meeting_join_url.clone(),
+            self.meeting_data_json.clone(),
+            mode.into(),
+            camera_enabled,
+            camera_id,
+            microphone_enabled,
+            microphone_id,
+            speaker_id,
+            transfer_other_devices,
+            request_id,
+        );
+    }
+
+    fn create_instant_meeting_for_join(
+        &mut self,
+        camera_enabled: bool,
+        microphone_enabled: bool,
+        audio_mode: AudioMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_meeting_action.is_some() {
+            crate::startup_trace::meeting_event(
+                "prejoin_flow",
+                crate::startup_trace::generation(),
+                "meeting-create-pending",
+                "phase=join_clicked outcome=ignored reason=meeting_request_in_flight",
+            );
+            let issue = crate::errors::ui_issue_json_retryable("meeting_request");
+            self.meeting.update(cx, |view, cx| {
+                view.set_prejoin_join_status(cx, false, issue);
+            });
+            return;
+        }
+        let title = self.meeting.read_with(cx, |view, cx| {
+            let prejoin = view.prejoin();
+            prejoin.read_with(cx, |prejoin, _| prejoin.meeting_title.clone())
+        });
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let operation = format!(
+            "meeting-create-{}",
+            crate::startup_trace::short_hash(&request_id)
+        );
+        crate::startup_trace::meeting_event(
+            "prejoin_flow",
+            crate::startup_trace::generation(),
+            &operation,
+            "phase=join_clicked outcome=creating_instant_meeting",
+        );
+        self.pending_meeting_action = Some(PendingMeetingAction::JoinAfterCreate {
+            camera_enabled,
+            microphone_enabled,
+            audio_mode,
+        });
+        self.meeting.update(cx, |view, cx| {
+            view.set_prejoin_join_status(cx, true, String::new());
+            view.show_prejoin(cx);
+        });
+        // The user confirmed the devices, so create the meeting before joining.
+        Pin::new(&mut self.backend).create_instant_meeting(title, request_id);
     }
 
     pub(super) fn refresh_prejoin_devices(&mut self, cx: &mut Context<Self>) {
@@ -438,8 +692,79 @@ impl AppRoot {
         }
     }
 
+    pub(super) fn open_companion_selection_window(
+        &mut self,
+        call: &crate::application::other_device_call::OtherDeviceCall,
+        cx: &mut Context<Self>,
+    ) {
+        let join_url = crate::application::other_device_call::join_url_for_other_device_call(call)
+            .unwrap_or_default();
+        let meeting_data_json =
+            crate::application::other_device_call::meeting_data_json_for_other_device_call(call);
+        let display_title = if call.title.trim().is_empty() {
+            tr(self.locale, "meeting.teamsMeetingTitle", "Reunião do Teams").to_string()
+        } else {
+            call.title.trim().to_owned()
+        };
+        self.meeting_join_url = join_url.clone();
+        self.meeting_data_json = meeting_data_json;
+        self.meeting.update(cx, |view, cx| {
+            view.set_prejoin_data(cx, display_title.clone(), join_url.clone());
+            view.set_prejoin_create_on_join(cx, false);
+            view.set_companion_data(cx, display_title.clone(), call.is_meeting);
+            view.show_companion_selection(cx);
+        });
+        let window_title = self.meeting_prejoin_title(&display_title);
+        let view = self.meeting.clone();
+
+        let display_id = self.main_window_display_id;
+        let restore_bounds = Bounds::centered(display_id, size(px(1120.), px(728.)), cx);
+        let is_builtin_display =
+            crate::ui::windowing::is_builtin_display(display_id).unwrap_or(false);
+        let window_bounds = prejoin_window_bounds(is_builtin_display, restore_bounds);
+        let mut policy = WindowChromePolicy::current();
+        policy.window_title = "Ingresso na reunião";
+        let mut options = WindowOptions {
+            display_id,
+            window_bounds: Some(window_bounds),
+            window_min_size: Some(size(px(820.), px(620.))),
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            ..Default::default()
+        };
+        options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
+        WindowRole::MeetingPrejoin.configure_options(&mut options);
+        policy.configure_window_options(&mut options);
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.title = Some(SharedString::from(window_title.clone()));
+        }
+        let close_sender = self.intent_sender.clone();
+        let owner = self.main_window.map(Into::into);
+        self.open_tracked_window(
+            WindowOpenKey::Role(WindowRole::MeetingPrejoin),
+            options,
+            move |window, cx| {
+                WindowRole::MeetingPrejoin.configure_native(window, owner, cx);
+                window.set_window_title(&window_title);
+                window.on_window_should_close(cx, move |_, _| {
+                    let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Companion(
+                        MeetingCompanionAction::Cancel,
+                    )));
+                    false
+                });
+                view
+            },
+            |root, handle, _| root.meeting_prejoin_window = handle,
+            cx,
+        );
+    }
+
     pub(super) fn close_meeting_prejoin_window(&mut self, cx: &mut Context<Self>) {
-        if self.pending_meeting_action == Some(PendingMeetingAction::Prejoin) {
+        if matches!(
+            self.pending_meeting_action,
+            Some(PendingMeetingAction::Prejoin | PendingMeetingAction::JoinAfterCreate { .. })
+        ) {
             self.pending_meeting_action = None;
         }
         self.cancel_window_open(WindowRole::MeetingPrejoin);
@@ -448,6 +773,38 @@ impl AppRoot {
                 WindowRole::release_native_window(window);
                 window.remove_window();
             });
+        }
+    }
+
+    pub(super) fn finish_meeting_prejoin(&mut self, cx: &mut Context<Self>) {
+        self.close_meeting_prejoin_window(cx);
+        if let Some(main_window) = self.main_window {
+            // Close the modal prejoin before opening live so the new window
+            // cannot inherit the disposed dialog as its parent on Linux.
+            cx.defer(move |cx| {
+                let _ = main_window.update(cx, |root, window, cx| {
+                    window.activate_window();
+                    root.open_live_meeting_window(cx);
+                });
+            });
+        } else {
+            self.open_live_meeting_window(cx);
+        }
+    }
+
+    pub(super) fn resume_prejoin_camera(&mut self, cx: &mut Context<Self>) {
+        let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
+        let (enabled, device) = prejoin.read_with(cx, |view, _| {
+            (
+                view.camera_on,
+                view.camera_devices
+                    .get(view.selected_camera)
+                    .map(|device| device.id.clone())
+                    .filter(|id| id != "default-camera"),
+            )
+        });
+        if enabled {
+            Pin::new(&mut self.backend).start_meeting_camera_preview(device);
         }
     }
 
@@ -489,6 +846,8 @@ impl AppRoot {
             move |window, cx| {
                 WindowRole::LiveMeeting.configure_native(window, owner, cx);
                 window.set_window_title(&title);
+                #[cfg(target_os = "macos")]
+                crate::ui::windowing::position_live_meeting_traffic_lights(window);
                 window.on_window_should_close(cx, move |window, _| {
                     WindowRole::release_native_window(window);
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Live(

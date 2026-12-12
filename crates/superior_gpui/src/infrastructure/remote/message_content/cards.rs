@@ -4,8 +4,8 @@ use super::{classify_image_source, classify_message_link, id_text};
 use crate::domain::message_content::{CardLink, MessageBlock, is_teams_card_attachment};
 use serde_json::Value;
 
-const MAX_CARDS: usize = 16;
-const MAX_CARD_BYTES: usize = 128 * 1024;
+pub(super) const MAX_CARDS: usize = 16;
+pub(super) const MAX_CARD_BYTES: usize = 128 * 1024;
 const MAX_CARD_NODES: usize = 128;
 const MAX_CARD_DEPTH: usize = 12;
 
@@ -40,6 +40,36 @@ impl CardAttachments {
     pub(super) fn remaining(self) -> impl Iterator<Item = MessageBlock> {
         self.0.into_iter().filter_map(|(_, card)| card)
     }
+}
+
+/// Parses card JSON embedded directly inside Teams message markup. ChatSvc can
+/// return cards in this wire shape instead of a sibling `attachments` array.
+/// Keep the original payload in the normalized attachment so persistence and
+/// later reparsing do not discard host-specific fields.
+pub(super) fn parse_inline_attachment(
+    content_type: &str,
+    payload_json: &str,
+    id: Option<&str>,
+) -> Option<(Value, MessageBlock)> {
+    if payload_json.len() > MAX_CARD_BYTES {
+        return None;
+    }
+    let mut attachment = serde_json::json!({"contentType": content_type});
+    if !is_teams_card_attachment(&attachment) {
+        return None;
+    }
+    let payload = serde_json::from_str::<Value>(payload_json.trim()).ok()?;
+    if !payload.is_object() {
+        return None;
+    }
+    attachment["content"] = payload;
+    if let Some(id) = id.filter(|id| !id.trim().is_empty() && id.len() <= 512) {
+        attachment["id"] = Value::String(id.to_owned());
+    }
+    is_teams_card_attachment(&attachment).then(|| {
+        let block = parse_card(&attachment);
+        (attachment, block)
+    })
 }
 
 fn parse_card(attachment: &Value) -> MessageBlock {
@@ -381,5 +411,174 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].label, "Abrir formulário");
         assert_eq!(actions[0].url, "https://example.com/form");
+    }
+
+    #[test]
+    fn inline_adaptive_card_is_renderable_and_its_payload_survives_persistence() {
+        let payload = serde_json::json!({
+            "type": "AdaptiveCard",
+            "version": "1.4",
+            "futureHostProperty": {"retained": true},
+            "body": [
+                {"type": "TextBlock", "text": "[ERRATA] Conversa Franca", "weight": "Bolder", "size": "Large", "wrap": true},
+                {"type": "TextBlock", "text": "Primeiro parágrafo.", "wrap": true},
+                {"type": "TextBlock", "text": "Segundo parágrafo.\n\nNos vemos na live!", "wrap": true}
+            ],
+            "actions": [
+                {"type": "Action.OpenUrl", "title": "Mande aqui sua pergunta", "url": "https://example.com/form"}
+            ]
+        });
+        let html = format!(
+            "<attachment contenttype=\"application/vnd.microsoft.card.adaptive\">{}</attachment>",
+            payload
+        );
+
+        let parsed = super::super::parse_message_content(&html, Vec::new(), Vec::new());
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0]["content"], payload);
+        assert_eq!(
+            parsed.attachments[0]["content"]["futureHostProperty"]["retained"],
+            true
+        );
+        assert_eq!(parsed.blocks.len(), 1);
+        let Some(MessageBlock::Card {
+            title,
+            blocks,
+            actions,
+        }) = parsed.blocks.first()
+        else {
+            panic!("expected the inline Adaptive Card to become a card block");
+        };
+        assert_eq!(title, "[ERRATA] Conversa Franca");
+        let body_text = blocks
+            .iter()
+            .filter_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(body_text.contains("Primeiro parágrafo."));
+        assert!(body_text.contains("Segundo parágrafo."));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].label, "Mande aqui sua pergunta");
+
+        let parsed_text_message = super::super::parse_message_text(html, Vec::new(), Vec::new());
+        assert!(matches!(
+            parsed_text_message.blocks.first(),
+            Some(MessageBlock::Card { title, .. }) if title == "[ERRATA] Conversa Franca"
+        ));
+        assert!(!parsed_text_message.card_attachment_pending);
+        assert_eq!(parsed_text_message.attachments[0]["content"], payload);
+
+        let encoded = serde_json::to_string(&parsed).expect("message should persist as JSON");
+        let mut restored: crate::domain::message_content::MessageContent =
+            serde_json::from_str(&encoded).expect("persisted message should deserialize");
+        restored.blocks.clear();
+        super::super::recover_card_blocks(&mut restored);
+        assert!(
+            matches!(restored.blocks.first(), Some(MessageBlock::Card { title, .. }) if title == "[ERRATA] Conversa Franca")
+        );
+        assert_eq!(restored.attachments[0]["content"], payload);
+    }
+
+    #[test]
+    fn teams_web_v1_card_preserves_its_authenticated_image_and_action() {
+        // Sanitized structure captured from the live Teams Web Adaptive Card:
+        // two TextBlocks, an asyncgw `imgo` Image, and an OpenUrl action.
+        let image_url =
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo";
+        let attachment = serde_json::json!({
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": {
+                "type": "AdaptiveCard",
+                "version": "1.0",
+                "body": [
+                    {
+                        "type": "TextBlock",
+                        "text": "[ERRATA] Título do comunicado",
+                        "size": "extraLarge",
+                        "weight": "bolder",
+                        "wrap": true,
+                        "separator": true
+                    },
+                    {
+                        "type": "TextBlock",
+                        "text": "Corpo do comunicado com parágrafos preservados.",
+                        "wrap": true
+                    },
+                    {"type": "Image", "url": image_url, "altText": "Imagem do comunicado"}
+                ],
+                "actions": [
+                    {
+                        "type": "Action.OpenUrl",
+                        "title": "Abrir comunicado",
+                        "url": "https://example.com/notice"
+                    }
+                ]
+            }
+        });
+
+        let mut content = super::super::parse_message_content(
+            "[ERRATA] Título do comunicado[ERRATA] Título do comunicado",
+            vec![attachment.clone()],
+            Vec::new(),
+        );
+        assert_eq!(content.attachments, vec![attachment]);
+        assert!(matches!(
+            content.blocks.first(),
+            Some(MessageBlock::Card { title, blocks, actions })
+                if title == "[ERRATA] Título do comunicado"
+                    && blocks.iter().any(|block| matches!(
+                        block,
+                        MessageBlock::Image {
+                            source: crate::domain::message_content::ImageSource::Teams { url },
+                            alt,
+                            ..
+                        } if url == image_url && alt == "Imagem do comunicado"
+                    ))
+                    && actions.iter().any(|action| action.label == "Abrir comunicado")
+        ));
+
+        let stored = serde_json::to_string(&content).expect("content serializes");
+        content = serde_json::from_str(&stored).expect("content round-trips");
+        content.blocks.clear();
+        super::super::recover_card_blocks(&mut content);
+        assert!(matches!(
+            content.blocks.first(),
+            Some(MessageBlock::Card { blocks, .. })
+                if blocks.iter().any(|block| matches!(
+                    block,
+                    MessageBlock::Image {
+                        source: crate::domain::message_content::ImageSource::Teams { url },
+                        ..
+                    } if url == image_url
+                ))
+        ));
+    }
+
+    #[test]
+    fn inline_card_wrapper_uses_data_contenttype_and_rejects_non_card_payloads() {
+        let html = r#"<section data-contenttype="application/vnd.microsoft.card.adaptive">{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Aviso"}]}</section>"#;
+        let parsed = super::super::parse_message_content(html, Vec::new(), Vec::new());
+        assert!(matches!(
+            parsed.blocks.first(),
+            Some(MessageBlock::Card { blocks, .. })
+                if blocks.iter().any(|block| matches!(block, MessageBlock::Text { text } if text == "Aviso"))
+        ));
+        assert_eq!(
+            parsed.attachments[0]["contentType"],
+            "application/vnd.microsoft.card.adaptive"
+        );
+
+        let not_a_card =
+            r#"<attachment contenttype="text/plain">{"type":"AdaptiveCard"}</attachment>"#;
+        let plain = super::super::parse_message_content(not_a_card, Vec::new(), Vec::new());
+        assert!(plain.attachments.is_empty());
+        assert!(
+            !plain
+                .blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::Card { .. }))
+        );
     }
 }

@@ -170,6 +170,15 @@ impl Render for AppRoot {
                 }
                 root.child(div().h(px(44.)).w_full().child(self.top_bar.clone()))
                     .child(div().h(px(1.)).w_full().bg(rgb(self.theme.line)))
+                    .when(self.teams_connectivity_banner_visible, |element| {
+                        element.child(self.render_teams_connectivity_banner())
+                    })
+                    .when(self.reauth_required, |element| {
+                        element.child(self.render_reauth_banner(cx))
+                    })
+                    .when(self.active_other_device_call.is_some(), |element| {
+                        element.child(self.render_other_device_call_banner(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -444,5 +453,326 @@ impl AppRoot {
             self.open_live_meeting_window(cx);
         }
         cx.notify();
+    }
+
+    fn render_teams_connectivity_banner(&self) -> gpui::AnyElement {
+        let high_contrast = matches!(self.theme.variant, ThemeVariant::HighContrast);
+        let (background, border, icon, text, link, link_hover) = if high_contrast {
+            (
+                self.theme.background,
+                self.theme.text,
+                self.theme.text,
+                self.theme.text,
+                self.theme.brand_bright,
+                self.theme.brand_bright,
+            )
+        } else if self.theme.is_dark {
+            (0x4b1f00, 0xf7630c, 0xffb900, 0xf5f5f5, 0xb4b6ff, 0xd0d1ff)
+        } else {
+            (0xfff4ce, 0xf7630c, 0x8a5200, 0x242424, 0x4f52b2, 0x3d4094)
+        };
+        let (prefix, link_label) = match self.locale.resolved() {
+            Locale::PtBr => (
+                "Algo deu errado ao se conectar ao Teams. Reconecte-se para continuar a conversa. Para obter mais opções, visite nossa ",
+                "página de conectividade",
+            ),
+            Locale::EnUs => (
+                "Something went wrong connecting to Teams. Reconnect to continue the conversation. For more options, visit our ",
+                "connectivity page",
+            ),
+            Locale::Es => (
+                "Se produjo un error al conectarse a Teams. Vuelve a conectarte para continuar la conversación. Para obtener más opciones, visita nuestra ",
+                "página de conectividad",
+            ),
+            Locale::Fr => (
+                "Une erreur s’est produite lors de la connexion à Teams. Reconnectez-vous pour poursuivre la conversation. Pour plus d’options, consultez notre ",
+                "page de connectivité",
+            ),
+            Locale::System => unreachable!("resolved locale cannot be System"),
+        };
+
+        div()
+            .id("teams-connectivity-banner")
+            .w_full()
+            .min_h(px(32.))
+            .px(px(12.))
+            .py(px(5.))
+            .bg(rgb(background))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(border))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::ui::assets::tinted_fluent_icon(
+                "Alert24Regular",
+                icon,
+                18.,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(3.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(text))
+                    .child(prefix)
+                    .child(
+                        div()
+                            .id("teams-connectivity-page-link")
+                            .cursor_pointer()
+                            .text_color(rgb(link))
+                            .underline()
+                            .hover(|style| style.text_color(rgb(link_hover)))
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://connectivity.office.com/res/");
+                            })
+                            .child(link_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_reauth_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let high_contrast = matches!(self.theme.variant, ThemeVariant::HighContrast);
+        let (
+            bg,
+            border,
+            icon_color,
+            text_color,
+            link_color,
+            link_hover,
+            btn_bg,
+            btn_hover,
+            btn_border,
+            btn_text,
+        ) = if high_contrast {
+            (
+                self.theme.background,
+                self.theme.text,
+                self.theme.text,
+                self.theme.text,
+                self.theme.brand_bright,
+                self.theme.brand_bright,
+                self.theme.background,
+                self.theme.surface2,
+                self.theme.text,
+                self.theme.text,
+            )
+        } else if self.theme.is_dark {
+            (
+                0x3b0509, 0xc50f1f, 0xdc626d, 0xffffff, 0x7f85f5, 0x9299f7, 0x292929, 0x383838,
+                0x666666, 0xffffff,
+            )
+        } else {
+            (
+                0xfdf3f4, 0xeeacb2, 0xb10e1c, 0x242424, 0x4f52b2, 0x3d4094, 0xffffff, 0xf5f5f5,
+                0xd1d1d1, 0x242424,
+            )
+        };
+
+        let message = tr(
+            self.locale,
+            "auth.signInRequiredBanner",
+            "Precisamos que você entre novamente. Isso pode ser uma solicitação do seu departamento de TI ou do Teams, ou o resultado de uma atualização de senha.",
+        );
+        let learn_more = tr(
+            self.locale,
+            "auth.signInLearnMore",
+            "Saiba mais sobre solicitações de entrada",
+        );
+        let cta = tr(self.locale, "auth.signInRequiredCta", "Entrar");
+        let in_progress = self.reauth_in_progress;
+
+        div()
+            .id("auth-sign-in-required-banner")
+            .w_full()
+            .min_h(px(36.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(rgb(bg))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(border))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::ui::assets::diamond_dismiss_filled_icon(
+                icon_color, 18.,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(4.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(text_color))
+                    .child(message)
+                    .child(
+                        div()
+                            .id("auth-sign-in-required-learn-more")
+                            .cursor_pointer()
+                            .text_color(rgb(link_color))
+                            .underline()
+                            .hover(|style| style.text_color(rgb(link_hover)))
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://aka.ms/authlearnmore");
+                            })
+                            .child(learn_more),
+                    ),
+            )
+            .child(
+                div()
+                    .id("auth-sign-in-required-cta")
+                    .flex_none()
+                    .h(px(24.))
+                    .min_w(px(58.))
+                    .px(px(12.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(btn_border))
+                    .bg(rgb(btn_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(btn_text))
+                    .when(in_progress, |el| el.opacity(0.65))
+                    .when(!in_progress, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(btn_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.intent_sender.send(AppIntent::Authentication(
+                                    AuthenticationIntent::Reauthenticate,
+                                ));
+                                cx.notify();
+                            }))
+                    })
+                    .child(cta),
+            )
+            .into_any_element()
+    }
+
+    fn render_other_device_call_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(call) = self.active_other_device_call.as_ref() else {
+            return div().size_0().into_any_element();
+        };
+        let bg = self.theme.color_rgb("otherDeviceCallBannerBackground");
+        let border = self.theme.color_rgb("otherDeviceCallBannerBorder");
+        let foreground = self.theme.color_rgb("otherDeviceCallBannerForeground");
+        let button_background = self.theme.color_rgb("otherDeviceCallButtonBackground");
+        let button_hover = self.theme.color_rgb("otherDeviceCallButtonHoverBackground");
+        let button_border = self.theme.color_rgb("otherDeviceCallButtonBorder");
+        let button_foreground = self.theme.color_rgb("otherDeviceCallButtonForeground");
+        let dismiss_foreground = self.theme.color_rgb("otherDeviceCallDismissForeground");
+        let dismiss_hover = self
+            .theme
+            .color_rgb("otherDeviceCallDismissHoverBackground");
+        let banner_font = crate::ui::theme::other_device_call_banner_font();
+
+        let trimmed_title = call.title.trim();
+        let message = if trimmed_title.is_empty() {
+            tr(
+                self.locale,
+                "meeting.otherDeviceBannerNoTitle",
+                "Você está em uma chamada em outro dispositivo. Quer entrar neste?",
+            )
+            .to_string()
+        } else {
+            tr(
+                self.locale,
+                "meeting.otherDeviceBannerWithTitle",
+                "Você está no {title} em outro dispositivo. Quer entrar neste?",
+            )
+            .replace("{title}", trimmed_title)
+        };
+        let join_label = tr(
+            self.locale,
+            "meeting.otherDeviceJoinAction",
+            "Ingressar na chamada",
+        );
+
+        div()
+            .id("other-device-call-banner")
+            .w_full()
+            .min_h(px(36.))
+            .px(px(12.))
+            .bg(rgb(bg))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(border))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::ui::assets::phone_desktop_add_icon(foreground, 20.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .font(banner_font.clone())
+                    .text_size(px(13.8))
+                    .line_height(px(18.))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(rgb(foreground))
+                    .child(message),
+            )
+            .child(
+                div()
+                    .id("other-device-call-join-btn")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(button_border))
+                    .bg(rgb(button_background))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font(banner_font.clone())
+                    .text_size(px(11.8))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(rgb(button_foreground))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(button_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(call) = this.active_other_device_call.clone() {
+                            this.open_companion_selection_window(&call, cx);
+                        }
+                    }))
+                    .child(join_label),
+            )
+            .child(
+                div()
+                    .id("other-device-call-dismiss-btn")
+                    .flex_none()
+                    .size(px(30.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(dismiss_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(call) = this.active_other_device_call.take() {
+                            Pin::new(&mut this.backend).dismiss_other_device_call(call.call_id);
+                            cx.notify();
+                        }
+                    }))
+                    .child(crate::ui::assets::dismiss_regular_icon(
+                        dismiss_foreground,
+                        16.,
+                    )),
+            )
+            .into_any_element()
     }
 }

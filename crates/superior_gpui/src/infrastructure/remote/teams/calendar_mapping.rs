@@ -39,16 +39,29 @@ pub(super) fn teams_calendar_event(value: &Value) -> Option<CalendarEvent> {
     };
     let join_url = text("skypeTeamsMeetingUrl")
         .or_else(|| text("joinUrl"))
+        .or_else(|| {
+            value
+                .pointer("/onlineMeeting/joinUrl")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| text("onlineMeetingUrl"))
         .map(str::to_owned);
-    let thread_id = text("threadId").map(str::to_owned).or_else(|| {
-        let data = value.get("skypeTeamsData").and_then(|data| {
-            data.as_object().map(|_| data.clone()).or_else(|| {
-                data.as_str()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            })
-        })?;
-        data.get("cid")?.as_str().map(str::to_owned)
-    });
+    let thread_id = text("threadId")
+        .map(str::to_owned)
+        .or_else(|| {
+            let data = value.get("skypeTeamsData").and_then(|data| {
+                data.as_object().map(|_| data.clone()).or_else(|| {
+                    data.as_str()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                })
+            })?;
+            data.get("cid")?.as_str().map(str::to_owned)
+        })
+        .or_else(|| {
+            join_url
+                .as_deref()
+                .and_then(extract_thread_id_from_join_url)
+        });
     let description = text("bodyPreview")
         .map(str::to_owned)
         .or_else(|| text("bodyContent").map(strip_calendar_html));
@@ -141,12 +154,9 @@ pub(super) fn graph_calendar_event(value: Value) -> Option<CalendarEvent> {
     let ends_at = date_time("end")?;
     let online_url = value
         .pointer("/onlineMeeting/joinUrl")
+        .or_else(|| value.get("onlineMeetingUrl"))
         .and_then(Value::as_str)
-        .filter(|url| {
-            url.starts_with("https://")
-                && (url.contains("teams.microsoft.com/") || url.contains("teams.cloud.microsoft/"))
-        })
-        .map(str::to_owned);
+        .and_then(super::meeting::validated_teams_join_url);
     let thread_id = online_url
         .as_deref()
         .and_then(extract_thread_id_from_join_url);

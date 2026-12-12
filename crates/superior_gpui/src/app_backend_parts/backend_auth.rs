@@ -35,6 +35,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
     let active_incoming_ring = this.rust().active_incoming_ring.clone();
     let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
     let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
+    let other_device_call_tracker = this.rust().other_device_call_tracker.clone();
     let startup_generation = this.rust().startup_generation.clone();
     let calendar_generation = this.rust().calendar_generation.clone();
     let expected_generation = startup_generation
@@ -65,6 +66,25 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
         this.set_auth_error_code(1);
         return;
     };
+    if !this.rust().reauth_watcher_started {
+        this.as_mut().rust_mut().reauth_watcher_started = true;
+        let mut reauth_rx = auth.subscribe_reauth();
+        let reauth_dispatcher = ui_dispatcher.clone();
+        runtime.spawn(async move {
+            let initial = *reauth_rx.borrow_and_update();
+            if initial {
+                let _ = reauth_dispatcher.queue(move |mut object| {
+                    object.as_mut().set_reauth_required(true);
+                });
+            }
+            while reauth_rx.changed().await.is_ok() {
+                let required = *reauth_rx.borrow_and_update();
+                let _ = reauth_dispatcher.queue(move |mut object| {
+                    object.as_mut().set_reauth_required(required);
+                });
+            }
+        });
+    }
     runtime.spawn(async move {
         crate::startup_trace::event(
             "session_restore_started",
@@ -231,6 +251,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 database: calendar_database.clone(),
                 reminder_notify: calendar_reminder_notify,
                 activity_feed_snapshot,
+                other_device_call_tracker,
             };
             refresh_catalog_in_background(
                 auth.clone(),
@@ -301,6 +322,7 @@ pub(super) fn sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                 Err(error) => {
                     eprintln!("[auth] could not begin Microsoft sign-in: {error}");
                     object.as_mut().set_incoming_call_json(String::new());
+                    object.as_mut().set_other_device_call_json(String::new());
                     object.as_mut().set_live_meetings_json(String::from("[]"));
                     object.as_mut().set_auth_url(String::from(""));
                     object
@@ -313,8 +335,47 @@ pub(super) fn sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
     });
 }
 
+/// Starts an interactive reauthentication prompt while keeping the main
+/// workspace open behind it (matching Teams' "Entrar" banner button).
+pub(super) fn reauthenticate(mut this: Pin<&mut backend_model::AppBackend>) {
+    if *this.busy() || *this.reauth_in_progress() || this.rust().auth_state != AUTHENTICATED {
+        return;
+    }
+    this.as_mut().set_reauth_in_progress(true);
+    this.as_mut().set_auth_error_code(0);
+    let auth = this.rust().auth.clone();
+    let teams_media_token_cache = this.rust().teams_media_token_cache.clone();
+    let ui_dispatcher = this.ui_dispatcher();
+    let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        this.as_mut().set_reauth_in_progress(false);
+        return;
+    };
+    runtime.spawn(async move {
+        teams_media_token_cache.clear().await;
+        let result = auth.begin_reauthenticate().await;
+        let _ = ui_dispatcher.queue(move |mut object| match result {
+            Ok(login) => {
+                object
+                    .as_mut()
+                    .set_auth_url(String::from(login.authorize_url));
+            }
+            Err(error) => {
+                eprintln!("[auth] could not begin Microsoft reauthentication: {error}");
+                object.as_mut().set_reauth_in_progress(false);
+                object.as_mut().set_auth_url(String::from(""));
+            }
+        });
+    });
+}
+
 pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, callback: String) {
     if *this.busy() {
+        return;
+    }
+    let is_in_session_reauth =
+        this.rust().auth_state == AUTHENTICATED && *this.reauth_in_progress();
+    if is_in_session_reauth {
+        complete_in_session_reauth(this, callback);
         return;
     }
     this.rust()
@@ -340,6 +401,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
     let active_incoming_ring = this.rust().active_incoming_ring.clone();
     let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
     let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
+    let other_device_call_tracker = this.rust().other_device_call_tracker.clone();
     let startup_generation = this.rust().startup_generation.clone();
     let calendar_generation = this.rust().calendar_generation.clone();
     let expected_generation = startup_generation
@@ -505,6 +567,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
                 database: calendar_database.clone(),
                 reminder_notify: calendar_reminder_notify,
                 activity_feed_snapshot,
+                other_device_call_tracker,
             };
             refresh_catalog_in_background(
                 auth.clone(),
@@ -529,12 +592,130 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>, ca
 
 pub(super) fn cancel_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
     this.as_mut().set_auth_url(String::from(""));
+    this.as_mut().set_reauth_in_progress(false);
+    this.as_mut().set_busy(false);
     let auth = this.rust().auth.clone();
     if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
         runtime.spawn(async move {
             auth.cancel_sign_in().await;
         });
     }
+}
+
+fn complete_in_session_reauth(mut this: Pin<&mut backend_model::AppBackend>, callback: String) {
+    this.as_mut().set_auth_url(String::from(""));
+    let auth = this.rust().auth.clone();
+    let teams_media_token_cache = this.rust().teams_media_token_cache.clone();
+    let database_slot = this.rust().database.clone();
+    let engine_slot = this.rust().message_engine.clone();
+    let user_id_slot = this.rust().current_user_id.clone();
+    let selected_chat_id_state = this.rust().selected_chat_id_state.clone();
+    let selection_generation = this.rust().selection_generation.clone();
+    let background_sync_abort = this.rust().background_chat_sync_abort.clone();
+    let realtime_stop = this.rust().realtime_stop.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this.rust().realtime_hub.clone();
+    let presence_manager = this.rust().presence_manager.clone();
+    let active_incoming_ring = this.rust().active_incoming_ring.clone();
+    let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
+    let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
+    let other_device_call_tracker = this.rust().other_device_call_tracker.clone();
+    let startup_generation = this.rust().startup_generation.clone();
+    let calendar_generation = this.rust().calendar_generation.clone();
+    let expected_generation = startup_generation.load(Ordering::Acquire);
+    let startup_data = StartupData::with_caches(
+        auth.clone(),
+        teams_media_token_cache.clone(),
+        authz_cache.clone(),
+    );
+    let ui_dispatcher = this.ui_dispatcher();
+    let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        this.as_mut().set_reauth_in_progress(false);
+        return;
+    };
+    runtime.spawn(async move {
+        teams_media_token_cache.clear().await;
+        authz_cache.clear().await;
+        let result = auth.complete_sign_in(&callback).await;
+        match result {
+            Ok(()) => {
+                if let Some(previous) = realtime_stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = previous.send(true);
+                }
+                if let Some(previous) = background_sync_abort
+                    .lock()
+                    .expect("background chat sync abort lock")
+                    .take()
+                {
+                    previous.abort();
+                }
+                let engine = engine_slot.lock().await.clone();
+                let database = database_slot.lock().await.clone();
+                let user_id = user_id_slot.lock().await.clone().unwrap_or_default();
+                let selected_chat_id = selected_chat_id_state
+                    .read()
+                    .map(|value| value.clone())
+                    .unwrap_or_default();
+                let _ = ui_dispatcher.queue(move |mut object| {
+                    object.as_mut().set_reauth_in_progress(false);
+                    object.as_mut().set_reauth_required(false);
+                    object.as_mut().set_auth_url(String::from(""));
+                    object.as_mut().set_auth_error_code(0);
+                    object.as_mut().set_startup_error(String::from(""));
+                });
+                if let Some(engine) = engine {
+                    let presence_ids = engine
+                        .list_cached_chats()
+                        .await
+                        .map(|page| crate::startup_data::chat_presence_ids(&page.items))
+                        .unwrap_or_default();
+                    let realtime_ctx = RealtimeRuntimeContext {
+                        authz_cache,
+                        realtime_hub,
+                        presence_manager,
+                        active_incoming_ring,
+                        startup_data: startup_data.clone(),
+                        database: database.clone(),
+                        reminder_notify: calendar_reminder_notify,
+                        activity_feed_snapshot,
+                        other_device_call_tracker,
+                    };
+                    refresh_catalog_in_background(
+                        auth,
+                        engine,
+                        startup_data,
+                        database,
+                        ui_dispatcher,
+                        startup_generation,
+                        expected_generation,
+                        calendar_generation,
+                        selected_chat_id_state,
+                        selection_generation,
+                        background_sync_abort,
+                        realtime_stop,
+                        realtime_ctx,
+                        StartupPlan {
+                            initial_presence_ids: presence_ids,
+                            user_id,
+                            selected_chat_id,
+                        },
+                    )
+                    .await;
+                }
+            }
+            Err(error) => {
+                eprintln!("[auth] in-session reauthentication failed: {error}");
+                let _ = ui_dispatcher.queue(move |mut object| {
+                    object.as_mut().set_reauth_in_progress(false);
+                    object.as_mut().set_auth_url(String::from(""));
+                });
+            }
+        }
+    });
 }
 
 pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
@@ -590,6 +771,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
     let active_incoming_ring = this.rust().active_incoming_ring.clone();
     let calendar_reminder_notify = this.rust().calendar_reminder_notify.clone();
     let activity_feed_snapshot = this.rust().activity_feed_snapshot.clone();
+    let other_device_call_tracker = this.rust().other_device_call_tracker.clone();
     this.rust()
         .selection_generation
         .fetch_add(1, Ordering::AcqRel);
@@ -650,6 +832,8 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 crate::application::presence_manager::PresenceManager::new();
             *active_incoming_ring.lock().await = None;
+            *other_device_call_tracker.lock().await =
+                crate::application::other_device_call::OtherDeviceCallTracker::new();
             *activity_feed_snapshot.lock().await =
                 crate::application::activity_badge::ActivityFeedSnapshot::default();
             authz_cache.clear().await;
@@ -679,6 +863,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 database,
                 reminder_notify: calendar_reminder_notify,
                 activity_feed_snapshot,
+                other_device_call_tracker,
             };
             start_realtime_listener(
                 auth.clone(),
@@ -754,8 +939,11 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                     object.as_mut().set_auth_state(AUTH_ANONYMOUS);
                     object.as_mut().set_auth_error_code(0);
                     object.as_mut().set_incoming_call_json(String::new());
+                    object.as_mut().set_other_device_call_json(String::new());
                     object.as_mut().set_live_meetings_json(String::from("[]"));
                     object.as_mut().set_auth_url(String::from(""));
+                    object.as_mut().set_reauth_required(false);
+                    object.as_mut().set_reauth_in_progress(false);
                 }
                 Err(error) => {
                     object.as_mut().set_auth_error_code(auth_error_code(&error));

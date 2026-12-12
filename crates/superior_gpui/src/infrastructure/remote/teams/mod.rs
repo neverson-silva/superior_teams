@@ -39,8 +39,9 @@ use crate::{
     errors::AppError,
     infrastructure::local::database::Database,
     infrastructure::remote::message_content::{
-        graph_hosted_image_reference, is_custom_emoji_image_url, is_teams_cdn_image_url,
-        parse_message_content, parse_message_text, plain_text_with_inline_emoji,
+        graph_hosted_image_reference, is_custom_emoji_image_url, is_teams_asyncgw_card_image_url,
+        is_teams_asyncgw_urlp_image_url, is_teams_cdn_image_url, parse_message_content,
+        parse_message_text, plain_text_with_inline_emoji,
     },
 };
 

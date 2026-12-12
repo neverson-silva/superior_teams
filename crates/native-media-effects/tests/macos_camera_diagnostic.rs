@@ -18,7 +18,12 @@ use native_media_effects::{
 use superiorteams_media_engine::{
     NativeMediaEngine, VideoCaptureRequest, VideoPreviewFrame, VideoPreviewPixelFormat,
     VideoProcessor, VideoSourceId,
-    core::frame::{PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout},
+    core::{
+        clock::TimestampClockDomain,
+        frame::{
+            Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
+        },
+    },
 };
 
 /// Local camera capture for visual QA. Nothing is written unless the caller
@@ -198,6 +203,65 @@ fn macos_camera_background_blur_capture_and_timing() {
         output_dir.display(),
     );
     assert!(p95 > 0);
+}
+
+/// Replays a saved camera frame and mask without requesting camera access.
+#[test]
+#[ignore = "requires saved local frame_29_original.png and frame_29_balanced_mask_raw.png"]
+fn macos_saved_frame_mask_refinement_trial() {
+    let dir = std::env::var_os("SUPERIOR_VIDEO_DIAGNOSTIC_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("set SUPERIOR_VIDEO_DIAGNOSTIC_DIR to a diagnostics directory");
+    let image = image::open(dir.join("frame_29_original.png"))
+        .expect("open saved source frame")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = VideoFrame::from_cpu(
+        VideoFrameMetadata {
+            sequence: 29,
+            timestamp_ns: 1,
+            clock_domain: TimestampClockDomain::SystemMonotonic,
+            format: VideoFormat {
+                pixel_format: PixelFormat::Bgra8,
+                width,
+                height,
+                planes: vec![VideoPlaneLayout {
+                    offset: Some(0),
+                    row_stride: width as usize * 4,
+                    rows: height as usize,
+                }],
+                colorimetry: Colorimetry::default(),
+                bit_depth: 8,
+            },
+        },
+        Arc::<[u8]>::from(bgra),
+    )
+    .expect("construct saved source frame");
+    let gray = image::open(dir.join("frame_29_balanced_mask_raw.png"))
+        .expect("open saved raw mask")
+        .to_luma8();
+    let (mask_width, mask_height) = gray.dimensions();
+    let mask = SegmentationMask {
+        width: mask_width,
+        height: mask_height,
+        timestamp_ns: 1,
+        data: gray.into_raw(),
+    };
+    let mut compositor = WgpuVideoCompositor::new();
+    let config = VideoEffectsConfig {
+        background: BackgroundMode::Blur(BlurIntensity::Medium),
+        ..VideoEffectsConfig::default()
+    };
+    let output = compositor
+        .compose(frame, Some(&mask), &config)
+        .expect("replay saved mask through compositor");
+    save_bgra_frame(&dir, "frame_29_refinement_trial.png", &output)
+        .expect("save refinement trial output");
+    eprintln!("[REFINEMENT TRIAL] gpu={:?}", compositor.diagnostics());
 }
 
 fn make_bgra_frame(preview: &VideoPreviewFrame, native: &VideoFrameMetadata) -> VideoFrame {

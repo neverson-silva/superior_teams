@@ -18,6 +18,29 @@ pub fn application_ui_font() -> gpui::Font {
     font
 }
 
+/// Match the Teams system banner metrics without changing the app-wide font.
+/// Teams uses Segoe UI in its Windows client; macOS has no native Segoe UI, so
+/// use the installed Avenir Next face; its regular stroke density is closer to
+/// the Teams reference than PT Sans Caption while staying within its measured
+/// text width and height range.
+pub fn other_device_call_banner_font() -> gpui::Font {
+    let family = if cfg!(target_os = "macos") {
+        "Avenir Next"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI"
+    } else {
+        ".SystemUIFont"
+    };
+    let mut font = gpui::font(family);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        ["Segoe UI", "Arial", ".SystemUIFont"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    ));
+    font
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeVariant {
     Dark,
@@ -296,6 +319,152 @@ impl Theme {
     pub fn color_rgb(&self, name: &str) -> u32 {
         packed_rgb(self.token_rgba(name))
     }
+
+    /// Bot and rich-card message bubbles use the Teams dark card surface.
+    /// Keep regular messages, light mode, and high-contrast themes on their
+    /// existing semantic tokens.
+    pub fn message_bubble_background_rgb(&self, outgoing: bool, rich_content: bool) -> u32 {
+        if rich_content && self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x333333
+        } else {
+            self.color_rgb(if outgoing {
+                "messageOutgoing"
+            } else {
+                "messageIncoming"
+            })
+        }
+    }
+
+    /// Surface inside an Adaptive Card or another rich card.
+    pub fn rich_card_background_rgb(&self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x333333
+        } else {
+            self.color_rgb("surface2")
+        }
+    }
+
+    pub fn rich_card_action_background_rgb(&self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x292929
+        } else {
+            self.color_rgb("surface2")
+        }
+    }
+
+    pub fn rich_card_action_hover_background_rgb(&self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x3d3d3d
+        } else {
+            self.color_rgb("surface3")
+        }
+    }
+
+    pub fn rich_card_action_border_rgb(&self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x292929
+        } else {
+            self.line
+        }
+    }
+
+    pub fn rich_card_action_text_rgb(&self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0xffffff
+        } else {
+            self.text
+        }
+    }
+
+    /// Semantic colors for the live meeting chrome, kept here so the exact
+    /// reference palette is not duplicated across meeting elements.
+    pub const fn meeting_titlebar_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            0x0a0a0a
+        } else {
+            0xf5f5f5
+        }
+    }
+
+    /// Title surface for scheduled-meeting chats, matching the Teams dark
+    /// conversation header while preserving light and high-contrast themes.
+    pub const fn meeting_chat_header_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            0x2f2f4a
+        } else {
+            self.surface
+        }
+    }
+
+    pub const fn meeting_toolbar_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            0x292929
+        } else if matches!(self.variant, ThemeVariant::Classic) {
+            0xe8e8e8
+        } else {
+            0xf2f2f2
+        }
+    }
+
+    pub const fn meeting_content_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            if matches!(self.variant, ThemeVariant::Classic) {
+                0x1b1b1b
+            } else {
+                0x1f1f1f
+            }
+        } else {
+            0xf7f7f7
+        }
+    }
+
+    pub const fn meeting_toolbar_divider(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0xffffff } else { 0x000000 }
+        } else if self.is_dark {
+            0x454545
+        } else {
+            0xd5d3d4
+        }
+    }
+
+    pub const fn meeting_primary_text(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0xffffff } else { 0x000000 }
+        } else if self.is_dark {
+            0xf5f5f5
+        } else {
+            0x1f1f1f
+        }
+    }
+
+    pub const fn meeting_speaking_border(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.brand
+        } else if self.is_dark {
+            0x8587ed
+        } else {
+            0x5356bb
+        }
+    }
+
+    pub const fn meeting_control_hover(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x303030 } else { 0xe8e8e8 }
+        } else if self.is_dark {
+            0x383838
+        } else {
+            0xe8e8e8
+        }
+    }
 }
 
 fn packed_rgb(rgba: u32) -> u32 {
@@ -319,4 +488,59 @@ fn color_catalog() -> &'static serde_json::Value {
         serde_json::from_str(include_str!("../../assets/theme-colors.json"))
             .expect("the converted Qt theme tokens must be valid JSON")
     })
+}
+
+#[cfg(test)]
+mod message_background_tests {
+    use super::{Theme, ThemeVariant};
+
+    #[test]
+    fn dark_bot_and_rich_card_surfaces_use_333333() {
+        let theme = Theme::dark();
+
+        assert_eq!(theme.message_bubble_background_rgb(false, true), 0x333333);
+        assert_eq!(theme.rich_card_background_rgb(), 0x333333);
+        assert_ne!(theme.message_bubble_background_rgb(false, false), 0x333333);
+    }
+
+    #[test]
+    fn light_and_high_contrast_keep_their_accessible_theme_surfaces() {
+        let light = Theme::from_variant(ThemeVariant::Light);
+        assert_eq!(
+            light.message_bubble_background_rgb(false, true),
+            light.color_rgb("messageIncoming")
+        );
+        assert_eq!(
+            light.rich_card_background_rgb(),
+            light.color_rgb("surface2")
+        );
+
+        let high_contrast = Theme::from_variant(ThemeVariant::HighContrast);
+        assert_eq!(
+            high_contrast.message_bubble_background_rgb(false, true),
+            high_contrast.color_rgb("messageIncoming")
+        );
+        assert_eq!(
+            high_contrast.rich_card_background_rgb(),
+            high_contrast.color_rgb("surface2")
+        );
+    }
+}
+
+#[cfg(test)]
+mod meeting_speaking_token_tests {
+    use super::{Theme, ThemeVariant};
+
+    #[test]
+    fn speaking_border_uses_meeting_color_and_respects_high_contrast() {
+        assert_eq!(Theme::dark().meeting_speaking_border(), 0x8587ed);
+        assert_eq!(
+            Theme::from_variant(ThemeVariant::HighContrast).meeting_speaking_border(),
+            Theme::from_variant(ThemeVariant::HighContrast).brand
+        );
+        assert_ne!(
+            Theme::from_variant(ThemeVariant::Light).meeting_speaking_border(),
+            Theme::from_variant(ThemeVariant::Light).line
+        );
+    }
 }

@@ -399,10 +399,14 @@ impl Database {
             let sql = conversation_select_sql(
                 "WHERE c.id=?1 AND c.chat_type NOT IN ('channel','pending')",
             );
-            connection
+            let mut conversation = connection
                 .query_row(&sql, [chat_id], conversation_from_row)
                 .optional()
-                .map_err(AppError::from)
+                .map_err(AppError::from)?;
+            if let Some(conversation) = &mut conversation {
+                super::recover_direct_application_title(connection, conversation)?;
+            }
+            Ok(conversation)
         })
         .await
     }
@@ -434,7 +438,10 @@ impl Database {
                     [chat_id],
                 )?;
             } else {
-                connection.execute("UPDATE conversations SET is_hidden=0 WHERE id=?1", [chat_id])?;
+                connection.execute(
+                    "UPDATE conversations SET is_hidden=0 WHERE id=?1",
+                    [chat_id],
+                )?;
             }
             Ok(())
         })

@@ -4,15 +4,21 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use keyring::Entry;
 use serde::Deserialize;
 use sha2::Digest as _;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use url::Url;
 
 const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
@@ -67,10 +73,26 @@ impl std::fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+struct ReauthState {
+    required: AtomicBool,
+    tx: watch::Sender<bool>,
+}
+
+impl Default for ReauthState {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self {
+            required: AtomicBool::new(false),
+            tx,
+        }
+    }
+}
+
 #[derive(Default)]
 struct TokenCache {
     by_scope: RwLock<HashMap<String, CachedToken>>,
     refresh_lock: Mutex<Option<(Instant, u16)>>,
+    reauth: ReauthState,
 }
 
 struct CachedToken {
@@ -169,6 +191,16 @@ impl AuthService {
 
     /// Begin authorization-code + PKCE for the transient native login window.
     pub async fn begin_sign_in(&self) -> Result<LoginStart, AuthError> {
+        self.begin_sign_in_with_prompt("select_account").await
+    }
+
+    /// Begin interactive reauthentication while keeping the existing session UI
+    /// open (matches Teams' `prompt=login` banner CTA flow).
+    pub async fn begin_reauthenticate(&self) -> Result<LoginStart, AuthError> {
+        self.begin_sign_in_with_prompt("login").await
+    }
+
+    async fn begin_sign_in_with_prompt(&self, prompt: &str) -> Result<LoginStart, AuthError> {
         let mut pending = self.pending.lock().await;
         if pending.is_some() {
             return Err(AuthError::new(
@@ -194,8 +226,28 @@ impl AuthService {
             created_at: Instant::now(),
         });
         Ok(LoginStart {
-            authorize_url: authorize_url(&challenge, &state),
+            authorize_url: authorize_url_with_prompt(&challenge, &state, prompt),
         })
+    }
+
+    pub fn reauth_required(&self) -> bool {
+        self.tokens.reauth.required.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_reauth(&self) -> watch::Receiver<bool> {
+        self.tokens.reauth.tx.subscribe()
+    }
+
+    pub fn mark_reauth_required(&self) {
+        if !self.tokens.reauth.required.swap(true, Ordering::AcqRel) {
+            let _ = self.tokens.reauth.tx.send(true);
+        }
+    }
+
+    pub fn clear_reauth_required(&self) {
+        if self.tokens.reauth.required.swap(false, Ordering::AcqRel) {
+            let _ = self.tokens.reauth.tx.send(false);
+        }
     }
 
     /// Consume a nativeclient callback exactly once and exchange its code.
@@ -275,6 +327,7 @@ impl AuthService {
                 )
             })?;
         self.save_refresh_token(refresh_token).await?;
+        self.clear_reauth_required();
         // Match the Tauri flow: the authorization-code token belongs to the
         // initial `api.spaces.skype.com/.default` grant. Do not cache it under
         // the separate IC3/ChatSvc audience; that token is acquired lazily.
@@ -288,7 +341,7 @@ impl AuthService {
     /// Return a short-lived audience-scoped token. Access tokens remain only
     /// in memory; refresh tokens are held by the platform credential store.
     pub async fn access_token(&self, resource: &str, scope: &str) -> Result<String, AuthError> {
-        self.access_token_inner(resource, scope, false).await
+        self.access_token_inner(resource, scope, false, None).await
     }
 
     /// Force a refresh-token grant for a resource after a service rejects an
@@ -298,7 +351,45 @@ impl AuthService {
         resource: &str,
         scope: &str,
     ) -> Result<String, AuthError> {
-        self.access_token_inner(resource, scope, true).await
+        self.access_token_inner(resource, scope, true, None).await
+    }
+
+    /// Force a refresh-token grant forwarding a `claims` challenge extracted
+    /// from an HTTP 401/403 `WWW-Authenticate` header (e.g. CAE IP/Conditional Access).
+    pub async fn refresh_access_token_with_claims(
+        &self,
+        resource: &str,
+        scope: &str,
+        claims: Option<&str>,
+    ) -> Result<String, AuthError> {
+        self.access_token_inner(resource, scope, true, claims).await
+    }
+
+    /// When an authenticated HTTP call receives `401` (or `403` carrying a
+    /// `WWW-Authenticate` CAE `claims` challenge), refresh the scoped token once.
+    pub async fn retry_token_for_http_challenge(
+        &self,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        resource: &str,
+        scope: &str,
+    ) -> Result<Option<String>, AuthError> {
+        let claims = parse_www_authenticate_claims(headers);
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || (status == reqwest::StatusCode::FORBIDDEN && claims.is_some())
+        {
+            return self
+                .refresh_access_token_with_claims(resource, scope, claims.as_deref())
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    pub fn note_unrecovered_auth_status(&self, status: reqwest::StatusCode) {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.mark_reauth_required();
+        }
     }
 
     async fn access_token_inner(
@@ -306,8 +397,10 @@ impl AuthService {
         resource: &str,
         scope: &str,
         force_refresh: bool,
+        claims: Option<&str>,
     ) -> Result<String, AuthError> {
         let requested_scope = refresh_scope(resource, scope);
+        let force_refresh = force_refresh || claims.is_some();
         if !force_refresh && let Some(token) = self.cached_token(&requested_scope).await {
             return Ok(token);
         }
@@ -333,19 +426,26 @@ impl AuthService {
                 ),
             });
         }
-        let refresh_token = self
-            .load_refresh_token()
-            .await?
-            .ok_or_else(|| AuthError::new("auth_required", "Conecte sua conta Microsoft."))?;
+        let refresh_token = match self.load_refresh_token().await? {
+            Some(token) => token,
+            None => {
+                self.mark_reauth_required();
+                return Err(AuthError::new("auth_required", "Conecte sua conta Microsoft."));
+            }
+        };
+        let mut form_fields = vec![
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT_ID),
+            ("refresh_token", refresh_token.as_str()),
+            ("scope", requested_scope.as_str()),
+        ];
+        if let Some(claims) = claims.filter(|value| !value.trim().is_empty()) {
+            form_fields.push(("claims", claims));
+        }
         let response = match self
             .http
             .post(self.token_endpoint.clone())
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", CLIENT_ID),
-                ("refresh_token", refresh_token.as_str()),
-                ("scope", requested_scope.as_str()),
-            ])
+            .form(&form_fields)
             .send()
             .await
         {
@@ -391,9 +491,12 @@ impl AuthService {
         };
         *refresh_backoff = None;
         if !status.is_success() {
-            if body.error.as_deref() == Some("invalid_grant") {
-                let _ = self.delete_refresh_token().await;
+            if is_interaction_required_token_error(
+                body.error.as_deref(),
+                body.error_description.as_deref(),
+            ) {
                 self.tokens.by_scope.write().await.clear();
+                self.mark_reauth_required();
                 return Err(AuthError::new(
                     "auth_required",
                     "A sessão Microsoft expirou. Entre novamente.",
@@ -430,6 +533,7 @@ impl AuthService {
         let expires_in = body.expires_in.unwrap_or(3600);
         self.cache_token(requested_scope, access_token.clone(), expires_in)
             .await;
+        self.clear_reauth_required();
         Ok(access_token)
     }
 
@@ -440,6 +544,7 @@ impl AuthService {
         self.tokens.by_scope.write().await.clear();
         *refresh_state = None;
         self.pending.lock().await.take();
+        self.clear_reauth_required();
         Ok(())
     }
 
@@ -574,7 +679,79 @@ fn retry_after_seconds(value: Option<&str>) -> u64 {
         .clamp(1, 900)
 }
 
+/// Extract an OAuth2/CAE `claims` JSON challenge from HTTP `WWW-Authenticate`
+/// headers (e.g. `Bearer ..., error="insufficient_claims", claims="eyJ..."`).
+pub fn parse_www_authenticate_claims(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for value in headers.get_all(reqwest::header::WWW_AUTHENTICATE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let body = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+            .unwrap_or(raw);
+        for segment in body.split(',') {
+            let segment = segment.trim();
+            let Some((key, val)) = segment.split_once('=') else {
+                continue;
+            };
+            if !key.trim().eq_ignore_ascii_case("claims") {
+                continue;
+            }
+            let quoted = val.trim().trim_matches('"').trim();
+            if quoted.is_empty() {
+                continue;
+            }
+            if quoted.starts_with('{') {
+                return Some(quoted.to_owned());
+            }
+            for engine in [&URL_SAFE_NO_PAD, &URL_SAFE, &STANDARD, &STANDARD_NO_PAD] {
+                if let Ok(decoded) = engine.decode(quoted)
+                    && let Ok(text) = String::from_utf8(decoded)
+                    && text.trim_start().starts_with('{')
+                {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_interaction_required_token_error(error: Option<&str>, description: Option<&str>) -> bool {
+    if error.is_some_and(|code| {
+        matches!(
+            code,
+            "invalid_grant"
+                | "interaction_required"
+                | "login_required"
+                | "consent_required"
+                | "refresh_token_expired"
+                | "bad_token"
+        )
+    }) {
+        return true;
+    }
+    description.is_some_and(|desc| {
+        [
+            "AADSTS53003",
+            "AADSTS50076",
+            "AADSTS50078",
+            "AADSTS50079",
+            "AADSTS50158",
+            "AADSTS700082",
+            "AADSTS50173",
+        ]
+        .iter()
+        .any(|aad| desc.contains(aad))
+    })
+}
+
 fn authorize_url(challenge: &str, state: &str) -> String {
+    authorize_url_with_prompt(challenge, state, "select_account")
+}
+
+fn authorize_url_with_prompt(challenge: &str, state: &str, prompt: &str) -> String {
     let mut url = Url::parse(&format!(
         "https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
     ))
@@ -585,7 +762,7 @@ fn authorize_url(challenge: &str, state: &str) -> String {
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("response_mode", "query")
         .append_pair("scope", INITIAL_SCOPE)
-        .append_pair("prompt", "select_account")
+        .append_pair("prompt", prompt)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state);
@@ -884,5 +1061,66 @@ mod tests {
         assert_eq!(retry_after_seconds(Some("1200")), 900);
         assert_eq!(retry_after_seconds(Some("invalid")), 30);
         assert_eq!(retry_after_seconds(None), 30);
+    }
+
+    #[test]
+    fn parses_base64_and_json_claims_from_www_authenticate_headers() {
+        let claim_json = r#"{"access_token":{"xms_cc":{"values":["CP1"]}}}"#;
+        let encoded = STANDARD.encode(claim_json);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::WWW_AUTHENTICATE,
+            format!(r#"Bearer authorization_uri="https://login.microsoftonline.com/common/oauth2/authorize", error="insufficient_claims", claims="{encoded}""#)
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            parse_www_authenticate_claims(&headers).as_deref(),
+            Some(claim_json)
+        );
+    }
+
+    #[tokio::test]
+    async fn interaction_required_refresh_sets_reauth_flag_until_recovered() {
+        let (endpoint, server) = mock_token_endpoint(
+            "400 Bad Request",
+            r#"{"error":"interaction_required","error_description":"AADSTS53003: Access has been blocked by Conditional Access policies."}"#,
+        )
+        .await;
+        let credentials = Arc::new(MemoryRefreshTokenStore::default());
+        credentials.save("initial-refresh-token").unwrap();
+        let auth = AuthService::with_dependencies(credentials.clone(), endpoint);
+        let rx = auth.subscribe_reauth();
+
+        let err = auth
+            .refresh_access_token_with_claims(
+                IC3_RESOURCE,
+                IC3_SCOPE,
+                Some(r#"{"access_token":{"xms_cc":{"values":["CP1"]}}}"#),
+            )
+            .await
+            .expect_err("conditional access failure returns auth_required");
+        assert_eq!(err.code, "auth_required");
+        assert!(auth.reauth_required());
+        assert!(*rx.borrow());
+        // Refresh token stays available for silent recovery if VPN returns.
+        assert_eq!(
+            credentials.load().unwrap().as_deref(),
+            Some("initial-refresh-token")
+        );
+
+        let request = server.await.expect("mock server completes");
+        let (_, form_body) = request.split_once("\r\n\r\n").expect("HTTP body");
+        let fields = url::form_urlencoded::parse(form_body.as_bytes())
+            .into_owned()
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            fields.get("claims").map(String::as_str),
+            Some(r#"{"access_token":{"xms_cc":{"values":["CP1"]}}}"#)
+        );
+
+        auth.clear_reauth_required();
+        assert!(!auth.reauth_required());
+        assert!(!*rx.borrow());
     }
 }

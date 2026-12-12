@@ -1,6 +1,48 @@
 use super::*;
 use futures_util::{StreamExt, stream};
 
+fn chat_service_message_detail<'a>(response: &'a Value, message_id: &str) -> Option<&'a Value> {
+    if let Some(messages) = response.get("messages").and_then(Value::as_array) {
+        return messages.iter().find(|message| {
+            message.get("id").and_then(Value::as_str) == Some(message_id)
+                || message.get("id").and_then(Value::as_i64) == message_id.parse::<i64>().ok()
+        });
+    }
+    response
+        .get("message")
+        .filter(|message| message.is_object())
+        .or_else(|| response.is_object().then_some(response))
+}
+
+fn chat_service_message_window_url(chat_id: &str, message_id: &str) -> Result<Url, AppError> {
+    let mut url = Url::parse(&chat_service_messages_route(chat_id)?)
+        .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
+    url.path_segments_mut()
+        .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?
+        .push("epochTimeStamp")
+        .push(message_id);
+    url.query_pairs_mut()
+        .append_pair("pageSize", "5")
+        .append_pair("direction", "BIDIRECTIONAL")
+        .append_pair("includeMetadata", "true")
+        .append_pair("locationType", "Primary");
+    Ok(url)
+}
+
+fn chat_service_profile_request(
+    http: &reqwest::Client,
+    token: &str,
+    mris: &[String],
+) -> reqwest::RequestBuilder {
+    http.post(CHAT_SERVICE_PROFILE_URL)
+        .bearer_auth(token)
+        .header("Origin", CHAT_SERVICE_ORIGIN)
+        .header("Accept", "application/json")
+        .header("x-ms-client-type", "TeamsV2Web")
+        .header("x-ms-client-version", MEET_NOW_CLIENT_VERSION)
+        .json(mris)
+}
+
 impl StartupData {
     /// Fetches the same short Teams profile used by the Tauri client for
     /// mentions and profile cards. Keep this in the Qt-owned transport layer;
@@ -68,33 +110,35 @@ impl StartupData {
                     }
                 })
                 .collect::<Vec<_>>();
-            let send_request = |token: &str| {
-                self.http
-                    .post(CHAT_SERVICE_PROFILE_URL)
-                    .bearer_auth(token)
-                    .header("Origin", CHAT_SERVICE_ORIGIN)
-                    .header("Accept", "application/json")
-                    .json(&mris)
-            };
+            let requested_bots = mris.iter().any(|mri| mri.starts_with("28:"));
+            let send_request = |token: &str| chat_service_profile_request(&self.http, token, &mris);
             let response = match send_request(&token).send().await {
-                Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                    let refreshed = self
+                Ok(response) => {
+                    if let Some(refreshed) = self
                         .auth
-                        .refresh_access_token(TEAMS_SPACES_RESOURCE, TEAMS_SPACES_SCOPE)
+                        .retry_token_for_http_challenge(
+                            response.status(),
+                            response.headers(),
+                            TEAMS_SPACES_RESOURCE,
+                            TEAMS_SPACES_SCOPE,
+                        )
                         .await
-                        .map_err(super::auth_app_error)?;
-                    token = refreshed;
-                    match send_request(&token).send().await {
-                        Ok(response) => response,
-                        Err(_) => {
-                            return Err(AppError::new(
-                                "teams_profile_unavailable",
-                                "Não foi possível carregar as informações do perfil pelo Teams.",
-                            ));
+                        .map_err(super::auth_app_error)?
+                    {
+                        token = refreshed;
+                        match send_request(&token).send().await {
+                            Ok(response) => response,
+                            Err(_) => {
+                                return Err(AppError::new(
+                                    "teams_profile_unavailable",
+                                    "Não foi possível carregar as informações do perfil pelo Teams.",
+                                ));
+                            }
                         }
+                    } else {
+                        response
                     }
                 }
-                Ok(response) => response,
                 Err(_) => {
                     return Err(AppError::new(
                         "teams_profile_unavailable",
@@ -103,6 +147,7 @@ impl StartupData {
                 }
             };
             if !response.status().is_success() {
+                self.auth.note_unrecovered_auth_status(response.status());
                 return Err(AppError::new(
                     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                         "auth_required"
@@ -118,6 +163,68 @@ impl StartupData {
                     "O Teams retornou informações de perfil inválidas.",
                 )
             })?;
+            if requested_bots && crate::startup_trace::enabled() {
+                let rows = body.get("value").and_then(Value::as_array);
+                let bot_rows = rows
+                    .into_iter()
+                    .flatten()
+                    .filter(|profile| {
+                        profile
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("BOT"))
+                    })
+                    .collect::<Vec<_>>();
+                let type_summary = rows
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|profile| profile.get("type").and_then(Value::as_str))
+                    .map(str::to_ascii_lowercase)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let first_bot = bot_rows.first().copied();
+                let mri_namespace = first_bot
+                    .and_then(|profile| profile.get("mri"))
+                    .and_then(Value::as_str)
+                    .map(|mri| {
+                        if mri.starts_with("28:") {
+                            "28"
+                        } else if mri.starts_with("8:orgid:") {
+                            "8:orgid"
+                        } else {
+                            "other"
+                        }
+                    })
+                    .unwrap_or("missing");
+                crate::startup_trace::event(
+                    "chat_service.bot_profile_payload",
+                    crate::startup_trace::generation(),
+                    "fetch-short-profile",
+                    &format!(
+                        "requested={} top_keys={} value_is_array={} rows={} bot_rows={} types={} bot_mri_namespace={} bot_image_uri_present={}",
+                        mris.len(),
+                        body.as_object()
+                            .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
+                            .unwrap_or_else(|| "none".to_owned()),
+                        rows.is_some(),
+                        rows.map_or(0, Vec::len),
+                        bot_rows.len(),
+                        if type_summary.is_empty() {
+                            "none"
+                        } else {
+                            &type_summary
+                        },
+                        mri_namespace,
+                        first_bot
+                            .and_then(|profile| profile.get("imageUri"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|uri| !uri.trim().is_empty())
+                    ),
+                );
+            }
             profiles.extend(parse_chat_service_profiles(&body));
         }
         Ok(profiles)
@@ -254,7 +361,10 @@ impl StartupData {
                     "source=chat_service raw_count={} mapped_count={} hidden_count={} backward_link_present={} cursor_present={} cursor_rejection_reason={} cursor_path_shape={} root_cursor_present={} root_next_link_present={} metadata_present={}",
                     records.len(),
                     conversations.len(),
-                    conversations.iter().filter(|chat| chat.provider_hidden == Some(true)).count(),
+                    conversations
+                        .iter()
+                        .filter(|chat| chat.provider_hidden == Some(true))
+                        .count(),
                     raw_backward_link.is_some(),
                     next_link.is_some(),
                     cursor_rejection_reason.unwrap_or("none"),
@@ -352,12 +462,20 @@ impl StartupData {
                 continue;
             };
             let chat = &mut conversations[index];
-            if chat.last_message_at.as_ref().is_none_or(|previous| &timestamp >= previous) {
+            if chat
+                .last_message_at
+                .as_ref()
+                .is_none_or(|previous| &timestamp >= previous)
+            {
                 chat.last_message_at = Some(timestamp.clone());
                 chat.preview = preview;
                 filled += 1;
             }
-            if chat.effective_activity_at.as_ref().is_none_or(|previous| &timestamp > previous) {
+            if chat
+                .effective_activity_at
+                .as_ref()
+                .is_none_or(|previous| &timestamp > previous)
+            {
                 chat.effective_activity_at = Some(timestamp);
             }
         }
@@ -405,9 +523,25 @@ impl StartupData {
                 "O serviço de mensagens do Teams retornou uma lista inválida.",
             )
         })?;
+        let event_participant_ids = records
+            .iter()
+            .flat_map(chat_service_event_participant_ids)
+            .collect::<Vec<_>>();
+        let event_names = if event_participant_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.chat_service_profile_names(event_participant_ids).await
+        };
         let messages = records
             .iter()
-            .filter_map(|record| map_chat_service_message(chat_id, current_user_id, record))
+            .filter_map(|record| {
+                map_chat_service_message_with_event_names(
+                    chat_id,
+                    current_user_id,
+                    record,
+                    &event_names,
+                )
+            })
             .collect();
         let next_link = body
             .pointer("/_metadata/backwardLink")
@@ -421,22 +555,64 @@ impl StartupData {
         })
     }
 
+    /// Reads one message from ChatSvc, whose message-detail route is available
+    /// with the Teams token even when Graph `Chat.Read` is not consented.
+    pub(super) async fn chat_service_message_details(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        current_user_id: &str,
+    ) -> Result<Option<Message>, AppError> {
+        let message_id = message_id.trim();
+        if message_id.is_empty()
+            || message_id.len() > 32
+            || !message_id.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(AppError::new(
+                "teams_message_id",
+                "O identificador da mensagem do Teams é inválido.",
+            ));
+        }
+        let url = chat_service_message_window_url(chat_id, message_id)?;
+        let response = self
+            .get_chat_service_json(url.as_str(), "carregar detalhes da mensagem")
+            .await?;
+        let Some(message) = chat_service_message_detail(&response, message_id) else {
+            return Ok(None);
+        };
+        let event_participant_ids = chat_service_event_participant_ids(message);
+        let event_names = if event_participant_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.chat_service_profile_names(event_participant_ids).await
+        };
+        Ok(map_chat_service_message_with_event_names(
+            chat_id,
+            current_user_id,
+            message,
+            &event_names,
+        ))
+    }
+
     pub(super) async fn get_chat_service_json(
         &self,
         url: &str,
         action: &str,
     ) -> Result<Value, AppError> {
-        let mut force_refresh_next = false;
+        let mut next_refresh_claims: Option<Option<String>> = None;
         let mut has_refreshed_after_unauthorized = false;
         let mut throttle_retries = 0usize;
         let response = loop {
-            let token = if force_refresh_next {
+            let token = if let Some(claims) = next_refresh_claims.take() {
                 // Trouter/ChatSvc can reject a still-unexpired token after
-                // revocation. Match `session::Session::batch`: force one
-                // refresh-token grant and retry the original request.
-                force_refresh_next = false;
+                // revocation or CAE location change. Force one refresh-token
+                // grant (forwarding any `claims` challenge) and retry once.
                 self.auth
-                    .refresh_access_token(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE)
+                    .refresh_access_token_with_claims(
+                        CHAT_SERVICE_RESOURCE,
+                        CHAT_SERVICE_SCOPE,
+                        claims.as_deref(),
+                    )
                     .await
             } else {
                 self.auth
@@ -456,9 +632,13 @@ impl StartupData {
                     AppError::new("connection_lost", "Não foi possível conectar ao Teams.")
                 })?;
 
-            if response.status().as_u16() == 401 && !has_refreshed_after_unauthorized {
+            let claims = crate::auth::parse_www_authenticate_claims(response.headers());
+            if !has_refreshed_after_unauthorized
+                && (response.status().as_u16() == 401
+                    || (response.status().as_u16() == 403 && claims.is_some()))
+            {
                 has_refreshed_after_unauthorized = true;
-                force_refresh_next = true;
+                next_refresh_claims = Some(claims);
                 continue;
             }
             if response.status().as_u16() == 429
@@ -477,6 +657,7 @@ impl StartupData {
         let status = response.status();
         let body = response.json::<Value>().await.unwrap_or(Value::Null);
         if !status.is_success() {
+            self.auth.note_unrecovered_auth_status(status);
             let code = body
                 .pointer("/error/code")
                 .and_then(Value::as_str)
@@ -512,10 +693,11 @@ fn profile_text(profile: &Value, field: &str) -> Option<String> {
 
 fn normalize_chat_profile_id(id: &str) -> Option<String> {
     let id = id.trim();
-    if let Some(bot_id) = id
-        .strip_prefix("28:")
-        .or_else(|| id.get(..3).filter(|prefix| prefix.eq_ignore_ascii_case("28:")).map(|_| &id[3..]))
-    {
+    if let Some(bot_id) = id.strip_prefix("28:").or_else(|| {
+        id.get(..3)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("28:"))
+            .map(|_| &id[3..])
+    }) {
         if !bot_id.is_empty()
             && bot_id.len() <= 256
             && bot_id
@@ -578,6 +760,242 @@ fn parse_chat_service_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_profile_request_matches_teams_client_headers() {
+        let request = chat_service_profile_request(
+            &reqwest::Client::new(),
+            "test-token",
+            &["28:example-bot".to_owned()],
+        )
+        .build()
+        .expect("profile request is well formed");
+        assert_eq!(request.headers()["x-ms-client-type"], "TeamsV2Web");
+        assert_eq!(
+            request.headers()["x-ms-client-version"],
+            MEET_NOW_CLIENT_VERSION
+        );
+        assert_eq!(request.headers()["origin"], CHAT_SERVICE_ORIGIN);
+        assert_eq!(
+            request.body().and_then(reqwest::Body::as_bytes),
+            Some(&b"[\"28:example-bot\"]"[..])
+        );
+    }
+
+    #[test]
+    fn chat_service_message_detail_selects_the_requested_message() {
+        let response = json!({
+            "messages": [
+                {"id": "100", "content": "other"},
+                {
+                    "id": 200,
+                    "originalarrivaltime": "2026-12-11T12:00:00Z",
+                    "messagetype": "RichText",
+                    "from": {"mri": "28:app-guid", "displayName": "Comunicados"},
+                    "content": "<div><attachment id=\"card-1\"></attachment></div>",
+                    "attachments": [{
+                        "id": "card-1",
+                        "contentType": "application/vnd.microsoft.card.adaptive",
+                        "content": {
+                            "type": "AdaptiveCard",
+                            "version": "1.4",
+                            "body": [
+                                {"type": "TextBlock", "text": "Título do aviso", "weight": "Bolder"},
+                                {"type": "TextBlock", "text": "Parágrafo completo do comunicado."}
+                            ],
+                            "actions": [{
+                                "type": "Action.OpenUrl",
+                                "title": "Abrir comunicado",
+                                "url": "https://example.com/aviso"
+                            }]
+                        }
+                    }]
+                }
+            ]
+        });
+
+        let detail = chat_service_message_detail(&response, "200").unwrap();
+        let message = map_chat_service_message("chat-id", "current-user", detail)
+            .expect("detail maps to a domain message");
+        assert_eq!(message.sender_name, "Comunicados");
+        assert_eq!(message.content.attachments.len(), 1);
+        assert!(message.content.blocks.iter().any(|block| matches!(
+            block,
+            crate::domain::message_content::MessageBlock::Card { title, blocks, actions }
+                if title == "Título do aviso"
+                    && blocks.iter().any(|block| matches!(
+                        block,
+                        crate::domain::message_content::MessageBlock::Text { text }
+                            if text == "Parágrafo completo do comunicado."
+                    ))
+                    && actions.iter().any(|action| action.label == "Abrir comunicado")
+        )));
+        assert!(chat_service_message_detail(&response, "300").is_none());
+    }
+
+    #[test]
+    fn native_chat_service_card_properties_are_normalized_and_rendered() {
+        let card_content = json!({
+            "type": "AdaptiveCard",
+            "version": "1.0",
+            "futureHostProperty": {"retained": true},
+            "body": [
+                {
+                    "type": "TextBlock",
+                    "text": "[ERRATA] Conversa Franca",
+                    "weight": "Bolder",
+                    "size": "extraLarge",
+                    "wrap": true
+                },
+                {"type": "TextBlock", "text": "Parágrafo completo do comunicado.", "wrap": true}
+            ],
+            "actions": [{
+                "type": "Action.OpenUrl",
+                "title": "Mande aqui sua pergunta",
+                "url": "https://example.com/form"
+            }]
+        });
+        let card_record = json!({
+            "cardClientId": "card-1",
+            "appId": "app-1",
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": card_content,
+            "futureProviderField": "retained"
+        });
+        let card_records = json!([card_record.clone()]);
+        let mut normalized_attachment = card_record.clone();
+        normalized_attachment["id"] = json!("card-1");
+        normalized_attachment["teamsAppId"] = json!("app-1");
+
+        for (cards, include_normalized_attachment) in [
+            (card_records.clone(), false),
+            (json!(serde_json::to_string(&card_records).unwrap()), true),
+        ] {
+            let mut native = json!({
+                "id": "200",
+                "originalarrivaltime": "2026-12-11T12:00:00Z",
+                "messagetype": "RichText/Media_Card",
+                "from": {"mri": "28:app-guid", "displayName": "Comunicados"},
+                "content": "",
+                "properties": {"cards": cards}
+            });
+            if include_normalized_attachment {
+                native["attachments"] = json!([normalized_attachment.clone()]);
+            }
+
+            let message = map_chat_service_message("chat-id", "current-user", &native)
+                .expect("native card message should map");
+            assert_eq!(message.content.attachments.len(), 1);
+            assert_eq!(
+                message.content.attachments[0]["content"]["futureHostProperty"]["retained"],
+                true
+            );
+            assert_eq!(
+                message.content.attachments[0]["futureProviderField"],
+                "retained"
+            );
+            assert_eq!(message.content.attachments[0]["teamsAppId"], "app-1");
+            assert!(message.content.blocks.iter().any(|block| matches!(
+                block,
+                crate::domain::message_content::MessageBlock::Card { title, blocks, actions }
+                    if title == "[ERRATA] Conversa Franca"
+                        && blocks.iter().any(|block| matches!(
+                            block,
+                            crate::domain::message_content::MessageBlock::Text { text }
+                                if text == "Parágrafo completo do comunicado."
+                        ))
+                        && actions.iter().any(|action| action.label == "Mande aqui sua pergunta")
+            )));
+        }
+    }
+
+    #[test]
+    fn native_media_card_swift_payload_is_decoded_and_deduplicated() {
+        use base64::Engine as _;
+
+        let card_content = json!({
+            "type": "AdaptiveCard",
+            "version": "1.0",
+            "body": [
+                {"type": "TextBlock", "text": "Comunicado com card", "weight": "Bolder"},
+                {"type": "TextBlock", "text": "Conteúdo integral do aviso."}
+            ],
+            "actions": [{
+                "type": "Action.OpenUrl",
+                "title": "Abrir formulário",
+                "url": "https://example.com/form"
+            }]
+        });
+        let card_attachment = json!({
+            "contentType": "application/vnd.microsoft.card.adaptive",
+            "content": card_content
+        });
+        let swift_payload = json!({"type": "message/card", "attachments": [card_attachment]});
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&swift_payload).unwrap());
+
+        for include_property_card in [false, true] {
+            let mut native = json!({
+                "id": "300",
+                "originalarrivaltime": "2026-12-11T12:00:00Z",
+                "messagetype": "RichText/Media_Card",
+                "from": {"mri": "28:app-guid", "displayName": "Comunicados"},
+                "content": format!("<URIObject type=\"SWIFT.1\"><Swift b64=\"{encoded}\"/></URIObject>"),
+                "properties": {}
+            });
+            if include_property_card {
+                native["properties"]["cards"] = json!([{
+                    "cardClientId": "card-1",
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": card_content
+                }]);
+            }
+
+            let message = map_chat_service_message("chat-id", "current-user", &native)
+                .expect("native media-card message should map");
+            assert_eq!(message.content.attachments.len(), 1);
+            assert!(message.content.blocks.iter().any(|block| matches!(
+                block,
+                crate::domain::message_content::MessageBlock::Card { title, blocks, actions }
+                    if title == "Comunicado com card"
+                        && blocks.iter().any(|block| matches!(
+                            block,
+                            crate::domain::message_content::MessageBlock::Text { text }
+                                if text == "Conteúdo integral do aviso."
+                        ))
+                        && actions.iter().any(|action| action.label == "Abrir formulário")
+            )));
+            if include_property_card {
+                assert_eq!(message.content.attachments[0]["id"], "card-1");
+            } else {
+                assert_eq!(message.content.attachments[0]["id"], "swift-0");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_service_message_window_matches_tauri_repair_route() {
+        let url = chat_service_message_window_url("19:user_bot@unq.gbl.spaces", "1791368000030")
+            .expect("valid ChatSvc window URL");
+        assert!(
+            url.path()
+                .ends_with("/messages/epochTimeStamp/1791368000030")
+        );
+        let query = url.query_pairs().collect::<HashMap<_, _>>();
+        assert_eq!(query.get("pageSize").map(|value| value.as_ref()), Some("5"));
+        assert_eq!(
+            query.get("direction").map(|value| value.as_ref()),
+            Some("BIDIRECTIONAL")
+        );
+        assert_eq!(
+            query.get("includeMetadata").map(|value| value.as_ref()),
+            Some("true")
+        );
+        assert_eq!(
+            query.get("locationType").map(|value| value.as_ref()),
+            Some("Primary")
+        );
+    }
 
     #[test]
     fn parses_teams_short_profiles_with_object_id_or_mri() {

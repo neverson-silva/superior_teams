@@ -99,6 +99,7 @@ pub enum MeetingPrejoinAction {
         microphone_enabled: bool,
         audio_mode: AudioMode,
     },
+    RetryCreate,
     Cancel,
     ToggleCamera(bool),
     ToggleMicrophone(bool),
@@ -112,7 +113,10 @@ pub enum MeetingPrejoinAction {
     OpenEffects,
     SelectBackground(String),
     LoadCustomBackground,
-    SetCameraAdjustment { name: String, enabled: bool },
+    SetCameraAdjustment {
+        name: String,
+        enabled: bool,
+    },
     SetSoftFocusStrength(u8),
     SetWindowTopmost(bool),
 }
@@ -122,6 +126,8 @@ pub struct MeetingPrejoin {
     pub locale: Locale,
     pub meeting_title: String,
     pub join_url: String,
+    /// Instant meetings are created remotely only after the user presses Join.
+    pub create_on_join: bool,
     pub authenticated_user_name: String,
     authenticated_user_photo: String,
     authenticated_user_image: Option<ImageSource>,
@@ -174,6 +180,7 @@ impl Default for MeetingPrejoin {
             locale: Locale::PtBr,
             meeting_title: "Reunião instantânea".into(),
             join_url: String::new(),
+            create_on_join: false,
             authenticated_user_name: String::new(),
             authenticated_user_photo: String::new(),
             authenticated_user_image: None,
@@ -402,6 +409,12 @@ impl MeetingPrejoin {
         };
     }
     pub fn set_camera_status(&mut self, state: CameraPreviewState, issue: impl Into<String>) {
+        // The call takes ownership of capture while prejoin remains visible.
+        // Retain its last presented frame during that handoff, without running
+        // a second capture pipeline.
+        if self.preparing_meeting && self.camera_on && state == CameraPreviewState::Off {
+            return;
+        }
         self.camera_state = state;
         self.camera_issue = issue.into();
         if state == CameraPreviewState::Off || state == CameraPreviewState::Error {
@@ -409,6 +422,9 @@ impl MeetingPrejoin {
         }
     }
     pub fn set_camera_preview_image(&mut self, image: Option<Arc<RenderImage>>) {
+        if self.preparing_meeting && self.camera_on && image.is_none() {
+            return;
+        }
         self.camera_preview_image = image;
         if self.camera_preview_image.is_some() && self.camera_on {
             self.camera_state = CameraPreviewState::Ready;
@@ -417,11 +433,22 @@ impl MeetingPrejoin {
     }
     pub fn set_join_status(&mut self, preparing: bool, issue: impl Into<String>) {
         self.preparing_meeting = preparing;
-        self.join_issue = issue.into();
+        if preparing {
+            self.open_device_menu = None;
+            self.highlighted_device_index = None;
+            self.more_actions_open = false;
+            self.audio_test_active = false;
+        }
+        self.join_issue = if preparing {
+            String::new()
+        } else {
+            issue.into()
+        };
     }
 
     pub fn reset_for_new_window(&mut self) {
         self.join_url.clear();
+        self.create_on_join = false;
         self.preparing_meeting = false;
         self.join_issue.clear();
         self.camera_preview_image = None;
@@ -1172,7 +1199,12 @@ impl Render for MeetingPrejoin {
         };
         let effects_label: String = match self.background_choice.as_str() {
             "none" | "" => String::new(),
-            "blur" => tr(self.locale, "meeting.backgroundSelectedBlur", "Borrar fundo").to_string(),
+            "blur" => tr(
+                self.locale,
+                "meeting.backgroundSelectedBlur",
+                "Borrar fundo",
+            )
+            .to_string(),
             "custom" => tr(
                 self.locale,
                 "meeting.backgroundCustom",
@@ -1390,7 +1422,29 @@ impl Render for MeetingPrejoin {
                                         .to_string(),
                                         CameraPreviewState::Ready => camera_name.clone(),
                                         CameraPreviewState::Error => {
-                                            if self.camera_issue.is_empty() {
+                                            if self.camera_issue == "camera_permission_denied"
+                                                || self.camera_issue.contains(
+                                                    "camera access is not authorized",
+                                                )
+                                            {
+                                                tr(
+                                                    self.locale,
+                                                    "meeting.cameraPermission",
+                                                    "O acesso à câmera foi negado. Confira as permissões do sistema e tente novamente.",
+                                                )
+                                                .to_string()
+                                            } else if matches!(
+                                                self.camera_issue.as_str(),
+                                                "camera_permission_request_timeout"
+                                                    | "camera_permission_request_failed"
+                                            ) {
+                                                tr(
+                                                    self.locale,
+                                                    "meeting.cameraStartFailed",
+                                                    "Não foi possível iniciar a câmera. Confira a permissão do app nas configurações do sistema.",
+                                                )
+                                                .to_string()
+                                            } else if self.camera_issue.is_empty() {
                                                 tr(
                                                     self.locale,
                                                     "meeting.cameraPermissionIssue",
@@ -1709,19 +1763,23 @@ impl Render for MeetingPrejoin {
             .child(alternatives);
 
         let panels = div()
+            .relative()
             .w(px(content_width))
             .flex()
             .items_start()
             .gap(px(12.))
             .child(camera_panel)
-            .child(audio_panel);
+            .child(audio_panel)
+            .when(self.preparing_meeting, |element| {
+                element.child(div().absolute().inset_0().occlude())
+            });
 
         let header = div()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(5.))
-            .child(app_image("logo_st.png", 48.))
+            .child(app_image("logo_st.png", 96.))
             .child(
                 div()
                     .text_size(px(19.))
@@ -1747,6 +1805,17 @@ impl Render for MeetingPrejoin {
                     .text_ellipsis()
                     .child(self.meeting_title.clone()),
             );
+
+        let can_join = !self.preparing_meeting
+            && (!self.join_url.trim().is_empty()
+                || (self.create_on_join && self.join_issue.is_empty()));
+        let can_retry_create = !self.preparing_meeting
+            && self.join_url.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(&self.join_issue)
+                .ok()
+                .and_then(|issue| issue.get("retryable").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+        let meeting_action_available = can_join || can_retry_create;
 
         let actions = div()
             .w_full()
@@ -1784,47 +1853,46 @@ impl Render for MeetingPrejoin {
                     .justify_center()
                     .px(px(16.))
                     .rounded(px(4.))
-                    .bg(rgb(
-                        if self.preparing_meeting || self.join_url.trim().is_empty() {
-                            theme.color_rgb("meetingPrejoinDisabledBackground")
-                        } else {
-                            theme.color_rgb("meetingPrejoinJoinBackground")
-                        },
-                    ))
+                    .bg(rgb(if !meeting_action_available {
+                        theme.color_rgb("meetingPrejoinDisabledBackground")
+                    } else {
+                        theme.color_rgb("meetingPrejoinJoinBackground")
+                    }))
                     .text_size(px(13.))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(
-                        if self.preparing_meeting || self.join_url.trim().is_empty() {
-                            theme.color_rgb("meetingPrejoinDisabledText")
-                        } else {
-                            theme.color_rgb("meetingPrejoinJoinForeground")
-                        },
-                    ))
-                    .when(
-                        !self.preparing_meeting && !self.join_url.trim().is_empty(),
-                        |element| {
-                            element
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(theme.color_rgb("brandHover"))))
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.preparing_meeting = true;
-                                        this.join_issue.clear();
-                                        this.dispatch(
-                                            MeetingPrejoinAction::Join {
-                                                camera_enabled: this.camera_on,
-                                                microphone_enabled: this.microphone_on,
-                                                audio_mode: this.audio_mode,
-                                            },
-                                            cx,
-                                        );
-                                    }),
-                                )
-                        },
-                    )
+                    .text_color(rgb(if !meeting_action_available {
+                        theme.color_rgb("meetingPrejoinDisabledText")
+                    } else {
+                        theme.color_rgb("meetingPrejoinJoinForeground")
+                    }))
+                    .when(meeting_action_available, |element| {
+                        element
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme.color_rgb("brandHover"))))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.preparing_meeting = true;
+                                    this.join_issue.clear();
+                                    let action = if this.join_url.trim().is_empty()
+                                        && !this.create_on_join
+                                    {
+                                        MeetingPrejoinAction::RetryCreate
+                                    } else {
+                                        MeetingPrejoinAction::Join {
+                                            camera_enabled: this.camera_on,
+                                            microphone_enabled: this.microphone_on,
+                                            audio_mode: this.audio_mode,
+                                        }
+                                    };
+                                    this.dispatch(action, cx);
+                                }),
+                            )
+                    })
                     .child(if self.preparing_meeting {
-                        tr(self.locale, "meeting.joining", "Entrando…")
+                        tr(self.locale, "meeting.joining", "Conectando…")
+                    } else if can_retry_create {
+                        tr(self.locale, "meeting.retry", "Tentar novamente")
                     } else {
                         tr(self.locale, "meeting.joinNow", "Ingressar agora")
                     }),

@@ -28,11 +28,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-better-teams/
 artifacts/
-Microsoft Teams.app
-rusty-teams-main/
 docs/media-engine/evidence/linux/
 .github/
-superior_qt/ui/target
-superior_teams/crates/superior_gpui/target
+
+vendor/

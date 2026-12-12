@@ -451,6 +451,7 @@ impl StartupData {
                 )
             })?;
         let status = response.status();
+        self.auth.note_unrecovered_auth_status(status);
         if !status.is_success() {
             let message = response.text().await.unwrap_or_default();
             return Err(AppError::new(
@@ -518,6 +519,7 @@ impl StartupData {
             })?;
         let status = response.status();
         if !status.is_success() {
+            self.auth.note_unrecovered_auth_status(status);
             let details = response.json::<Value>().await.ok();
             let graph_code = details
                 .as_ref()

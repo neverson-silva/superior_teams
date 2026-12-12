@@ -1,11 +1,12 @@
 use super::*;
 use crate::domain::message_content::is_teams_card_attachment;
 use crate::infrastructure::remote::message_content::recover_card_blocks;
+use futures_util::StreamExt;
 
-fn restore_missing_card_attachments(current: &mut Message, graph: Message) -> usize {
+fn restore_missing_card_attachments(current: &mut Message, remote: Message) -> usize {
     if current.delivery_state != "sent"
-        || graph.delivery_state != "sent"
-        || !same_provider_message(current, &graph)
+        || remote.delivery_state != "sent"
+        || !same_provider_message(current, &remote)
         || current
             .content
             .attachments
@@ -14,9 +15,10 @@ fn restore_missing_card_attachments(current: &mut Message, graph: Message) -> us
     {
         return 0;
     }
-    // ChatSvc's epoch-millisecond IDs are not Graph message IDs. Match the
-    // same cross-provider message by sender, arrival time, and body instead.
-    let cards = graph
+    // ChatSvc's epoch-millisecond IDs can differ from Graph message IDs.
+    // Match cross-provider details by sender, arrival time, and body when the
+    // exact provider id is not shared.
+    let cards = remote
         .content
         .attachments
         .into_iter()
@@ -26,6 +28,105 @@ fn restore_missing_card_attachments(current: &mut Message, graph: Message) -> us
     current.content.attachments.extend(cards);
     recover_card_blocks(&mut current.content);
     restored
+}
+
+#[derive(Default)]
+struct CardAttachmentRecoveryStats {
+    pending_before: usize,
+    pending_after: usize,
+    detail_requests: usize,
+    detail_successes: usize,
+    detail_cards: usize,
+    detail_errors: usize,
+    detail_timeouts: usize,
+    restored: usize,
+    unresolved: usize,
+    error_codes: std::collections::BTreeMap<String, usize>,
+}
+
+impl CardAttachmentRecoveryStats {
+    fn error_summary(&self) -> String {
+        self.error_codes
+            .iter()
+            .map(|(code, count)| format!("{code}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+async fn recover_pending_chat_service_cards(
+    startup_data: &StartupData,
+    page: &mut RemoteMessagePage,
+    chat_id: &str,
+    current_user_id: &str,
+) -> CardAttachmentRecoveryStats {
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(8);
+    let pending = page
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| needs_card_recovery(message))
+        .map(|(index, message)| (index, message.id.clone()))
+        .take(CHAT_PAGE_SIZE)
+        .collect::<Vec<_>>();
+    let mut stats = CardAttachmentRecoveryStats {
+        pending_before: pending.len(),
+        detail_requests: pending.len(),
+        ..Default::default()
+    };
+    let details = futures_util::stream::iter(pending.into_iter().map(|(index, message_id)| {
+        let startup_data = startup_data.clone();
+        let chat_id = chat_id.to_owned();
+        let current_user_id = current_user_id.to_owned();
+        async move {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return (index, Err(None));
+            }
+            let result = tokio::time::timeout(
+                remaining,
+                startup_data.chat_service_message_details(&chat_id, &message_id, &current_user_id),
+            )
+            .await
+            .map_err(|_| None)
+            .and_then(|result| result.map_err(Some));
+            (index, result)
+        }
+    }))
+    .buffer_unordered(6)
+    .collect::<Vec<_>>()
+    .await;
+
+    for (index, result) in details {
+        match result {
+            Ok(Some(message)) => {
+                stats.detail_successes += 1;
+                let card_count = message
+                    .content
+                    .attachments
+                    .iter()
+                    .filter(|attachment| is_teams_card_attachment(attachment))
+                    .count();
+                stats.detail_cards += card_count;
+                let restored = restore_missing_card_attachments(&mut page.messages[index], message);
+                stats.restored += restored;
+                stats.unresolved += usize::from(card_count == 0 || restored == 0);
+            }
+            Ok(None) => stats.unresolved += 1,
+            Err(Some(error)) => {
+                stats.detail_errors += 1;
+                *stats.error_codes.entry(error.code).or_default() += 1;
+            }
+            Err(None) => stats.detail_timeouts += 1,
+        }
+    }
+    stats.pending_after = page
+        .messages
+        .iter()
+        .filter(|message| needs_card_recovery(message))
+        .count();
+    stats
 }
 
 fn same_provider_sender(left: &str, right: &str) -> bool {
@@ -69,10 +170,8 @@ fn same_provider_message(current: &Message, graph: &Message) -> bool {
     if current.id == graph.id {
         return true;
     }
-    if let (Some(left), Some(right)) = (
-        current.sender_id.as_deref(),
-        graph.sender_id.as_deref(),
-    ) && !same_provider_sender(left, right)
+    if let (Some(left), Some(right)) = (current.sender_id.as_deref(), graph.sender_id.as_deref())
+        && !same_provider_sender(left, right)
     {
         return false;
     }
@@ -103,10 +202,7 @@ fn recovery_text(body: &str) -> String {
         && flattened.len() % 2 == 0
         && flattened[..flattened.len() / 2] == flattened[flattened.len() / 2..]
     {
-        flattened[..flattened.len() / 2]
-            .iter()
-            .copied()
-            .collect()
+        flattened[..flattened.len() / 2].iter().copied().collect()
     } else {
         flattened.into_iter().collect()
     }
@@ -385,18 +481,27 @@ impl MessageRemote for StartupData {
                     .map_err(|_| {
                         AppError::new("connection_lost", "Não foi possível conectar ao Teams.")
                     })?;
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-                    refreshed = true;
-                    token = self
-                        .auth
-                        .refresh_access_token(CHAT_SECTIONS_RESOURCE, CHAT_SECTIONS_SCOPE)
+                if let Some(next_token) = if !refreshed {
+                    self.auth
+                        .retry_token_for_http_challenge(
+                            response.status(),
+                            response.headers(),
+                            CHAT_SECTIONS_RESOURCE,
+                            CHAT_SECTIONS_SCOPE,
+                        )
                         .await
-                        .map_err(auth_app_error)?;
+                        .map_err(auth_app_error)?
+                } else {
+                    None
+                } {
+                    refreshed = true;
+                    token = next_token;
                     continue;
                 }
                 break response;
             };
             let status = response.status();
+            self.auth.note_unrecovered_auth_status(status);
             let body = response.json::<Value>().await.unwrap_or(Value::Null);
             if !status.is_success() || body["id"].as_str() != Some(chat_id.as_str()) {
                 return Err(AppError::new(
@@ -644,9 +749,65 @@ impl MessageRemote for StartupData {
                 .filter(|message| needs_card_recovery(message))
                 .count();
             let recovery_started = std::time::Instant::now();
+            if recover_cards {
+                // Graph chatMessage reads need delegated Chat.Read, which is
+                // not part of the Teams token in this tenant. Fetch the
+                // authoritative message through the same ChatSvc detail route
+                // used by the Tauri client instead of retrying a known 403.
+                let stats =
+                    recover_pending_chat_service_cards(self, &mut page, &chat_id, &current_user_id)
+                        .await;
+                let error_summary = stats.error_summary();
+                eprintln!(
+                    "[chat-card-recovery] source=chat_service pending_before={} pending_after={} detail_requests={} detail_successes={} detail_cards={} detail_errors={} detail_error_codes={} detail_timeouts={} restored={} unresolved={} elapsed_ms={}",
+                    stats.pending_before,
+                    stats.pending_after,
+                    stats.detail_requests,
+                    stats.detail_successes,
+                    stats.detail_cards,
+                    stats.detail_errors,
+                    if error_summary.is_empty() {
+                        "none"
+                    } else {
+                        &error_summary
+                    },
+                    stats.detail_timeouts,
+                    stats.restored,
+                    stats.unresolved,
+                    recovery_started.elapsed().as_millis()
+                );
+                crate::startup_trace::event(
+                    "chat.card_attachment_recovery",
+                    crate::startup_trace::generation(),
+                    "chat-service-message-details",
+                    &format!(
+                        "source=chat_service pending_before={} pending_after={} detail_requests={} detail_successes={} detail_cards={} detail_errors={} detail_error_codes={} detail_timeouts={} restored={} unresolved={} elapsed_us={}",
+                        stats.pending_before,
+                        stats.pending_after,
+                        stats.detail_requests,
+                        stats.detail_successes,
+                        stats.detail_cards,
+                        stats.detail_errors,
+                        if error_summary.is_empty() {
+                            "none"
+                        } else {
+                            &error_summary
+                        },
+                        stats.detail_timeouts,
+                        stats.restored,
+                        stats.unresolved,
+                        recovery_started.elapsed().as_micros()
+                    ),
+                );
+                // A ChatSvc detail route is the source of record for these
+                // payloads. Do not follow it with a Graph page request: the
+                // tenant rejects Graph Chat.Read and the extra 6 s timeout
+                // made opening bot conversations needlessly slow.
+                return Ok(page);
+            }
             // Local history is already published before this remote refresh.
-            // Give pending rich cards a bounded enrichment window without
-            // holding the first chat-list or conversation frame.
+            // Keep sparse-page reconciliation bounded without holding the
+            // first chat-list or conversation frame.
             let page_timeout = if recover_cards { 6 } else { 2 };
             let total_timeout = if recover_cards { 8 } else { 2 };
             let deadline = recovery_started + std::time::Duration::from_secs(total_timeout);
@@ -777,7 +938,11 @@ impl MessageRemote for StartupData {
                     if recover_cards {
                         eprintln!(
                             "[chat-card-recovery] result=ok pending_before={pending_before} pending_after={pending_after} graph_messages={graph_message_count} graph_cards={graph_card_count} matched={matched_message_count} detail_requests={detail_requests} detail_successes={detail_successes} detail_cards={detail_card_count} detail_errors={detail_errors} detail_error_codes={} detail_timeouts={detail_timeouts} restored={recovered_card_count} ambiguous={ambiguous_match_count} elapsed_ms={}",
-                            if detail_error_summary.is_empty() { "none" } else { &detail_error_summary },
+                            if detail_error_summary.is_empty() {
+                                "none"
+                            } else {
+                                &detail_error_summary
+                            },
                             recovery_started.elapsed().as_millis()
                         );
                     }
@@ -787,7 +952,11 @@ impl MessageRemote for StartupData {
                         "latest-messages",
                         &format!(
                             "result=ok pending_before={pending_before} pending_after={pending_after} graph_messages={graph_message_count} graph_cards={graph_card_count} matched={matched_message_count} detail_requests={detail_requests} detail_successes={detail_successes} detail_cards={detail_card_count} detail_errors={detail_errors} detail_error_codes={} detail_timeouts={detail_timeouts} restored={recovered_card_count} ambiguous={ambiguous_match_count} sparse_added={sparse_message_count} elapsed_us={}",
-                            if detail_error_summary.is_empty() { "none" } else { &detail_error_summary },
+                            if detail_error_summary.is_empty() {
+                                "none"
+                            } else {
+                                &detail_error_summary
+                            },
                             recovery_started.elapsed().as_micros()
                         ),
                     );
@@ -837,14 +1006,49 @@ impl MessageRemote for StartupData {
     ) -> RemoteFuture<'_, RemoteMessagePage> {
         Box::pin(async move {
             if let Some(cursor) = next_link.strip_prefix(CHAT_MESSAGE_CURSOR_PREFIX) {
-                return self
+                let mut page = self
                     .chat_service_messages_page(
                         &chat_id,
                         &current_user_id,
                         Some(cursor),
                         CHAT_PAGE_SIZE,
                     )
+                    .await?;
+                if page.messages.iter().any(needs_card_recovery) {
+                    let started = std::time::Instant::now();
+                    let stats = recover_pending_chat_service_cards(
+                        self,
+                        &mut page,
+                        &chat_id,
+                        &current_user_id,
+                    )
                     .await;
+                    let error_summary = stats.error_summary();
+                    crate::startup_trace::event(
+                        "chat.card_attachment_recovery",
+                        crate::startup_trace::generation(),
+                        "older-chat-service-message-details",
+                        &format!(
+                            "source=chat_service pending_before={} pending_after={} detail_requests={} detail_successes={} detail_cards={} detail_errors={} detail_error_codes={} detail_timeouts={} restored={} unresolved={} elapsed_us={}",
+                            stats.pending_before,
+                            stats.pending_after,
+                            stats.detail_requests,
+                            stats.detail_successes,
+                            stats.detail_cards,
+                            stats.detail_errors,
+                            if error_summary.is_empty() {
+                                "none"
+                            } else {
+                                &error_summary
+                            },
+                            stats.detail_timeouts,
+                            stats.restored,
+                            stats.unresolved,
+                            started.elapsed().as_micros()
+                        ),
+                    );
+                }
+                return Ok(page);
             }
             let route = format!("/chats/{}/messages", urlencoding_segment(&chat_id));
             validate_graph_cursor(&next_link, &route)?;
@@ -935,6 +1139,7 @@ mod card_recovery_tests {
             }),
             message_type: None,
             importance: None,
+            event_detail: None,
             attachments: Some(vec![attachment.clone()]),
             mentions: Some(Vec::new()),
             reactions: Vec::new(),

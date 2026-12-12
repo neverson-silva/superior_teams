@@ -532,7 +532,9 @@ fn caller_label() -> &'static str {
     let location = std::panic::Location::caller();
     let key = (location.file(), location.line());
     let map = LABELS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&cached) = guard.get(&key) {
         return cached;
     }

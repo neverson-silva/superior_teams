@@ -16,7 +16,7 @@ use super::{
 use crate::domain::message::reaction_unicode;
 use crate::ui::{
     assets::fluent_icon,
-    i18n::tr,
+    i18n::{tr, tr_args},
     theme::{ThemeVariant, chat_layout},
 };
 
@@ -192,6 +192,296 @@ pub(super) fn meeting_event(message: &ChatMessage) -> Option<serde_json::Value> 
         .filter(|event| !event.is_null() && event.as_bool() != Some(false))
 }
 
+fn event_field<'a>(event: &'a serde_json::Value, fields: &[&str]) -> Option<&'a str> {
+    fields.iter().find_map(|field| {
+        event
+            .get("detail")
+            .and_then(|detail| detail.get(*field))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn event_actor<'a>(
+    event: &'a serde_json::Value,
+    message: &'a ChatMessage,
+    locale: crate::ui::i18n::Locale,
+) -> String {
+    event
+        .pointer("/detail/initiator/user/displayName")
+        .or_else(|| event.pointer("/detail/initiator/application/displayName"))
+        .or_else(|| event.pointer("/detail/member/displayName"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            (!message.author.trim().is_empty()
+                && !message.author.eq_ignore_ascii_case("Microsoft Teams"))
+            .then_some(message.author.trim())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| tr(locale, "chat-screen.unknownPerson", "Alguém").to_string())
+}
+
+fn event_members(event: &serde_json::Value, locale: crate::ui::i18n::Locale) -> String {
+    let names = event
+        .get("detail")
+        .and_then(|detail| detail.get("members"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|member| {
+            member
+                .get("displayName")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        event
+            .pointer("/detail/member/displayName")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr(locale, "chat-event.someMembers", "participantes").to_string())
+    } else {
+        names.join(", ")
+    }
+}
+
+fn event_name(event: &serde_json::Value, locale: crate::ui::i18n::Locale) -> String {
+    event_field(
+        event,
+        &[
+            "newName",
+            "newTopic",
+            "topic",
+            "chatDisplayName",
+            "channelDisplayName",
+            "teamDisplayName",
+            "tabDisplayName",
+            "appDisplayName",
+            "displayName",
+            "name",
+            "title",
+        ],
+    )
+    .map(str::to_owned)
+    .unwrap_or_else(|| tr(locale, "chat-event.unnamedItem", "um item").to_string())
+}
+
+fn event_summary(
+    event: &serde_json::Value,
+    message: &ChatMessage,
+    locale: crate::ui::i18n::Locale,
+) -> (String, &'static str) {
+    let detail_type = event
+        .pointer("/detail/@odata.type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .rsplit('.')
+        .next()
+        .unwrap_or_default();
+    let actor = event_actor(event, message, locale);
+    let members = event_members(event, locale);
+    let name = event_name(event, locale);
+    let call_event_type = event_field(event, &["callEventType"]).unwrap_or("meeting");
+    let (key, fallback, icon) = match detail_type {
+        "callStartedEventMessageDetail" if call_event_type.eq_ignore_ascii_case("call") => (
+            "chat-event.callStartedCall",
+            "{initiator} iniciou uma chamada.",
+            "CallRegular",
+        ),
+        "callStartedEventMessageDetail" if call_event_type.eq_ignore_ascii_case("screenShare") => (
+            "chat-event.callStartedScreenShare",
+            "{initiator} começou a compartilhar a tela.",
+            "ShareScreenStartRegular",
+        ),
+        "callStartedEventMessageDetail"
+            if call_event_type.eq_ignore_ascii_case("unknownFutureValue") =>
+        {
+            (
+                "chat-event.callStartedUnknown",
+                "{initiator} iniciou uma chamada ou reunião.",
+                "VideoRegular",
+            )
+        }
+        "callStartedEventMessageDetail" => (
+            "chat-event.callStarted",
+            "{initiator} iniciou uma reunião.",
+            "VideoRegular",
+        ),
+        "callEndedEventMessageDetail" => (
+            "chat-event.callEnded",
+            "{initiator} encerrou a reunião.",
+            "CallEndRegular",
+        ),
+        "callRecordingEventMessageDetail" => (
+            "chat-event.callRecording",
+            "{initiator} iniciou uma gravação.",
+            "DocumentRegular",
+        ),
+        "callTranscriptEventMessageDetail" => (
+            "chat-event.callTranscript",
+            "{initiator} disponibilizou a transcrição.",
+            "DocumentTextRegular",
+        ),
+        "membersAddedEventMessageDetail" => (
+            "chat-event.membersAdded",
+            "{initiator} adicionou {members}.",
+            "PersonAddRegular",
+        ),
+        "membersDeletedEventMessageDetail" => (
+            "chat-event.membersDeleted",
+            "{initiator} removeu {members}.",
+            "PersonSubtractRegular",
+        ),
+        "membersJoinedEventMessageDetail" => (
+            "chat-event.membersJoined",
+            "{members} entrou na reunião.",
+            "PersonAddRegular",
+        ),
+        "membersLeftEventMessageDetail" => (
+            "chat-event.membersLeft",
+            "{members} saiu da reunião.",
+            "PersonSubtractRegular",
+        ),
+        "chatRenamedEventMessageDetail" => (
+            "chat-event.chatRenamed",
+            "{initiator} alterou o nome do chat para {name}.",
+            "EditRegular",
+        ),
+        "conversationMemberRoleUpdatedEventMessageDetail" => (
+            "chat-event.memberRoleUpdated",
+            "{initiator} atualizou a função de {members}.",
+            "PeopleTeam24Regular",
+        ),
+        "meetingPolicyUpdatedEventMessageDetail" => (
+            "chat-event.meetingPolicyUpdated",
+            "{initiator} atualizou as configurações da reunião.",
+            "Settings24Regular",
+        ),
+        "channelAddedEventMessageDetail" => (
+            "chat-event.channelAdded",
+            "{initiator} adicionou o canal {name}.",
+            "ChatRegular",
+        ),
+        "channelDeletedEventMessageDetail" => (
+            "chat-event.channelDeleted",
+            "{initiator} excluiu o canal {name}.",
+            "ChatRegular",
+        ),
+        "channelDescriptionUpdatedEventMessageDetail" => (
+            "chat-event.channelDescriptionUpdated",
+            "{initiator} atualizou a descrição do canal {name}.",
+            "EditRegular",
+        ),
+        "channelRenamedEventMessageDetail" => (
+            "chat-event.channelRenamed",
+            "{initiator} renomeou o canal para {name}.",
+            "EditRegular",
+        ),
+        "channelSharingUpdatedEventMessageDetail" => (
+            "chat-event.channelSharingUpdated",
+            "{initiator} compartilhou um canal.",
+            "PeopleTeam24Regular",
+        ),
+        "channelSetAsFavoriteByDefaultEventMessageDetail" => (
+            "chat-event.channelSetFavoriteDefault",
+            "{initiator} definiu {name} como favorito padrão.",
+            "PinRegular",
+        ),
+        "channelUnsetAsFavoriteByDefaultEventMessageDetail" => (
+            "chat-event.channelUnsetFavoriteDefault",
+            "{initiator} removeu {name} dos favoritos padrão.",
+            "PinRegular",
+        ),
+        "messagePinnedEventMessageDetail" => (
+            "chat-event.messagePinned",
+            "{initiator} fixou uma mensagem.",
+            "PinRegular",
+        ),
+        "messageUnpinnedEventMessageDetail" => (
+            "chat-event.messageUnpinned",
+            "{initiator} desafixou uma mensagem.",
+            "PinRegular",
+        ),
+        "tabUpdatedEventMessageDetail" => (
+            "chat-event.tabUpdated",
+            "{initiator} atualizou a guia {name}.",
+            "Apps24Regular",
+        ),
+        "teamArchivedEventMessageDetail" => (
+            "chat-event.teamArchived",
+            "{initiator} arquivou a equipe {name}.",
+            "ArchiveRegular",
+        ),
+        "teamCreatedEventMessageDetail" => (
+            "chat-event.teamCreated",
+            "{initiator} criou a equipe {name}.",
+            "PeopleTeam24Regular",
+        ),
+        "teamDescriptionUpdatedEventMessageDetail" => (
+            "chat-event.teamDescriptionUpdated",
+            "{initiator} atualizou a descrição da equipe {name}.",
+            "EditRegular",
+        ),
+        "teamJoiningDisabledEventMessageDetail" => (
+            "chat-event.teamJoiningDisabled",
+            "{initiator} desativou a entrada na equipe {name}.",
+            "PeopleTeam24Regular",
+        ),
+        "teamJoiningEnabledEventMessageDetail" => (
+            "chat-event.teamJoiningEnabled",
+            "{initiator} ativou a entrada na equipe {name}.",
+            "PeopleTeam24Regular",
+        ),
+        "teamRenamedEventMessageDetail" => (
+            "chat-event.teamRenamed",
+            "{initiator} renomeou a equipe para {name}.",
+            "EditRegular",
+        ),
+        "teamUnarchivedEventMessageDetail" => (
+            "chat-event.teamUnarchived",
+            "{initiator} desarquivou a equipe {name}.",
+            "ArchiveRegular",
+        ),
+        "teamsAppInstalledEventMessageDetail" => (
+            "chat-event.teamsAppInstalled",
+            "{initiator} instalou o aplicativo {name}.",
+            "Apps24Regular",
+        ),
+        "teamsAppRemovedEventMessageDetail" => (
+            "chat-event.teamsAppRemoved",
+            "{initiator} removeu o aplicativo {name}.",
+            "Apps24Regular",
+        ),
+        "teamsAppUpgradedEventMessageDetail" => (
+            "chat-event.teamsAppUpgraded",
+            "{initiator} atualizou o aplicativo {name}.",
+            "Apps24Regular",
+        ),
+        _ => ("chat-event.generic", "Atividade do chat.", "PeopleRegular"),
+    };
+    (
+        tr_args(
+            locale,
+            key,
+            fallback,
+            [
+                ("initiator", actor.as_str()),
+                ("members", members.as_str()),
+                ("name", name.as_str()),
+            ],
+        )
+        .to_string(),
+        icon,
+    )
+}
+
 fn is_system(message: &ChatMessage) -> bool {
     message.delivery_state == "system" || meeting_event(message).is_some()
 }
@@ -308,29 +598,16 @@ impl ChatView {
         let row_id = SharedString::from(format!("chat-message-row-{index}"));
 
         if group_chat && let Some(event) = meeting_event(&message) {
-            let body = if message.body == crate::domain::message::MEETING_MEMBER_JOINED_LABEL {
-                tr(locale, "chat-preview.meetingMemberJoined", &message.body).to_string()
-            } else {
-                message.body.clone()
-            };
-            let detail = event.get("detail").and_then(serde_json::Value::as_object);
-            let call = event.get("kind").and_then(serde_json::Value::as_str) == Some("call");
-            let body_lower = message.body.to_lowercase();
-            let icon = if call
-                && detail
-                    .and_then(|fields| fields.get("callEventType"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("meeting")
+            let (body, icon) = if message.body
+                == crate::domain::message::MEETING_MEMBER_JOINED_LABEL
+                || event.get("kind").and_then(serde_json::Value::as_str) == Some("memberJoined")
             {
-                "VideoRegular"
-            } else if body_lower.contains(" adicionou ") {
-                "PersonAddRegular"
-            } else if body_lower.contains(" removeu ") || body_lower.contains(" saiu ") {
-                "PersonSubtractRegular"
-            } else if call {
-                "CallRegular"
+                (
+                    tr(locale, "chat-preview.meetingMemberJoined", &message.body).to_string(),
+                    "PersonAddRegular",
+                )
             } else {
-                "PeopleRegular"
+                event_summary(&event, &message, locale)
             };
             let tone = if theme.variant == ThemeVariant::HighContrast {
                 "brand"
@@ -374,17 +651,16 @@ impl ChatView {
             quote: None,
             edited: false,
         };
-        let (media_only, standalone_card, intrinsic_width) = body_view.layout_metrics(window);
+        let (media_only, standalone_card, has_rich_card, intrinsic_width) =
+            body_view.layout_metrics(window);
+        let rich_content_surface = message.has_application_sender() || has_rich_card;
         let text_color = theme.color(if message.mine {
             "messageOutgoingText"
         } else {
             "messageIncomingText"
         });
-        let bubble_color = theme.color(if message.mine {
-            "messageOutgoing"
-        } else {
-            "messageIncoming"
-        });
+        let bubble_color =
+            rgb(theme.message_bubble_background_rgb(message.mine, rich_content_surface));
         let bubble_width = if media_only || standalone_card {
             intrinsic_width
         } else {

@@ -123,9 +123,7 @@ pub(super) fn load_profile_hover_details(
             if profile_generation.load(Ordering::Acquire) == request_generation
                 && startup_generation.load(Ordering::Acquire) == expected_startup_generation
             {
-                object
-                    .as_mut()
-                    .set_profile_hover_details_json(serialized);
+                object.as_mut().set_profile_hover_details_json(serialized);
             }
         });
     });

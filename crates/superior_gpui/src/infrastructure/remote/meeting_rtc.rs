@@ -18,33 +18,44 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use rtc::{
-    media_stream::MediaStreamTrack,
     media::Sample,
+    media_stream::MediaStreamTrack,
     peer_connection::{
         configuration::{
             interceptor_registry::register_default_interceptors,
             media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine},
         },
         sdp::RTCSessionDescription,
-        state::{RTCIceGatheringState, RTCPeerConnectionState},
+        state::{RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState},
     },
     rtp_transceiver::{
         RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
         rtp_sender::{
-            RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
-            RTCRtpEncodingParameters, RtpCodecKind,
+            RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+            RtpCodecKind,
         },
     },
+    stun::{
+        addr::AlternateServer,
+        attributes::{ATTR_ALTERNATE_SERVER, ATTR_FINGERPRINT, ATTR_NONCE, ATTR_REALM},
+        error_code::ErrorCodeAttribute,
+        fingerprint::FINGERPRINT,
+        message::{CLASS_ERROR_RESPONSE, Getter, Message as StunMessage, TransactionId},
+    },
+    turn::proto::{PROTO_UDP, allocate_request, reqtrans::RequestedTransport},
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
-    media_stream::{track_local::{TrackLocal, static_sample::TrackLocalStaticSample}, track_remote::{TrackRemote, TrackRemoteEvent}},
+    media_stream::{
+        track_local::{TrackLocal, static_sample::TrackLocalStaticSample},
+        track_remote::{TrackRemote, TrackRemoteEvent},
+    },
     peer_connection::{
-        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy,
-        RTCPeerConnectionIceEvent,
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+        RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceErrorEvent,
+        RTCPeerConnectionIceEvent, RTCStatsReportEntry, StatsSelector,
     },
 };
 
@@ -58,6 +69,121 @@ pub struct TurnGrant {
     pub server: SocketAddr,
     pub username: String,
     pub password: String,
+}
+
+/// Resolve the commercial TURN front door's RFC 8656 `300 Try Alternate`
+/// before giving the server to the webrtc-rs driver. The driver's TURN client
+/// handles allocation/authentication/refresh; this probe sends no credentials.
+pub async fn resolve_relay_server(
+    mut server: SocketAddr,
+    generation: u64,
+    operation: &str,
+) -> io::Result<SocketAddr> {
+    let mut visited = std::collections::HashSet::new();
+    for hop in 0..4 {
+        if !visited.insert(server) {
+            return Err(io::Error::other("Teams TURN redirect loop"));
+        }
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        socket.connect(server).await?;
+        let mut request = StunMessage::new();
+        request
+            .build(&[
+                Box::new(TransactionId::new()),
+                Box::new(allocate_request()),
+                Box::new(RequestedTransport {
+                    protocol: PROTO_UDP,
+                }),
+                Box::new(FINGERPRINT),
+            ])
+            .map_err(io::Error::other)?;
+        let mut buffer = [0_u8; 4096];
+        let mut answer = None;
+        for attempt in 0..3 {
+            socket.send(&request.raw).await?;
+            let received = tokio::time::timeout(
+                Duration::from_millis(500_u64 << attempt),
+                socket.recv(&mut buffer),
+            )
+            .await;
+            let size = match received {
+                Ok(result) => result?,
+                Err(_) => continue,
+            };
+            let mut response = StunMessage::new();
+            response.raw = buffer[..size].to_vec();
+            response.decode().map_err(io::Error::other)?;
+            if response.transaction_id != request.transaction_id {
+                continue;
+            }
+            if response.typ.method != request.typ.method
+                || response.typ.class != CLASS_ERROR_RESPONSE
+            {
+                return Err(io::Error::other("Unexpected Teams TURN discovery response"));
+            }
+            if response.get(ATTR_FINGERPRINT).is_ok() {
+                FINGERPRINT.check(&response).map_err(io::Error::other)?;
+            }
+            answer = Some(response);
+            break;
+        }
+        let response = answer.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::TimedOut, "Teams TURN discovery timed out")
+        })?;
+        let mut error = ErrorCodeAttribute::default();
+        error.get_from(&response).map_err(io::Error::other)?;
+        crate::startup_trace::meeting_event(
+            "meeting_turn_discovery",
+            generation,
+            operation,
+            &format!("hop={hop} status={}", error.code.0),
+        );
+        let realm = response.get(ATTR_REALM).map_err(io::Error::other)?;
+        if std::str::from_utf8(&realm)
+            .ok()
+            .map(|realm| realm.trim_matches('"'))
+            != Some("rtcmedia")
+        {
+            return Err(io::Error::other("Unexpected Teams TURN realm"));
+        }
+        match error.code.0 {
+            401 => {
+                response.get(ATTR_NONCE).map_err(io::Error::other)?;
+                return Ok(server);
+            }
+            300 => {
+                let mut alternate = AlternateServer::default();
+                alternate
+                    .get_from_as(&response, ATTR_ALTERNATE_SERVER)
+                    .map_err(io::Error::other)?;
+                let std::net::IpAddr::V4(ip) = alternate.ip else {
+                    return Err(io::Error::other(
+                        "Teams TURN redirect has an unsupported address family",
+                    ));
+                };
+                if alternate.port == 0
+                    || ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_link_local()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                {
+                    return Err(io::Error::other(
+                        "Teams TURN redirect has an invalid relay address",
+                    ));
+                }
+                server = SocketAddr::new(alternate.ip, alternate.port);
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "Teams TURN discovery failed with code {}",
+                    error.code.0
+                )));
+            }
+        }
+    }
+    Err(io::Error::other("Teams TURN redirect limit exceeded"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,7 +262,23 @@ pub struct MediaPacket {
     pub sequence: u16,
     pub timestamp: u32,
     pub marker: bool,
+    pub source_id: u32,
+    pub audio_level: Option<RemoteAudioLevel>,
     pub payload: Bytes,
+}
+
+/// Sender-side RFC 6464 audio activity, when the SDP negotiated the extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemoteAudioLevel {
+    pub level: u8,
+    pub voice: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InboundStreamQuality {
+    pub source_id: u32,
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_percent: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,11 +334,41 @@ enum PeerEvent {
 struct MeetingPeerHandler {
     events: mpsc::Sender<PeerEvent>,
     gathering_complete: watch::Sender<bool>,
+    generation: u64,
+    operation: String,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for MeetingPeerHandler {
-    async fn on_ice_candidate(&self, _event: RTCPeerConnectionIceEvent) {}
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        crate::startup_trace::meeting_event(
+            "meeting_rtc_candidate",
+            self.generation,
+            &self.operation,
+            &format!(
+                "type={:?} protocol={:?}",
+                event.candidate.typ, event.candidate.protocol
+            ),
+        );
+    }
+
+    async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+        crate::startup_trace::meeting_event(
+            "meeting_rtc_candidate_error",
+            self.generation,
+            &self.operation,
+            &format!("code={}", event.error_code),
+        );
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        crate::startup_trace::meeting_event(
+            "meeting_rtc_ice",
+            self.generation,
+            &self.operation,
+            &format!("state={state:?}"),
+        );
+    }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         if state == RTCIceGatheringState::Complete {
@@ -234,12 +406,44 @@ pub struct RtcPeer {
     gathering_complete: watch::Receiver<bool>,
     channels: HashMap<usize, Arc<dyn DataChannel>>,
     next_channel_id: usize,
+    audio_level_extension_id: Option<u8>,
+    generation: u64,
+    operation: String,
 }
 
 impl RtcPeer {
+    fn trace_sdp(&self, phase: &str, sdp: &str) {
+        if !crate::startup_trace::meeting_enabled() {
+            return;
+        }
+        let candidates = sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:"))
+            .count();
+        let relays = sdp
+            .lines()
+            .filter(|line| line.starts_with("a=candidate:") && line.contains(" typ relay"))
+            .count();
+        let sections = sdp.lines().filter(|line| line.starts_with("m=")).count();
+        crate::startup_trace::meeting_event(
+            "meeting_rtc_sdp",
+            self.generation,
+            &self.operation,
+            &format!(
+                "phase={phase} media_lines={sections} candidates={candidates} relay_candidates={relays} ice_lite={}",
+                sdp.lines().any(|line| line.trim() == "a=ice-lite")
+            ),
+        );
+    }
+
     /// Build a relay-only peer for the Teams TURN grant and the chosen local
     /// interface. ICE gathering is driven by the `webrtc` background driver.
-    pub async fn bind_relay(local: SocketAddr, grant: TurnGrant) -> io::Result<Self> {
+    pub async fn bind_relay(
+        local: SocketAddr,
+        grant: TurnGrant,
+        generation: u64,
+        operation: &str,
+    ) -> io::Result<Self> {
         let mut media = MediaEngine::default();
         for codec in [Codec::Opus, Codec::H264] {
             let (kind, parameters) = codec.parameters();
@@ -247,8 +451,9 @@ impl RtcPeer {
                 .register_codec(parameters, kind)
                 .map_err(io::Error::other)?;
         }
-        let registry = register_default_interceptors(webrtc::peer_connection::Registry::new(), &mut media)
-            .map_err(io::Error::other)?;
+        let registry =
+            register_default_interceptors(webrtc::peer_connection::Registry::new(), &mut media)
+                .map_err(io::Error::other)?;
         let configuration = RTCConfigurationBuilder::new()
             .with_ice_servers(vec![RTCIceServer {
                 urls: vec![format!("turn:{}?transport=udp", grant.server)],
@@ -263,6 +468,8 @@ impl RtcPeer {
         let handler = MeetingPeerHandler {
             events: events.clone(),
             gathering_complete: gathering_sender,
+            generation,
+            operation: operation.to_owned(),
         };
         let peer = PeerConnectionBuilder::new()
             .with_configuration(configuration)
@@ -281,7 +488,99 @@ impl RtcPeer {
             gathering_complete,
             channels: HashMap::new(),
             next_channel_id: 0,
+            audio_level_extension_id: None,
+            generation,
+            operation: operation.to_owned(),
         })
+    }
+
+    pub fn set_audio_level_extension_id(&mut self, extension_id: Option<u8>) {
+        self.audio_level_extension_id = extension_id;
+    }
+
+    pub async fn inbound_stream_qualities(&self) -> Vec<InboundStreamQuality> {
+        self.peer
+            .get_stats(Instant::now(), StatsSelector::None)
+            .await
+            .inbound_rtp_streams()
+            .map(|stream| {
+                let received = stream.received_rtp_stream_stats.packets_received as f64;
+                let lost = stream.received_rtp_stream_stats.packets_lost.max(0) as f64;
+                let expected = received + lost;
+                let jitter_seconds = stream.received_rtp_stream_stats.jitter;
+                InboundStreamQuality {
+                    source_id: stream.received_rtp_stream_stats.rtp_stream_stats.ssrc,
+                    jitter_ms: (jitter_seconds.is_finite() && jitter_seconds >= 0.0)
+                        .then_some((jitter_seconds * 1000.0) as f32),
+                    packet_loss_percent: (expected > 0.0)
+                        .then_some((lost / expected * 100.0) as f32),
+                }
+            })
+            .collect()
+    }
+
+    /// Opt-in shape and packet counters; never log candidate addresses or ICE credentials.
+    pub async fn trace_transport(&self) {
+        if !crate::startup_trace::meeting_enabled() {
+            return;
+        }
+        let Ok(report) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.peer.get_stats(Instant::now(), StatsSelector::None),
+        )
+        .await
+        else {
+            return;
+        };
+        let mut local = 0;
+        let mut remote = 0;
+        let mut pairs = 0;
+        for entry in report.iter() {
+            let fields = match entry {
+                RTCStatsReportEntry::LocalCandidate(_) => {
+                    local += 1;
+                    continue;
+                }
+                RTCStatsReportEntry::RemoteCandidate(_) => {
+                    remote += 1;
+                    continue;
+                }
+                RTCStatsReportEntry::IceCandidatePair(pair) if pairs < 16 => {
+                    pairs += 1;
+                    format!(
+                        "phase=pair state={:?} nominated={} requests_sent={} requests_received={} responses_sent={} responses_received={}",
+                        pair.state,
+                        pair.nominated,
+                        pair.requests_sent,
+                        pair.requests_received,
+                        pair.responses_sent,
+                        pair.responses_received
+                    )
+                }
+                RTCStatsReportEntry::Transport(transport) => format!(
+                    "phase=transport ice={:?} ice_role={:?} dtls={:?} dtls_role={:?} packets_sent={} packets_received={}",
+                    transport.ice_state,
+                    transport.ice_role,
+                    transport.dtls_state,
+                    transport.dtls_role,
+                    transport.packets_sent,
+                    transport.packets_received
+                ),
+                _ => continue,
+            };
+            crate::startup_trace::meeting_event(
+                "meeting_rtc_stats",
+                self.generation,
+                &self.operation,
+                &fields,
+            );
+        }
+        crate::startup_trace::meeting_event(
+            "meeting_rtc_stats",
+            self.generation,
+            &self.operation,
+            &format!("phase=candidates local={local} remote={remote} pairs={pairs}"),
+        );
     }
 
     pub async fn add_track(
@@ -306,9 +605,8 @@ impl RtcPeer {
                 ..Default::default()
             }],
         );
-        let track = Arc::new(
-            TrackLocalStaticSample::new(Instant::now(), track).map_err(io::Error::other)?,
-        );
+        let track =
+            Arc::new(TrackLocalStaticSample::new(Instant::now(), track).map_err(io::Error::other)?);
         let local_track: Arc<dyn TrackLocal> = track.clone();
         self.peer
             .add_track(local_track)
@@ -338,7 +636,11 @@ impl RtcPeer {
 
     /// Create a Teams offer only after ICE has collected the TURN candidate.
     pub async fn create_offer(&self) -> io::Result<String> {
-        let offer = self.peer.create_offer(None).await.map_err(io::Error::other)?;
+        let offer = self
+            .peer
+            .create_offer(None)
+            .await
+            .map_err(io::Error::other)?;
         self.peer
             .set_local_description(offer)
             .await
@@ -351,15 +653,34 @@ impl RtcPeer {
             Ok::<(), io::Error>(())
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Teams TURN candidate gathering timed out"))??;
-        self.peer
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Teams TURN candidate gathering timed out",
+            )
+        })??;
+        let sdp = self
+            .peer
             .local_description()
             .await
             .map(|description| description.sdp)
-            .ok_or_else(|| io::Error::other("WebRTC local description is missing after ICE gathering"))
+            .ok_or_else(|| {
+                io::Error::other("WebRTC local description is missing after ICE gathering")
+            })?;
+        self.trace_sdp("local_offer", &sdp);
+        if !sdp
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.contains(" typ relay"))
+        {
+            return Err(io::Error::other(
+                "Teams TURN gathering completed without a relay candidate",
+            ));
+        }
+        Ok(sdp)
     }
 
     pub async fn set_remote_answer(&self, sdp: String) -> io::Result<()> {
+        self.trace_sdp("remote_answer", &sdp);
         let answer = RTCSessionDescription::answer(sdp).map_err(io::Error::other)?;
         self.peer
             .set_remote_description(answer)
@@ -400,7 +721,9 @@ impl RtcPeer {
     pub async fn send_channel_data(&self, id: usize, payload: BytesMut) -> io::Result<()> {
         self.channels
             .get(&id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "WebRTC data channel is absent"))?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "WebRTC data channel is absent")
+            })?
             .send(payload)
             .await
             .map_err(io::Error::other)
@@ -426,6 +749,7 @@ impl RtcPeer {
                         track_id.clone(),
                         codec,
                         screen_share,
+                        self.audio_level_extension_id,
                         self.events.clone(),
                     );
                     return Ok(Event::TrackOpened {
@@ -461,11 +785,7 @@ fn is_screen_share_track(stream_id: &str, track_id: &str) -> bool {
         || track_id.eq_ignore_ascii_case("applicationsharing-video")
 }
 
-fn spawn_data_channel(
-    id: usize,
-    channel: Arc<dyn DataChannel>,
-    events: mpsc::Sender<PeerEvent>,
-) {
+fn spawn_data_channel(id: usize, channel: Arc<dyn DataChannel>, events: mpsc::Sender<PeerEvent>) {
     tokio::spawn(async move {
         while let Some(event) = channel.poll().await {
             let event = match event {
@@ -496,6 +816,7 @@ fn spawn_remote_track(
     track_id: String,
     codec: Codec,
     screen_share: bool,
+    audio_level_extension_id: Option<u8>,
     events: mpsc::Sender<PeerEvent>,
 ) {
     tokio::spawn(async move {
@@ -507,12 +828,9 @@ fn spawn_remote_track(
                     let timestamp = packet.header.timestamp;
                     let marker = packet.header.marker;
                     let source_id = packet.header.ssrc;
-                    let Some(annex_b) = depacketizer.push(
-                        sequence,
-                        timestamp,
-                        marker,
-                        &packet.payload,
-                    ) else {
+                    let Some(annex_b) =
+                        depacketizer.push(sequence, timestamp, marker, &packet.payload)
+                    else {
                         continue;
                     };
                     let event = if screen_share {
@@ -535,12 +853,22 @@ fn spawn_remote_track(
                     }
                 }
                 TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::Opus => {
+                    let source_id = packet.header.ssrc;
+                    let audio_level = audio_level_extension_id
+                        .and_then(|extension_id| packet.header.get_extension(extension_id))
+                        .and_then(|payload| payload.first().copied())
+                        .map(|value| RemoteAudioLevel {
+                            level: value & 0x7f,
+                            voice: value & 0x80 != 0,
+                        });
                     let event = Event::Media {
                         track_id: track_id.clone(),
                         packet: MediaPacket {
                             sequence: packet.header.sequence_number,
                             timestamp: packet.header.timestamp,
                             marker: packet.header.marker,
+                            source_id,
+                            audio_level,
                             payload: packet.payload,
                         },
                     };

@@ -113,8 +113,7 @@ impl H264Depacketizer {
                 return false;
             }
             self.access_unit.extend_from_slice(&START_CODE);
-            self.access_unit
-                .push((indicator & 0xe0) | (header & 0x1f));
+            self.access_unit.push((indicator & 0xe0) | (header & 0x1f));
         } else if !self.fragmented_nal {
             return false;
         }

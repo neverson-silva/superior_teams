@@ -157,6 +157,7 @@ pub(super) fn render_row_with_members(
         muted,
         draft,
         false,
+        false,
         "",
         Locale::PtBr,
         |_, _, _| {},
@@ -280,10 +281,7 @@ pub(super) fn render_row_with_profile_hover(
         }
     } else if application_identity {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
-        application_avatar(
-            configured_photo.or(profile_photo).unwrap_or_default(),
-            tint,
-        )
+        application_avatar(configured_photo.or(profile_photo).unwrap_or_default(), tint)
     } else {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
         let source = configured_photo.or(profile_photo).unwrap_or_default();
@@ -297,20 +295,17 @@ pub(super) fn render_row_with_profile_hover(
                 false,
                 configured_photo.is_none(),
             ))
-            .child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .bottom_0()
-                    .when(!muted && !application_identity, |element| {
-                        element.child(super::presence_badge::badge(
-                            theme,
-                            presence,
-                            PRESENCE_BADGE_SIZE,
-                            theme.color_rgb("surface1"),
-                        ))
-                    }),
-            )
+            .child(div().absolute().right_0().bottom_0().when(
+                !muted && !application_identity,
+                |element| {
+                    element.child(super::presence_badge::badge(
+                        theme,
+                        presence,
+                        PRESENCE_BADGE_SIZE,
+                        theme.color_rgb("surface1"),
+                    ))
+                },
+            ))
             .into_any_element()
     };
     let mut avatar_wrapper = div()
@@ -323,6 +318,9 @@ pub(super) fn render_row_with_profile_hover(
         avatar_wrapper = avatar_wrapper.on_hover(on_profile_avatar_hover);
     }
     let avatar = avatar_wrapper.into_any_element();
+    // Teams marks ad-hoc calls in group chats (not scheduled meeting threads)
+    // with an italic "Meeting started" preview and a waveform glyph.
+    let group_call_live = group && !meeting && active_meeting;
     build_row(
         chat_id,
         theme,
@@ -336,7 +334,8 @@ pub(super) fn render_row_with_profile_hover(
         selected,
         muted,
         draft,
-        active_meeting,
+        active_meeting && !group_call_live,
+        group_call_live,
         &typing_preview,
         locale,
         on_menu,
@@ -369,10 +368,7 @@ pub(super) fn render_conversation_avatar(
         }
     } else if application_identity {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
-        application_avatar(
-            configured_photo.or(profile_photo).unwrap_or_default(),
-            tint,
-        )
+        application_avatar(configured_photo.or(profile_photo).unwrap_or_default(), tint)
     } else {
         let configured_photo = custom_avatar.filter(|source| !source.trim().is_empty());
         photo_avatar_shape(
@@ -420,13 +416,23 @@ fn build_row(
     muted: bool,
     draft: bool,
     active_meeting: bool,
+    group_call_live: bool,
     typing_preview: &str,
     locale: Locale,
     on_menu: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let typing = !typing_preview.is_empty();
     let joined_meeting = preview == crate::domain::message::MEETING_MEMBER_JOINED_LABEL;
-    let preview = localize_preview(preview, locale);
+    let ended_meeting = preview == crate::domain::message::MEETING_ENDED_LABEL;
+    let (preview, draft) = if group_call_live {
+        (
+            tr(locale, "chat-screen.meetingStarted", "Reunião iniciada").to_string(),
+            false,
+        )
+    } else {
+        (localize_preview(preview, locale), draft)
+    };
+    let italic_preview = ((joined_meeting || ended_meeting) && !draft) || group_call_live;
     let has_unread = !unread.is_empty();
     let group_name = format!("chat-list-row-{stable_id}");
     // Qt paints a transparent row and only fills the selected one. Use RGBA
@@ -477,6 +483,9 @@ fn build_row(
                         "brand",
                         14.,
                     ))
+                })
+                .when(group_call_live, |element| {
+                    element.child(group_call_waveform(theme))
                 })
                 .when(has_unread, |element| {
                     element.child(
@@ -553,7 +562,7 @@ fn build_row(
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .when(joined_meeting && !draft, |preview| preview.italic())
+                    .when(italic_preview, |preview| preview.italic())
                     .child(if draft {
                         draft_preview(&preview, locale)
                     } else {
@@ -677,6 +686,26 @@ fn build_row(
     };
     // ChatList.qml insets each ChatListItem 18 px left and 19 px right.
     div().id(row_id).pl(px(18.)).pr(px(19.)).child(row)
+}
+
+/// Small static audio-waveform glyph shown while a group chat has a live call.
+fn group_call_waveform(theme: Theme) -> AnyElement {
+    const BAR_HEIGHTS: [f32; 5] = [4., 8., 11., 7., 4.];
+    let color = rgb(theme.muted);
+    div()
+        .h(px(12.))
+        .mr(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(1.5))
+        .children(BAR_HEIGHTS.iter().map(|height| {
+            div()
+                .w(px(1.5))
+                .h(px(*height))
+                .rounded_full()
+                .bg(color)
+        }))
+        .into_any_element()
 }
 
 fn mix_rgba(from: Rgba, to: Rgba, progress: f32) -> Rgba {

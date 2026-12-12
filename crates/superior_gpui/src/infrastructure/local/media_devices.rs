@@ -7,11 +7,13 @@ use superiorteams_media_engine::{
     core::{
         clock::TimestampClockDomain,
         frame::{
-            Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata,
-            VideoPlaneLayout,
+            Colorimetry, PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
         },
     },
 };
+
+#[cfg(target_os = "macos")]
+use superiorteams_media_engine::CameraAccess;
 
 fn spawn_video_processor_init(
     fx: &Arc<NativeMediaEffects>,
@@ -73,6 +75,41 @@ pub(crate) fn discover_audio_devices()
         }
     }
     Ok((inputs, outputs))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn request_meeting_camera_access(
+    still_current: impl Fn() -> bool,
+) -> Result<bool, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    // AVFoundation's capture adapter does not prompt while opening a stream.
+    // Request consent only from the explicit camera-toggle path and wait on
+    // the blocking capture worker, while remaining cancellable if the user
+    // turns the camera back off.
+    let engine = NativeMediaEngine::for_host();
+    let decision = engine
+        .permissions()
+        .request_permission(CameraAccess)
+        .map_err(|_| String::from("camera_permission_request_failed"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    loop {
+        if !still_current() {
+            return Ok(false);
+        }
+        match decision.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(true) => return Ok(true),
+            Ok(false) => return Err(String::from("camera_permission_denied")),
+            Err(RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(String::from("camera_permission_request_timeout"));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(String::from("camera_permission_request_failed"));
+            }
+        }
+    }
 }
 
 pub(crate) struct CameraPreviewCapture {

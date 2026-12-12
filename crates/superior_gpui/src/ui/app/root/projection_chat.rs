@@ -1003,7 +1003,7 @@ impl ChatProfileCache {
             .and_then(|profile| profile.last_seen_at)
     }
 
-    fn photo(&self, user_id: &str) -> Option<&Arc<str>> {
+    pub(super) fn photo(&self, user_id: &str) -> Option<&Arc<str>> {
         let id = chat_user_key(user_id);
         if id.as_ref() == self.account_id.as_str() && self.current_photo.is_some() {
             return self.current_photo.as_ref();

@@ -180,3 +180,71 @@ pub(super) fn tinted_fluent_icon(name: &'static str, color: u32, size: f32) -> A
     });
     img(image).flex_none().size(px(size)).into_any_element()
 }
+
+/// Fluent `DiamondDismissFilled` glyph used by `MostSevere` shell banners.
+pub(super) fn diamond_dismiss_filled_icon(color: u32, size: f32) -> AnyElement {
+    let image = cached_rail_icon("DiamondDismissFilled", color, || {
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"#{:06x}\"><path d=\"M7.88 2.88a3 3 0 0 1 4.24 0l5 5a3 3 0 0 1 0 4.24l-5 5a3 3 0 0 1-4.24 0l-5-5a3 3 0 0 1 0-4.24l5-5Zm-.03 4.27a.5.5 0 1 0-.7.7L9.29 10l-2.14 2.15a.5.5 0 0 0 .7.7L10 10.71l2.15 2.14a.5.5 0 0 0 .7-.7L10.71 10l2.14-2.15a.5.5 0 0 0-.7-.7L10 9.29 7.85 7.15Z\"/></svg>",
+            color & 0x00ff_ffff
+        );
+        gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.into_bytes())
+    });
+    img(image).flex_none().size(px(size)).into_any_element()
+}
+
+fn inline_fluent_svg_icon(
+    cache_name: &'static str,
+    path_data: &'static str,
+    color: u32,
+    size: f32,
+) -> AnyElement {
+    let image = cached_rail_icon(cache_name, color, || {
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"#{:06x}\"><path d=\"{path_data}\"/></svg>",
+            color & 0x00ff_ffff
+        );
+        gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.into_bytes())
+    });
+    img(image).flex_none().size(px(size)).into_any_element()
+}
+
+/// Fluent `PhoneDesktopAddRegular` glyph used by the active call on another device banner.
+pub(super) fn phone_desktop_add_icon(color: u32, size: f32) -> AnyElement {
+    inline_fluent_svg_icon(
+        "PhoneDesktopAddRegular",
+        "M19 5.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0Zm-4-2a.5.5 0 0 0-1 0V5h-1.5a.5.5 0 0 0 0 1H14v1.5a.5.5 0 0 0 1 0V6h1.5a.5.5 0 0 0 0-1H15V3.5Zm2 7.5v-.6c.36-.18.7-.4 1-.66V11a2 2 0 0 1-2 2h-3v2h1.5a.5.5 0 0 1 0 1H9v-1h3v-2H9v-1h7a1 1 0 0 0 1-1Zm-6.74-9c-.26.3-.48.64-.66 1H6a1 1 0 0 0-1 1v3H4V4c0-1.1.9-2 2-2h4.26ZM4 15.5c0-.28.22-.5.5-.5h1a.5.5 0 0 1 0 1h-1a.5.5 0 0 1-.5-.5Zm-2-6C2 8.67 2.67 8 3.5 8h3C7.33 8 8 8.67 8 9.5v7c0 .83-.67 1.5-1.5 1.5h-3A1.5 1.5 0 0 1 2 16.5v-7ZM3.5 9a.5.5 0 0 0-.5.5v7c0 .28.22.5.5.5h3a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5h-3Z",
+        color,
+        size,
+    )
+}
+
+/// Fluent `PhoneDesktopRegular` glyph for "Adicionar este dispositivo".
+pub(super) fn phone_desktop_icon(color: u32, size: f32) -> AnyElement {
+    inline_fluent_svg_icon(
+        "PhoneDesktopRegular",
+        "M6 3h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H9v1h3v2H9v1h5.5a.5.5 0 0 0 0-1H13v-2h3a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v3h1V4a1 1 0 0 1 1-1ZM4.5 15a.5.5 0 0 0 0 1h1a.5.5 0 0 0 0-1h-1ZM2 9.5C2 8.67 2.67 8 3.5 8h3C7.33 8 8 8.67 8 9.5v7c0 .83-.67 1.5-1.5 1.5h-3A1.5 1.5 0 0 1 2 16.5v-7ZM3.5 9a.5.5 0 0 0-.5.5v7c0 .28.22.5.5.5h3a.5.5 0 0 0 .5-.5v-7a.5.5 0 0 0-.5-.5h-3Z",
+        color,
+        size,
+    )
+}
+
+/// Fluent `TvArrowRightRegular` glyph for "Transferir para este dispositivo".
+pub(super) fn tv_arrow_right_icon(color: u32, size: f32) -> AnyElement {
+    inline_fluent_svg_icon(
+        "TvArrowRightRegular",
+        "M19 5.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0Zm-2.15.35A.5.5 0 0 0 17 5.5a.5.5 0 0 0-.15-.35l-2-2a.5.5 0 0 0-.7.7L15.29 5H12.5a.5.5 0 0 0 0 1h2.8l-1.15 1.15a.5.5 0 0 0 .7.7l2-2ZM17 13v-2.6c.36-.18.7-.4 1-.66V13a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6c0-1.1.9-2 2-2h5.2c-.08.32-.15.66-.18 1H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1ZM5 16.5c0-.28.22-.5.5-.5h9a.5.5 0 0 1 0 1h-9a.5.5 0 0 1-.5-.5Z",
+        color,
+        size,
+    )
+}
+
+/// Fluent `DismissRegular` 20px glyph for banner dismiss button.
+pub(super) fn dismiss_regular_icon(color: u32, size: f32) -> AnyElement {
+    inline_fluent_svg_icon(
+        "DismissRegular20",
+        "m4.09 4.22.06-.07a.5.5 0 0 1 .63-.06l.07.06L10 9.29l5.15-5.14a.5.5 0 0 1 .63-.06l.07.06c.18.17.2.44.06.63l-.06.07L10.71 10l5.14 5.15c.18.17.2.44.06.63l-.06.07a.5.5 0 0 1-.63.06l-.07-.06L10 10.71l-5.15 5.14a.5.5 0 0 1-.63.06l-.07-.06a.5.5 0 0 1-.06-.63l.06-.07L9.29 10 4.15 4.85a.5.5 0 0 1-.06-.63l.06-.07-.06.07Z",
+        color,
+        size,
+    )
+}

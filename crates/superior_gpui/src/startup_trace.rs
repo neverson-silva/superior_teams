@@ -1,6 +1,8 @@
 //! Opt-in startup tracing used to diagnose cache hydration and first render.
 //!
 //! Set `SUPERIOR_TEAMS_STARTUP_TRACE=1` to emit monotonic, content-free events.
+//! Meeting phases also emit with `SUPERIOR_MEETING_TRACE=1` or the existing
+//! `SUPERIOR_TROUTER_TRACE=1` flag.
 
 use serde_json::Value;
 use std::{
@@ -16,6 +18,7 @@ struct TraceRun {
     run_id: String,
     started_at: Instant,
     enabled: bool,
+    meeting_enabled: bool,
     next_operation: AtomicU64,
 }
 
@@ -27,6 +30,13 @@ fn run() -> &'static TraceRun {
         run_id: uuid::Uuid::new_v4().to_string(),
         started_at: Instant::now(),
         enabled: std::env::var("SUPERIOR_TEAMS_STARTUP_TRACE").is_ok_and(|value| value == "1"),
+        meeting_enabled: [
+            "SUPERIOR_MEETING_TRACE",
+            "SUPERIOR_TROUTER_TRACE",
+            "SUPERIOR_TEAMS_STARTUP_TRACE",
+        ]
+        .iter()
+        .any(|name| std::env::var(*name).is_ok_and(|value| value == "1")),
         next_operation: AtomicU64::new(1),
     })
 }
@@ -47,6 +57,10 @@ pub fn enabled() -> bool {
     run().enabled
 }
 
+pub fn meeting_enabled() -> bool {
+    run().meeting_enabled
+}
+
 pub fn next_operation(prefix: &str) -> String {
     let run = run();
     format!(
@@ -63,6 +77,22 @@ pub fn event(name: &str, generation: u64, operation: &str, fields: &str) {
     let elapsed_us = run.started_at.elapsed().as_micros();
     eprintln!(
         "[STARTUP_TRACE] run={} elapsed_us={} event={} generation={} op={} {}",
+        run.run_id, elapsed_us, name, generation, operation, fields
+    );
+}
+
+/// Emits meeting-specific phases without enabling the larger startup trace.
+/// `SUPERIOR_TROUTER_TRACE=1` also enables this stream so Meet Now diagnosis
+/// works with the existing launch command. Fields must not contain titles,
+/// join URLs, tokens, or user supplied content.
+pub fn meeting_event(name: &str, generation: u64, operation: &str, fields: &str) {
+    let run = run();
+    if !run.meeting_enabled {
+        return;
+    }
+    let elapsed_us = run.started_at.elapsed().as_micros();
+    eprintln!(
+        "[MEETING_TRACE] run={} elapsed_us={} event={} generation={} op={} {}",
         run.run_id, elapsed_us, name, generation, operation, fields
     );
 }

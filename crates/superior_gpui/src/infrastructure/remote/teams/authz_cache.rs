@@ -95,8 +95,32 @@ impl AuthzRegionCache {
         let token = auth
             .access_token(SPACES_RESOURCE, SPACES_SCOPE)
             .await
-            .map_err(|error| error.message)?;
-        let snapshot = self.fetch_with_bearer(&token).await?;
+            .map_err(|error| format!("access_token:{}", error.code))?;
+        let snapshot = match self.fetch_with_bearer(&token).await {
+            Ok(snapshot) => snapshot,
+            Err(AuthzFetchError::Challenge { status, claims }) => {
+                let refreshed = auth
+                    .refresh_access_token_with_claims(
+                        SPACES_RESOURCE,
+                        SPACES_SCOPE,
+                        claims.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| format!("access_token:{}", error.code))?;
+                match self.fetch_with_bearer(&refreshed).await {
+                    Ok(snapshot) => snapshot,
+                    Err(AuthzFetchError::Challenge { status: retry_status, .. }) => {
+                        auth.note_unrecovered_auth_status(retry_status);
+                        return Err(format!("authz_http:{}", retry_status.as_u16()));
+                    }
+                    Err(AuthzFetchError::Other(err)) => {
+                        let _ = status;
+                        return Err(err);
+                    }
+                }
+            }
+            Err(AuthzFetchError::Other(err)) => return Err(err),
+        };
         *guard = Some(snapshot.clone());
         Ok(snapshot)
     }
@@ -107,31 +131,64 @@ impl AuthzRegionCache {
         let token = auth
             .refresh_access_token(SPACES_RESOURCE, SPACES_SCOPE)
             .await
-            .map_err(|error| error.message)?;
-        let snapshot = self.fetch_with_bearer(&token).await?;
+            .map_err(|error| format!("access_token:{}", error.code))?;
+        let snapshot = self
+            .fetch_with_bearer(&token)
+            .await
+            .map_err(|err| match err {
+                AuthzFetchError::Challenge { status, .. } => {
+                    auth.note_unrecovered_auth_status(status);
+                    format!("authz_http:{}", status.as_u16())
+                }
+                AuthzFetchError::Other(msg) => msg,
+            })?;
         *guard = Some(snapshot.clone());
         Ok(snapshot)
     }
 
-    pub async fn fetch_with_bearer(&self, bearer_token: &str) -> Result<AuthzSnapshot, String> {
+    async fn fetch_with_bearer(&self, bearer_token: &str) -> Result<AuthzSnapshot, AuthzFetchError> {
         let response = self
             .http
             .post(&self.authz_url)
             .bearer_auth(bearer_token)
             .header("Origin", TEAMS_ORIGIN)
             .header("X-MS-Migration", "True")
+            // The Teams authz endpoint rejects an empty POST without an
+            // explicit body length (HTTP 411). Keep the request body empty,
+            // but make its zero length unambiguous to HTTP/1 intermediaries.
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .body(Vec::new())
             .send()
             .await
-            .map_err(|error| format!("authz request failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(format!("authz HTTP {}", response.status().as_u16()));
+            .map_err(|_| AuthzFetchError::Other(String::from("authz_transport")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let claims = crate::auth::parse_www_authenticate_claims(response.headers());
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || (status == reqwest::StatusCode::FORBIDDEN && claims.is_some())
+            {
+                return Err(AuthzFetchError::Challenge { status, claims });
+            }
+            return Err(AuthzFetchError::Other(format!(
+                "authz_http:{}",
+                status.as_u16()
+            )));
         }
         let body: Value = response
             .json()
             .await
-            .map_err(|error| format!("authz invalid JSON: {error}"))?;
-        parse_authz_response(&body, Instant::now())
+            .map_err(|_| AuthzFetchError::Other(String::from("authz_invalid_json")))?;
+        parse_authz_response(&body, Instant::now()).map_err(AuthzFetchError::Other)
     }
+}
+
+#[derive(Debug)]
+enum AuthzFetchError {
+    Challenge {
+        status: reqwest::StatusCode,
+        claims: Option<String>,
+    },
+    Other(String),
 }
 
 pub fn parse_authz_response(body: &Value, now: Instant) -> Result<AuthzSnapshot, String> {
@@ -146,7 +203,11 @@ pub fn parse_authz_response(body: &Value, now: Instant) -> Result<AuthzSnapshot,
         .and_then(Value::as_u64)
         .or_else(|| body.get("expiresIn").and_then(Value::as_u64));
     let ttl = expires_in_secs
-        .map(|secs| Duration::from_secs(secs).saturating_sub(EXPIRY_MARGIN).max(MIN_TTL))
+        .map(|secs| {
+            Duration::from_secs(secs)
+                .saturating_sub(EXPIRY_MARGIN)
+                .max(MIN_TTL)
+        })
         .unwrap_or(DEFAULT_TTL);
 
     let calling_trouter_host = body

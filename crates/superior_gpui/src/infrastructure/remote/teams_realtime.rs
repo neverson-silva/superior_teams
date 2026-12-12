@@ -40,12 +40,13 @@ use tokio_tungstenite::{
 };
 
 use crate::{
+    application::other_device_call::{EVT_OTHER_DEVICE_CALL_END, EVT_OTHER_DEVICE_CALL_START},
     auth::AuthService,
     infrastructure::remote::teams::{
         AuthzRegionCache,
         incoming_call::{
             EVT_GROUP_VIDEO_CALL, EVT_TEAMS_CALL, build_acceptance_acknowledgement,
-            decompress_zlib_or_gzip,
+            decode_push_envelope, decompress_zlib_or_gzip,
         },
     },
 };
@@ -269,6 +270,11 @@ pub enum RealtimeEvent {
         body: Value,
         headers: Value,
         surl: String,
+        received_at: u64,
+    },
+    OtherDeviceCallPush {
+        evt: i64,
+        body: Value,
         received_at: u64,
     },
     CalendarInvalidated {
@@ -535,7 +541,7 @@ async fn connect(
     let token = auth
         .access_token(IC3_RESOURCE, IC3_SCOPE)
         .await
-        .map_err(|error| format!("token: {}", short(&error.message)))?;
+        .map_err(|error| format!("token:{}: {}", error.code, short(&error.message)))?;
     let authz = authz_cache.get(auth).await.ok();
     let host = authz
         .as_ref()
@@ -598,10 +604,38 @@ async fn drive(
     loop {
         tokio::select! {
             incoming = connection.socket.next() => {
-                let Some(Ok(message)) = incoming else { return false; };
+                let message = match incoming {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        events.send(RealtimeEvent::Status {
+                            state: "disconnected".into(),
+                            detail: format!("realtime_transport_error: {}", short(&error.to_string())),
+                            reconnected: false,
+                            downtime_ms: 0,
+                        });
+                        return false;
+                    }
+                    None => {
+                        events.send(RealtimeEvent::Status {
+                            state: "disconnected".into(),
+                            detail: "realtime_socket_closed".into(),
+                            reconnected: false,
+                            downtime_ms: 0,
+                        });
+                        return false;
+                    }
+                };
                 let text = match message {
                     Message::Text(text) => text.to_string(),
-                    Message::Close(_) => return false,
+                    Message::Close(_) => {
+                        events.send(RealtimeEvent::Status {
+                            state: "disconnected".into(),
+                            detail: "realtime_socket_closed".into(),
+                            reconnected: false,
+                            downtime_ms: 0,
+                        });
+                        return false;
+                    }
                     _ => continue,
                 };
                 connection.last_frame = Instant::now();
@@ -621,20 +655,36 @@ async fn drive(
             Some(cmd) = commands.recv() => {
                 handle_live_command(auth, connection, watched_presence_ids, cmd).await;
             }
-            _ = tokio::time::sleep_until(deadline), if !connection.ready => return false,
+            _ = tokio::time::sleep_until(deadline), if !connection.ready => {
+                events.send(RealtimeEvent::Status {
+                    state: "disconnected".into(),
+                    detail: "trouter_handshake_timeout".into(),
+                    reconnected: false,
+                    downtime_ms: 0,
+                });
+                return false;
+            }
             _ = ping.tick() => {
-                if connection.last_frame.elapsed() > SILENCE_LIMIT { return false; }
-                send_event(connection, "ping", json!([])).await;
-                if connection.ready && connection.registered_at.is_some_and(|at| at.elapsed() > REREGISTER_AFTER)
-                    && register_dual(auth, client, connection).await.is_err()
-                {
+                if connection.last_frame.elapsed() > SILENCE_LIMIT {
                     events.send(RealtimeEvent::Status {
-                        state: "degraded".into(),
-                        detail: "registrar renewal failed".into(),
+                        state: "disconnected".into(),
+                        detail: "realtime_silence_timeout".into(),
                         reconnected: false,
                         downtime_ms: 0,
                     });
                     return false;
+                }
+                send_event(connection, "ping", json!([])).await;
+                if connection.ready && connection.registered_at.is_some_and(|at| at.elapsed() > REREGISTER_AFTER) {
+                    if let Err(error) = register_dual(auth, client, connection).await {
+                        events.send(RealtimeEvent::Status {
+                            state: "degraded".into(),
+                            detail: format!("registrar renewal failed: {error}"),
+                            reconnected: false,
+                            downtime_ms: 0,
+                        });
+                        return false;
+                    }
                 }
                 if connection.ready
                     && connection
@@ -738,6 +788,29 @@ pub(crate) fn should_activate_direct_activity_fallback(
     !already_active
         && disconnected_since
             .is_some_and(|since| since.elapsed() >= DIRECT_ACTIVITY_FALLBACK_AFTER)
+}
+
+/// Classifies only transport failures for the shell connectivity banner.
+/// HTTP authorization failures (including VPN or tenant policy 401/403) are
+/// deliberately excluded because they prove the service was reached.
+pub(crate) fn is_connectivity_failure_detail(detail: &str) -> bool {
+    let detail = detail.trim().to_ascii_lowercase();
+    if detail.contains("401")
+        || detail.contains("403")
+        || detail.contains("unauthorized")
+        || detail.contains("forbidden")
+    {
+        return false;
+    }
+
+    detail.starts_with("connect timed out")
+        || detail.starts_with("connect:")
+        || detail.contains("auth_token_endpoint_unavailable")
+        || detail.contains("registrar_network:")
+        || detail.starts_with("realtime_transport_error:")
+        || detail == "realtime_socket_closed"
+        || detail == "trouter_handshake_timeout"
+        || detail == "realtime_silence_timeout"
 }
 
 fn flush_pending_presence_delta(auth: &AuthService, connection: &mut Connection) {
@@ -932,19 +1005,30 @@ async fn on_frame(
             let frame = json!({"id": id, "status": 200, "headers": {}, "body": ""});
             send(connection, format!("3:::{frame}")).await;
 
-            // 3. Incoming call push (`evt: 107` / `109`).
+            // 3. Incoming call (`evt: 107` / `109`) & other-device call (`evt: 115` / `116`) pushes.
             if let Some(ref body_val) = decoded_body
                 && let Some(evt) = body_val.get("evt").and_then(Value::as_i64)
-                && (evt == EVT_TEAMS_CALL || evt == EVT_GROUP_VIDEO_CALL)
             {
-                events.send(RealtimeEvent::IncomingCallPush {
-                    evt,
-                    body: body_val.clone(),
-                    headers,
-                    surl: connection.surl.clone(),
-                    received_at: now_ms().max(0) as u64,
-                });
-                return true;
+                if evt == EVT_TEAMS_CALL || evt == EVT_GROUP_VIDEO_CALL {
+                    events.send(RealtimeEvent::IncomingCallPush {
+                        evt,
+                        body: body_val.clone(),
+                        headers,
+                        surl: connection.surl.clone(),
+                        received_at: now_ms().max(0) as u64,
+                    });
+                    return true;
+                }
+                if (evt == EVT_OTHER_DEVICE_CALL_START || evt == EVT_OTHER_DEVICE_CALL_END)
+                    && let Some(payload) = decode_other_device_call_payload(body_val)
+                {
+                    events.send(RealtimeEvent::OtherDeviceCallPush {
+                        evt,
+                        body: payload,
+                        received_at: now_ms().max(0) as u64,
+                    });
+                    return true;
+                }
             }
 
             // 4. Presence, Chat Messaging, and Calendar Invalidation routing.
@@ -973,6 +1057,23 @@ fn default_call_agent_reply(path: &str, surl: &str) -> TrouterCallbackReply {
     } else {
         TrouterCallbackReply::default()
     }
+}
+
+pub fn decode_other_device_call_payload(body: &Value) -> Option<Value> {
+    if body.get("correlationId").is_some() {
+        return Some(body.clone());
+    }
+    if let Some(decoded) = decode_push_envelope(body) {
+        return Some(decoded);
+    }
+    for key in ["gp", "payload", "content"] {
+        if let Some(raw) = body.get(key).and_then(Value::as_str)
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn build_callback_reply_headers(
@@ -1104,7 +1205,21 @@ async fn post_registration(
 ) -> Result<(), String> {
     let mut response =
         registration_request(client, &connection.registrar_url, &connection.token, body).await?;
-    if matches!(response.status().as_u16(), 401 | 403) {
+    if let Some(refreshed) = auth
+        .retry_token_for_http_challenge(
+            response.status(),
+            response.headers(),
+            IC3_RESOURCE,
+            IC3_SCOPE,
+        )
+        .await
+        .map_err(|error| error.message)?
+    {
+        connection.token = refreshed;
+        response =
+            registration_request(client, &connection.registrar_url, &connection.token, body)
+                .await?;
+    } else if response.status().as_u16() == 403 {
         connection.token = auth
             .refresh_access_token(IC3_RESOURCE, IC3_SCOPE)
             .await
@@ -1114,6 +1229,7 @@ async fn post_registration(
                 .await?;
     }
     if !response.status().is_success() {
+        auth.note_unrecovered_auth_status(response.status());
         return Err(format!("registrar_http_{}", response.status().as_u16()));
     }
     Ok(())
@@ -2222,5 +2338,31 @@ mod tests {
         // Secondary calling subpath must NEVER produce duplicate messaging/typing events.
         let dup_calling = notification_events("calling/messaging", Some(&typing_a), 4);
         assert!(dup_calling.is_empty());
+    }
+
+    #[test]
+    fn decode_other_device_call_payload_supports_direct_and_wrapped_envelopes() {
+        let direct = json!({
+            "correlationId": "corr-115",
+            "conversationId": "conv-1",
+            "groupContext": { "threadId": "19:meeting_abc@thread.v2" }
+        });
+        assert_eq!(
+            decode_other_device_call_payload(&direct).as_ref(),
+            Some(&direct)
+        );
+
+        let wrapped = json!({
+            "gp": serde_json::to_string(&json!({
+                "correlationId": "corr-116",
+                "conversationController": "https://cc.skype.com/cc/1"
+            })).unwrap()
+        });
+        let decoded = decode_other_device_call_payload(&wrapped).expect("wrapped decoded");
+        assert_eq!(decoded["correlationId"], "corr-116");
+        assert_eq!(
+            decoded["conversationController"],
+            "https://cc.skype.com/cc/1"
+        );
     }
 }

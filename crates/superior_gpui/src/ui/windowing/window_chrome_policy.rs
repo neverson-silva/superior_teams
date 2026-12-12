@@ -1,5 +1,29 @@
 use gpui::{SharedString, TitlebarOptions, WindowDecorations, WindowOptions};
 
+/// Physical-pixel height reserved for the live-meeting custom titlebar.
+pub const LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL: f32 = 46.;
+
+const MACOS_TRAFFIC_LIGHT_HEIGHT_POINTS: f32 = 14.;
+const MACOS_TRAFFIC_LIGHT_LEFT_INSET_POINTS: f32 = 9.;
+
+fn traffic_light_vertical_inset(titlebar_height_points: f32) -> f32 {
+    ((titlebar_height_points - MACOS_TRAFFIC_LIGHT_HEIGHT_POINTS) / 2.).max(0.)
+}
+
+#[cfg(target_os = "macos")]
+pub fn position_live_meeting_traffic_lights(window: &gpui::Window) {
+    let scale_factor = window.scale_factor().max(1.);
+    let titlebar_height_points = LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL / scale_factor;
+    let vertical_inset = traffic_light_vertical_inset(titlebar_height_points);
+
+    // GPUI forwards this point to AppKit and sizes the native titlebar container
+    // around the controls. Center them inside the measured custom titlebar row.
+    window.set_traffic_light_position(gpui::point(
+        gpui::px(MACOS_TRAFFIC_LIGHT_LEFT_INSET_POINTS),
+        gpui::px(vertical_inset),
+    ));
+}
+
 /// Platform family used to select the same chrome strategy as
 /// `windowing/WindowChromePolicy.qml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,5 +108,20 @@ impl WindowChromePolicy {
             } else {
                 None
             };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::traffic_light_vertical_inset;
+
+    #[test]
+    fn traffic_lights_are_centered_in_the_live_titlebar() {
+        assert_eq!(traffic_light_vertical_inset(23.), 4.5);
+    }
+
+    #[test]
+    fn traffic_light_inset_never_exceeds_a_short_titlebar() {
+        assert_eq!(traffic_light_vertical_inset(12.), 0.);
     }
 }

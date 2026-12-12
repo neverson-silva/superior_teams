@@ -6,6 +6,10 @@ mod window_role;
 
 pub use application_modal::application_modal_input_shield;
 pub(crate) use native_window::is_builtin_display;
-pub use window_chrome_policy::{WindowChromeMode, WindowChromePolicy, WindowPlatform};
+#[cfg(target_os = "macos")]
+pub(crate) use window_chrome_policy::position_live_meeting_traffic_lights;
+pub use window_chrome_policy::{
+    LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL, WindowChromeMode, WindowChromePolicy, WindowPlatform,
+};
 pub use window_resize_handles::WindowResizeHandlesView;
 pub use window_role::{ApplicationIntentKind, WindowModality, WindowRelationship, WindowRole};

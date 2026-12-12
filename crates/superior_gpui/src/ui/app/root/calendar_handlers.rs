@@ -48,7 +48,6 @@ impl AppRoot {
                 anchor_y,
                 sidebar_anchor,
             } => {
-                Pin::new(&mut self.backend).load_calendar_attendees(event_id.clone());
                 self.open_calendar_event(
                     &event_id,
                     &title,
@@ -63,6 +62,7 @@ impl AppRoot {
                 date,
                 anchor_x,
                 anchor_y,
+                sidebar_anchor,
             } => {
                 self.calendar_event_dialog.update(cx, |view, cx| {
                     view.dismiss_immediately(cx);
@@ -73,11 +73,13 @@ impl AppRoot {
                         view.open_for_event(&event);
                         view.anchor_x = anchor_x;
                         view.anchor_y = anchor_y;
+                        view.sidebar_anchor = sidebar_anchor;
                         cx.notify();
                     });
                 } else {
                     self.calendar_context_menu.update(cx, |view, cx| {
                         view.open_at(title, event_id, anchor_x, anchor_y);
+                        view.sidebar_anchor = sidebar_anchor;
                         cx.notify();
                     });
                 }
@@ -213,6 +215,20 @@ impl AppRoot {
             .get("truncated")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let join_url = string(&result, "joinUrl");
+        let chat_target = string(&result, "threadId");
+        let teams_meeting_location = crate::ui::i18n::tr(
+            self.locale,
+            "calendar.eventPopover.teamsMeeting",
+            "Reuniões do Microsoft Teams",
+        )
+        .to_string();
+        let no_location = crate::ui::i18n::tr(
+            self.locale,
+            "calendar.eventPopover.noLocation",
+            "Local não informado",
+        )
+        .to_string();
         let issue = format_backend_issue(self.locale, &string(&result, "issue"));
 
         self.calendar.update(cx, |view, cx| {
@@ -223,6 +239,15 @@ impl AppRoot {
                     .find(|event| event.event_id == event_id)
                 {
                     event.attendees = attendees.iter().map(|(name, _, _)| name.clone()).collect();
+                    if event.join_url.trim().is_empty() {
+                        event.join_url = join_url.clone();
+                    }
+                    if event.chat_target.trim().is_empty() {
+                        event.chat_target = chat_target.clone();
+                    }
+                    if !join_url.is_empty() && event.location.trim().is_empty() {
+                        event.location = teams_meeting_location.clone();
+                    }
                     event.attendee_responses = attendees
                         .iter()
                         .map(|(name, response, _)| (name.clone(), *response))
@@ -241,6 +266,17 @@ impl AppRoot {
                     .iter()
                     .map(|(name, response, _)| (name.clone(), *response))
                     .collect();
+                if view.event.join_url.trim().is_empty() {
+                    view.event.join_url = join_url.clone();
+                }
+                if view.event.chat_target.trim().is_empty() {
+                    view.event.chat_target = chat_target.clone();
+                }
+                if !join_url.is_empty()
+                    && (view.event.location.trim().is_empty() || view.event.location == no_location)
+                {
+                    view.event.location = teams_meeting_location.clone();
+                }
                 view.event.attendee_photos = attendee_photos;
                 view.event.attendees_loading = false;
                 view.event.attendees_hidden = hidden;
@@ -462,6 +498,8 @@ impl AppRoot {
         anchor: Option<(gpui::Pixels, gpui::Pixels, bool)>,
         cx: &mut Context<Self>,
     ) {
+        // Left-click and context-menu details share this data-loading path.
+        Pin::new(&mut self.backend).load_calendar_attendees(event_id.to_owned());
         self.calendar_context_menu.update(cx, |view, cx| {
             view.dismiss_immediately(cx);
         });
@@ -503,7 +541,13 @@ impl AppRoot {
             // Qt onJoinRequested opens only effectiveJoinUrl (empty when cancelled).
             CalendarEventResponse::Join => {
                 if !details.cancelled && !details.join_url.is_empty() {
-                    cx.open_url(&details.join_url);
+                    self.handle_calendar(
+                        CalendarIntent::JoinEvent {
+                            event_id: details.event_id,
+                            join_url: details.join_url,
+                        },
+                        cx,
+                    );
                 }
             }
             CalendarEventResponse::OpenChat => {
@@ -681,20 +725,32 @@ impl AppRoot {
             .read_with(cx, |view, _| view.event_id.clone());
         match action {
             CalendarMenuAction::OpenDetails => {
-                let (anchor_x, anchor_y) = self
-                    .calendar_context_menu
-                    .read_with(cx, |view, _| (view.anchor_x, view.anchor_y));
+                let (anchor_x, anchor_y, sidebar_anchor, title) =
+                    self.calendar_context_menu.read_with(cx, |view, _| {
+                        (
+                            view.anchor_x,
+                            view.anchor_y,
+                            view.sidebar_anchor,
+                            view.event_title.clone(),
+                        )
+                    });
                 self.open_calendar_event(
                     &event_id,
-                    "Reunião",
+                    &title,
                     self.pending_calendar_context_date,
-                    Some((anchor_x, anchor_y, false)),
+                    Some((anchor_x, anchor_y, sidebar_anchor)),
                     cx,
                 )
             }
             CalendarMenuAction::Join => {
                 if let Some(event) = self.find_calendar_event(&event_id, cx) {
-                    cx.open_url(&event.join_url);
+                    self.handle_calendar(
+                        CalendarIntent::JoinEvent {
+                            event_id: event.event_id,
+                            join_url: event.join_url,
+                        },
+                        cx,
+                    );
                 }
             }
             CalendarMenuAction::ShowAs(value) => Pin::new(&mut self.backend).mutate_calendar(
@@ -844,9 +900,27 @@ impl AppRoot {
     }
 
     pub(super) fn begin_instant_meeting(&mut self, title: String, cx: &mut Context<Self>) {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let operation = format!(
+            "prejoin-open-{}",
+            crate::startup_trace::short_hash(&request_id)
+        );
+        let generation = crate::startup_trace::generation();
         if self.restore_meeting_prejoin(cx) {
+            crate::startup_trace::meeting_event(
+                "prejoin_flow",
+                generation,
+                &operation,
+                "phase=request outcome=reused_existing_window",
+            );
             return;
         }
+        crate::startup_trace::meeting_event(
+            "prejoin_flow",
+            generation,
+            &operation,
+            "phase=prejoin_open outcome=ready create_deferred_until_join=true origin=calendar_meet_now",
+        );
         let title = if title.trim().is_empty() {
             crate::ui::i18n::tr(self.locale, "calls.meetingUntitled", "Untitled meeting")
                 .to_string()
@@ -860,16 +934,65 @@ impl AppRoot {
                 cx.notify();
             });
         });
-        self.pending_meeting_action = Some(PendingMeetingAction::Prejoin);
+        self.pending_meeting_action = None;
         self.meeting_join_url.clear();
         self.meeting_data_json = "{}".into();
         self.meeting.update(cx, |view, cx| {
             view.set_prejoin_data(cx, title.clone(), "");
-            view.set_prejoin_join_status(cx, true, String::new());
+            view.set_prejoin_create_on_join(cx, true);
+            view.set_prejoin_join_status(cx, false, String::new());
             view.show_prejoin(cx);
         });
         self.open_meeting_prejoin_window(cx);
-        Pin::new(&mut self.backend).create_instant_meeting(title, uuid::Uuid::new_v4().to_string());
+        crate::startup_trace::meeting_event(
+            "prejoin_flow",
+            generation,
+            &operation,
+            "phase=window_open_requested outcome=ok",
+        );
+        // Keep Meet Now local until the user has finished configuring devices
+        // and confirms by pressing Join in the prejoin window.
+    }
+
+    pub(super) fn retry_prejoin_meeting(&mut self, origin: &str, cx: &mut Context<Self>) {
+        if self.pending_meeting_action.is_some() {
+            crate::startup_trace::meeting_event(
+                "prejoin_flow",
+                crate::startup_trace::generation(),
+                "meeting-create-retry",
+                "phase=retry outcome=ignored reason=meeting_request_in_flight",
+            );
+            let issue = crate::errors::ui_issue_json("meeting_request");
+            self.meeting.update(cx, |view, cx| {
+                view.set_prejoin_join_status(cx, false, issue);
+            });
+            return;
+        }
+
+        let title = self.meeting.read_with(cx, |view, cx| {
+            let prejoin = view.prejoin();
+            prejoin.read_with(cx, |prejoin, _| prejoin.meeting_title.clone())
+        });
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let operation = format!(
+            "meeting-create-{}",
+            crate::startup_trace::short_hash(&request_id)
+        );
+        crate::startup_trace::meeting_event(
+            "prejoin_flow",
+            crate::startup_trace::generation(),
+            &operation,
+            &format!("phase=request outcome=retry origin={origin}"),
+        );
+        self.pending_meeting_action = Some(PendingMeetingAction::Prejoin);
+        self.meeting_join_url.clear();
+        self.meeting_data_json = "{}".into();
+        self.meeting.update(cx, |view, cx| {
+            view.set_prejoin_join_status(cx, true, String::new());
+            view.set_prejoin_data(cx, title.clone(), String::new());
+            view.show_prejoin(cx);
+        });
+        Pin::new(&mut self.backend).create_instant_meeting(title, request_id);
     }
 
     pub(super) fn request_calendar_range(&mut self, direction: i32, cx: &mut Context<Self>) {

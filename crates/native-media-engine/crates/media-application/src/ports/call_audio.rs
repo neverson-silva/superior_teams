@@ -59,6 +59,10 @@ pub struct VoicePacket {
     /// Monotonic capture time expressed in 48 kHz Opus ticks. Wraps at 2^32.
     pub timestamp: u32,
     pub rms: f32,
+    /// Voice activity measured from this capture frame, when the platform has
+    /// a speech detector. `Some(false)` is confirmed non-speech; `None` means
+    /// the consumer may use a level-based fallback.
+    pub voice_detected: Option<bool>,
 }
 
 pub trait VoiceCapture {

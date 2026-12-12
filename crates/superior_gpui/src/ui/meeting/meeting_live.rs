@@ -1,14 +1,23 @@
+use crate::domain::user::DirectoryPerson;
 use crate::ui::{
     assets::fluent_icon,
-    i18n::{Locale, tr},
+    chat::avatar_image_source,
+    i18n::{Locale, localize_backend_text, tr, tr_args},
+    teams::TeamTextField,
     theme::Theme,
+    windowing::LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL,
 };
 use gpui::{
-    Animation, AnimationExt, Context, Entity, InteractiveElement, MouseButton, ObjectFit, Render,
-    RenderImage, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    Animation, AnimationExt, ClipboardItem, Context, Entity, FontWeight, ImageSource,
+    InteractiveElement, MouseButton, ObjectFit, Render, RenderImage, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 use std::time::Duration;
-use std::{rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 use superiorteams_media_engine::{VideoSourceInfo, VideoSourceKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,13 +29,46 @@ pub enum MeetingPanel {
     Camera,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum MeetingPopup {
+    #[default]
+    None,
+    Audio,
+    Video,
+    Reactions,
+    Controls,
+    More,
+    TitlebarMore,
+    Leave,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeetingMoreSubmenu {
+    Display,
+    JoinInfo,
+    Settings,
+    Accessibility,
+    GallerySize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ParticipantMicrophoneState {
+    Unknown,
+    Muted,
+    Open,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct MeetingParticipant {
     pub id: String,
     pub name: String,
     pub initials: String,
     pub color: u32,
-    pub muted: bool,
+    pub microphone: ParticipantMicrophoneState,
+    pub speaking: bool,
+    pub camera_enabled: bool,
+    pub connection_quality: Option<u8>,
+    pub avatar_source: Option<String>,
     pub in_lobby: bool,
 }
 
@@ -49,6 +91,9 @@ pub enum MeetingLiveAction {
     SelectScreenShareSource { id: String, kind: VideoSourceKind },
     OpenPanel(MeetingPanel),
     ClosePanel,
+    SearchInvitePeople(String),
+    InviteParticipants(Vec<DirectoryPerson>),
+    AdmitParticipant(String),
     Leave,
     SelectReaction(String),
     ToggleFocusView(bool),
@@ -71,12 +116,14 @@ pub struct MeetingLive {
     pub call_issue: String,
     pub participants: Vec<MeetingParticipant>,
     pub network_stats: Option<MeetingNetworkStats>,
-    pub elapsed_seconds: u64,
+    elapsed_clock: Option<Entity<MeetingElapsedClock>>,
+    waiting_prompt: Option<Entity<MeetingWaitingPrompt>>,
     pub microphone_on: bool,
     pub camera_on: bool,
     pub screen_share_active: bool,
     /// Latest decoded remote screen frame converted to a GPUI RenderImage by the presentation adapter.
     pub remote_screen_image: Option<Arc<RenderImage>>,
+    participant_video_frames: HashMap<String, Arc<RenderImage>>,
     pub focus_view: bool,
     pub hand_raised: bool,
     pub recording: bool,
@@ -91,20 +138,232 @@ pub struct MeetingLive {
     pub auto_framing: bool,
     pub adjust_brightness: bool,
     pub soft_focus: bool,
-    pub more_open: bool,
+    active_popup: MeetingPopup,
+    more_submenu: Option<MeetingMoreSubmenu>,
+    gallery_size: usize,
+    video_avatars_tab: bool,
     screen_source_picker_open: bool,
     screen_source_picker_loading: bool,
     screen_source_picker_issue: String,
     screen_sources: Vec<VideoSourceInfo>,
     pub reaction: String,
     pub chat_message: String,
+    authenticated_user_id: String,
+    authenticated_user_name: String,
+    authenticated_user_photo: String,
+    authenticated_user_image: Option<ImageSource>,
+    meeting_join_url: String,
+    invite_open: bool,
+    invite_people_view: bool,
+    invite_search_input: Option<Entity<TeamTextField>>,
+    invite_search_query: String,
+    invite_search_results: Vec<DirectoryPerson>,
+    invite_selected_people: Vec<DirectoryPerson>,
+    invite_searching: bool,
+    invite_did_search: bool,
+    invite_search_failed: bool,
+    invite_search_needs_focus: bool,
+    invite_submission: InviteSubmissionState,
+    invite_feedback: InviteFeedbackState,
+    admission_pending: HashSet<String>,
+    admission_confirming: HashSet<String>,
+    admission_error: Option<String>,
     pub visible: bool,
     pub last_action: Option<MeetingLiveAction>,
     action_handler: Option<Rc<dyn Fn(MeetingLiveAction)>>,
     effects_panel: Option<Entity<super::MeetingEffectsPanel>>,
+    live_entry_generation: u64,
+}
+
+// Backing-pixel design measurements are converted in render using the active
+// display scale, leaving the AppKit traffic lights inside this transparent row.
+const LIVE_TOOLBAR_HEIGHT_PHYSICAL: f32 = 82.;
+const WAITING_AVATAR_SIZE_PHYSICAL: f32 = 244.;
+const WAITING_MESSAGE_GAP_PHYSICAL: f32 = 90.;
+const WAITING_MESSAGE_FONT_PHYSICAL: f32 = 31.;
+const WAITING_INVITE_PROMPT_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InviteSubmissionState {
+    Idle,
+    Pending,
+    Success,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InviteFeedbackState {
+    None,
+    Copied,
+    CopyFailed,
+    EmailFailed,
+}
+
+struct MeetingElapsedClock {
+    elapsed_seconds: u64,
     timer_generation: u64,
     timer_running: bool,
-    live_entry_generation: u64,
+}
+
+impl Default for MeetingElapsedClock {
+    fn default() -> Self {
+        Self {
+            elapsed_seconds: 0,
+            timer_generation: 0,
+            timer_running: false,
+        }
+    }
+}
+
+impl MeetingElapsedClock {
+    fn set_seconds(&mut self, seconds: u64, cx: &mut Context<Self>) {
+        if self.elapsed_seconds == seconds {
+            return;
+        }
+        self.elapsed_seconds = seconds;
+        cx.notify();
+    }
+
+    fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if self.timer_running == running {
+            return;
+        }
+        self.timer_running = running;
+        self.timer_generation = self.timer_generation.wrapping_add(1);
+        if !running {
+            return;
+        }
+
+        let generation = self.timer_generation;
+        cx.spawn(
+            async move |clock: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let should_continue = clock
+                    .update(cx, |clock, cx| {
+                        if clock.timer_generation != generation || !clock.timer_running {
+                            false
+                        } else {
+                            clock.elapsed_seconds = clock.elapsed_seconds.saturating_add(1);
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !should_continue {
+                    break;
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.set_running(false, cx);
+        self.elapsed_seconds = 0;
+        cx.notify();
+    }
+
+    fn elapsed_label(&self) -> String {
+        let seconds = self.elapsed_seconds % 60;
+        let minutes = (self.elapsed_seconds / 60) % 60;
+        let hours = self.elapsed_seconds / 3600;
+        if hours > 0 {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{:02}:{seconds:02}", self.elapsed_seconds / 60)
+        }
+    }
+}
+
+impl Render for MeetingElapsedClock {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().child(self.elapsed_label())
+    }
+}
+
+struct MeetingWaitingPrompt {
+    waiting: bool,
+    invite_prompt_visible: bool,
+    timer_generation: u64,
+}
+
+impl Default for MeetingWaitingPrompt {
+    fn default() -> Self {
+        Self {
+            waiting: false,
+            invite_prompt_visible: false,
+            timer_generation: 0,
+        }
+    }
+}
+
+impl MeetingWaitingPrompt {
+    fn set_waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if self.waiting == waiting {
+            return;
+        }
+
+        self.waiting = waiting;
+        self.invite_prompt_visible = false;
+        self.timer_generation = self.timer_generation.wrapping_add(1);
+        if waiting {
+            let generation = self.timer_generation;
+            cx.spawn(
+                async move |prompt: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    cx.background_executor()
+                        .timer(WAITING_INVITE_PROMPT_DELAY)
+                        .await;
+                    let _ = prompt.update(cx, |prompt, cx| {
+                        if prompt.waiting && prompt.timer_generation == generation {
+                            prompt.invite_prompt_visible = true;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .detach();
+        }
+        cx.notify();
+    }
+}
+
+impl Render for MeetingWaitingPrompt {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.invite_prompt_visible {
+            div().child("Convide pessoas a se juntarem a você")
+        } else {
+            div().child("Aguardando o ingresso de outros participantes...")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MeetingElapsedClock;
+
+    #[test]
+    fn elapsed_clock_formats_minutes_before_one_hour() {
+        let mut clock = MeetingElapsedClock::default();
+        clock.elapsed_seconds = 59 * 60 + 59;
+
+        assert_eq!(clock.elapsed_label(), "59:59");
+    }
+
+    #[test]
+    fn elapsed_clock_switches_to_hours_without_losing_time() {
+        let mut clock = MeetingElapsedClock::default();
+        clock.elapsed_seconds = 60 * 60 + 61;
+
+        assert_eq!(clock.elapsed_label(), "1:01:01");
+    }
+
+    #[test]
+    fn elapsed_clock_keeps_hours_unbounded() {
+        let mut clock = MeetingElapsedClock::default();
+        clock.elapsed_seconds = 100 * 60 * 60;
+
+        assert_eq!(clock.elapsed_label(), "100:00:00");
+    }
 }
 
 impl Default for MeetingLive {
@@ -116,11 +375,13 @@ impl Default for MeetingLive {
             call_issue: String::new(),
             participants: Vec::new(),
             network_stats: None,
-            elapsed_seconds: 0,
+            elapsed_clock: None,
+            waiting_prompt: None,
             microphone_on: false,
             camera_on: false,
             screen_share_active: false,
             remote_screen_image: None,
+            participant_video_frames: HashMap::new(),
             focus_view: false,
             hand_raised: false,
             recording: false,
@@ -135,19 +396,40 @@ impl Default for MeetingLive {
             auto_framing: false,
             adjust_brightness: false,
             soft_focus: false,
-            more_open: false,
+            active_popup: MeetingPopup::None,
+            more_submenu: None,
+            gallery_size: 16,
+            video_avatars_tab: false,
             screen_source_picker_open: false,
             screen_source_picker_loading: false,
             screen_source_picker_issue: String::new(),
             screen_sources: Vec::new(),
             reaction: String::new(),
             chat_message: String::new(),
+            authenticated_user_id: String::new(),
+            authenticated_user_name: String::new(),
+            authenticated_user_photo: String::new(),
+            authenticated_user_image: None,
+            meeting_join_url: String::new(),
+            invite_open: false,
+            invite_people_view: false,
+            invite_search_input: None,
+            invite_search_query: String::new(),
+            invite_search_results: Vec::new(),
+            invite_selected_people: Vec::new(),
+            invite_searching: false,
+            invite_did_search: false,
+            invite_search_failed: false,
+            invite_search_needs_focus: false,
+            invite_submission: InviteSubmissionState::Idle,
+            invite_feedback: InviteFeedbackState::None,
+            admission_pending: HashSet::new(),
+            admission_confirming: HashSet::new(),
+            admission_error: None,
             visible: true,
             last_action: None,
             action_handler: None,
             effects_panel: None,
-            timer_generation: 0,
-            timer_running: false,
             live_entry_generation: 0,
         }
     }
@@ -177,11 +459,336 @@ impl MeetingLive {
         self.effects_panel = Some(panel);
     }
     pub fn set_participants(&mut self, participants: Vec<MeetingParticipant>) {
+        let previous_lobby = self
+            .participants
+            .iter()
+            .filter(|participant| participant.in_lobby && !self.is_current_user(participant))
+            .map(|participant| participant.id.as_str())
+            .collect::<HashSet<_>>();
+        let has_new_lobby_participant = participants.iter().any(|participant| {
+            participant.in_lobby
+                && !self.is_current_user(participant)
+                && !previous_lobby.contains(participant.id.as_str())
+        });
         self.participants = participants;
+        self.admission_pending.retain(|id| {
+            self.participants
+                .iter()
+                .any(|participant| participant.id == *id && participant.in_lobby)
+        });
+        self.admission_confirming
+            .retain(|id| self.admission_pending.contains(id));
+        if has_new_lobby_participant {
+            self.active_panel = MeetingPanel::People;
+        }
     }
-    pub fn set_call_state(&mut self, state: impl Into<String>, issue: impl Into<String>) {
+    pub fn set_admission_submission_result(
+        &mut self,
+        participant_id: &str,
+        success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if success {
+            self.admission_confirming.insert(participant_id.to_owned());
+            self.admission_error = None;
+        } else {
+            self.admission_pending.remove(participant_id);
+            self.admission_confirming.remove(participant_id);
+            self.admission_error = Some(
+                tr(
+                    self.locale,
+                    "meeting.admissionFailed",
+                    "Não foi possível solicitar a entrada. Tente novamente.",
+                )
+                .to_string(),
+            );
+        }
+        cx.notify();
+    }
+    pub fn expire_admission_submission(&mut self, participant_id: &str, cx: &mut Context<Self>) {
+        self.admission_pending.remove(participant_id);
+        self.admission_confirming.remove(participant_id);
+        cx.notify();
+    }
+    fn request_admission(&mut self, participant_id: String, cx: &mut Context<Self>) {
+        if self.call_state != "connected"
+            || self.admission_pending.contains(&participant_id)
+            || !self.participants.iter().any(|participant| {
+                participant.id == participant_id
+                    && participant.in_lobby
+                    && !self.is_current_user(participant)
+            })
+        {
+            return;
+        }
+        self.admission_error = None;
+        self.admission_pending.insert(participant_id.clone());
+        self.dispatch(MeetingLiveAction::AdmitParticipant(participant_id), cx);
+    }
+    pub fn set_authenticated_user(
+        &mut self,
+        id: String,
+        name: String,
+        photo: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_changed = self.authenticated_user_id != id
+            || self.authenticated_user_name != name
+            || self.authenticated_user_photo != photo;
+        if !profile_changed {
+            return;
+        }
+        if self.authenticated_user_photo != photo {
+            self.authenticated_user_image = avatar_image_source(photo);
+            self.authenticated_user_photo = photo.to_owned();
+        }
+        self.authenticated_user_id = id;
+        self.authenticated_user_name = name;
+        cx.notify();
+    }
+
+    pub fn set_meeting_join_url(&mut self, join_url: impl Into<String>) {
+        self.meeting_join_url = join_url.into();
+    }
+
+    pub fn set_device_labels(&mut self, camera: String, microphone: String, speaker: String) {
+        self.camera_device = camera;
+        self.selected_audio_input = microphone;
+        self.selected_audio_output = speaker;
+    }
+
+    pub fn open_invite_dialog(&mut self, cx: &mut Context<Self>) {
+        self.invite_open = true;
+        self.invite_people_view = false;
+        self.invite_search_query.clear();
+        self.invite_search_results.clear();
+        self.invite_selected_people.clear();
+        self.invite_searching = false;
+        self.invite_did_search = false;
+        self.invite_search_failed = false;
+        self.invite_feedback = InviteFeedbackState::None;
+        self.invite_submission = InviteSubmissionState::Idle;
+        if let Some(input) = &self.invite_search_input {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    fn close_invite_dialog(&mut self, cx: &mut Context<Self>) {
+        self.invite_open = false;
+        self.invite_people_view = false;
+        self.invite_search_query.clear();
+        self.invite_search_results.clear();
+        self.invite_selected_people.clear();
+        self.invite_searching = false;
+        self.invite_did_search = false;
+        self.invite_search_failed = false;
+        self.invite_search_needs_focus = false;
+        self.invite_submission = InviteSubmissionState::Idle;
+        self.invite_feedback = InviteFeedbackState::None;
+        if let Some(input) = &self.invite_search_input {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_invite_search_result(
+        &mut self,
+        query: &str,
+        result: Result<Vec<DirectoryPerson>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.invite_open
+            || !self.invite_people_view
+            || self.invite_search_query.trim() != query.trim()
+        {
+            return;
+        }
+        self.invite_searching = false;
+        self.invite_did_search = true;
+        match result {
+            Ok(people) => {
+                self.invite_search_results = people;
+                self.invite_search_failed = false;
+            }
+            Err(_) => {
+                self.invite_search_results.clear();
+                self.invite_search_failed = true;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn invite_search_is_current(&self, query: &str) -> bool {
+        self.invite_open
+            && self.invite_people_view
+            && self.invite_search_query.trim() == query.trim()
+    }
+
+    pub fn set_invite_submission_pending(&mut self, cx: &mut Context<Self>) {
+        self.invite_submission = InviteSubmissionState::Pending;
+        cx.notify();
+    }
+
+    pub fn set_invite_submission_result(&mut self, success: bool, cx: &mut Context<Self>) {
+        self.invite_submission = if success {
+            self.invite_selected_people.clear();
+            InviteSubmissionState::Success
+        } else {
+            InviteSubmissionState::Failed
+        };
+        cx.notify();
+    }
+
+    fn ensure_invite_search_input(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = &self.invite_search_input {
+            let theme = self.theme;
+            let locale = self.locale;
+            input.update(cx, |field, cx| {
+                field.set_theme_locale(theme, locale, cx);
+                field.set_colors(rgb(theme.surface), theme.line, cx);
+            });
+            return;
+        }
+        let live = cx.entity().downgrade();
+        let theme = self.theme;
+        let locale = self.locale;
+        self.invite_search_input = Some(cx.new(move |input_cx| {
+            TeamTextField::new(
+                input_cx,
+                theme,
+                locale,
+                "meeting.invitePeopleSearchPlaceholder",
+                "Pesquisar pessoas pelo nome ou email",
+                "",
+                Some(100),
+                44.,
+                rgb(theme.surface),
+                theme.line,
+                true,
+                move |query, app| {
+                    let _ = live.update(app, |view, cx| {
+                        view.update_invite_search_query(query, cx);
+                    });
+                },
+            )
+            .with_id("meeting-invite-search")
+            .with_font_size(14.)
+            .with_horizontal_insets(12., 12.)
+            .with_prefix_icon("SearchRegular", "muted", 17.)
+        }));
+    }
+
+    fn update_invite_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.invite_search_query == query {
+            return;
+        }
+        self.invite_search_query = query.clone();
+        self.invite_search_results.clear();
+        self.invite_searching = query.trim().chars().count() >= 2;
+        self.invite_did_search = false;
+        self.invite_search_failed = false;
+        self.invite_submission = InviteSubmissionState::Idle;
+        if self.invite_searching {
+            self.dispatch(MeetingLiveAction::SearchInvitePeople(query), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn open_invite_people(&mut self, cx: &mut Context<Self>) {
+        self.invite_people_view = true;
+        self.invite_feedback = InviteFeedbackState::None;
+        self.invite_submission = InviteSubmissionState::Idle;
+        self.invite_search_needs_focus = true;
+        self.ensure_invite_search_input(cx);
+        cx.notify();
+    }
+
+    fn copy_meeting_link(&mut self, cx: &mut Context<Self>) {
+        if self.meeting_join_url.trim().is_empty() {
+            self.invite_feedback = InviteFeedbackState::CopyFailed;
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.meeting_join_url.clone()));
+            self.invite_feedback = InviteFeedbackState::Copied;
+        }
+        cx.notify();
+    }
+
+    fn share_meeting_by_email(&mut self, cx: &mut Context<Self>) {
+        let parsed = url::Url::parse(self.meeting_join_url.trim());
+        let trusted = parsed.is_ok_and(|parsed| {
+            parsed.scheme() == "https"
+                && parsed.host_str().is_some_and(|host| {
+                    host.eq_ignore_ascii_case("teams.microsoft.com")
+                        || host.eq_ignore_ascii_case("teams.live.com")
+                        || host.ends_with(".teams.microsoft.com")
+                })
+        });
+        if !trusted || self.meeting_title.trim().is_empty() {
+            self.invite_feedback = InviteFeedbackState::EmailFailed;
+            cx.notify();
+            return;
+        }
+        let title = self.meeting_title.trim();
+        let link = self.meeting_join_url.trim();
+        let subject = tr_args(
+            self.locale,
+            "meeting.inviteEmailSubject",
+            "Convite para reunião: {title}",
+            [("title", title)],
+        );
+        let body = tr_args(
+            self.locale,
+            "meeting.inviteEmailBody",
+            "Participe da reunião \"{title}\" pelo Microsoft Teams:\n\n{link}",
+            [("title", title), ("link", link)],
+        );
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("subject", &subject)
+            .append_pair("body", &body)
+            .finish();
+        cx.open_url(&format!("mailto:?{query}"));
+        self.invite_feedback = InviteFeedbackState::None;
+        cx.notify();
+    }
+
+    fn toggle_invite_person(&mut self, person: DirectoryPerson, cx: &mut Context<Self>) {
+        self.invite_submission = InviteSubmissionState::Idle;
+        if self
+            .invite_selected_people
+            .iter()
+            .any(|selected| selected.id == person.id)
+        {
+            self.invite_selected_people
+                .retain(|selected| selected.id != person.id);
+        } else {
+            self.invite_selected_people.push(person);
+        }
+        cx.notify();
+    }
+
+    fn submit_invite_people(&mut self, cx: &mut Context<Self>) {
+        if self.invite_selected_people.is_empty()
+            || self.invite_submission == InviteSubmissionState::Pending
+        {
+            return;
+        }
+        self.invite_submission = InviteSubmissionState::Pending;
+        self.dispatch(
+            MeetingLiveAction::InviteParticipants(self.invite_selected_people.clone()),
+            cx,
+        );
+    }
+    pub fn set_call_state(
+        &mut self,
+        state: impl Into<String>,
+        issue: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.call_state = state.into();
         self.call_issue = issue.into();
+        self.sync_elapsed_clock(cx);
     }
     pub fn set_network_stats(&mut self, stats: Option<MeetingNetworkStats>) {
         self.network_stats = stats;
@@ -201,6 +808,9 @@ impl MeetingLive {
     }
     pub fn set_remote_screen_image(&mut self, image: Option<Arc<RenderImage>>) {
         self.remote_screen_image = image;
+    }
+    pub fn set_participant_video_frames(&mut self, frames: HashMap<String, Arc<RenderImage>>) {
+        self.participant_video_frames = frames;
     }
     pub fn begin_screen_source_picker(&mut self) {
         self.screen_source_picker_open = true;
@@ -230,21 +840,20 @@ impl MeetingLive {
     pub fn set_active_panel(&mut self, panel: MeetingPanel) {
         self.active_panel = panel;
     }
-    pub fn set_elapsed_seconds(&mut self, seconds: u64) {
-        self.elapsed_seconds = seconds;
-    }
-    pub fn tick(&mut self) {
-        if self.call_state == "connected" {
-            self.elapsed_seconds = self.elapsed_seconds.saturating_add(1);
+    pub fn set_elapsed_seconds(&mut self, seconds: u64, cx: &mut Context<Self>) {
+        self.ensure_elapsed_clock_entity(cx);
+        if let Some(clock) = &self.elapsed_clock {
+            clock.update(cx, |clock, cx| clock.set_seconds(seconds, cx));
         }
     }
-    pub fn reset_elapsed_timer(&mut self) {
-        self.timer_generation = self.timer_generation.wrapping_add(1);
-        self.timer_running = false;
-        self.elapsed_seconds = 0;
+
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        self.sync_elapsed_clock(cx);
+        self.sync_waiting_prompt(cx);
     }
 
-    pub fn begin_window_entry(&mut self, camera_on: bool) {
+    pub fn begin_window_entry(&mut self, camera_on: bool, cx: &mut Context<Self>) {
         self.live_entry_generation = self.live_entry_generation.wrapping_add(1);
         self.visible = true;
         self.call_state = "starting".into();
@@ -252,6 +861,7 @@ impl MeetingLive {
         self.participants.clear();
         self.network_stats = None;
         self.remote_screen_image = None;
+        self.participant_video_frames.clear();
         self.camera_on = camera_on;
         self.hand_raised = false;
         self.recording = false;
@@ -266,7 +876,9 @@ impl MeetingLive {
         self.auto_framing = false;
         self.adjust_brightness = false;
         self.soft_focus = false;
-        self.more_open = false;
+        self.active_popup = MeetingPopup::None;
+        self.more_submenu = None;
+        self.video_avatars_tab = false;
         self.screen_source_picker_open = false;
         self.screen_source_picker_loading = false;
         self.screen_source_picker_issue.clear();
@@ -274,48 +886,64 @@ impl MeetingLive {
         self.reaction.clear();
         self.chat_message.clear();
         self.last_action = None;
-        self.reset_elapsed_timer();
-    }
-
-    fn ensure_elapsed_timer(&mut self, cx: &mut Context<Self>) {
-        if !self.visible || self.call_state != "connected" || self.timer_running {
-            return;
+        self.invite_open = false;
+        self.invite_people_view = false;
+        self.invite_search_query.clear();
+        self.invite_search_results.clear();
+        self.invite_selected_people.clear();
+        self.invite_searching = false;
+        self.invite_did_search = false;
+        self.invite_search_failed = false;
+        self.invite_submission = InviteSubmissionState::Idle;
+        self.invite_feedback = InviteFeedbackState::None;
+        self.ensure_elapsed_clock_entity(cx);
+        self.ensure_waiting_prompt_entity(cx);
+        if let Some(prompt) = &self.waiting_prompt {
+            prompt.update(cx, |prompt, cx| prompt.set_waiting(false, cx));
         }
-
-        self.timer_running = true;
-        self.timer_generation = self.timer_generation.wrapping_add(1);
-        let generation = self.timer_generation;
-        cx.spawn(
-            async move |view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let should_continue = view
-                    .update(cx, |view, cx| {
-                        if view.timer_generation != generation {
-                            false
-                        } else if view.visible && view.call_state == "connected" {
-                            view.tick();
-                            cx.notify();
-                            true
-                        } else {
-                            view.timer_running = false;
-                            cx.notify();
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !should_continue {
-                    break;
-                }
-            },
-        )
-        .detach();
+        if let Some(clock) = &self.elapsed_clock {
+            clock.update(cx, |clock, cx| clock.reset(cx));
+        }
     }
-    pub fn elapsed_label(&self) -> String {
-        format!(
-            "{:02}:{:02}",
-            self.elapsed_seconds / 60,
-            self.elapsed_seconds % 60
-        )
+
+    fn ensure_elapsed_clock_entity(&mut self, cx: &mut Context<Self>) {
+        if self.elapsed_clock.is_none() {
+            self.elapsed_clock = Some(cx.new(|_| MeetingElapsedClock::default()));
+        }
+    }
+
+    fn sync_elapsed_clock(&mut self, cx: &mut Context<Self>) {
+        self.ensure_elapsed_clock_entity(cx);
+        let running = self.visible && self.call_state == "connected";
+        if let Some(clock) = &self.elapsed_clock {
+            clock.update(cx, |clock, cx| clock.set_running(running, cx));
+        }
+    }
+
+    fn ensure_waiting_prompt_entity(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_prompt.is_none() {
+            self.waiting_prompt = Some(cx.new(|_| MeetingWaitingPrompt::default()));
+        }
+    }
+
+    pub fn sync_waiting_prompt(&mut self, cx: &mut Context<Self>) {
+        self.ensure_waiting_prompt_entity(cx);
+        let waiting = self.is_waiting_for_participants();
+        if let Some(prompt) = &self.waiting_prompt {
+            prompt.update(cx, |prompt, cx| prompt.set_waiting(waiting, cx));
+        }
+    }
+
+    fn is_waiting_for_participants(&self) -> bool {
+        self.visible
+            && self.call_state == "connected"
+            && self.call_issue.is_empty()
+            && !self.camera_on
+            && !self.screen_share_active
+            && !self
+                .participants
+                .iter()
+                .any(|participant| !participant.in_lobby && !self.is_current_user(participant))
     }
     fn open_panel(&mut self, panel: MeetingPanel, cx: &mut Context<Self>) {
         self.active_panel = if self.active_panel == panel {
@@ -359,31 +987,177 @@ impl MeetingLive {
             "CameraOffRegular" => "CameraOffRegular",
             "EmojiRegular" => "EmojiRegular",
             "ShareAndroidRegular" => "ShareAndroidRegular",
+            "ShareScreenStartRegular" => "ShareScreenStartRegular",
             "PeopleRegular" => "PeopleRegular",
             "ChatRegular" => "ChatRegular",
+            "OptionsRegular" => "OptionsRegular",
+            "ShieldSettingsRegular" => "ShieldSettingsRegular",
+            "MoreHorizontalRegular" => "MoreHorizontalRegular",
+            "ChevronDownRegular" => "ChevronDownRegular",
             "CallEndRegular" => "CallEndRegular",
             "TimerRegular" => "TimerRegular",
             "ShieldCheckmarkRegular" => "ShieldCheckmarkRegular",
             _ => "MoreHorizontalRegular",
         }
     }
+
+    fn is_current_user(&self, participant: &MeetingParticipant) -> bool {
+        let current = normalized_meeting_identity(&self.authenticated_user_id);
+        !current.is_empty() && current == normalized_meeting_identity(&participant.id)
+    }
+
+    fn authenticated_user_avatar(&self, size: f32) -> gpui::AnyElement {
+        let initials = meeting_user_initials(&self.authenticated_user_name);
+        let photo = self.authenticated_user_image.clone();
+        div()
+            .relative()
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(self.theme.brand))
+            .text_size(px((size * 0.3).min(36.)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(initials)
+            .when_some(photo, |avatar, source| {
+                avatar.child(
+                    img(source)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(|| div().into_any_element()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn titlebar_more_button(&self, scale_factor: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .id("meeting-live-titlebar-more")
+            .size(px(32. / scale_factor))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.active_popup = if this.active_popup == MeetingPopup::TitlebarMore {
+                        MeetingPopup::None
+                    } else {
+                        MeetingPopup::TitlebarMore
+                    };
+                    this.more_submenu = None;
+                    cx.notify();
+                }),
+            )
+            .child(fluent_icon(
+                "MoreHorizontal20Regular",
+                if t.is_dark { "dark" } else { "light" },
+                20. / scale_factor,
+            ))
+    }
+
+    fn shield_settings_icon(&self, tone: &str, size: f32) -> gpui::AnyElement {
+        let settings_size = size * 0.62;
+        div()
+            .relative()
+            .size(px(size))
+            .flex_none()
+            .child(fluent_icon("ShieldCheckmarkRegular", tone, size))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-1.))
+                    .bottom(px(-1.))
+                    .size(px(settings_size))
+                    .rounded_full()
+                    .bg(rgb(self.theme.meeting_toolbar_background()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(fluent_icon("Settings24Regular", tone, settings_size * 0.92)),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for MeetingLive {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_elapsed_timer(cx);
+        self.ensure_elapsed_clock_entity(cx);
+        self.ensure_waiting_prompt_entity(cx);
+        self.sync_elapsed_clock(cx);
+        if self.invite_open && self.invite_people_view {
+            self.ensure_invite_search_input(cx);
+            if self.invite_search_needs_focus {
+                if let Some(input) = &self.invite_search_input {
+                    let focus = input.read(cx).focus_handle();
+                    window.focus(&focus, cx);
+                }
+                self.invite_search_needs_focus = false;
+            }
+        }
         let t = self.theme;
         if !self.visible {
             return div().size_0().into_any_element();
         }
-        let participants = self.participants.clone();
+        let lobby_participant = self
+            .participants
+            .iter()
+            .find(|participant| participant.in_lobby && !self.is_current_user(participant))
+            .cloned();
+        let participants = self
+            .participants
+            .iter()
+            .filter(|participant| !participant.in_lobby)
+            .cloned()
+            .collect::<Vec<_>>();
         let visible_participant_count = if self.focus_view {
             participants.len().min(1)
         } else {
             participants.len()
         };
+        let scale_factor = window.scale_factor().max(1.);
+        let titlebar_height = if cfg!(target_os = "macos") {
+            LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL / scale_factor
+        } else {
+            0.
+        };
+        let toolbar_height = LIVE_TOOLBAR_HEIGHT_PHYSICAL / scale_factor;
+        let toolbar_control_height = (74. / scale_factor)
+            .max(32.)
+            .min((toolbar_height - 4.).max(1.));
+        let toolbar_icon_size = 40. / scale_factor;
+        let waiting_avatar_size = WAITING_AVATAR_SIZE_PHYSICAL / scale_factor;
+        let waiting_message_gap = WAITING_MESSAGE_GAP_PHYSICAL / scale_factor;
+        let waiting_message_font_size = WAITING_MESSAGE_FONT_PHYSICAL / scale_factor;
+        let window_width = window.bounds().size.width / px(1.);
+        let content_height =
+            (window.bounds().size.height / px(1.) - titlebar_height - toolbar_height).max(0.);
+        let elapsed_clock = self
+            .elapsed_clock
+            .as_ref()
+            .expect("elapsed clock initialized before rendering")
+            .clone();
+        let waiting_prompt = self
+            .waiting_prompt
+            .as_ref()
+            .expect("waiting prompt initialized before rendering")
+            .clone();
         let grid_width = (window.bounds().size.width / px(1.) - 32.).clamp(0., 1280.);
-        let grid_height = (window.bounds().size.height / px(1.) - 96.).clamp(0., 680.);
+        let grid_height =
+            (window.bounds().size.height / px(1.) - titlebar_height - toolbar_height - 32.)
+                .clamp(0., 680.);
         let columns = if !self.focus_view && grid_width >= 900. {
             2
         } else {
@@ -395,6 +1169,7 @@ impl Render for MeetingLive {
         let remote_screen_image = self.remote_screen_image.clone();
         let screen_share_active = self.screen_share_active;
         let panel = self.active_panel;
+        let waiting_for_participants = self.is_waiting_for_participants();
         div()
             .w_full()
             .h_full()
@@ -402,54 +1177,95 @@ impl Render for MeetingLive {
             .flex()
             .flex_col()
             .font(crate::ui::theme::application_ui_font())
-            .bg(rgb(t.background))
-            .text_color(rgb(t.text))
-            .child(
+            .bg(rgb(t.meeting_content_background()))
+            .text_color(rgb(t.meeting_primary_text()))
+            .child(if cfg!(target_os = "macos") {
+                let title = if self.meeting_title.trim().is_empty() {
+                    tr(self.locale, "meeting.titleFallback", "Reunião")
+                } else {
+                    self.meeting_title.clone().into()
+                };
                 div()
+                    .id("meeting-live-titlebar")
                     .w_full()
-                    .h(px(64.))
+                    .h(px(titlebar_height))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    // Leave the native macOS traffic lights unobstructed.
+                    .pl(px(82.))
+                    .pr(px(12.))
+                    .bg(rgb(t.meeting_titlebar_background()))
                     .child(
                         div()
+                            .min_w(px(0.))
+                            .flex_grow(1.)
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(t.meeting_primary_text()))
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(fluent_icon("ShieldCheckmarkRegular", "muted", 18.))
-                            .child(fluent_icon("TimerRegular", "muted", 15.))
+                            .gap(px(8. / scale_factor))
+                            .child(self.titlebar_more_button(scale_factor, cx))
+                            .child(self.authenticated_user_avatar(28. / scale_factor)),
+                    )
+                    .into_any_element()
+            } else {
+                div().size_0().into_any_element()
+            })
+            .child(
+                div()
+                    .id("meeting-live-toolbar")
+                    .w_full()
+                    .h(px(toolbar_height))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(t.meeting_toolbar_divider()))
+                    .bg(rgb(t.meeting_toolbar_background()))
+                    .child(
+                        div()
+                            .flex_grow(1.)
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(fluent_icon(
+                                "ShieldCheckmarkRegular",
+                                if t.is_dark { "dark" } else { "light" },
+                                18.,
+                            ))
+                            .child(fluent_icon(
+                                "SparkleRegular",
+                                if t.is_dark { "muted" } else { "dark" },
+                                16.,
+                            ))
                             .child(
                                 div()
+                                    .w(px(64.))
+                                    .flex_none()
                                     .text_size(px(12.))
-                                    .text_color(rgb(t.muted))
-                                    .child(self.elapsed_label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(t.muted))
-                                    .truncate()
-                                    .child(format!(
-                                        "{} {}",
-                                        participants.len(),
-                                        tr(
-                                            self.locale,
-                                            "meeting.participantCountLabel",
-                                            "participantes"
-                                        )
-                                    )),
+                                    .text_color(rgb(t.meeting_primary_text()))
+                                    .child(elapsed_clock.clone()),
                             ),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(1.))
                             .child(self.toolbar_button(
                                 if self.microphone_on {
                                     "MicRegular"
@@ -460,11 +1276,15 @@ impl Render for MeetingLive {
                                 "Microfone",
                                 self.microphone_on,
                                 self.call_state == "connected",
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
                             .child(self.device_chevron(
                                 "meeting-microphone-device-chevron",
-                                "Selecione dispositivos antes de ingressar",
+                                MeetingPopup::Audio,
+                                toolbar_control_height,
+                                cx,
                             ))
                             .child(self.toolbar_button(
                                 if self.camera_on {
@@ -475,28 +1295,52 @@ impl Render for MeetingLive {
                                 "meeting.toolbarCamera",
                                 "Câmera",
                                 self.camera_on,
-                                false,
+                                self.call_state == "connected",
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
                             .child(self.device_chevron(
                                 "meeting-camera-device-chevron",
-                                "A câmera ainda não está conectada à chamada",
+                                MeetingPopup::Video,
+                                toolbar_control_height,
+                                cx,
                             ))
                             .child(self.toolbar_button(
-                                "ShareAndroidRegular",
+                                "ShareScreenStartRegular",
                                 "meeting.share",
                                 "Compartilhar",
                                 self.screen_share_active,
                                 self.call_state == "connected",
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
-                            .child(div().w(px(1.)).h(px(38.)).mx(px(5.)).bg(rgb(t.line)))
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px((toolbar_height - 8.).max(1.)))
+                                    .mx(px(5.))
+                                    .bg(rgb(t.meeting_toolbar_divider())),
+                            )
                             .child(self.toolbar_button(
                                 "EmojiRegular",
                                 "meeting.react",
                                 "Reagir",
                                 false,
-                                false,
+                                true,
+                                toolbar_control_height,
+                                toolbar_icon_size,
+                                cx,
+                            ))
+                            .child(self.toolbar_button(
+                                "ChatRegular",
+                                "meeting.toolbarChatShort",
+                                "Chat",
+                                panel == MeetingPanel::Chat,
+                                true,
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
                             .child(self.toolbar_button(
@@ -505,66 +1349,90 @@ impl Render for MeetingLive {
                                 "Pessoas",
                                 panel == MeetingPanel::People,
                                 true,
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
                             .child(self.toolbar_button(
-                                "ChatRegular",
-                                "meeting.chat",
-                                "Chat",
-                                panel == MeetingPanel::Chat,
+                                "ShieldSettingsRegular",
+                                "meeting.toolbarControlsShort",
+                                match self.locale {
+                                    Locale::EnUs => "Controls",
+                                    Locale::Fr => "Contrôles",
+                                    Locale::PtBr | Locale::Es | Locale::System => "Controles",
+                                },
+                                self.active_popup == MeetingPopup::Controls,
                                 true,
-                                cx,
-                            ))
-                            .child(self.toolbar_button(
-                                "OptionsRegular",
-                                "meeting.controlsTitle",
-                                "Controles",
-                                false,
-                                true,
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             ))
                             .child(self.toolbar_button(
                                 "MoreHorizontalRegular",
                                 "meeting.more",
                                 "Mais",
-                                self.more_open,
+                                self.active_popup == MeetingPopup::More,
                                 true,
+                                toolbar_control_height,
+                                toolbar_icon_size,
                                 cx,
                             )),
                     )
                     .child(
                         div()
+                            .flex_grow(1.)
+                            .min_w(px(0.))
                             .flex()
                             .items_center()
+                            .justify_end()
+                            .pl(px(8.))
                             .child(
                                 div()
-                                    .w(px(66.))
-                                    .h(px(56.))
+                                    .id("meeting-live-leave")
+                                    .w(px(54.))
+                                    .h(px(toolbar_control_height))
                                     .flex()
                                     .flex_col()
                                     .items_center()
                                     .justify_center()
                                     .gap(px(2.))
                                     .rounded_sm()
-                                    .hover(|style| style.bg(gpui::rgba(0x1acc141f)))
+                                    .hover(|style| style.bg(rgb(t.meeting_control_hover())))
                                     .cursor_pointer()
                                     .on_mouse_up(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
-                                            this.visible = false;
+                                            this.set_visible(false, cx);
                                             this.dispatch(MeetingLiveAction::Leave, cx);
                                         }),
                                     )
-                                    .child(fluent_icon("CallEndRegular", "danger", 20.))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
-                                            .text_color(rgb(t.danger))
-                                            .truncate()
+                                            .w_full()
+                                            .h(px(toolbar_icon_size))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(fluent_icon(
+                                                "CallEndRegular",
+                                                "danger",
+                                                toolbar_icon_size,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(1.))
+                                            .text_size(px(8.5))
+                                            .line_height(px(11.))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .whitespace_nowrap()
+                                            .text_color(rgb(t.meeting_primary_text()))
                                             .child(tr(self.locale, "meeting.leaveShort", "Sair")),
                                     ),
                             )
-                            .child(self.more_chevron(cx)),
+                            .child(self.leave_chevron(toolbar_control_height, cx)),
                     ),
             )
             .child(
@@ -575,8 +1443,39 @@ impl Render for MeetingLive {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(if t.is_dark { 0x1f1f1f } else { t.background }))
-                    .child(if participants.is_empty() {
+                    .bg(rgb(t.meeting_content_background()))
+                    .child(if waiting_for_participants {
+                        let avatar_left = ((window_width - waiting_avatar_size) / 2.).max(0.);
+                        let avatar_top = ((content_height - waiting_avatar_size) / 2.).max(0.);
+                        let message_top =
+                            content_height / 2. + waiting_avatar_size / 2. + waiting_message_gap;
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(avatar_left))
+                                    .top(px(avatar_top))
+                                    .child(self.authenticated_user_avatar(waiting_avatar_size)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(message_top))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .px(px(24.))
+                                    .text_center()
+                                    .text_size(px(waiting_message_font_size))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.meeting_primary_text()))
+                                    .child(waiting_prompt.clone()),
+                            )
+                    } else if participants.is_empty() {
                         div()
                             .w(px((grid_width * 0.65).min(520.)))
                             .text_size(px(15.))
@@ -587,7 +1486,7 @@ impl Render for MeetingLive {
                             }))
                             .text_center()
                             .child(if !self.call_issue.is_empty() {
-                                self.call_issue.clone()
+                                localize_backend_text(self.locale, &self.call_issue)
                             } else if self.call_state == "connected" {
                                 "Aguardando participantes".into()
                             } else {
@@ -620,6 +1519,80 @@ impl Render for MeetingLive {
                                         )
                                     }),
                             )
+                    })
+                    .child(if let Some(person) = lobby_participant {
+                        let participant_id = person.id.clone();
+                        let admission_participant_id = participant_id.clone();
+                        let pending = self.admission_pending.contains(&participant_id);
+                        let confirming = self.admission_confirming.contains(&participant_id);
+                        div()
+                            .absolute()
+                            .top(px(16.))
+                            .left(px(16.))
+                            .right(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .p(px(12.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(t.surface))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(t.meeting_primary_text()))
+                                    .truncate()
+                                    .child(format!(
+                                        "{} — {}",
+                                        person.name,
+                                        tr(self.locale, "meeting.lobbyWaiting", "aguarda no lobby")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("meeting-lobby-admit")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded_sm()
+                                    .bg(rgb(t.brand))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .when(!pending && self.call_state == "connected", |this| {
+                                        this.cursor_pointer().hover(|style| style.opacity(0.85))
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.request_admission(
+                                                admission_participant_id.clone(),
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                    .child(if pending {
+                                        if confirming {
+                                            tr(
+                                                self.locale,
+                                                "meeting.admissionSubmitted",
+                                                "Admissão solicitada; aguardando confirmação…",
+                                            )
+                                        } else {
+                                            tr(
+                                                self.locale,
+                                                "meeting.admissionSending",
+                                                "Enviando solicitação…",
+                                            )
+                                        }
+                                    } else {
+                                        tr(self.locale, "meeting.admitParticipant", "Admitir")
+                                    }),
+                            )
+                    } else {
+                        div()
                     })
                     .when_some(remote_screen_image, |this, frame| {
                         if screen_share_active {
@@ -667,24 +1640,7 @@ impl Render for MeetingLive {
                     } else {
                         self.panel_view(panel, cx)
                     })
-                    .child(if self.more_open {
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.more_open = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(self.more_menu(cx).on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                            ))
-                    } else {
-                        div()
-                    })
+                    .child(self.popup_overlay(window_width, titlebar_height, cx))
                     .child(if self.screen_source_picker_open {
                         self.screen_source_picker(cx).into_any_element()
                     } else {
@@ -704,6 +1660,11 @@ impl Render for MeetingLive {
                         div()
                     }),
             )
+            .child(if self.invite_open {
+                self.invite_dialog(window, cx)
+            } else {
+                div().into_any_element()
+            })
             .with_animation(
                 ("meeting-live-enter", self.live_entry_generation),
                 Animation::new(Duration::from_millis(180))
@@ -715,6 +1676,539 @@ impl Render for MeetingLive {
 }
 
 impl MeetingLive {
+    fn invite_dialog(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let width = (window.bounds().size.width / px(1.) - 32.).clamp(280., 420.);
+        let title = if self.invite_people_view {
+            tr(
+                self.locale,
+                "meeting.invitePeopleSearchTitle",
+                "Adicionar participantes",
+            )
+        } else {
+            tr(
+                self.locale,
+                "meeting.invitePeopleTitle",
+                "Convide pessoas a se juntarem a você",
+            )
+        };
+        let header = div()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .px(px(20.))
+            .pt(px(20.))
+            .pb(px(16.))
+            .child(if self.invite_people_view {
+                div()
+                    .id("meeting-invite-back")
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .text_color(rgb(t.muted))
+                    .hover(|style| style.bg(rgb(t.surface2)).text_color(rgb(t.text)))
+                    .cursor_pointer()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.invite_people_view = false;
+                            this.invite_feedback = InviteFeedbackState::None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(fluent_icon("ArrowLeftRegular", "light", 18.))
+                    .into_any_element()
+            } else {
+                div().size_0().into_any_element()
+            })
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_grow(1.)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(title),
+                    )
+                    .when(!self.invite_people_view, |header| {
+                        header.child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .text_color(rgb(t.muted))
+                                .child(tr(
+                                    self.locale,
+                                    "meeting.invitePeopleDescription",
+                                    "Copie e compartilhe o link para convidar alguém.",
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("meeting-invite-close")
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .text_color(rgb(t.muted))
+                    .hover(|style| style.bg(rgb(t.surface2)).text_color(rgb(t.text)))
+                    .cursor_pointer()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_invite_dialog(cx);
+                        }),
+                    )
+                    .child(fluent_icon("DismissRegular", "light", 19.)),
+            );
+
+        let content = if self.invite_people_view {
+            self.invite_people_content(cx)
+        } else {
+            self.invite_actions_content(cx)
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .bg(gpui::rgba(0x00000099))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_invite_dialog(cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_invite_dialog(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("meeting-invite-dialog")
+                    .w(px(width))
+                    .max_h(px(620.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .bg(rgb(0x292929))
+                    .text_color(rgb(t.text))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(header)
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn invite_actions_content(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let copy_icon = if self.invite_feedback == InviteFeedbackState::Copied {
+            "CheckmarkRegular"
+        } else {
+            "LinkRegular"
+        };
+        let feedback = match self.invite_feedback {
+            InviteFeedbackState::Copied => Some((
+                tr(
+                    self.locale,
+                    "meeting.inviteCopied",
+                    "Link da reunião copiado.",
+                ),
+                t.success,
+            )),
+            InviteFeedbackState::CopyFailed => Some((
+                tr(
+                    self.locale,
+                    "meeting.inviteCopyFailed",
+                    "Não foi possível copiar o link da reunião.",
+                ),
+                t.danger,
+            )),
+            InviteFeedbackState::EmailFailed => Some((
+                tr(
+                    self.locale,
+                    "meeting.inviteEmailFailed",
+                    "Não foi possível abrir o aplicativo de email padrão.",
+                ),
+                t.danger,
+            )),
+            InviteFeedbackState::None => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(20.))
+            .pb(px(20.))
+            .child(self.invite_action_button(
+                "meeting-invite-copy-link",
+                copy_icon,
+                tr(
+                    self.locale,
+                    "meeting.inviteCopyLink",
+                    "Copiar link da reunião",
+                ),
+                cx.listener(|this, _, _, cx| this.copy_meeting_link(cx)),
+            ))
+            .child(self.invite_action_button(
+                "meeting-invite-add-participants",
+                "PersonAddRegular",
+                tr(
+                    self.locale,
+                    "meeting.inviteAddParticipants",
+                    "Adicionar participantes",
+                ),
+                cx.listener(|this, _, _, cx| this.open_invite_people(cx)),
+            ))
+            .child(self.invite_action_button(
+                "meeting-invite-share-email",
+                "MailRegular",
+                tr(
+                    self.locale,
+                    "meeting.inviteShareEmail",
+                    "Compartilhar via email padrão",
+                ),
+                cx.listener(|this, _, _, cx| this.share_meeting_by_email(cx)),
+            ))
+            .when_some(feedback, |content, (message, color)| {
+                content.child(
+                    div()
+                        .pt(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgb(color))
+                        .child(message),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn invite_action_button(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: gpui::SharedString,
+        on_click: impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        div()
+            .id(id)
+            .w_full()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0x555555))
+            .bg(gpui::rgba(0x00000000))
+            .px(px(16.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(t.text))
+            .hover(|style| style.bg(rgb(t.surface2)))
+            .cursor_pointer()
+            .on_mouse_up(MouseButton::Left, on_click)
+            .child(fluent_icon(icon, "light", 19.))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn invite_people_content(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let query_len = self.invite_search_query.trim().chars().count();
+        let hint = if query_len < 2 {
+            tr(
+                self.locale,
+                "meeting.invitePeopleSearchHint",
+                "Digite pelo menos 2 caracteres para pesquisar no diretório.",
+            )
+        } else if self.invite_searching {
+            tr(
+                self.locale,
+                "meeting.invitePeopleSearching",
+                "Pesquisando pessoas…",
+            )
+        } else if self.invite_search_failed {
+            tr(
+                self.locale,
+                "meeting.invitePeopleSearchFailed",
+                "Não foi possível pesquisar pessoas no diretório.",
+            )
+        } else {
+            "".into()
+        };
+        let rows = self
+            .invite_search_results
+            .iter()
+            .cloned()
+            .map(|person| self.invite_person_row(person, cx))
+            .collect::<Vec<_>>();
+        let search_input = self
+            .invite_search_input
+            .clone()
+            .map(|input| div().w_full().child(input).into_any_element())
+            .unwrap_or_else(|| div().h(px(44.)).into_any_element());
+        let selected_names = self
+            .invite_selected_people
+            .iter()
+            .map(|person| {
+                person
+                    .display_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .or(person.mail.as_deref())
+                    .or(person.user_principal_name.as_deref())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let selected_feedback = if !selected_names.is_empty() {
+            div()
+                .mt(px(12.))
+                .text_size(px(11.))
+                .text_color(rgb(t.muted))
+                .child(format!(
+                    "{}: {selected_names}",
+                    tr(self.locale, "meeting.invitePeopleSelected", "Selecionadas")
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let status = match self.invite_submission {
+            InviteSubmissionState::Idle => div().into_any_element(),
+            InviteSubmissionState::Pending => div()
+                .mt(px(12.))
+                .text_size(px(13.))
+                .text_color(rgb(t.muted))
+                .child(tr(
+                    self.locale,
+                    "meeting.invitePeopleAdding",
+                    "Enviando convite…",
+                ))
+                .into_any_element(),
+            InviteSubmissionState::Success => div()
+                .mt(px(12.))
+                .text_size(px(13.))
+                .text_color(rgb(t.success))
+                .child(tr(
+                    self.locale,
+                    "meeting.invitePeopleSent",
+                    "Solicitação de convite enviada à reunião.",
+                ))
+                .into_any_element(),
+            InviteSubmissionState::Failed => div()
+                .mt(px(12.))
+                .text_size(px(13.))
+                .text_color(rgb(t.danger))
+                .child(tr(
+                    self.locale,
+                    "meeting.invitePeopleFailed",
+                    "Não foi possível adicionar as pessoas à reunião.",
+                ))
+                .into_any_element(),
+        };
+        let empty_state = if self.invite_did_search
+            && !self.invite_searching
+            && !self.invite_search_failed
+            && self.invite_search_results.is_empty()
+        {
+            div()
+                .px(px(12.))
+                .py(px(16.))
+                .text_size(px(13.))
+                .text_color(rgb(t.muted))
+                .child(tr(
+                    self.locale,
+                    "meeting.invitePeopleEmpty",
+                    "Nenhuma pessoa encontrada.",
+                ))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .px(px(24.))
+            .pb(px(24.))
+            .child(search_input)
+            .child(
+                div()
+                    .mt(px(8.))
+                    .mb(px(8.))
+                    .text_size(px(11.))
+                    .text_color(rgb(if self.invite_search_failed {
+                        t.danger
+                    } else {
+                        t.muted
+                    }))
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .id("meeting-invite-people-list")
+                    .max_h(px(208.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .children(rows)
+                    .child(empty_state),
+            )
+            .child(selected_feedback)
+            .child(status)
+            .child(
+                div().mt(px(20.)).flex().justify_end().child(
+                    div()
+                        .id("meeting-invite-submit")
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(t.brand))
+                        .px(px(16.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .when(
+                            !self.invite_selected_people.is_empty()
+                                && self.invite_submission != InviteSubmissionState::Pending,
+                            |button| {
+                                button
+                                    .hover(|style| style.bg(rgb(t.brand_bright)))
+                                    .cursor_pointer()
+                            },
+                        )
+                        .when(
+                            self.invite_selected_people.is_empty()
+                                || self.invite_submission == InviteSubmissionState::Pending,
+                            |button| button.opacity(0.5),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.submit_invite_people(cx)),
+                        )
+                        .child(tr(
+                            self.locale,
+                            "meeting.invitePeopleAddSelected",
+                            "Adicionar à reunião",
+                        )),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn invite_person_row(
+        &self,
+        person: DirectoryPerson,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let selected = self
+            .invite_selected_people
+            .iter()
+            .any(|selected| selected.id == person.id);
+        let name = person
+            .display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or(person.mail.as_deref())
+            .or(person.user_principal_name.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        let address = person
+            .mail
+            .as_deref()
+            .or(person.user_principal_name.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        let person_for_click = person.clone();
+        div()
+            .id(format!("meeting-invite-person-{}", person.id))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .hover(|style| style.bg(rgb(t.surface2)))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_invite_person(person_for_click.clone(), cx)
+                }),
+            )
+            .child(
+                div()
+                    .size(px(36.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(if selected { t.brand } else { t.surface2 }))
+                    .text_color(rgb(if selected { 0xffffff } else { t.muted }))
+                    .child(fluent_icon(
+                        if selected {
+                            "CheckmarkRegular"
+                        } else {
+                            "PeopleTeamRegular"
+                        },
+                        if selected { "light" } else { "muted" },
+                        17.,
+                    )),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_grow(1.)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text))
+                            .truncate()
+                            .child(name),
+                    )
+                    .when(!address.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .truncate()
+                                .child(address),
+                        )
+                    }),
+            )
+            .when(selected, |row| {
+                row.child(fluent_icon("CheckmarkRegular", "brand", 17.))
+            })
+            .into_any_element()
+    }
+
     fn screen_source_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let sources = self
@@ -869,46 +2363,79 @@ impl MeetingLive {
         icon: &'static str,
         key: &'static str,
         fallback: &'static str,
-        _active: bool,
+        active: bool,
         enabled: bool,
+        control_height: f32,
+        icon_size: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
         let intent = match icon {
             "MicRegular" | "MicOffRegular" => 0,
             "CameraRegular" | "CameraOffRegular" => 1,
-            "ShareAndroidRegular" => 2,
-            "PeopleRegular" => 3,
+            "ShareAndroidRegular" | "ShareScreenStartRegular" => 2,
+            "EmojiRegular" => 3,
             "ChatRegular" => 4,
-            "OptionsRegular" => 5,
-            _ => 6,
+            "PeopleRegular" => 5,
+            "OptionsRegular" | "ShieldSettingsRegular" => 6,
+            _ => 7,
         };
-        let unavailable_toggle =
-            (intent == 0 && !self.microphone_on) || (intent == 1 && !self.camera_on);
+        let width = match intent {
+            0 => 58.,
+            1 => 56.,
+            2 => 76.,
+            4 => 56.,
+            5 => 58.,
+            6 => 66.,
+            7 => 48.,
+            _ => 54.,
+        };
         let label = tr(self.locale, key, fallback);
         let control_id = match intent {
             0 => "meeting-live-microphone",
             1 => "meeting-live-camera",
             2 => "meeting-live-share",
-            3 => "meeting-live-people",
+            3 => "meeting-live-reactions",
             4 => "meeting-live-chat",
-            5 => "meeting-live-options",
+            5 => "meeting-live-people",
+            6 => "meeting-live-controls",
             _ => "meeting-live-more",
+        };
+        let icon_tone = if !enabled {
+            "muted"
+        } else if active {
+            "brand"
+        } else if t.is_dark {
+            "dark"
+        } else {
+            "light"
+        };
+        let icon_element = if icon == "ShieldSettingsRegular" {
+            self.shield_settings_icon(icon_tone, icon_size)
+        } else {
+            fluent_icon(Self::glyph(icon), icon_tone, icon_size)
         };
         let element = div()
             .id(control_id)
-            .w(px(56.))
-            .h(px(56.))
+            .w(px(width))
+            .h(px(control_height))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(3.))
+            .gap(px(2.))
             .rounded_sm()
-            .bg(gpui::rgba(0x00000000))
-            .hover(|style| style.bg(rgb(t.color_rgb("surface3"))))
+            .bg(rgb(if active {
+                t.meeting_control_hover()
+            } else {
+                0x000000
+            }))
+            .when(!active, |this| this.bg(gpui::rgba(0x00000000)))
+            .when(enabled, |this| {
+                this.hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            })
             .when(enabled, |this| this.cursor_pointer())
-            .text_color(rgb(if enabled { t.text } else { t.muted2 }))
+            .text_color(rgb(t.meeting_primary_text()))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -924,48 +2451,74 @@ impl MeetingLive {
                                 this.dispatch(MeetingLiveAction::ToggleCamera(!this.camera_on), cx);
                             }
                             2 => {
-                                this.dispatch(MeetingLiveAction::ShareScreen, cx);
+                                this.dispatch(
+                                    if this.screen_share_active {
+                                        MeetingLiveAction::StopScreenShare
+                                    } else {
+                                        MeetingLiveAction::ShareScreen
+                                    },
+                                    cx,
+                                );
                             }
-                            3 => this.open_panel(MeetingPanel::People, cx),
+                            3 => {
+                                this.active_popup = if this.active_popup == MeetingPopup::Reactions
+                                {
+                                    MeetingPopup::None
+                                } else {
+                                    MeetingPopup::Reactions
+                                };
+                                this.more_submenu = None;
+                                cx.notify();
+                            }
                             4 => this.open_panel(MeetingPanel::Chat, cx),
-                            5 | 6 => {
-                                this.more_open = true;
+                            5 => this.open_panel(MeetingPanel::People, cx),
+                            6 | 7 => {
+                                let popup = if intent == 6 {
+                                    MeetingPopup::Controls
+                                } else {
+                                    MeetingPopup::More
+                                };
+                                this.active_popup = if this.active_popup == popup {
+                                    MeetingPopup::None
+                                } else {
+                                    popup
+                                };
+                                this.more_submenu = None;
                                 cx.notify();
                             }
                             _ => {}
                         }
-                        if intent < 3 {
-                            cx.notify();
-                        }
                     }
                 }),
             )
-            .child(fluent_icon(
-                Self::glyph(icon),
-                if unavailable_toggle {
-                    "brand"
-                } else if t.is_dark {
-                    "light"
-                } else {
-                    "dark"
-                },
-                21.,
-            ))
             .child(
                 div()
                     .w_full()
-                    .px(px(2.))
-                    .text_size(px(9.))
-                    .truncate()
-                    .text_color(rgb(if unavailable_toggle {
+                    .h(px(icon_size))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_element),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(1.))
+                    .text_size(px(8.5))
+                    .line_height(px(11.))
+                    .font_weight(FontWeight::NORMAL)
+                    .whitespace_nowrap()
+                    .text_color(rgb(if !enabled {
+                        t.muted
+                    } else if active {
                         t.brand_bright
                     } else {
-                        t.text
+                        t.meeting_primary_text()
                     }))
                     .child(label),
             );
         let unavailable_tooltip = match intent {
-            1 => Some("A câmera ainda não está conectada à mídia da chamada"),
             2 => Some("Compartilhamento de tela ainda não está disponível"),
             _ => None,
         };
@@ -979,42 +2532,72 @@ impl MeetingLive {
         }
     }
 
-    fn device_chevron(&self, id: &'static str, tooltip: &'static str) -> impl IntoElement {
+    fn device_chevron(
+        &self,
+        id: &'static str,
+        popup: MeetingPopup,
+        control_height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         div()
             .id(id)
             .w(px(20.))
-            .h(px(54.))
+            .h(px(control_height))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
-            .text_color(rgb(self.theme.muted))
-            .child("⌄")
-            .tooltip(move |_, cx| {
-                cx.new(|_| crate::ui::shared::StyledToolTip::new(t, tooltip))
-                    .into()
-            })
+            .rounded_sm()
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.active_popup = if this.active_popup == popup {
+                        MeetingPopup::None
+                    } else {
+                        popup
+                    };
+                    this.more_submenu = None;
+                    cx.notify();
+                }),
+            )
+            .child(fluent_icon(
+                "ChevronDownRegular",
+                if t.is_dark { "dark" } else { "light" },
+                14.,
+            ))
     }
 
-    fn more_chevron(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn leave_chevron(&self, control_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
         div()
-            .w(px(24.))
-            .h(px(54.))
+            .id("meeting-live-leave-chevron")
+            .w(px(20.))
+            .h(px(control_height))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
-            .text_color(rgb(self.theme.muted))
+            .rounded_sm()
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
             .cursor_pointer()
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.more_open = true;
+                    this.active_popup = if this.active_popup == MeetingPopup::Leave {
+                        MeetingPopup::None
+                    } else {
+                        MeetingPopup::Leave
+                    };
+                    this.more_submenu = None;
                     cx.notify();
                 }),
             )
-            .child("⌄")
+            .child(fluent_icon(
+                "ChevronDownRegular",
+                if t.is_dark { "dark" } else { "light" },
+                14.,
+            ))
     }
 
     fn participant_tile(
@@ -1025,37 +2608,77 @@ impl MeetingLive {
         first_participant: bool,
     ) -> impl IntoElement {
         let t = self.theme;
-        let avatar_size = tile_width.min(tile_height) * 0.27;
+        let avatar_size = (tile_height * 0.48)
+            .min(tile_width * 0.5)
+            .min(184.0)
+            .max(0.0);
+        let video_frame = participant
+            .camera_enabled
+            .then(|| self.participant_video_frames.get(&participant.id).cloned())
+            .flatten();
+        let participant_photo = if self.is_current_user(participant) {
+            self.authenticated_user_image.clone()
+        } else {
+            participant
+                .avatar_source
+                .as_deref()
+                .and_then(avatar_image_source)
+        };
         div()
             .w(px(tile_width))
             .h(px(tile_height))
             .min_h(px(210.))
             .relative()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
             .rounded_md()
             .border_1()
-            .border_color(rgb(t.line))
+            .border_color(rgb(if participant.speaking {
+                t.meeting_speaking_border()
+            } else {
+                t.line
+            }))
+            .when(participant.speaking, |tile| tile.border_2())
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(rgb(darken(participant.color, 1.75)), 0.),
                 linear_color_stop(rgb(darken(participant.color, 2.8)), 1.),
             ))
-            .child(
+            .child(if let Some(frame) = video_frame {
+                img(ImageSource::from(frame))
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
                 div()
                     .size(px(avatar_size))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded_full()
+                    .overflow_hidden()
                     .bg(rgb(participant.color))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
                     .text_size(px((avatar_size * 0.3).max(24.)))
                     .text_color(rgb(0xffffff))
-                    .child(participant.initials.clone()),
-            )
+                    .child(participant.initials.clone())
+                    .when_some(participant_photo, |avatar, source| {
+                        avatar.child(
+                            img(source)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_fallback(|| div().into_any_element()),
+                        )
+                    })
+                    .into_any_element()
+            })
             .child(
                 div()
                     .absolute()
@@ -1067,21 +2690,38 @@ impl MeetingLive {
                     .p(px(8.))
                     .rounded_sm()
                     .bg(gpui::rgba(0xa6000000))
-                    .child(fluent_icon(
-                        if participant.muted {
-                            "MicOffRegular"
-                        } else {
-                            "MicRegular"
+                    .child(participant.connection_quality.map_or_else(
+                        || div().into_any_element(),
+                        |level| {
+                            div()
+                                .w(px(12.))
+                                .h(px(11.))
+                                .flex()
+                                .items_end()
+                                .gap(px(1.))
+                                .children((1..=4).map(move |bar| {
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(3. + (bar - 1) as f32 * 2.2))
+                                        .rounded_sm()
+                                        .bg(if bar <= i32::from(level) {
+                                            rgb(0xffffff)
+                                        } else {
+                                            gpui::rgba(0x66ffffff)
+                                        })
+                                }))
+                                .into_any_element()
                         },
-                        "light",
-                        14.,
                     ))
                     .child(
                         div()
                             .max_w(px(250.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .text_size(px(12.))
                             .text_color(rgb(0xffffff))
-                            .child(format!(
+                            .child(div().min_w_0().text_ellipsis().child(format!(
                                 "{}{}",
                                 participant.name,
                                 if participant.in_lobby {
@@ -1089,7 +2729,17 @@ impl MeetingLive {
                                 } else {
                                     ""
                                 }
-                            )),
+                            )))
+                            .when(
+                                participant.microphone == ParticipantMicrophoneState::Muted,
+                                |label| {
+                                    label.child(fluent_icon(
+                                        "MicOffRegular",
+                                        if t.is_dark { "dark" } else { "light" },
+                                        13.,
+                                    ))
+                                },
+                            ),
                     ),
             )
             .child(if self.hand_raised && first_participant {
@@ -1142,6 +2792,25 @@ impl MeetingLive {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(title),
                     )
+                    .child(if panel == MeetingPanel::People {
+                        div()
+                            .id("meeting-people-invite")
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                            .cursor_pointer()
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.open_invite_dialog(cx)),
+                            )
+                            .child(fluent_icon("PersonAddRegular", "light", 18.))
+                            .into_any_element()
+                    } else {
+                        div().size_0().into_any_element()
+                    })
                     .child(
                         div()
                             .px(px(8.))
@@ -1161,11 +2830,30 @@ impl MeetingLive {
             .child(div().h(px(1.)).w_full().bg(rgb(t.line)))
             .child(match panel {
                 MeetingPanel::People => {
+                    let people = self
+                        .participants
+                        .iter()
+                        .filter(|person| person.in_lobby)
+                        .chain(self.participants.iter().filter(|person| !person.in_lobby));
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(self.participants.iter().map(|person| {
+                        .when_some(self.admission_error.clone(), |this, error| {
+                            this.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.danger))
+                                    .child(error),
+                            )
+                        })
+                        .children(people.map(|person| {
+                            let participant_id = person.id.clone();
+                            let admission_participant_id = participant_id.clone();
+                            let pending = self.admission_pending.contains(&participant_id);
+                            let confirming = self.admission_confirming.contains(&participant_id);
                             div()
                                 .flex()
                                 .items_center()
@@ -1193,15 +2881,65 @@ impl MeetingLive {
                                             "{}{}",
                                             person.name,
                                             if person.in_lobby {
-                                                " · aguardando no lobby"
+                                                format!(
+                                                    " · {}",
+                                                    tr(
+                                                        self.locale,
+                                                        "meeting.lobbyWaiting",
+                                                        "aguarda no lobby",
+                                                    )
+                                                )
                                             } else {
-                                                ""
+                                                String::new()
                                             }
                                         ))
                                         .truncate(),
                                 )
-                                .child(if person.muted {
+                                .child(if person.microphone == ParticipantMicrophoneState::Muted {
                                     fluent_icon("MicOffRegular", "muted", 15.)
+                                } else {
+                                    div().size_0().into_any_element()
+                                })
+                                .child(if person.in_lobby && !self.is_current_user(person) {
+                                    div()
+                                        .id(format!("meeting-admit-{}", person.id))
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded_sm()
+                                        .bg(rgb(t.brand))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .when(!pending && self.call_state == "connected", |this| {
+                                            this.cursor_pointer().hover(|style| style.opacity(0.85))
+                                        })
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.request_admission(
+                                                    admission_participant_id.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                        )
+                                        .child(if pending {
+                                            if confirming {
+                                                tr(
+                                                    self.locale,
+                                                    "meeting.admissionSubmitted",
+                                                    "Admissão solicitada; aguardando confirmação…",
+                                                )
+                                            } else {
+                                                tr(
+                                                    self.locale,
+                                                    "meeting.admissionSending",
+                                                    "Enviando solicitação…",
+                                                )
+                                            }
+                                        } else {
+                                            tr(self.locale, "meeting.admitParticipant", "Admitir")
+                                        })
+                                        .into_any_element()
                                 } else {
                                     div().size_0().into_any_element()
                                 })
@@ -1459,82 +3197,995 @@ impl MeetingLive {
             })
     }
 
-    fn more_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
+    fn popup_overlay(
+        &self,
+        window_width: f32,
+        titlebar_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if self.active_popup == MeetingPopup::None {
+            return div().size_0().into_any_element();
+        }
         div()
             .absolute()
-            .top(px(64.))
-            .right(px(14.))
-            .w(px(280.))
+            .inset_0()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.active_popup = MeetingPopup::None;
+                    this.more_submenu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                self.popup_menu(window_width, titlebar_height, cx)
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn popup_menu(
+        &self,
+        window_width: f32,
+        titlebar_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let center = window_width / 2.;
+        let left = match self.active_popup {
+            MeetingPopup::Audio => center - 300.,
+            MeetingPopup::Video => center - 205.,
+            MeetingPopup::Reactions => center - 108.,
+            MeetingPopup::Controls => center + 46.,
+            MeetingPopup::More => (center + 205.).min(window_width - 330.),
+            MeetingPopup::TitlebarMore => (window_width - 330.).max(8.),
+            MeetingPopup::Leave => window_width - 200.,
+            MeetingPopup::None => 0.,
+        }
+        .max(8.);
+        match self.active_popup {
+            MeetingPopup::Audio => self.audio_popup(left),
+            MeetingPopup::Video => self.video_popup(left, cx),
+            MeetingPopup::Reactions => self.reactions_popup(left, cx),
+            MeetingPopup::Controls => self.controls_popup(left, cx),
+            MeetingPopup::More => self.more_menu(window_width, titlebar_height, cx),
+            MeetingPopup::TitlebarMore => self.more_menu(window_width, titlebar_height, cx),
+            MeetingPopup::Leave => self.leave_popup(left, cx),
+            MeetingPopup::None => div(),
+        }
+    }
+
+    fn popup_card(&self, left: f32, width: f32) -> gpui::Div {
+        div()
+            .absolute()
+            .top(px(8.))
+            .left(px(left))
+            .w(px(width))
             .flex()
             .flex_col()
-            .gap_1()
-            .p(px(9.))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(t.line))
-            .bg(rgb(t.surface))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .bg(rgb(self.theme.meeting_toolbar_background()))
+            .shadow_lg()
+            .text_color(rgb(self.theme.meeting_primary_text()))
+    }
+
+    fn popup_section_title(&self, title: &'static str) -> gpui::Div {
+        div()
+            .w_full()
+            .px(px(14.))
+            .pt(px(15.))
+            .pb(px(8.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(self.theme.meeting_primary_text()))
+            .child(title)
+    }
+
+    fn popup_divider(&self) -> gpui::Div {
+        div()
+            .w_full()
+            .h(px(1.))
+            .my(px(7.))
+            .bg(rgb(self.theme.meeting_toolbar_divider()))
+    }
+
+    fn popup_radio_row(&self, icon: &'static str, label: String, selected: bool) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .min_h(px(38.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(6.))
+            .text_size(px(13.5))
+            .text_color(rgb(t.meeting_primary_text()))
+            .child(fluent_icon(
+                icon,
+                if t.is_dark { "light" } else { "dark" },
+                18.,
+            ))
+            .child(div().flex_grow(1.).child(label))
             .child(
                 div()
-                    .p(px(8.))
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(tr(self.locale, "meeting.more", "Mais opções")),
+                    .size(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if selected { t.brand_bright } else { 0xa6a6a6 }))
+                    .when(selected, |radio| {
+                        radio.child(div().size(px(8.)).rounded_full().bg(rgb(t.brand_bright)))
+                    }),
             )
+    }
+
+    fn popup_label_row(&self, icon: &'static str, label: &'static str, muted: bool) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .min_h(px(38.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(6.))
+            .text_size(px(13.5))
+            .text_color(rgb(if muted {
+                t.muted
+            } else {
+                t.meeting_primary_text()
+            }))
+            .child(fluent_icon(
+                icon,
+                if muted {
+                    "muted"
+                } else if t.is_dark {
+                    "light"
+                } else {
+                    "dark"
+                },
+                18.,
+            ))
+            .child(label)
+    }
+
+    fn audio_popup(&self, left: f32) -> gpui::Div {
+        let t = self.theme;
+        let meter =
+            div().flex().items_center().gap(px(6.)).children(
+                (0..16).map(|_| div().w(px(6.)).h(px(16.)).rounded_full().bg(rgb(t.muted2))),
+            );
+        self.popup_card(left, 294.)
+            .child(self.popup_section_title("Viva-voz"))
+            .child(self.popup_radio_row(
+                "Speaker2Regular",
+                self.selected_audio_output.clone(),
+                true,
+            ))
             .child(
                 div()
-                    .p(px(9.))
-                    .rounded_sm()
-                    .bg(rgb(t.surface2))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(5.))
+                    .child(fluent_icon("Speaker2Regular", "light", 19.))
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(3.))
+                            .flex_grow(1.)
+                            .rounded_full()
+                            .bg(rgb(t.muted2))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(gpui::relative(0.62))
+                                    .top(px(-6.))
+                                    .size(px(15.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(t.meeting_toolbar_background()))
+                                    .bg(rgb(t.brand_bright)),
+                            ),
+                    ),
+            )
+            .child(self.popup_divider())
+            .child(self.popup_section_title("Microfone"))
+            .child(self.popup_radio_row("MicRegular", self.selected_audio_input.clone(), true))
+            .child(self.popup_label_row("MicRegular", "Nível de entrada", true))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(18.))
+                    .py(px(5.))
+                    .child(fluent_icon("MicRegular", "light", 17.))
+                    .child(meter),
+            )
+            .child(self.popup_divider())
+            .child(self.popup_switch_row("Áudio espacial", false, false))
+            .child(self.popup_switch_row("Supressão de ruído", true, false))
+            .child(self.popup_radio_row("MicRegular", "Somente ruído de fundo".into(), true))
+            .child(self.popup_radio_row("MicRegular", "Isolamento de voz".into(), false))
+            .child(self.popup_divider())
+            .child(self.popup_label_row("Settings24Regular", "Mais configurações de áudio", false))
+    }
+
+    fn popup_switch_row(&self, label: &'static str, enabled: bool, disabled: bool) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.))
+            .text_size(px(13.5))
+            .text_color(rgb(if disabled {
+                t.muted
+            } else {
+                t.meeting_primary_text()
+            }))
+            .child(label)
+            .child(
+                div()
+                    .w(px(36.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .p(px(2.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if enabled { t.brand_bright } else { t.muted2 }))
+                    .bg(rgb(if enabled { t.brand_bright } else { 0x292929 }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .ml(px(if enabled { 14. } else { 0. }))
+                            .rounded_full()
+                            .bg(rgb(if enabled { 0x1f1f1f } else { t.muted2 })),
+                    ),
+            )
+    }
+
+    fn video_popup(&self, left: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let background_button = |this: &Self,
+                                 label: &'static str,
+                                 choice: Option<&'static str>,
+                                 cx: &mut Context<Self>| {
+            let selected = choice.is_some_and(|choice| this.background_choice == choice);
+            div()
+                .flex_1()
+                .h(px(72.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(if selected { t.brand_bright } else { t.line }))
+                .bg(rgb(if selected { t.surface2 } else { t.surface }))
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_effects_panel(choice, cx);
+                        this.active_popup = MeetingPopup::None;
+                        cx.notify();
+                    }),
+                )
+                .child(fluent_icon(
+                    if choice == Some("blur") {
+                        "SparkleRegular"
+                    } else {
+                        "VideoRegular"
+                    },
+                    if selected { "brand" } else { "muted" },
+                    20.,
+                ))
+                .child(div().text_size(px(10.5)).child(label))
+        };
+
+        let tabs = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(14.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(rgb(t.meeting_toolbar_divider()))
+            .child(
+                div()
+                    .pb(px(5.))
+                    .border_b_2()
+                    .border_color(rgb(if self.video_avatars_tab {
+                        t.meeting_toolbar_background()
+                    } else {
+                        t.brand_bright
+                    }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.focus_view = !this.focus_view;
-                            this.more_open = false;
-                            this.dispatch(MeetingLiveAction::ToggleFocusView(this.focus_view), cx);
+                            this.video_avatars_tab = false;
+                            cx.notify();
                         }),
                     )
-                    .child(if self.focus_view {
-                        tr(self.locale, "meeting.galleryView", "Exibição de galeria")
+                    .child("Efeitos e configurações"),
+            )
+            .child(
+                div()
+                    .pb(px(5.))
+                    .border_b_2()
+                    .border_color(rgb(if self.video_avatars_tab {
+                        t.brand_bright
                     } else {
-                        tr(self.locale, "meeting.focusView", "Exibição de foco")
-                    }),
-            )
-            .child(
-                div()
-                    .p(px(9.))
-                    .rounded_sm()
-                    .text_color(rgb(t.muted2))
-                    .bg(rgb(t.surface2))
-                    .child(if self.recording {
-                        tr(self.locale, "meeting.stopRecording", "Parar gravação")
+                        t.meeting_toolbar_background()
+                    }))
+                    .text_color(rgb(if self.video_avatars_tab {
+                        t.meeting_primary_text()
                     } else {
-                        tr(self.locale, "meeting.startRecording", "Iniciar gravação")
-                    }),
-            )
-            .child(
-                div()
-                    .p(px(9.))
-                    .rounded_sm()
-                    .text_color(rgb(t.muted2))
-                    .bg(rgb(t.surface2))
-                    .child(tr(self.locale, "meeting.raiseHand", "Levantar a mão")),
-            )
-            .child(
-                div()
-                    .p(px(9.))
-                    .rounded_sm()
-                    .text_color(rgb(t.danger))
-                    .bg(rgb(t.surface2))
+                        t.muted
+                    }))
+                    .cursor_pointer()
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.visible = false;
+                            this.video_avatars_tab = true;
+                            cx.notify();
+                        }),
+                    )
+                    .child("Avatares"),
+            );
+        let preview = div()
+            .w_full()
+            .h(px(148.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(t.meeting_content_background()))
+            .child(self.authenticated_user_avatar(86.));
+        let mut panel = self.popup_card(left, 352.).child(preview).child(tabs);
+        if self.video_avatars_tab {
+            return panel
+                .child(self.popup_section_title("Selecione um avatar"))
+                .child(self.popup_label_row("PersonRegular", "Habilitar avatares", true));
+        }
+        panel = panel
+            .child(self.popup_section_title("Câmera"))
+            .child(self.popup_radio_row("CameraRegular", self.camera_device.clone(), true))
+            .child(self.popup_divider())
+            .child(self.popup_section_title("Telas de fundo"))
+            .child(div().flex().gap(px(6.)).px(px(12.)).children([
+                background_button(self, "Nenhum", Some("none"), cx).into_any_element(),
+                background_button(self, "Desfoque", Some("blur"), cx).into_any_element(),
+                background_button(self, "Efeitos", None, cx).into_any_element(),
+            ]))
+            .child(self.popup_divider())
+            .child(self.video_adjustment_switch(
+                "Ajustar brilho",
+                "brightness",
+                self.adjust_brightness,
+                cx,
+            ))
+            .child(self.video_adjustment_switch("Foco suave", "softFocus", self.soft_focus, cx))
+            .child(self.popup_divider())
+            .child(self.popup_label_row(
+                "Settings24Regular",
+                "Mais efeitos e configurações de vídeo",
+                false,
+            ));
+        panel
+    }
+
+    fn video_adjustment_switch(
+        &self,
+        label: &'static str,
+        name: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.))
+            .text_size(px(13.5))
+            .text_color(rgb(t.meeting_primary_text()))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    let enabled = if name == "brightness" {
+                        this.adjust_brightness = !this.adjust_brightness;
+                        this.adjust_brightness
+                    } else {
+                        this.soft_focus = !this.soft_focus;
+                        this.soft_focus
+                    };
+                    this.dispatch(
+                        MeetingLiveAction::SetCameraAdjustment {
+                            name: name.into(),
+                            enabled,
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .child(label)
+            .child(
+                div()
+                    .w(px(36.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .p(px(2.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if enabled { t.brand_bright } else { t.muted2 }))
+                    .bg(rgb(if enabled { t.brand_bright } else { 0x292929 }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .ml(px(if enabled { 14. } else { 0. }))
+                            .rounded_full()
+                            .bg(rgb(if enabled { 0x1f1f1f } else { t.muted2 })),
+                    ),
+            )
+    }
+
+    fn reactions_popup(&self, left: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let reactions = ["👍", "❤️", "😂", "😮", "😢", "😡"];
+        self.popup_card(left, 300.)
+            .p(px(10.))
+            .child(div().flex().items_center().justify_between().children(
+                reactions.into_iter().map(|reaction| {
+                    div()
+                        .id(format!("meeting-reaction-{reaction}"))
+                        .size(px(38.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                        .cursor_pointer()
+                        .text_size(px(23.))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.reaction = reaction.to_owned();
+                                this.active_popup = MeetingPopup::None;
+                                this.dispatch(
+                                    MeetingLiveAction::SelectReaction(reaction.to_owned()),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(reaction)
+                }),
+            ))
+            .child(self.popup_divider())
+            .child(
+                div()
+                    .id("meeting-live-raise-hand")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.hand_raised = !this.hand_raised;
+                            this.active_popup = MeetingPopup::None;
+                            this.dispatch(MeetingLiveAction::RaiseHand, cx);
+                        }),
+                    )
+                    .child(fluent_icon("HandRightRegular", "light", 19.))
+                    .child(if self.hand_raised {
+                        "Abaixar a mão"
+                    } else {
+                        "Levantar a mão"
+                    }),
+            )
+    }
+
+    fn controls_popup(&self, left: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        self.popup_card(left, 286.)
+            .p(px(6.))
+            .child(self.disabled_menu_row("Bloquear a Reunião", false))
+            .child(self.checked_menu_row("Habilitar lobby", true))
+            .child(self.popup_divider())
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.muted))
+                    .child("Permitir que todos os participantes:"),
+            )
+            .child(self.checked_menu_row("Apresentar", true))
+            .child(self.checked_menu_row("Chat", true))
+            .child(
+                self.checked_menu_row("Desativar o som deles mesmos", true)
+                    .opacity(0.45),
+            )
+            .child(
+                self.checked_menu_row("Ativar suas câmeras", true)
+                    .opacity(0.45),
+            )
+            .child(self.popup_divider())
+            .child(
+                div()
+                    .id("meeting-live-controls-more-options")
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                    .cursor_pointer()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_popup = MeetingPopup::More;
+                            this.more_submenu = Some(MeetingMoreSubmenu::Settings);
+                            cx.notify();
+                        }),
+                    )
+                    .text_size(px(13.5))
+                    .child("Exibir mais opções"),
+            )
+    }
+
+    fn checked_menu_row(&self, label: &'static str, selected: bool) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.))
+            .text_size(px(13.5))
+            .text_color(rgb(t.meeting_primary_text()))
+            .child(label)
+            .child(if selected {
+                fluent_icon(
+                    "CheckmarkRegular",
+                    if t.is_dark { "light" } else { "dark" },
+                    17.,
+                )
+            } else {
+                div().size_0().into_any_element()
+            })
+    }
+
+    fn disabled_menu_row(&self, label: &'static str, danger: bool) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .px(px(14.))
+            .rounded_sm()
+            .text_size(px(13.5))
+            .text_color(rgb(if danger {
+                t.danger
+            } else {
+                t.meeting_primary_text()
+            }))
+            .child(label)
+    }
+
+    fn more_menu(
+        &self,
+        window_width: f32,
+        titlebar_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.theme;
+        let titlebar_menu = self.active_popup == MeetingPopup::TitlebarMore;
+        let main_left = if titlebar_menu {
+            (window_width - 334.).max(8.)
+        } else {
+            (window_width * 0.67).min(window_width - 334.).max(8.)
+        };
+        let app_tile = |icon: &'static str, label: &'static str| {
+            div()
+                .w(px(82.))
+                .h(px(62.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .rounded_sm()
+                .text_size(px(11.5))
+                .text_color(rgb(t.meeting_primary_text()))
+                .child(fluent_icon(icon, "light", 23.))
+                .child(label)
+        };
+        let mut root = div().absolute().inset_0().child(
+            self.popup_card(main_left, 320.)
+                .top(px(if titlebar_menu {
+                    titlebar_height + 8.
+                } else {
+                    8.
+                }))
+                .p(px(8.))
+                .child(div().flex().justify_center().children([
+                    app_tile("RecordRegular", "Gravar"),
+                    app_tile("DocumentTextRegular", "Transcrever"),
+                    app_tile("TimerRegular", "Temporizador"),
+                ]))
+                .child(div().flex().justify_center().children([
+                    app_tile("DocumentRegular", "Anotações"),
+                    app_tile("ClosedCaptionRegular", "Legendas"),
+                    app_tile("GridRegular", "Salas"),
+                ]))
+                .child(div().flex().justify_center().children([
+                    app_tile("ChatRegular", "RTT"),
+                    div().w(px(82.)).h(px(62.)),
+                    div().w(px(82.)).h(px(62.)),
+                ]))
+                .child(
+                    div()
+                        .mx(px(12.))
+                        .my(px(9.))
+                        .h(px(38.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .text_size(px(13.))
+                        .text_color(rgb(t.muted))
+                        .child("Obtenha mais aplicativos e agentes"),
+                )
+                .child(self.popup_divider())
+                .child(self.more_submenu_row(
+                    "GridRegular",
+                    "Exibição",
+                    MeetingMoreSubmenu::Display,
+                    cx,
+                ))
+                .child(self.more_submenu_row(
+                    "InfoRegular",
+                    "Informações para ingresso",
+                    MeetingMoreSubmenu::JoinInfo,
+                    cx,
+                ))
+                .child(self.more_submenu_row(
+                    "Settings24Regular",
+                    "Configurações",
+                    MeetingMoreSubmenu::Settings,
+                    cx,
+                ))
+                .child(self.popup_label_row(
+                    "ShieldCheckmarkRegular",
+                    "Relatar uma preocupação",
+                    false,
+                ))
+                .child(self.popup_label_row("InfoRegular", "Ajuda", false)),
+        );
+
+        if let Some(submenu) = self.more_submenu {
+            let sub_left = (main_left - 272.).max(8.);
+            let submenu_panel = self.more_submenu_panel(sub_left, submenu, cx);
+            root = root.child(submenu_panel);
+        }
+        root
+    }
+
+    fn more_submenu_row(
+        &self,
+        icon: &'static str,
+        label: &'static str,
+        submenu: MeetingMoreSubmenu,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.theme;
+        let selected = self.more_submenu == Some(submenu);
+        div()
+            .w_full()
+            .h(px(42.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .rounded_sm()
+            .when(selected, |row| row.bg(rgb(t.meeting_control_hover())))
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.more_submenu = if this.more_submenu == Some(submenu) {
+                        None
+                    } else {
+                        Some(submenu)
+                    };
+                    cx.notify();
+                }),
+            )
+            .text_size(px(13.5))
+            .child(fluent_icon(
+                icon,
+                if t.is_dark { "light" } else { "dark" },
+                18.,
+            ))
+            .child(div().flex_grow(1.).child(label))
+            .child(fluent_icon("ChevronRightRegular", "light", 16.))
+    }
+
+    fn more_submenu_panel(
+        &self,
+        left: f32,
+        submenu: MeetingMoreSubmenu,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.theme;
+        let content = match submenu {
+            MeetingMoreSubmenu::Display => self.display_submenu_content(cx),
+            MeetingMoreSubmenu::JoinInfo => div()
+                .child(self.popup_section_title("Informações para ingresso"))
+                .child(self.popup_label_row("InfoRegular", "Informações sobre a reunião", false))
+                .child(self.popup_label_row("InfoRegular", "Integridade da chamada", false)),
+            MeetingMoreSubmenu::Settings => div()
+                .child(self.popup_section_title("Configurações"))
+                .child(self.more_submenu_row(
+                    "PersonRegular",
+                    "Configurações de acessibilidade",
+                    MeetingMoreSubmenu::Accessibility,
+                    cx,
+                ))
+                .child(self.popup_label_row("ChatRegular", "Não mostrar os balões de chat", false))
+                .child(self.popup_label_row("EyeOff20Regular", "Ocultar-me", false))
+                .child(self.popup_divider())
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(42.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .rounded_sm()
+                        .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                        .cursor_pointer()
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_effects_panel(None, cx);
+                                this.active_popup = MeetingPopup::None;
+                                this.more_submenu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .text_size(px(13.5))
+                        .child(fluent_icon("VideoRegular", "light", 18.))
+                        .child("Efeitos de vídeo e configurações"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(42.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .rounded_sm()
+                        .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                        .cursor_pointer()
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_popup = MeetingPopup::Audio;
+                                this.more_submenu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .text_size(px(13.5))
+                        .child(fluent_icon("Speaker2Regular", "light", 18.))
+                        .child("Configurações de áudio"),
+                )
+                .child(self.popup_label_row("PeopleRegular", "Otimizar para sala", false)),
+            MeetingMoreSubmenu::Accessibility => div()
+                .child(self.popup_label_row(
+                    "PersonRegular",
+                    "Configurações de acessibilidade",
+                    false,
+                ))
+                .child(self.popup_label_row("ChatRegular", "Não mostrar os balões de chat", false))
+                .child(self.popup_label_row("EyeOff20Regular", "Ocultar-me", false)),
+            MeetingMoreSubmenu::GallerySize => div()
+                .child(self.popup_section_title("Tamanho da galeria"))
+                .children(
+                    [4, 9, 16, 49]
+                        .into_iter()
+                        .map(|size| self.gallery_size_row(size, cx)),
+                ),
+        };
+        self.popup_card(left, 270.).p(px(8.)).child(content)
+    }
+
+    fn display_submenu_content(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .child(self.layout_menu_row("GridRegular", "Galeria", !self.focus_view, false, cx))
+            .child(self.layout_menu_row("PersonRegular", "Locutor", self.focus_view, false, cx))
+            .child(self.popup_divider())
+            .child(
+                self.disabled_menu_row("Foco no conteúdo", false)
+                    .opacity(0.45),
+            )
+            .child(self.popup_label_row("GridRegular", "Mostrar galeria na parte superior", false))
+            .child(self.gallery_size_selector(cx))
+            .child(self.popup_divider())
+            .child(self.popup_label_row("VideoOffRegular", "Desativar outros vídeos", false))
+            .child(self.popup_label_row("VideoRegular", "Mostrar vídeos primeiro", false))
+            .when(t.is_dark, |this| this)
+    }
+
+    fn layout_menu_row(
+        &self,
+        icon: &'static str,
+        label: &'static str,
+        selected: bool,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = self.theme;
+        let row = div()
+            .w_full()
+            .h(px(42.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .rounded_sm()
+            .text_size(px(13.5))
+            .text_color(rgb(if disabled {
+                t.muted
+            } else {
+                t.meeting_primary_text()
+            }))
+            .child(fluent_icon(
+                icon,
+                if selected { "brand" } else { "light" },
+                18.,
+            ))
+            .child(div().flex_grow(1.).child(label))
+            .child(if selected {
+                fluent_icon("CheckmarkRegular", "light", 17.)
+            } else {
+                div().size_0().into_any_element()
+            });
+        if disabled {
+            row
+        } else {
+            row.hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focus_view = label == "Locutor";
+                        this.dispatch(MeetingLiveAction::ToggleFocusView(this.focus_view), cx);
+                    }),
+                )
+        }
+    }
+
+    fn gallery_size_selector(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(42.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .rounded_sm()
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.more_submenu = Some(MeetingMoreSubmenu::GallerySize);
+                    cx.notify();
+                }),
+            )
+            .text_size(px(13.5))
+            .child(fluent_icon("GridRegular", "light", 18.))
+            .child(div().flex_grow(1.).child("Tamanho da galeria"))
+            .child(
+                div()
+                    .text_color(rgb(t.muted))
+                    .child(format!("{} pessoas", self.gallery_size)),
+            )
+            .child(fluent_icon("ChevronRightRegular", "light", 16.))
+    }
+
+    fn gallery_size_row(&self, size: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .w_full()
+            .h(px(38.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.))
+            .rounded_sm()
+            .text_size(px(13.5))
+            .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.gallery_size = size;
+                    this.more_submenu = Some(MeetingMoreSubmenu::Display);
+                    cx.notify();
+                }),
+            )
+            .child(format!("{size} pessoas"))
+            .child(if self.gallery_size == size {
+                fluent_icon("CheckmarkRegular", "light", 17.)
+            } else {
+                div().size_0().into_any_element()
+            })
+    }
+
+    fn leave_popup(&self, left: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        self.popup_card(left, 190.)
+            .p(px(7.))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(38.))
+                    .flex()
+                    .items_center()
+                    .px(px(14.))
+                    .rounded_sm()
+                    .hover(|style| style.bg(rgb(t.meeting_control_hover())))
+                    .cursor_pointer()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.active_popup = MeetingPopup::None;
+                            this.set_visible(false, cx);
                             this.dispatch(MeetingLiveAction::Leave, cx);
                         }),
                     )
-                    .child(tr(self.locale, "meeting.leaveMeeting", "Sair da reunião")),
+                    .text_size(px(13.5))
+                    .child("Sair"),
             )
+            .child(self.disabled_menu_row("Encerrar Reunião", false))
     }
 
     fn camera_adjustment(
@@ -1595,6 +4246,29 @@ fn cycle(current: &str, options: &[&str]) -> String {
         .position(|value| *value == current)
         .unwrap_or(0);
     options[(index + 1) % options.len()].to_owned()
+}
+
+fn normalized_meeting_identity(value: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    value
+        .strip_prefix("8:orgid:")
+        .or_else(|| value.strip_prefix("orgid:"))
+        .unwrap_or(&value)
+        .to_owned()
+}
+
+fn meeting_user_initials(name: &str) -> String {
+    let initials = name
+        .split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    if initials.is_empty() {
+        "?".to_owned()
+    } else {
+        initials
+    }
 }
 
 fn darken(color: u32, divisor: f32) -> u32 {

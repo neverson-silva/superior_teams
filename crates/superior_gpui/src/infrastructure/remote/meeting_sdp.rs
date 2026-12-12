@@ -58,6 +58,42 @@ const LAYERS_ALLOCATION: &str =
 const NOT_ADVERTISED_SUFFIX: &str = "-non-advertised";
 const DIRECTIONS: [&str; 4] = ["sendrecv", "sendonly", "recvonly", "inactive"];
 
+/// Returns the negotiated SDP extension id for the RFC 6464 audio level, if
+/// the answer advertises it on the audio media section (or at session scope).
+pub fn audio_level_extension_id(sdp: &str) -> Option<u8> {
+    const URI: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
+    let mut in_audio = false;
+    let mut seen_media = false;
+    let mut session_id = None;
+    for line in sdp.lines().map(str::trim) {
+        if let Some(media) = line.strip_prefix("m=") {
+            seen_media = true;
+            in_audio = media.split_whitespace().next() == Some("audio");
+            continue;
+        }
+        let Some(value) = line.strip_prefix("a=extmap:") else {
+            continue;
+        };
+        let mut fields = value.split_whitespace();
+        let Some(id) = fields
+            .next()
+            .and_then(|field| field.split('/').next())
+            .and_then(|field| field.parse::<u8>().ok())
+        else {
+            continue;
+        };
+        if fields.next() == Some(URI) {
+            if in_audio {
+                return Some(id);
+            }
+            if !seen_media {
+                session_id = Some(id);
+            }
+        }
+    }
+    session_id
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
     pub name: String,
@@ -1440,4 +1476,27 @@ pub fn to_teams_answer(
     numbers: &mut impl NumberSource,
 ) -> Result<SignaledOffer> {
     to_teams_offer(browser_answer_sdp, &remote.plan(), numbers)
+}
+
+#[cfg(test)]
+mod participant_audio_extension_tests {
+    use super::audio_level_extension_id;
+
+    #[test]
+    fn finds_audio_level_extension_on_audio_media_line() {
+        let sdp = "v=0\r\na=group:BUNDLE 0 1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=extmap:7 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=extmap:5/sendonly urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n";
+        assert_eq!(audio_level_extension_id(sdp), Some(5));
+    }
+
+    #[test]
+    fn ignores_audio_level_extension_advertised_only_for_video() {
+        let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=extmap:7 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio\r\n";
+        assert_eq!(audio_level_extension_id(sdp), None);
+    }
+
+    #[test]
+    fn accepts_audio_level_extension_at_session_scope() {
+        let sdp = "v=0\r\na=extmap:4 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio\r\n";
+        assert_eq!(audio_level_extension_id(sdp), Some(4));
+    }
 }

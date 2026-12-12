@@ -7,12 +7,17 @@ impl StartupData {
         payload: Value,
         action: &str,
     ) -> Result<Value, AppError> {
+        let mut next_refresh_claims: Option<Option<String>> = None;
         let mut refreshed = false;
         let mut throttles = 0;
         let response = loop {
-            let token = if refreshed {
+            let token = if let Some(claims) = next_refresh_claims.take() {
                 self.auth
-                    .refresh_access_token(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE)
+                    .refresh_access_token_with_claims(
+                        CHAT_SERVICE_RESOURCE,
+                        CHAT_SERVICE_SCOPE,
+                        claims.as_deref(),
+                    )
                     .await
             } else {
                 self.auth
@@ -32,8 +37,13 @@ impl StartupData {
                 .map_err(|_| {
                     AppError::new("connection_lost", "Não foi possível conectar ao Teams.")
                 })?;
-            if response.status().as_u16() == 401 && !refreshed {
+            let claims = crate::auth::parse_www_authenticate_claims(response.headers());
+            if !refreshed
+                && (response.status().as_u16() == 401
+                    || (response.status().as_u16() == 403 && claims.is_some()))
+            {
                 refreshed = true;
+                next_refresh_claims = Some(claims);
                 continue;
             }
             if response.status().as_u16() == 429 && throttles < CHAT_SERVICE_MAX_THROTTLE_RETRIES {
@@ -51,6 +61,7 @@ impl StartupData {
         let status = response.status();
         let body = response.json::<Value>().await.unwrap_or(Value::Null);
         if !status.is_success() {
+            self.auth.note_unrecovered_auth_status(status);
             return Err(AppError::new(
                 if status.as_u16() == 401 {
                     "auth_required"

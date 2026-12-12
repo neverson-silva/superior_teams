@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::calendar::{CalendarSchedule, CalendarScheduleConflict, CalendarWorkingHours};
 use serde_json::json;
 
 impl StartupData {
@@ -103,6 +104,7 @@ impl StartupData {
             })?;
         let status = response.status();
         if status.as_u16() == 401 {
+            self.auth.note_unrecovered_auth_status(status);
             return Err(AppError::new(
                 "auth_required",
                 "A sessão Microsoft expirou. Entre novamente para continuar.",
@@ -160,7 +162,7 @@ impl StartupData {
             .append_pair("startDateTime", starts_at)
             .append_pair("endDateTime", ends_at)
             .append_pair("$top", "100")
-            .append_pair("$select", "id,seriesMasterId,type,subject,start,end,isAllDay,isCancelled,isOrganizer,showAs,sensitivity,categories,location,onlineMeeting,isReminderOn,reminderMinutesBeforeStart,responseStatus,organizer,recurrence,bodyPreview");
+            .append_pair("$select", "id,seriesMasterId,type,subject,start,end,isAllDay,isCancelled,isOrganizer,showAs,sensitivity,categories,location,onlineMeeting,onlineMeetingUrl,isReminderOn,reminderMinutesBeforeStart,responseStatus,organizer,recurrence,bodyPreview");
         let mut next = Some(url.to_string());
         let mut events = Vec::new();
         let mut truncated = false;
@@ -497,6 +499,7 @@ impl StartupData {
             return Ok(());
         }
         let status = response.status();
+        self.auth.note_unrecovered_auth_status(status);
         let details = response.json::<Value>().await.ok();
         let message = details
             .as_ref()
@@ -527,7 +530,7 @@ impl StartupData {
             ));
         }
         let path = format!(
-            "/me/events/{}?$select=id,attendees,hideAttendees",
+            "/me/events/{}?$select=id,attendees,hideAttendees,onlineMeeting,onlineMeetingUrl",
             urlencoding_segment(id)
         );
         let value: Value = self.get_json(&path, "Calendars.ReadBasic").await?;
@@ -546,7 +549,21 @@ impl StartupData {
         } else {
             all_rows.into_iter().take(500).collect()
         };
-        Ok(json!({"attendees": rows, "hiddenByEvent": hidden, "truncated": truncated}))
+        let join_url = value
+            .pointer("/onlineMeeting/joinUrl")
+            .or_else(|| value.get("onlineMeetingUrl"))
+            .and_then(Value::as_str)
+            .and_then(super::meeting::validated_teams_join_url);
+        let thread_id = join_url
+            .as_deref()
+            .and_then(extract_thread_id_from_join_url);
+        Ok(json!({
+            "attendees": rows,
+            "hiddenByEvent": hidden,
+            "truncated": truncated,
+            "joinUrl": join_url,
+            "threadId": thread_id,
+        }))
     }
 
     pub async fn calendar_availability(
@@ -646,12 +663,14 @@ impl StartupData {
     ) -> Result<CalendarSchedule, AppError> {
         let address = address.trim();
         if address.len() > 254
-            || !address
-                .split_once('@')
-                .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'))
-            || address
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control() || matches!(character, '<' | '>'))
+            || !address.split_once('@').is_some_and(|(user, host)| {
+                !user.is_empty() && !host.is_empty() && !host.contains('@')
+            })
+            || address.chars().any(|character| {
+                character.is_whitespace()
+                    || character.is_control()
+                    || matches!(character, '<' | '>')
+            })
         {
             return Err(AppError::new(
                 "calendar_attendees",

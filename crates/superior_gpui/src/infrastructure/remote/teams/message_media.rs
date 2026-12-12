@@ -528,14 +528,17 @@ pub(super) fn validated_teams_message_image_url(raw_url: &str) -> Result<Url, Ap
         && !segments[2].is_empty()
         && segments[3] == "views"
         && !segments[4].is_empty();
-    let urlp_image = host.ends_with(".asyncgw.teams.microsoft.com")
-        && segments == ["urlp", "v1", "url", "image", "Thumbnail"];
+    let asyncgw_card_image = is_teams_asyncgw_card_image_url(raw_url);
+    let asyncgw_urlp_image = is_teams_asyncgw_urlp_image_url(raw_url);
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || !(ams_url || urlp_image || is_custom_emoji_image_url(raw_url))
+        || !(ams_url
+            || asyncgw_urlp_image
+            || asyncgw_card_image
+            || is_custom_emoji_image_url(raw_url))
     {
         return Err(AppError::new(
             "chat_image_invalid",
@@ -693,4 +696,46 @@ pub(super) async fn read_message_image_response(
         ));
     }
     Ok((bytes, mime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_card_asyncgw_image_uses_authenticated_teams_media_route() {
+        let image_url =
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo";
+        let resolved = resolve_message_image_url("chat", "message", "teams", image_url)
+            .expect("observed Teams card image route is valid");
+
+        assert_eq!(resolved.url.as_str(), image_url);
+        assert_eq!(resolved.auth, MessageImageAuth::Teams);
+        assert!(resolved.graph_fallback.is_none());
+    }
+
+    #[test]
+    fn adaptive_card_external_image_proxy_uses_authenticated_teams_media_route() {
+        let image_url = "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fcdn.example.com%2Fcard.png&v=1";
+        let resolved = resolve_message_image_url("chat", "message", "teams", image_url)
+            .expect("Teams external-card image proxy is valid");
+
+        assert_eq!(resolved.url.as_str(), image_url);
+        assert_eq!(resolved.auth, MessageImageAuth::Teams);
+        assert!(resolved.graph_fallback.is_none());
+    }
+
+    #[test]
+    fn adaptive_card_asyncgw_image_rejects_unrelated_routes() {
+        for image_url in [
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/other",
+            "https://us-prod.asyncgw.teams.microsoft.com/api/image",
+            "https://us-prod.asyncgw.teams.microsoft.com.evil.example/v1/objects/0-wus-test/views/imgo",
+        ] {
+            assert!(
+                validated_teams_message_image_url(image_url).is_err(),
+                "unexpectedly accepted {image_url}"
+            );
+        }
+    }
 }

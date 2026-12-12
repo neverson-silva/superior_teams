@@ -1,6 +1,34 @@
 use super::*;
 use serde_json::json;
 
+fn meeting_authz_failure_trace(error: &AppError) -> String {
+    let detail = error
+        .message
+        .rsplit_once('(')
+        .and_then(|(_, detail)| detail.split_once(')').map(|(detail, _)| detail))
+        .unwrap_or_default();
+    match detail {
+        "authz_transport" => String::from("reason=authz_transport"),
+        "authz_invalid_json" => String::from("reason=authz_invalid_json"),
+        value if value.starts_with("authz_http:") => value
+            .strip_prefix("authz_http:")
+            .and_then(|status| status.parse::<u16>().ok())
+            .map(|status| format!("reason=authz_http status={status}"))
+            .unwrap_or_else(|| String::from("reason=authz_http")),
+        value if value.starts_with("access_token:") => {
+            let code = value
+                .strip_prefix("access_token:")
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
+                .collect::<String>();
+            format!("reason=access_token error_code={code}")
+        }
+        _ => String::from("reason=authorization_response_invalid"),
+    }
+}
+
 impl StartupData {
     pub fn new(auth: AuthService) -> Self {
         Self::with_media_token_cache(auth, TeamsMediaTokenCache::default())
@@ -41,12 +69,8 @@ impl StartupData {
     /// join URL and the meeting coordinates needed by the signaling layer.
     pub async fn create_instant_meeting(&self, title: &str) -> Result<InstantMeeting, AppError> {
         let operation = crate::startup_trace::next_operation("meeting-create");
-        self.create_instant_meeting_traced(
-            title,
-            crate::startup_trace::generation(),
-            &operation,
-        )
-        .await
+        self.create_instant_meeting_traced(title, crate::startup_trace::generation(), &operation)
+            .await
     }
 
     pub async fn create_instant_meeting_traced(
@@ -66,7 +90,7 @@ impl StartupData {
         let authz_started = std::time::Instant::now();
         let authz_result = self.meet_now_skype_token(false).await;
         match &authz_result {
-            Ok(_) => crate::startup_trace::event(
+            Ok(_) => crate::startup_trace::meeting_event(
                 "meeting_phase",
                 generation,
                 operation,
@@ -75,16 +99,27 @@ impl StartupData {
                     authz_started.elapsed().as_micros()
                 ),
             ),
-            Err(error) => crate::startup_trace::event(
-                "meeting_phase",
-                generation,
-                operation,
-                &format!(
-                    "phase=meeting_create_authorization elapsed_us={} outcome=error error_code={}",
-                    authz_started.elapsed().as_micros(),
-                    error.code
-                ),
-            ),
+            Err(error) => {
+                crate::startup_trace::meeting_event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_authorization elapsed_us={} outcome=error error_code={}",
+                        authz_started.elapsed().as_micros(),
+                        error.code
+                    ),
+                );
+                crate::startup_trace::meeting_event(
+                    "meeting_phase",
+                    generation,
+                    operation,
+                    &format!(
+                        "phase=meeting_create_authorization_detail {}",
+                        meeting_authz_failure_trace(error)
+                    ),
+                );
+            }
         }
         let (mut skype_token, mut middle_tier) = authz_result?;
 
@@ -95,7 +130,7 @@ impl StartupData {
             .await
             .map_err(auth_app_error);
         match &aad_token_result {
-            Ok(_) => crate::startup_trace::event(
+            Ok(_) => crate::startup_trace::meeting_event(
                 "meeting_phase",
                 generation,
                 operation,
@@ -104,7 +139,7 @@ impl StartupData {
                     token_started.elapsed().as_micros()
                 ),
             ),
-            Err(error) => crate::startup_trace::event(
+            Err(error) => crate::startup_trace::meeting_event(
                 "meeting_phase",
                 generation,
                 operation,
@@ -121,13 +156,7 @@ impl StartupData {
         let request_result = self
             .request_meet_now(&middle_tier, &aad_token, &skype_token, title)
             .await;
-        Self::trace_meet_now_request(
-            generation,
-            operation,
-            1,
-            request_started,
-            &request_result,
-        );
+        Self::trace_meet_now_request(generation, operation, 1, request_started, &request_result);
         let mut response = request_result?;
         if response.status().as_u16() == 401 {
             // A 401 can be the short-lived Skype token being rejected after
@@ -136,7 +165,7 @@ impl StartupData {
             let refresh_authz_started = std::time::Instant::now();
             let refresh_authz_result = self.meet_now_skype_token(true).await;
             match &refresh_authz_result {
-                Ok(_) => crate::startup_trace::event(
+                Ok(_) => crate::startup_trace::meeting_event(
                     "meeting_phase",
                     generation,
                     operation,
@@ -145,7 +174,7 @@ impl StartupData {
                         refresh_authz_started.elapsed().as_micros()
                     ),
                 ),
-                Err(error) => crate::startup_trace::event(
+                Err(error) => crate::startup_trace::meeting_event(
                     "meeting_phase",
                     generation,
                     operation,
@@ -165,7 +194,7 @@ impl StartupData {
                 .await
                 .map_err(auth_app_error);
             match &refresh_token_result {
-                Ok(_) => crate::startup_trace::event(
+                Ok(_) => crate::startup_trace::meeting_event(
                     "meeting_phase",
                     generation,
                     operation,
@@ -174,7 +203,7 @@ impl StartupData {
                         refresh_token_started.elapsed().as_micros()
                     ),
                 ),
-                Err(error) => crate::startup_trace::event(
+                Err(error) => crate::startup_trace::meeting_event(
                     "meeting_phase",
                     generation,
                     operation,
@@ -191,13 +220,7 @@ impl StartupData {
             let retry_result = self
                 .request_meet_now(&middle_tier, &aad_token, &skype_token, title)
                 .await;
-            Self::trace_meet_now_request(
-                generation,
-                operation,
-                2,
-                retry_started,
-                &retry_result,
-            );
+            Self::trace_meet_now_request(generation, operation, 2, retry_started, &retry_result);
             response = retry_result?;
         }
 
@@ -205,7 +228,7 @@ impl StartupData {
         let body_started = std::time::Instant::now();
         let body_result = response.json::<Value>().await;
         match &body_result {
-            Ok(_) => crate::startup_trace::event(
+            Ok(_) => crate::startup_trace::meeting_event(
                 "meeting_phase",
                 generation,
                 operation,
@@ -215,7 +238,7 @@ impl StartupData {
                     status.as_u16()
                 ),
             ),
-            Err(_) => crate::startup_trace::event(
+            Err(_) => crate::startup_trace::meeting_event(
                 "meeting_phase",
                 generation,
                 operation,
@@ -240,6 +263,23 @@ impl StartupData {
                 .and_then(|inner| inner.get("request-id").or_else(|| inner.get("requestId")))
                 .or_else(|| error.get("requestId"))
                 .and_then(Value::as_str);
+            let teams_code = code
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("none");
+            let request_id_hash = request_id
+                .filter(|value| !value.trim().is_empty())
+                .map(crate::startup_trace::short_hash)
+                .unwrap_or_else(|| "none".to_owned());
+            crate::startup_trace::meeting_event(
+                "meeting_flow",
+                generation,
+                operation,
+                &format!(
+                    "phase=response_validation outcome=http_error status={} teams_code={} request_id_hash={request_id_hash}",
+                    status.as_u16(),
+                    teams_code
+                ),
+            );
             let mut message = if status.as_u16() == 403 {
                 "O Teams recusou a criação da reunião instantânea (HTTP 403).".to_owned()
             } else {
@@ -248,8 +288,8 @@ impl StartupData {
                     status.as_u16()
                 )
             };
-            if let Some(code) = code.filter(|value| !value.trim().is_empty()) {
-                message.push_str(&format!(" Código Teams: {code}."));
+            if teams_code != "none" {
+                message.push_str(&format!(" Código Teams: {teams_code}."));
             }
             if let Some(detail) = detail {
                 message.push_str(&format!(
@@ -331,7 +371,7 @@ impl StartupData {
         result: &Result<reqwest::Response, AppError>,
     ) {
         match result {
-            Ok(response) => crate::startup_trace::event(
+            Ok(response) => crate::startup_trace::meeting_event(
                 "meeting_create_http",
                 generation,
                 operation,
@@ -346,7 +386,7 @@ impl StartupData {
                     }
                 ),
             ),
-            Err(error) => crate::startup_trace::event(
+            Err(error) => crate::startup_trace::meeting_event(
                 "meeting_create_http",
                 generation,
                 operation,
@@ -363,12 +403,12 @@ impl StartupData {
         &self,
         force_refresh: bool,
     ) -> Result<(String, String), AppError> {
-        let snapshot = if force_refresh {
+        let snapshot_result = if force_refresh {
             self.authz_cache.force_refresh(&self.auth).await
         } else {
             self.authz_cache.get(&self.auth).await
-        }
-        .map_err(|detail| {
+        };
+        let snapshot = snapshot_result.map_err(|detail| {
             AppError::new(
                 "meeting_authorization_failed",
                 format!("Não foi possível autorizar a criação de uma reunião no Teams ({detail})."),

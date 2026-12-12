@@ -38,7 +38,7 @@ static CALENDAR_TIME_ZONES: OnceLock<
 > = OnceLock::new();
 const STARTUP_CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 const STARTUP_CATALOG_MAX_RETRIES: usize = 4;
-const STARTUP_FIRST_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_FIRST_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const SIGN_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const REALTIME_CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
 const VISIBLE_CHAT_SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(75);
@@ -242,6 +242,10 @@ pub struct AppBackendRust {
     pub(crate) auth_state: i32,
     pub(crate) auth_error_code: i32,
     pub(crate) auth_url: Arc<str>,
+    pub(crate) reauth_required: bool,
+    pub(crate) reauth_in_progress: bool,
+    pub(crate) reauth_watcher_started: bool,
+    pub(crate) teams_connectivity_banner_visible: bool,
     pub(crate) busy: bool,
     pub(crate) startup_ready: bool,
     pub(crate) startup_stage: i32,
@@ -306,6 +310,7 @@ pub struct AppBackendRust {
     pub(crate) meeting_call_microphone_enabled: bool,
     pub(crate) meeting_call_camera_enabled: bool,
     pub(crate) meeting_call_video_frame: Option<Arc<gpui::RenderImage>>,
+    pub(crate) meeting_call_participant_video_frames: HashMap<String, Arc<gpui::RenderImage>>,
     pub(crate) meeting_camera_preview_state: Arc<str>,
     pub(crate) meeting_camera_preview_issue: Arc<str>,
     pub(crate) meeting_camera_preview_image: Option<Arc<gpui::RenderImage>>,
@@ -340,6 +345,9 @@ pub struct AppBackendRust {
     pub(crate) presence_manager:
         Arc<std::sync::Mutex<crate::application::presence_manager::PresenceManager>>,
     pub(crate) incoming_call_json: Arc<str>,
+    pub(crate) other_device_call_json: Arc<str>,
+    pub(crate) other_device_call_tracker:
+        Arc<tokio::sync::Mutex<crate::application::other_device_call::OtherDeviceCallTracker>>,
     pub(crate) live_meetings_json: Arc<str>,
     pub(crate) calendar_reminder_json: Arc<str>,
     pub(crate) calendar_invalidation_revision: u64,
@@ -379,6 +387,10 @@ impl Default for AppBackendRust {
             auth_state: AUTH_CHECKING,
             auth_error_code: 0,
             auth_url: shared_empty_str(),
+            reauth_required: false,
+            reauth_in_progress: false,
+            reauth_watcher_started: false,
+            teams_connectivity_banner_visible: false,
             busy: false,
             startup_ready: false,
             startup_stage: 0,
@@ -444,6 +456,7 @@ impl Default for AppBackendRust {
             meeting_call_microphone_enabled: false,
             meeting_call_camera_enabled: false,
             meeting_call_video_frame: None,
+            meeting_call_participant_video_frames: HashMap::new(),
             meeting_camera_preview_state: Arc::from("off"),
             meeting_camera_preview_issue: shared_empty_str(),
             meeting_camera_preview_image: None,
@@ -478,6 +491,10 @@ impl Default for AppBackendRust {
                 crate::application::presence_manager::PresenceManager::new(),
             )),
             incoming_call_json: shared_empty_str(),
+            other_device_call_json: shared_empty_str(),
+            other_device_call_tracker: Arc::new(tokio::sync::Mutex::new(
+                crate::application::other_device_call::OtherDeviceCallTracker::new(),
+            )),
             live_meetings_json: shared_empty_array_json(),
             calendar_reminder_json: shared_empty_str(),
             calendar_invalidation_revision: 0,
@@ -497,11 +514,13 @@ impl Default for AppBackendRust {
             media_effects: Arc::new({
                 let fx = native_media_effects::NativeMediaEffects::new()
                     .expect("native-media-effects initialization");
-                let _ = fx.video().set_mask_policy(native_media_effects::MaskPolicy {
-                    max_mask_age_ms: 0,
-                    temporal_smoothing: 0.25,
-                    fail_closed: false,
-                });
+                let _ = fx
+                    .video()
+                    .set_mask_policy(native_media_effects::MaskPolicy {
+                        max_mask_age_ms: 0,
+                        temporal_smoothing: 0.25,
+                        fail_closed: false,
+                    });
                 fx
             }),
             meeting_call_commands: Arc::new(std::sync::Mutex::new(None)),
@@ -596,6 +615,30 @@ pub mod backend_model {
 
         pub fn set_auth_url(self: Pin<&mut Self>, value: String) {
             set_shared_str_field(&mut self.get_mut().rust.auth_url, value);
+        }
+
+        pub fn reauth_required(&self) -> &bool {
+            &self.rust.reauth_required
+        }
+
+        pub fn set_reauth_required(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.reauth_required = value;
+        }
+
+        pub fn reauth_in_progress(&self) -> &bool {
+            &self.rust.reauth_in_progress
+        }
+
+        pub fn set_reauth_in_progress(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.reauth_in_progress = value;
+        }
+
+        pub fn teams_connectivity_banner_visible(&self) -> &bool {
+            &self.rust.teams_connectivity_banner_visible
+        }
+
+        pub fn set_teams_connectivity_banner_visible(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.teams_connectivity_banner_visible = value;
         }
 
         pub fn busy(&self) -> &bool {
@@ -790,10 +833,7 @@ pub mod backend_model {
         }
 
         pub fn set_profile_hover_details_json(self: Pin<&mut Self>, value: String) {
-            set_shared_str_field(
-                &mut self.get_mut().rust.profile_hover_details_json,
-                value,
-            );
+            set_shared_str_field(&mut self.get_mut().rust.profile_hover_details_json, value);
         }
 
         pub fn chat_user_profile_issue(&self) -> &str {
@@ -1093,6 +1133,13 @@ pub mod backend_model {
             self.get_mut().rust.meeting_call_video_frame = value;
         }
 
+        pub fn set_meeting_call_participant_video_frames(
+            self: Pin<&mut Self>,
+            value: std::collections::HashMap<String, Arc<gpui::RenderImage>>,
+        ) {
+            self.get_mut().rust.meeting_call_participant_video_frames = value;
+        }
+
         pub fn meeting_camera_preview_state(&self) -> &str {
             &self.rust.meeting_camera_preview_state
         }
@@ -1126,6 +1173,14 @@ pub mod backend_model {
 
         pub fn set_incoming_call_json(self: Pin<&mut Self>, value: String) {
             set_shared_str_field(&mut self.get_mut().rust.incoming_call_json, value);
+        }
+
+        pub fn other_device_call_json(&self) -> &str {
+            &self.rust.other_device_call_json
+        }
+
+        pub fn set_other_device_call_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.other_device_call_json, value);
         }
 
         pub fn live_meetings_json(&self) -> &str {
@@ -1423,6 +1478,8 @@ pub(crate) struct RealtimeRuntimeContext {
     pub(crate) reminder_notify: Arc<tokio::sync::Notify>,
     pub(crate) activity_feed_snapshot:
         Arc<tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>>,
+    pub(crate) other_device_call_tracker:
+        Arc<tokio::sync::Mutex<crate::application::other_device_call::OtherDeviceCallTracker>>,
 }
 
 async fn cached_catalog_avatars(
@@ -2780,8 +2837,9 @@ async fn refresh_catalog_in_background(
                                     &format!("code={}", error.code),
                                 );
                             }
-                        } else if let Err(error) =
-                            application_engine.save_profile_photos(fetched.clone()).await
+                        } else if let Err(error) = application_engine
+                            .save_profile_photos(fetched.clone())
+                            .await
                         {
                             crate::startup_trace::event(
                                 "avatar.application_hydration_persist_failed",
@@ -2822,7 +2880,10 @@ async fn refresh_catalog_in_background(
                     "avatar.application_hydration_timeout",
                     expected_generation,
                     &application_operation,
-                    &format!("timeout_ms=45000 elapsed_us={}", started.elapsed().as_micros()),
+                    &format!(
+                        "timeout_ms=45000 elapsed_us={}",
+                        started.elapsed().as_micros()
+                    ),
                 ),
             }
         });
@@ -3395,6 +3456,7 @@ async fn start_realtime_listener(
         let mut realtime_ready_tx = Some(realtime_ready_tx);
         let mut last_synced_chat_id = None;
         let mut last_calendar_delta_trigger: Option<std::time::Instant> = None;
+        let mut last_connectivity_banner_visible: Option<bool> = None;
         let http = crate::infrastructure::remote::shared_http_client();
         let live_meeting_monitor = Arc::new(tokio::sync::Mutex::new(
             crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
@@ -3408,11 +3470,12 @@ async fn start_realtime_listener(
         let typing_manager = Arc::new(std::sync::Mutex::new(
             crate::application::typing_manager::TypingManager::new(),
         ));
-        if let Ok(own_user_id) = engine.current_display_user_id().await {
+        let own_user_id_for_userstore = engine.current_display_user_id().await.ok();
+        if let Some(own_user_id) = own_user_id_for_userstore.as_deref() {
             let mut mgr = typing_manager
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            mgr.set_current_user_id(Some(&own_user_id));
+            mgr.set_current_user_id(Some(own_user_id));
         }
         let typing_expiry_notify = Arc::new(tokio::sync::Notify::new());
         {
@@ -3524,6 +3587,32 @@ async fn start_realtime_listener(
                             eprintln!(
                                 "[teams-realtime] state={state} detail={detail} reconnected={reconnected} downtime_ms={downtime_ms}"
                             );
+                            let connectivity_banner_visible = match state.as_str() {
+                                "connected" | "stopped" => Some(false),
+                                "disconnected" | "degraded" => Some(
+                                    crate::infrastructure::remote::teams_realtime::is_connectivity_failure_detail(
+                                        &detail,
+                                    ),
+                                ),
+                                _ => None,
+                            };
+                            if let Some(visible) = connectivity_banner_visible
+                                && last_connectivity_banner_visible != Some(visible)
+                            {
+                                last_connectivity_banner_visible = Some(visible);
+                                let dispatcher = ui_dispatcher.clone();
+                                let generation = startup_generation.clone();
+                                let _ = dispatcher.queue(move |mut backend| {
+                                    if generation.load(Ordering::Acquire) != expected_generation
+                                        || backend.rust().teams_connectivity_banner_visible == visible
+                                    {
+                                        return;
+                                    }
+                                    backend
+                                        .as_mut()
+                                        .set_teams_connectivity_banner_visible(visible);
+                                });
+                            }
                             if state == "disconnected" {
                                 let cleared = {
                                     let mut mgr = typing_manager
@@ -3545,6 +3634,42 @@ async fn start_realtime_listener(
                                 && let Some(ready) = realtime_ready_tx.take()
                             {
                                 let _ = ready.send(());
+                            }
+                            if state == "connected"
+                                && let Some(user_id) = own_user_id_for_userstore.clone()
+                            {
+                                let us_auth = auth.clone();
+                                let us_http = http.clone();
+                                let us_tracker = realtime_ctx.other_device_call_tracker.clone();
+                                let us_dispatcher = ui_dispatcher.clone();
+                                let us_generation = startup_generation.clone();
+                                tokio::spawn(async move {
+                                    match crate::application::other_device_call::fetch_active_calls_from_userstore(
+                                        &us_auth,
+                                        &us_http,
+                                        &user_id,
+                                    )
+                                    .await
+                                    {
+                                        Ok(items) => {
+                                            let mut guard = us_tracker.lock().await;
+                                            let changed = guard.replace_from_call_store(&items);
+                                            let next = guard.current_banner_call();
+                                            drop(guard);
+                                            if changed || next.is_some() {
+                                                publish_other_device_banner_snapshot(
+                                                    next,
+                                                    &us_dispatcher,
+                                                    &us_generation,
+                                                    expected_generation,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!("[other-device-call] userstore query warning: {err}");
+                                        }
+                                    }
+                                });
                             }
                             if reconnected {
                                 recover_after_realtime_loss(
@@ -3786,9 +3911,6 @@ async fn start_realtime_listener(
                                     });
                                 }
                             }
-                            if kind == "call_event" {
-                                continue;
-                            }
                             let selected_chat_at_event = selected_chat_id_state
                                 .read()
                                 .map(|value| value.clone())
@@ -4025,6 +4147,27 @@ async fn start_realtime_listener(
                                 }
                                 cb_hub.unregister_call_route(cb_route_prefix);
                             });
+                        }
+                        crate::infrastructure::remote::teams_realtime::RealtimeEvent::OtherDeviceCallPush {
+                            evt,
+                            body,
+                            ..
+                        } => {
+                            let mut guard = realtime_ctx.other_device_call_tracker.lock().await;
+                            let changed = guard.apply_push(evt, &body);
+                            let next = guard.current_banner_call();
+                            drop(guard);
+                            if changed
+                                || (evt == crate::application::other_device_call::EVT_OTHER_DEVICE_CALL_START
+                                    && next.is_some())
+                            {
+                                publish_other_device_banner_snapshot(
+                                    next,
+                                    &ui_dispatcher,
+                                    &startup_generation,
+                                    expected_generation,
+                                );
+                            }
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::CalendarInvalidated {
                             source,
@@ -4653,6 +4796,10 @@ impl backend_model::AppBackend {
         backend_auth::sign_in(self);
     }
 
+    pub fn reauthenticate(mut self: Pin<&mut Self>) {
+        backend_auth::reauthenticate(self);
+    }
+
     pub fn complete_sign_in(mut self: Pin<&mut Self>, callback: String) {
         backend_auth::complete_sign_in(self, callback);
     }
@@ -4909,6 +5056,7 @@ impl backend_model::AppBackend {
         microphone_enabled: bool,
         microphone_device_id: Option<String>,
         speaker_device_id: Option<String>,
+        transfer_other_devices: bool,
         request_id: String,
     ) {
         backend_calendar::join_meeting(
@@ -4921,6 +5069,7 @@ impl backend_model::AppBackend {
             microphone_enabled,
             microphone_device_id,
             speaker_device_id,
+            transfer_other_devices,
             request_id,
         );
     }
@@ -5116,6 +5265,132 @@ impl backend_model::AppBackend {
             items.retain(|m| m.thread_id != thread_id);
             let next = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
             self.as_mut().set_live_meetings_json(next);
+        }
+    }
+
+    /// Dismisses the active-call-on-another-device banner for `call_id` until
+    /// that call ends on the remote endpoint.
+    pub fn dismiss_other_device_call(mut self: Pin<&mut Self>, call_id: String) {
+        self.as_mut().set_other_device_call_json(String::new());
+        let tracker = self.rust().other_device_call_tracker.clone();
+        let dispatcher = self.ui_dispatcher();
+        let startup_gen = self.rust().startup_generation.clone();
+        let expected = startup_gen.load(Ordering::Acquire);
+        if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
+            runtime.spawn(async move {
+                let mut guard = tracker.lock().await;
+                if guard.dismiss(&call_id) {
+                    let next = guard.current_banner_call();
+                    drop(guard);
+                    publish_other_device_banner_snapshot(next, &dispatcher, &startup_gen, expected);
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn publish_other_device_banner_snapshot(
+    call: Option<crate::application::other_device_call::OtherDeviceCall>,
+    dispatcher: &backend_model::UiDispatcher,
+    startup_generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+) {
+    let generation = startup_generation.clone();
+    let _ = dispatcher.queue(move |mut object| {
+        if generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let json = match call {
+            Some(mut call) => {
+                enrich_other_device_call_from_backend(
+                    &mut call,
+                    &object.rust().conversations_json,
+                    &object.rust().calendar_events_json,
+                );
+                serde_json::to_string(&call).unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        object.as_mut().set_other_device_call_json(json);
+    });
+}
+
+fn enrich_other_device_call_from_backend(
+    call: &mut crate::application::other_device_call::OtherDeviceCall,
+    conversations_json: &str,
+    calendar_events_json: &str,
+) {
+    if !call.conversation_id.is_empty()
+        && let Ok(events) = serde_json::from_str::<Vec<serde_json::Value>>(calendar_events_json)
+    {
+        for ev in &events {
+            let join_url = ev
+                .get("joinUrl")
+                .or_else(|| ev.get("join_url"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let ev_thread = ev
+                .get("threadId")
+                .or_else(|| ev.get("thread_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let url_matches = !join_url.is_empty()
+                && (join_url.contains(&call.conversation_id)
+                    || call.call_url.as_deref().is_some_and(|u| u == join_url));
+            if ev_thread == call.conversation_id || url_matches {
+                if call.title.is_empty()
+                    && let Some(title) = ev
+                        .get("title")
+                        .or_else(|| ev.get("subject"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    call.title = title.to_owned();
+                }
+                if !join_url.is_empty() && call.call_url.is_none() {
+                    call.call_url = Some(join_url.to_owned());
+                }
+                call.is_meeting = true;
+                break;
+            }
+        }
+    }
+    if !call.conversation_id.is_empty()
+        && let Ok(chats) = serde_json::from_str::<Vec<serde_json::Value>>(conversations_json)
+    {
+        for chat in &chats {
+            let id = chat
+                .get("chat_id")
+                .or_else(|| chat.get("chatId"))
+                .or_else(|| chat.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if id == call.conversation_id {
+                let is_meeting_chat = chat
+                    .get("meeting")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || chat
+                        .get("chat_type")
+                        .or_else(|| chat.get("chatType"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("meeting"));
+                if is_meeting_chat {
+                    call.is_meeting = true;
+                }
+                if call.title.is_empty()
+                    && let Some(title) = chat
+                        .get("title")
+                        .or_else(|| chat.get("topic"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    call.title = title.to_owned();
+                }
+                break;
+            }
         }
     }
 }

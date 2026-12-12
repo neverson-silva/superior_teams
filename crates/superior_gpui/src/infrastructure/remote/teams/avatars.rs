@@ -11,7 +11,8 @@ impl StartupData {
         &self,
         items: &[Conversation],
     ) -> Result<HashMap<String, Option<String>>, AppError> {
-        self.chat_custom_avatar_photos_with_account(items, None).await
+        self.chat_custom_avatar_photos_with_account(items, None)
+            .await
     }
 
     pub async fn chat_custom_avatar_photos_to_disk(
@@ -170,7 +171,10 @@ impl StartupData {
         bot_ids.dedup();
         ids.extend(bot_ids.iter().cloned());
         ids.truncate(64);
-        let allowed_ids = ids.iter().cloned().collect::<std::collections::HashSet<_>>();
+        let allowed_ids = ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         bot_ids.retain(|id| allowed_ids.contains(id));
         ids.retain(|id| uuid::Uuid::parse_str(id).is_ok());
         let ids_len = allowed_ids.len();
@@ -311,11 +315,20 @@ impl StartupData {
             let fallback_token = token.clone();
             let cache_account = cache_account.clone();
             tasks.spawn(async move {
-                let primary_result = startup_data.current_user_photo_for_cache(cache_account.as_deref(), &id).await;
+                let primary_result = startup_data
+                    .current_user_photo_for_cache(cache_account.as_deref(), &id)
+                    .await;
                 let result = if matches!(&primary_result, Ok(Some(_))) {
                     primary_result
                 } else if let Some(fallback_token) = fallback_token {
-                    match graph_profile_photo_for_cache(&http, &fallback_token, &id, cache_account.as_deref()).await {
+                    match graph_profile_photo_for_cache(
+                        &http,
+                        &fallback_token,
+                        &id,
+                        cache_account.as_deref(),
+                    )
+                    .await
+                    {
                         Ok(Some(photo)) => Ok(Some(photo)),
                         Ok(None) | Err(_) => primary_result,
                     }
@@ -373,13 +386,9 @@ impl StartupData {
                 let token = token.to_owned();
                 let cache_account = cache_account.clone();
                 tasks.spawn(async move {
-                    let photo = graph_profile_photo_for_cache(
-                        &http,
-                        &token,
-                        &id,
-                        cache_account.as_deref(),
-                    )
-                    .await;
+                    let photo =
+                        graph_profile_photo_for_cache(&http, &token, &id, cache_account.as_deref())
+                            .await;
                     (id, photo)
                 });
             }
@@ -607,6 +616,28 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                 } else {
                     String::new()
                 };
+                let application_members = item
+                    .avatar_members
+                    .iter()
+                    .filter(|member| {
+                        member.identity_kind()
+                            == crate::domain::message::ConversationParticipantKind::Application
+                    })
+                    .count();
+                if crate::startup_trace::enabled() && application_members > 0 {
+                    crate::startup_trace::event(
+                        "chat.application_avatar_projection",
+                        crate::startup_trace::generation(),
+                        "chat-list",
+                        &format!(
+                            "type={} group={} roster_members={} application_members={application_members} profile_id_emitted={}",
+                            item.chat_type,
+                            item.chat_type != "oneOnOne",
+                            item.avatar_members.len(),
+                            !profile_id.is_empty()
+                        ),
+                    );
+                }
                 json!({
                     "chatId": item.id,
                     "title": item.title,
@@ -986,7 +1017,7 @@ fn validated_bot_profile_image_url(value: &str) -> Option<Url> {
         && url.password().is_none()
         && url.fragment().is_none()
         && url.path() != "/")
-    .then_some(url)
+        .then_some(url)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

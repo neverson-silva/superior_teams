@@ -78,6 +78,33 @@ struct MessageContentActions<T: 'static> {
     image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
 }
 
+fn contains_card_block(value: &Value) -> bool {
+    if let Some(items) = value.as_array() {
+        return items.iter().any(contains_card_block);
+    }
+    if value.get("kind").and_then(Value::as_str) == Some("card") {
+        return true;
+    }
+    ["blocks", "items", "media"].iter().any(|field| {
+        value
+            .get(*field)
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(contains_card_block))
+    })
+}
+
+fn has_rich_card_payload(content: &Value) -> bool {
+    content.get("blocks").is_some_and(contains_card_block)
+        || content
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|attachments| {
+                attachments
+                    .iter()
+                    .any(crate::domain::message_content::is_teams_card_attachment)
+            })
+}
+
 impl MessageContentView {
     fn media_only(content: &Value) -> bool {
         let mut blocks = content
@@ -104,9 +131,10 @@ impl MessageContentView {
     /// Qt sizes the bubble from unwrapped content measured in the platform's
     /// font, then wraps the selected width. Use GPUI's text shaping for that
     /// measurement so this follows the same font actually used for rendering.
-    pub(super) fn layout_metrics(&self, window: &gpui::Window) -> (bool, bool, f32) {
+    pub(super) fn layout_metrics(&self, window: &gpui::Window) -> (bool, bool, bool, f32) {
         let content = serde_json::from_str::<Value>(&self.content_json).unwrap_or(Value::Null);
         let media_only = Self::media_only(&content);
+        let has_rich_card = has_rich_card_payload(&content);
         let mut widest: f32 = 0.;
         let blocks = content
             .get("blocks")
@@ -263,7 +291,18 @@ impl MessageContentView {
         {
             widest = widest.max(230.);
         }
-        (media_only, standalone_card, widest.ceil().clamp(40., 800.))
+        (
+            media_only,
+            standalone_card,
+            has_rich_card,
+            widest.ceil().clamp(40., 800.),
+        )
+    }
+
+    pub(super) fn has_rich_card_content(&self) -> bool {
+        serde_json::from_str::<Value>(&self.content_json)
+            .ok()
+            .is_some_and(|content| has_rich_card_payload(&content))
     }
 
     pub fn new(theme: Theme, locale: Locale, body: impl Into<String>) -> Self {
@@ -471,10 +510,13 @@ impl MessageContentView {
                                 .py(px(8.))
                                 .rounded(px(5.))
                                 .border_1()
-                                .border_color(rgb(theme.line))
+                                .border_color(rgb(theme.rich_card_action_border_rgb()))
+                                .bg(rgb(theme.rich_card_action_background_rgb()))
                                 .text_size(px(14.))
-                                .text_color(rgb(theme.brand_bright))
-                                .hover(|button| button.bg(theme.color("surface3")))
+                                .text_color(rgb(theme.rich_card_action_text_rgb()))
+                                .hover(|button| {
+                                    button.bg(rgb(theme.rich_card_action_hover_background_rgb()))
+                                })
                                 .child(label)
                                 .child(fluent_icon("OpenRegular", icon_tone(theme), 13.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -502,6 +544,7 @@ impl MessageContentView {
                     div()
                         .id(("message-card", index))
                         .w_full()
+                        .max_w(px(450.))
                         .min_w(px(0.))
                         .flex()
                         .flex_col()
@@ -510,7 +553,7 @@ impl MessageContentView {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(theme.line))
-                        .bg(rgb(theme.surface2))
+                        .bg(rgb(theme.rich_card_background_rgb()))
                         .when(!heading.is_empty(), |card| {
                             card.child(
                                 div()
@@ -1343,8 +1386,8 @@ fn is_protected_teams_image_url(raw_url: &str) -> bool {
     let path = url.path();
     host == "graph.microsoft.com"
         || (host.ends_with(".asm.skype.com") && path.starts_with("/v1/objects/"))
-        || (host.ends_with(".asyncgw.teams.microsoft.com")
-            && path == "/urlp/v1/url/image/Thumbnail")
+        || crate::infrastructure::remote::message_content::is_teams_asyncgw_card_image_url(raw_url)
+        || crate::infrastructure::remote::message_content::is_teams_asyncgw_urlp_image_url(raw_url)
         || crate::infrastructure::remote::message_content::is_teams_cdn_image_url(raw_url)
 }
 
@@ -1794,7 +1837,7 @@ fn card_intrinsic_width(block: &Value, window: &gpui::Window) -> f32 {
 
     let mut widest = 0.;
     collect(block, window, &mut widest);
-    (widest + 40.).ceil().clamp(520., 760.)
+    (widest + 40.).ceil().clamp(220., 450.)
 }
 
 fn render_block(
@@ -2106,5 +2149,65 @@ mod message_body_source_tests {
             Some("fallback fixture text")
         );
         assert_eq!(body_fallback_if_needed(true, "  "), None);
+    }
+
+    #[test]
+    fn requests_authenticated_download_for_teams_web_card_image() {
+        let image_url =
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo";
+        let block = serde_json::json!({
+            "kind": "image",
+            "source": {"kind": "teams", "url": image_url}
+        });
+        let request = protected_image_request(&block, "chat", "message")
+            .expect("card image should use the authenticated download path");
+        assert_eq!(request.source_kind, "teams");
+        assert_eq!(request.source_value, image_url);
+
+        let unrelated = serde_json::json!({
+            "kind": "image",
+            "source": {
+                "kind": "teams",
+                "url": "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/other"
+            }
+        });
+        assert!(protected_image_request(&unrelated, "chat", "message").is_none());
+    }
+
+    #[test]
+    fn requests_authenticated_download_for_teams_external_card_image_proxy() {
+        let image_url = "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fcdn.example.com%2Fcard.png&v=1";
+        let block = serde_json::json!({
+            "kind": "image",
+            "source": {"kind": "teams", "url": image_url}
+        });
+        let request = protected_image_request(&block, "chat", "message")
+            .expect("external card image should use authenticated media loading");
+
+        assert_eq!(request.source_kind, "teams");
+        assert_eq!(request.source_value, image_url);
+    }
+
+    #[test]
+    fn rich_card_surface_detects_parsed_cards_and_card_attachments() {
+        let parsed_card = serde_json::json!({
+            "blocks": [{
+                "kind": "card",
+                "blocks": [{"kind": "text", "text": "fixture"}]
+            }]
+        });
+        assert!(has_rich_card_payload(&parsed_card));
+
+        let pending_card = serde_json::json!({
+            "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive"
+            }]
+        });
+        assert!(has_rich_card_payload(&pending_card));
+
+        let plain_message = serde_json::json!({
+            "blocks": [{"kind": "text", "text": "fixture"}]
+        });
+        assert!(!has_rich_card_payload(&plain_message));
     }
 }

@@ -433,7 +433,7 @@ impl Render for ChatConversationWindow {
                 } else {
                     0.0
                 };
-                let content = super::message_content_view::MessageContentView {
+                let body_view = super::message_content_view::MessageContentView {
                     theme: t,
                     locale: l,
                     body: message.body.clone(),
@@ -447,53 +447,56 @@ impl Render for ChatConversationWindow {
                     },
                     quote: None,
                     edited: false,
-                }
-                .render_with_parsed_media_in_cache(
-                    cx,
-                    &chat_id,
-                    &message_media,
-                    Some(detached_image_cache.clone()),
-                    |this, url, cx| {
-                        this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
-                        cx.notify();
-                    },
-                    |this, user_id, display_name, cx| {
-                        this.emit(
-                            ChatConversationWindowIntent::OpenProfile {
-                                user_id,
-                                display_name,
-                            },
-                            cx,
-                        );
-                        cx.notify();
-                    },
-                    |this, message_id, cx| {
-                        this.navigate_to_quoted_message(message_id, cx);
-                    },
-                    |_, _, _| {},
-                    |this, request, cx| {
-                        if let Some(dialog) = &this.preview_dialog {
-                            dialog.update(cx, |view, cx| view.open(request.clone(), cx));
-                        } else {
+                };
+                let rich_content_surface =
+                    message.has_application_sender() || body_view.has_rich_card_content();
+                let content = body_view
+                    .render_with_parsed_media_in_cache(
+                        cx,
+                        &chat_id,
+                        &message_media,
+                        Some(detached_image_cache.clone()),
+                        |this, url, cx| {
+                            this.emit(ChatConversationWindowIntent::OpenExternalUrl { url }, cx);
+                            cx.notify();
+                        },
+                        |this, user_id, display_name, cx| {
                             this.emit(
-                                ChatConversationWindowIntent::OpenAttachmentPreview { request },
+                                ChatConversationWindowIntent::OpenProfile {
+                                    user_id,
+                                    display_name,
+                                },
                                 cx,
                             );
-                        }
-                        cx.notify();
-                    },
-                    |this, request, cx| {
-                        this.emit(
-                            ChatConversationWindowIntent::LoadMessageImage {
-                                request,
-                                retry: true,
-                            },
-                            cx,
-                        );
-                        cx.notify();
-                    },
-                )
-                .into_any_element();
+                            cx.notify();
+                        },
+                        |this, message_id, cx| {
+                            this.navigate_to_quoted_message(message_id, cx);
+                        },
+                        |_, _, _| {},
+                        |this, request, cx| {
+                            if let Some(dialog) = &this.preview_dialog {
+                                dialog.update(cx, |view, cx| view.open(request.clone(), cx));
+                            } else {
+                                this.emit(
+                                    ChatConversationWindowIntent::OpenAttachmentPreview { request },
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        },
+                        |this, request, cx| {
+                            this.emit(
+                                ChatConversationWindowIntent::LoadMessageImage {
+                                    request,
+                                    retry: true,
+                                },
+                                cx,
+                            );
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element();
                 let sender_avatar = div()
                     .size(px(30.))
                     .rounded_full()
@@ -546,11 +549,9 @@ impl Render for ChatConversationWindow {
                             .px(px(15.))
                             .py(px(9.))
                             .rounded(px(6.))
-                            .bg(rgb(if own {
-                                t.color_rgb("messageOutgoing")
-                            } else {
-                                t.color_rgb("messageIncoming")
-                            }))
+                            .bg(rgb(
+                                t.message_bubble_background_rgb(own, rich_content_surface)
+                            ))
                             .text_size(px(14.))
                             .child(content),
                     )

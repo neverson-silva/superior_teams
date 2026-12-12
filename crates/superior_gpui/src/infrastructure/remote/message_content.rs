@@ -9,7 +9,7 @@ use crate::domain::message_content::{
 };
 
 mod cards;
-use cards::CardAttachments;
+use cards::{CardAttachments, MAX_CARDS, parse_inline_attachment};
 
 const MAX_BLOCKS: usize = 512;
 const MAX_MARKUP_NODES: usize = 4096;
@@ -70,12 +70,15 @@ fn parse_markup(
         mention_user_ids: mention_user_ids(&mentions),
         remaining_nodes: MAX_MARKUP_NODES,
         cards: CardAttachments::new(&attachments),
+        inline_attachments: Vec::new(),
         channel,
     };
     walk(*document.root_element(), &mut blocks, &mut context, 0);
     normalize_text_blocks(&mut blocks);
     blocks.extend(std::mem::take(&mut context.cards).remaining());
     blocks.truncate(MAX_BLOCKS);
+    let mut attachments = attachments;
+    attachments.extend(std::mem::take(&mut context.inline_attachments));
     let mut content = MessageContent {
         blocks,
         attachments,
@@ -178,12 +181,9 @@ pub(crate) fn recover_card_blocks(content: &mut MessageContent) {
 
 /// Records that the provider identified a card message but omitted its card
 /// attachment. Collapse an exact duplicated fallback body so the chat remains
-/// readable while the card is recovered from Graph.
+/// readable while the authoritative message detail is recovered from ChatSvc.
 pub(crate) fn mark_card_attachment_pending(content: &mut MessageContent) {
-    if content
-        .attachments
-        .iter()
-        .any(is_teams_card_attachment)
+    if content.attachments.iter().any(is_teams_card_attachment)
         || content
             .leaf_blocks()
             .any(|block| matches!(block, MessageBlock::Card { .. }))
@@ -263,9 +263,9 @@ fn remove_duplicated_card_text(content: &mut MessageContent) {
             return true;
         };
         let normalized = normalize_card_text(text);
-        !card_text
-            .iter()
-            .any(|card| normalized.as_str() == card.as_str() || is_exact_duplicate(&normalized, card))
+        !card_text.iter().any(|card| {
+            normalized.as_str() == card.as_str() || is_exact_duplicate(&normalized, card)
+        })
     });
 }
 
@@ -312,6 +312,7 @@ pub(crate) fn recover_attachment_media(content: &mut MessageContent) -> bool {
         mention_user_ids: HashMap::new(),
         remaining_nodes: MAX_MARKUP_NODES,
         cards: CardAttachments::default(),
+        inline_attachments: Vec::new(),
         channel: None,
     };
     append_attachment_media(content, &context);
@@ -323,6 +324,9 @@ pub(crate) fn parse_message_text(
     attachments: Vec<Value>,
     mentions: Vec<Value>,
 ) -> MessageContent {
+    if has_inline_card_markup(&text) {
+        return parse_markup(&text, attachments, mentions, None);
+    }
     let blocks = if text.is_empty() {
         Vec::new()
     } else {
@@ -338,6 +342,21 @@ pub(crate) fn parse_message_text(
     recover_card_blocks(&mut content);
     recover_attachment_media(&mut content);
     content
+}
+
+fn has_inline_card_markup(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_card_content_type = [
+        "application/vnd.microsoft.card.",
+        "application/vnd.microsoft.teams.card.",
+        "application/vnd.microsoft.teams.messaging-announcementbanner",
+    ]
+    .iter()
+    .any(|kind| lower.contains(kind));
+    has_card_content_type
+        && (lower.contains("<attachment")
+            || lower.contains("data-contenttype")
+            || lower.contains("contenttype="))
 }
 
 /// Flattens Graph HTML for the channel message view while retaining the Unicode
@@ -408,6 +427,7 @@ struct MarkupContext<'a> {
     mention_user_ids: HashMap<String, String>,
     remaining_nodes: usize,
     cards: CardAttachments,
+    inline_attachments: Vec<Value>,
     channel: Option<(&'a str, &'a str, Option<&'a str>, &'a str)>,
 }
 
@@ -484,6 +504,21 @@ fn walk(
             if tag == "attachment"
                 && let Some(card) = element.attr("id").and_then(|id| context.cards.take(id))
             {
+                blocks.push(card);
+                return;
+            }
+            let inline_content_type = element
+                .attr("contenttype")
+                .or_else(|| element.attr("data-contenttype"));
+            if (tag == "attachment"
+                || (matches!(tag, "div" | "section") && inline_content_type.is_some()))
+                && context.inline_attachments.len() < MAX_CARDS
+                && let Some(content_type) = inline_content_type
+                && let Some(payload) = bounded_exact_text(node, cards::MAX_CARD_BYTES)
+                && let Some((attachment, card)) =
+                    parse_inline_attachment(content_type, &payload, element.attr("id"))
+            {
+                context.inline_attachments.push(attachment);
                 blocks.push(card);
                 return;
             }
@@ -786,6 +821,36 @@ fn exact_text(node: NodeRef<'_, Node>) -> String {
     text
 }
 
+fn bounded_exact_text(node: NodeRef<'_, Node>, limit: usize) -> Option<String> {
+    fn append(node: NodeRef<'_, Node>, output: &mut String, limit: usize) -> bool {
+        match node.value() {
+            Node::Text(text) => {
+                if output.len().saturating_add(text.len()) > limit {
+                    return false;
+                }
+                output.push_str(text);
+            }
+            Node::Element(element) if element.name() == "br" => {
+                if output.len() == limit {
+                    return false;
+                }
+                output.push('\n');
+            }
+            _ => {
+                for child in node.children() {
+                    if !append(child, output, limit) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    let mut output = String::new();
+    append(node, &mut output, limit).then_some(output)
+}
+
 fn classify_message_link(value: &str) -> Option<String> {
     let parsed = url::Url::parse(value).ok()?;
     (matches!(parsed.scheme(), "http" | "https")
@@ -895,8 +960,8 @@ pub(super) fn classify_image_source(source: &str) -> Option<ImageSource> {
     }
     let host = url.host_str()?.to_ascii_lowercase();
     let confirmed_teams_image = is_teams_cdn_image_url(source)
-        || (host.ends_with(".asyncgw.teams.microsoft.com")
-            && url.path().starts_with("/urlp/v1/url/"))
+        || is_teams_asyncgw_card_image_url(source)
+        || is_teams_asyncgw_urlp_image_url(source)
         || (host.ends_with(".asm.skype.com") && url.path().starts_with("/v1/objects/"));
     if confirmed_teams_image {
         Some(ImageSource::Teams {
@@ -1113,6 +1178,99 @@ pub(crate) fn is_teams_cdn_image_url(source: &str) -> bool {
         )
 }
 
+/// The Teams Web Adaptive Card renderer uses this authenticated image route
+/// for card images. Keep it narrower than the general asyncgw host: only the
+/// canonical object `imgo` route is accepted here.
+pub(crate) fn is_teams_asyncgw_card_image_url(source: &str) -> bool {
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || !url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".asyncgw.teams.microsoft.com"))
+    {
+        return false;
+    }
+    let segments = url
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    if segments.len() != 5
+        || segments[0] != "v1"
+        || segments[1] != "objects"
+        || segments[3] != "views"
+        || segments[4] != "imgo"
+    {
+        return false;
+    }
+    let object_id = segments[2];
+    !object_id.is_empty()
+        && object_id != "."
+        && object_id != ".."
+        && !object_id.to_ascii_lowercase().contains("%2f")
+        && !object_id.to_ascii_lowercase().contains("%5c")
+}
+
+/// ChatSvc rewrites external card image URLs through this Teams image proxy.
+/// Only accept the observed content endpoint (with an HTTPS target) and the
+/// thumbnail endpoint already used by Teams; arbitrary `/urlp` routes are not
+/// message images.
+pub(crate) fn is_teams_asyncgw_urlp_image_url(source: &str) -> bool {
+    if source.len() > 4096 {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || !url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".asyncgw.teams.microsoft.com"))
+    {
+        return false;
+    }
+    let segments = url
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    if segments == ["urlp", "v1", "url", "image", "Thumbnail"] {
+        return true;
+    }
+    if segments != ["urlp", "v1", "url", "content"] {
+        return false;
+    }
+
+    let mut target = None;
+    let mut version_seen = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "url" if target.is_none() => target = Some(value.into_owned()),
+            "v" if !version_seen && value == "1" => version_seen = true,
+            _ => return false,
+        }
+    }
+    let Some(target) = target else {
+        return false;
+    };
+    let Ok(target) = url::Url::parse(&target) else {
+        return false;
+    };
+    target.scheme() == "https"
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.fragment().is_none()
+        && target.host_str().is_some()
+}
+
 /// Markup whitespace on a block boundary is structural, not a visible line in
 /// the message. Remove only whitespace-only lines there; keep indentation on
 /// the first/last content line and preserve blank lines inside the text block.
@@ -1307,6 +1465,56 @@ mod tests {
         assert!(!is_teams_cdn_image_url(
             "https://statics.teams.cdn.office.net.evil.example/a.gif"
         ));
+    }
+
+    #[test]
+    fn accepts_only_the_teams_web_adaptive_card_image_route() {
+        let url = "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo";
+        assert!(is_teams_asyncgw_card_image_url(url));
+        assert!(matches!(
+            classify_image_source(url),
+            Some(ImageSource::Teams { url: classified }) if classified == url
+        ));
+
+        for rejected in [
+            "http://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo",
+            "https://asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo",
+            "https://us-prod.asyncgw.teams.microsoft.com.evil.example/v1/objects/0-wus-test/views/imgo",
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/other",
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/0-wus-test/views/imgo/extra",
+            "https://us-prod.asyncgw.teams.microsoft.com/v1/objects/../views/imgo",
+            "https://us-prod.asyncgw.teams.microsoft.com:444/v1/objects/0-wus-test/views/imgo",
+        ] {
+            assert!(
+                !is_teams_asyncgw_card_image_url(rejected),
+                "unexpectedly accepted {rejected}"
+            );
+            assert!(classify_image_source(rejected).is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_teams_card_image_content_proxy_with_a_secure_target() {
+        let url = "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fcdn.example.com%2Fcard.png&v=1";
+        assert!(is_teams_asyncgw_urlp_image_url(url));
+        assert!(matches!(
+            classify_image_source(url),
+            Some(ImageSource::Teams { url: classified }) if classified == url
+        ));
+
+        for rejected in [
+            "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=http%3A%2F%2Fcdn.example.com%2Fcard.png",
+            "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fuser%40cdn.example.com%2Fcard.png",
+            "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fcdn.example.com%2Fcard.png&url=https%3A%2F%2Fevil.example%2Fx.png",
+            "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/content?url=https%3A%2F%2Fcdn.example.com%2Fcard.png&v=2",
+            "https://us-prod.asyncgw.teams.microsoft.com/urlp/v1/url/other?url=https%3A%2F%2Fcdn.example.com%2Fcard.png",
+        ] {
+            assert!(
+                !is_teams_asyncgw_urlp_image_url(rejected),
+                "unexpectedly accepted {rejected}"
+            );
+            assert!(classify_image_source(rejected).is_none());
+        }
     }
 
     #[test]

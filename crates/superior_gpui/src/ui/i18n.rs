@@ -131,7 +131,12 @@ pub fn localize_backend_text(locale: Locale, value: &str) -> String {
 fn localize_issue_payload(locale: Locale, value: &str) -> Option<String> {
     let payload = serde_json::from_str::<serde_json::Value>(value).ok()?;
     let object = payload.as_object()?;
-    if object.len() != 1 {
+    if object.is_empty()
+        || object.keys().any(|key| key != "key" && key != "retryable")
+        || object
+            .get("retryable")
+            .is_some_and(|retryable| !retryable.is_boolean())
+    {
         return None;
     }
 

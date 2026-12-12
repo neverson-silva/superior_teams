@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Daniel Däschle
+// Invitation routing adapted from teams-linux-rs, Copyright (c) 2026 (MIT).
 //
 // SPDX-License-Identifier: MIT
 //
@@ -27,7 +28,6 @@ use url::Url;
 
 const CALLBACK_ROOT: &str = "callAgent/";
 const MEETUP_PATH: &str = "/l/meetup-join/";
-const MEETING_MESSAGE_ID: &str = "0";
 const SDP_CONTENT_TYPE: &str = "application/sdp-ngc-1.0";
 const ENDPOINT_CAPABILITIES: u64 = 73_463;
 const CLIENT_ENDPOINT_CAPABILITIES: u64 = 47_150_826;
@@ -82,10 +82,34 @@ pub type Result<T> = std::result::Result<T, MeetingProtocolError>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeetingTarget {
-    pub thread_id: String,
-    pub tenant_id: String,
-    pub organizer_id: String,
+    pub thread_id: Option<String>,
+    pub message_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub organizer_id: Option<String>,
+    pub reply_chain_message_id: Option<String>,
     pub meeting_data: Option<Value>,
+}
+
+impl MeetingTarget {
+    fn group_chat(&self) -> Value {
+        self.thread_id.as_ref().map_or(
+            Value::Null,
+            |thread| json!({"threadId": thread, "messageId": self.message_id}),
+        )
+    }
+
+    fn meeting_info(&self) -> Value {
+        match (&self.tenant_id, &self.organizer_id) {
+            (Some(tenant), Some(organizer)) => {
+                let mut info = json!({"tenantId": tenant, "organizerId": organizer});
+                if let Some(message) = &self.reply_chain_message_id {
+                    info["replyChainMessageId"] = json!(message);
+                }
+                info
+            }
+            _ => Value::Null,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +139,100 @@ pub struct Conversation {
     pub links: BTreeMap<String, String>,
     pub chat_thread: Option<String>,
     pub roster: Option<Value>,
+}
+
+/// Return the known lobby state of a participant from the roster shapes used
+/// by Teams. Lobby participants often have no `call` endpoint yet; the
+/// `endpoints.*.lobby` marker is the authoritative signal in that case.
+pub fn participant_admission_state(participant: &Value) -> Option<bool> {
+    let mut explicit_not_waiting = false;
+    for key in [
+        "inLobby",
+        "isInLobby",
+        "isWaitingInLobby",
+        "waitingInLobby",
+        "isWaiting",
+        "waiting",
+    ] {
+        if let Some(waiting) = participant.get(key).and_then(Value::as_bool) {
+            if waiting {
+                return Some(true);
+            }
+            explicit_not_waiting = true;
+        }
+    }
+
+    let endpoints = match participant.get("endpoints") {
+        Some(Value::Object(endpoints)) => endpoints.values().collect::<Vec<_>>(),
+        Some(Value::Array(endpoints)) => endpoints.iter().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    if endpoints
+        .iter()
+        .any(|endpoint| endpoint.get("lobby").is_some_and(Value::is_object))
+    {
+        return Some(true);
+    }
+    if endpoints
+        .iter()
+        .any(|endpoint| endpoint.get("call").is_some_and(Value::is_object))
+    {
+        return Some(false);
+    }
+
+    for holder in [Some(participant), participant.get("details")]
+        .into_iter()
+        .flatten()
+    {
+        for key in [
+            "admissionState",
+            "admissionStatus",
+            "lobbyState",
+            "lobbyStatus",
+            "participantState",
+            "state",
+            "status",
+        ] {
+            let Some(state) = holder.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let normalized = state
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            match normalized.as_str() {
+                "waiting"
+                | "waitinginlobby"
+                | "inlobby"
+                | "lobby"
+                | "pendingadmission"
+                | "awaitingadmission"
+                | "waitingforadmission" => return Some(true),
+                "connected" | "inmeeting" | "admitted" | "joined" | "active" | "inconference" => {
+                    explicit_not_waiting = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    explicit_not_waiting.then_some(false)
+}
+
+pub fn participant_has_left(participant: &Value) -> bool {
+    if participant.is_null() {
+        return true;
+    }
+    ["state", "status"]
+        .iter()
+        .filter_map(|key| participant.get(key).and_then(Value::as_str))
+        .map(|state| state.trim().to_ascii_lowercase())
+        .any(|state| {
+            matches!(
+                state.as_str(),
+                "disconnected" | "left" | "removed" | "terminated" | "departed"
+            )
+        })
 }
 
 impl Conversation {
@@ -169,34 +287,86 @@ impl CallbackLinks {
     }
 }
 
-/// Extracts meeting coordinates from a Teams `/l/meetup-join/` URL.
-///
-/// As in the Teams client contract, the host is not part of the meeting
-/// coordinates; the path supplies the thread ID and the `context` JSON supplies
-/// tenant and organizer IDs.
+/// Preserve opaque `/meet/` invitations for epconv. Legacy invitations provide
+/// a thread and message, with optional tenant/organizer context. A public URL
+/// is never converted to a guessed thread or a second conversation.
 pub fn target_from_join_url(join_url: &str) -> Option<MeetingTarget> {
-    let parsed = Url::parse(join_url).ok()?;
-    let decoded_path = percent_decoded(parsed.path());
-    let path_suffix = decoded_path
-        .find(MEETUP_PATH)
-        .map(|index| &decoded_path[index + MEETUP_PATH.len()..])?;
-    let thread_id = path_suffix
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|thread| thread.starts_with("19:"))?
-        .to_owned();
-    let context = parsed.query_pairs().find_map(|(name, value)| {
-        (name.eq_ignore_ascii_case("context") || value.trim_start().starts_with('{'))
-            .then(|| parse_context(&value))
-            .flatten()
-    })?;
-
-    Some(MeetingTarget {
-        thread_id,
-        tenant_id: non_empty_text(&context, "Tid")?,
-        organizer_id: non_empty_text(&context, "Oid")?,
+    if join_url.len() > 16 * 1024 || join_url.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(join_url.trim()).ok()?;
+    if parsed.scheme() != "https"
+        || !matches!(
+            parsed.host_str(),
+            Some("teams.microsoft.com" | "teams.cloud.microsoft")
+        )
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let mut target = MeetingTarget {
+        thread_id: None,
+        message_id: None,
+        tenant_id: None,
+        organizer_id: None,
+        reply_chain_message_id: None,
         meeting_data: None,
-    })
+    };
+    if let Some(code) = parsed.path().strip_prefix("/meet/") {
+        if code.is_empty()
+            || code.len() > 128
+            || !code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        target.meeting_data = Some(json!({"meetingCode": "", "meetingUrl": parsed.as_str()}));
+        return Some(target);
+    }
+    let mut segments = parsed.path().strip_prefix(MEETUP_PATH)?.split('/');
+    let thread = percent_encoding::percent_decode_str(segments.next()?)
+        .decode_utf8()
+        .ok()?;
+    if !valid_thread_id(&thread) {
+        return None;
+    }
+    let message = percent_encoding::percent_decode_str(segments.next()?)
+        .decode_utf8()
+        .ok()?;
+    if !valid_message_id(&message) || segments.next().is_some() {
+        return None;
+    }
+    target.thread_id = Some(thread.into_owned());
+    target.message_id = Some(message.to_string());
+    target.reply_chain_message_id = (message != "0").then(|| message.into_owned());
+    let mut contexts = parsed.query_pairs().filter(|(name, _)| name == "context");
+    if let Some((_, context)) = contexts.next() {
+        if contexts.next().is_some() {
+            return None;
+        }
+        // query_pairs already decoded the query once.
+        let context: Value = serde_json::from_str(&context).ok()?;
+        let tenant = non_empty_text(&context, "Tid")?;
+        let organizer = non_empty_text(&context, "Oid")?;
+        uuid::Uuid::parse_str(&tenant).ok()?;
+        uuid::Uuid::parse_str(&organizer).ok()?;
+        target.tenant_id = Some(tenant);
+        target.organizer_id = Some(organizer);
+        if let Some(message) = context.get("MessageId").filter(|value| !value.is_null()) {
+            let message = message.as_str()?;
+            if !message.is_empty() {
+                if !valid_message_id(message) {
+                    return None;
+                }
+                target.reply_chain_message_id = (message != "0").then(|| message.to_owned());
+            }
+        }
+    }
+    Some(target)
 }
 
 /// Reads a meeting coordinate tuple encoded by Teams as
@@ -206,32 +376,18 @@ pub fn target_from_coordinates(coordinates: &str) -> Option<MeetingTarget> {
     let tenant_id = parts.next()?.trim();
     let organizer_id = parts.next()?.trim();
     let thread = parts.next()?.trim();
+    let message = parts.next()?.trim();
     if tenant_id.is_empty() || organizer_id.is_empty() {
         return None;
     }
     let thread_id = thread.replacen('_', ":", 1);
-    thread_id.starts_with("19:").then(|| MeetingTarget {
-        thread_id,
-        tenant_id: tenant_id.to_owned(),
-        organizer_id: organizer_id.to_owned(),
+    (valid_thread_id(&thread_id) && valid_message_id(message)).then(|| MeetingTarget {
+        thread_id: Some(thread_id),
+        message_id: Some(message.to_owned()),
+        tenant_id: Some(tenant_id.to_owned()),
+        organizer_id: Some(organizer_id.to_owned()),
+        reply_chain_message_id: (message != "0").then(|| message.to_owned()),
         meeting_data: None,
-    })
-}
-
-/// Body used by Teams epconv to resolve the IDs from a created meeting.
-pub fn resolve_body(
-    from: &MeetingParticipant,
-    callbacks: &CallbackLinks,
-    meeting_data: &Value,
-) -> Value {
-    json!({
-        "conversationRequest": subscribe_request(callbacks),
-        "participants": {"from": from.wire()},
-        "groupChat": null,
-        "meetingInfo": null,
-        "meetingData": meeting_data,
-        "meetingPreferences": {"shouldResurrect": "resurrect"},
-        "endpointState": endpoint_state(),
     })
 }
 
@@ -244,11 +400,13 @@ pub fn subscribe_body(
     json!({
         "conversationRequest": subscribe_request(callbacks),
         "participants": {"from": from.wire()},
-        "groupChat": {"threadId": meeting.thread_id, "messageId": MEETING_MESSAGE_ID},
-        "meetingInfo": {
-            "tenantId": meeting.tenant_id,
-            "organizerId": meeting.organizer_id,
-        },
+        "capabilities": null,
+        "endpointCapabilities": ENDPOINT_CAPABILITIES,
+        "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
+        "endpointMetadata": {"holographicCapabilities": 3},
+        "groupContext": null,
+        "groupChat": meeting.group_chat(),
+        "meetingInfo": meeting.meeting_info(),
         "endpointState": endpoint_state(),
     })
 }
@@ -261,6 +419,7 @@ pub fn join_body(
     offer_sdp: &str,
     media_leg_id: &str,
     modalities: &[String],
+    muted: bool,
 ) -> Value {
     let call_links = link_map(&CALL_LINK_NAMES, |name| callbacks.call(name));
     let request = json!({
@@ -279,7 +438,7 @@ pub fn join_body(
         "mediaDescriptions": {"descriptions": [], "requestId": 1},
     });
 
-    json!({
+    let mut body = json!({
         "conversationRequest": request,
         "contentSharing": null,
         "participants": {"from": from.wire(), "to": []},
@@ -288,12 +447,8 @@ pub fn join_body(
         "clientEndpointCapabilities": CLIENT_ENDPOINT_CAPABILITIES,
         "endpointMetadata": {"holographicCapabilities": 3},
         "groupContext": null,
-        "groupChat": {"threadId": meeting.thread_id, "messageId": MEETING_MESSAGE_ID},
-        "meetingInfo": {
-            "tenantId": meeting.tenant_id,
-            "organizerId": meeting.organizer_id,
-        },
-        "meetingData": meeting.meeting_data.clone().unwrap_or(Value::Null),
+        "groupChat": meeting.group_chat(),
+        "meetingInfo": meeting.meeting_info(),
         "endpointState": endpoint_state(),
         "callInvitation": {
             "callModalities": modalities,
@@ -313,6 +468,31 @@ pub fn join_body(
             },
             "emergencyContent": null,
             "mediaContent": media_content,
+        },
+    });
+    body["endpointState"]["state"] = json!({"isMuted": muted});
+    if let Some(data) = &meeting.meeting_data {
+        body["meetingData"] = data.clone();
+    }
+    body
+}
+
+/// Body sent to `conversation.links["removeParticipant"]` when transferring an
+/// active call/meeting to this device (`RemoveEndpointScope::Other`), removing
+/// all other endpoints for the current user while keeping this endpoint live.
+pub fn remove_other_endpoints_body(from: &MeetingParticipant, callbacks: &CallbackLinks) -> Value {
+    json!({
+        "participants": {
+            "from": from.wire(),
+            "toEndpoints": [{
+                "id": from.mri,
+                "endpointId": from.endpoint_id,
+            }],
+            "scope": "all",
+        },
+        "links": {
+            "removeParticipantSuccess": callbacks.conversation("removeParticipantSuccess"),
+            "removeParticipantFailure": callbacks.conversation("removeParticipantFailure"),
         },
     })
 }
@@ -344,30 +524,94 @@ pub fn conversation_from(body: &Value) -> Result<Conversation> {
     })
 }
 
-/// Parse the target returned when resolving a `meetingData` payload.
-pub fn target_from_resolve(body: &Value, meeting_data: &Value) -> Result<MeetingTarget> {
-    let thread_id = body["activeModalities"]["groupChat"]["threadId"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| MeetingProtocolError::new("meeting response has no groupChat threadId"))?
-        .to_owned();
-    let tenant_id = body["meetingInfo"]["tenantId"]
-        .as_str()
-        .or_else(|| body["tenantId"].as_str())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| MeetingProtocolError::new("meeting response has no tenantId"))?
-        .to_owned();
-    let organizer_id = body["meetingInfo"]["organizerId"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| MeetingProtocolError::new("meeting response has no organizerId"))?
-        .to_owned();
-    Ok(MeetingTarget {
-        thread_id,
-        tenant_id,
-        organizer_id,
-        meeting_data: Some(meeting_data.clone()),
-    })
+/// Carry the resolver's routing fields into the media request on the same
+/// controller. Do not leave and create another conversation after resolution.
+pub fn apply_resolution(target: &mut MeetingTarget, body: &Value) -> Result<()> {
+    if let Some(chat) = body
+        .pointer("/activeModalities/groupChat")
+        .filter(|value| !value.is_null())
+    {
+        let thread = chat
+            .get("threadId")
+            .and_then(Value::as_str)
+            .filter(|thread| valid_thread_id(thread))
+            .ok_or_else(|| MeetingProtocolError::new("invalid resolved groupChat threadId"))?;
+        if target
+            .thread_id
+            .as_deref()
+            .is_some_and(|expected| expected != thread)
+        {
+            return Err(MeetingProtocolError::new(
+                "resolved groupChat differs from invitation",
+            ));
+        }
+        target.thread_id = Some(thread.to_owned());
+        target.message_id = match chat.get("messageId").filter(|value| !value.is_null()) {
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|message| valid_message_id(message))
+                    .ok_or_else(|| MeetingProtocolError::new("invalid resolved messageId"))?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+    }
+    if let Some(info) = body.get("meetingInfo").filter(|value| !value.is_null()) {
+        let field = |key| {
+            non_empty_text(info, key)
+                .filter(|text| text.len() <= 128 && !text.chars().any(char::is_control))
+        };
+        target.tenant_id = Some(
+            field("tenantId")
+                .ok_or_else(|| MeetingProtocolError::new("invalid resolved tenantId"))?,
+        );
+        target.organizer_id = Some(
+            field("organizerId")
+                .ok_or_else(|| MeetingProtocolError::new("invalid resolved organizerId"))?,
+        );
+        if let Some(value) = info
+            .get("replyChainMessageId")
+            .filter(|value| !value.is_null())
+        {
+            let message = value
+                .as_str()
+                .filter(|message| valid_message_id(message))
+                .ok_or_else(|| MeetingProtocolError::new("invalid resolved replyChainMessageId"))?;
+            target.reply_chain_message_id = (message != "0").then(|| message.to_owned());
+        }
+    }
+    if let Some(data) = body.get("meetingData").filter(|value| !value.is_null()) {
+        let mut canonical = Map::new();
+        for key in ["meetingCode", "passcode"] {
+            if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
+                let text = value
+                    .as_str()
+                    .filter(|text| text.len() <= 128 && !text.chars().any(char::is_control))
+                    .ok_or_else(|| MeetingProtocolError::new("invalid resolved meetingData"))?;
+                canonical.insert(key.to_owned(), json!(text));
+            }
+        }
+        if !canonical.is_empty() {
+            target.meeting_data = Some(Value::Object(canonical));
+        }
+    }
+    Ok(())
+}
+
+fn valid_thread_id(thread: &str) -> bool {
+    thread.len() <= 2048
+        && thread.starts_with("19:")
+        && (thread.ends_with("@thread.v2") || thread.ends_with("@thread.skype"))
+        && !thread.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '/' | '\\' | '?' | '#')
+        })
+}
+
+fn valid_message_id(message: &str) -> bool {
+    !message.is_empty() && message.len() <= 128 && message.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn subscribe_request(callbacks: &CallbackLinks) -> Value {
@@ -412,44 +656,6 @@ fn link_map(names: &[&str], make: impl Fn(&str) -> String) -> Map<String, Value>
         .collect()
 }
 
-fn parse_context(value: &str) -> Option<Value> {
-    let trimmed = value.trim();
-    serde_json::from_str(trimmed)
-        .ok()
-        .or_else(|| context_object(trimmed).and_then(|json| serde_json::from_str(json).ok()))
-}
-
-fn context_object(value: &str) -> Option<&str> {
-    let start = value.find('{')?;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (offset, character) in value[start..].char_indices() {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => quoted = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(&value[start..=start + offset]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 fn non_empty_text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)?
@@ -458,25 +664,36 @@ fn non_empty_text(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let hex = bytes
-            .get(index + 1..index + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match (bytes[index], hex) {
-            (b'%', Some(byte)) => {
-                decoded.push(byte);
-                index += 3;
-            }
-            (byte, _) => {
-                decoded.push(byte);
-                index += 1;
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_other_endpoints_body_targets_self_mri_with_scope_all() {
+        let participant = MeetingParticipant {
+            mri: "8:orgid:user-123".to_owned(),
+            display_name: "Neverson".to_owned(),
+            endpoint_id: "ep-this-device".to_owned(),
+            participant_id: "part-1".to_owned(),
+            language_id: "pt-BR".to_owned(),
+        };
+        let callbacks = CallbackLinks::new("https://trouter.example/a1b2/", "call-99");
+        let body = remove_other_endpoints_body(&participant, &callbacks);
+        assert_eq!(body["participants"]["from"]["id"], "8:orgid:user-123");
+        assert_eq!(body["participants"]["from"]["endpointId"], "ep-this-device");
+        assert_eq!(body["participants"]["scope"], "all");
+        assert_eq!(
+            body["participants"]["toEndpoints"],
+            json!([{"id": "8:orgid:user-123", "endpointId": "ep-this-device"}])
+        );
+        let success_link = body["links"]["removeParticipantSuccess"]
+            .as_str()
+            .expect("success link");
+        let failure_link = body["links"]["removeParticipantFailure"]
+            .as_str()
+            .expect("failure link");
+        assert!(success_link.contains("callAgent/call-99/"));
+        assert!(success_link.ends_with("/conversation/removeParticipantSuccess/"));
+        assert!(failure_link.ends_with("/conversation/removeParticipantFailure/"));
     }
-    String::from_utf8_lossy(&decoded).into_owned()
 }

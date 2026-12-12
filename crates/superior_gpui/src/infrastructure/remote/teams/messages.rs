@@ -275,6 +275,7 @@ impl StartupData {
         })?;
         let status = response.status();
         if !status.is_success() {
+            self.auth.note_unrecovered_auth_status(status);
             return Err(graph_http_error(response, "compartilhar o arquivo").await);
         }
         Ok((status, response.json().await.unwrap_or(Value::Null)))
@@ -526,6 +527,7 @@ impl StartupData {
             })?;
         let status = response.status();
         if !status.is_success() {
+            self.auth.note_unrecovered_auth_status(status);
             let details = response.json::<Value>().await.ok();
             let code = details
                 .as_ref()

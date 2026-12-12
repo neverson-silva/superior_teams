@@ -114,6 +114,15 @@ pub(super) struct GraphUser {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct GraphDirectoryUser {
+    pub(super) id: String,
+    pub(super) display_name: Option<String>,
+    pub(super) mail: Option<String>,
+    pub(super) user_principal_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct GraphApplication {
     pub(super) id: Option<String>,
     pub(super) display_name: Option<String>,
@@ -161,6 +170,7 @@ pub(super) struct GraphMessage {
     pub(super) body: Option<GraphBody>,
     pub(super) message_type: Option<String>,
     pub(super) importance: Option<String>,
+    pub(super) event_detail: Option<Value>,
     pub(super) attachments: Option<Vec<Value>>,
     pub(super) mentions: Option<Vec<Value>>,
     #[serde(default)]

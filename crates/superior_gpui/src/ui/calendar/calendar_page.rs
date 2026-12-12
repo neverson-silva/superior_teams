@@ -141,6 +141,7 @@ pub enum CalendarIntent {
         date: NaiveDate,
         anchor_x: Pixels,
         anchor_y: Pixels,
+        sidebar_anchor: bool,
     },
     JoinEvent {
         event_id: String,
@@ -1194,6 +1195,7 @@ impl CalendarPage {
                             date,
                             anchor_x: event.position.x,
                             anchor_y: event.position.y,
+                            sidebar_anchor: event_sidebar_anchor,
                         },
                         cx,
                     );
@@ -2343,7 +2345,7 @@ impl Render for CalendarPage {
                         .id("calendar-new-split-button")
                         .relative()
                         .w(px(new_button_width))
-                        .h(px(25.))
+                        .h(px(32.))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -2986,6 +2988,7 @@ impl CalendarPage {
                             date,
                             anchor_x: event.position.x,
                             anchor_y: event.position.y,
+                            sidebar_anchor: true,
                         },
                         cx,
                     );
@@ -3175,6 +3178,7 @@ impl CalendarPage {
                             date,
                             anchor_x: event.position.x,
                             anchor_y: event.position.y,
+                            sidebar_anchor: true,
                         },
                         cx,
                     );
@@ -3302,6 +3306,7 @@ impl CalendarPage {
                             date,
                             anchor_x: event.position.x,
                             anchor_y: event.position.y,
+                            sidebar_anchor: true,
                         },
                         cx,
                     );

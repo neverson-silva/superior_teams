@@ -388,6 +388,65 @@ fn sidebar_activity_timestamp(value: &str) -> Option<String> {
         })
 }
 
+fn is_direct_chat_fallback_title(title: &str) -> bool {
+    let title = title.trim();
+    title == "⟪i18n:chat-list.directChat⟫"
+        || title.eq_ignore_ascii_case("Chat individual")
+        || title.eq_ignore_ascii_case("Individual chat")
+}
+
+fn usable_application_display_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()
+        && !value.eq_ignore_ascii_case("Microsoft Teams")
+        && !is_direct_chat_fallback_title(value))
+    .then(|| value.to_owned())
+}
+
+/// Recover the peer name for a direct bot chat when the fast catalog response
+/// supplied only the generic direct-chat title. Message history carries the
+/// stable application sender MRI and its display name even when the catalog
+/// omitted the bot from its participant roster.
+fn recover_direct_application_title(
+    connection: &Connection,
+    conversation: &mut Conversation,
+) -> Result<(), AppError> {
+    if conversation.chat_type != "oneOnOne" || !is_direct_chat_fallback_title(&conversation.title) {
+        return Ok(());
+    }
+    let participant_name = conversation
+        .avatar_members
+        .iter()
+        .find(|member| {
+            member.identity_kind()
+                == crate::domain::message::ConversationParticipantKind::Application
+        })
+        .and_then(|member| member.display_name.as_deref())
+        .and_then(usable_application_display_name);
+    let message_name = if participant_name.is_none() {
+        connection
+            .query_row(
+                "SELECT sender_name FROM messages
+                 WHERE chat_id=?1
+                   AND (lower(trim(sender_id)) LIKE '28:%' OR lower(trim(sender_id)) LIKE 'bot:%')
+                   AND trim(sender_name)!=''
+                   AND lower(trim(sender_name))!='microsoft teams'
+                   AND lower(trim(sender_name)) NOT IN ('chat individual','individual chat')
+                 ORDER BY created_at DESC,id DESC LIMIT 1",
+                [conversation.id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|name| usable_application_display_name(&name))
+    } else {
+        None
+    };
+    if let Some(name) = participant_name.or(message_name) {
+        conversation.title = name;
+    }
+    Ok(())
+}
+
 fn advance_sidebar_activity(
     connection: &Connection,
     chat_id: &str,
@@ -448,6 +507,7 @@ fn merge_conversation_preview(
     transaction: &Connection,
     conversation: &mut Conversation,
 ) -> Result<(), AppError> {
+    recover_direct_application_title(transaction, conversation)?;
     let latest_cached_is_non_moving_roster_event = transaction
         .query_row(
             "SELECT content_json FROM messages WHERE chat_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
@@ -740,6 +800,83 @@ mod qt_migration_tests {
             .expect("read FTS merge threshold");
 
         assert_eq!(threshold, 128);
+    }
+
+    #[tokio::test]
+    async fn direct_bot_chat_title_is_recovered_from_saved_message_identity() {
+        let path = temporary_database_path();
+        let database = Database::open(&path).await.expect("open bot-chat database");
+        let chat = Conversation {
+            id: "bot-chat".into(),
+            title: "⟪i18n:chat-list.directChat⟫".into(),
+            preview: String::new(),
+            last_message_at: None,
+            effective_activity_at: None,
+            catalog_order: Some(0),
+            is_active_meeting: None,
+            provider_hidden: None,
+            chat_type: "oneOnOne".into(),
+            is_unread: Some(false),
+            muted: false,
+            avatar_members: Vec::new(),
+            has_custom_avatar: false,
+            avatar_photo_metadata_known: true,
+            avatar_photo_ref: None,
+            activity_moves_chat: None,
+        };
+        database
+            .save_conversations(vec![chat.clone()])
+            .await
+            .expect("save direct conversation");
+        database
+            .save_graph_messages(vec![Message {
+                id: "bot-message".into(),
+                chat_id: chat.id.clone(),
+                sender_id: Some("28:app-fixture".into()),
+                sender_name: "Comunicados".into(),
+                body: "Aviso de teste".into(),
+                created_at: "2026-12-11T12:00:00Z".into(),
+                is_mine: false,
+                delivery_state: "sent".into(),
+                read_receipt_state: None,
+                is_important: false,
+                is_urgent: false,
+                reactions: Vec::new(),
+                content: MessageContent::default(),
+                modified_at: None,
+            }])
+            .await
+            .expect("save bot message");
+
+        let projected = database
+            .conversations_for_ids(vec![chat.id.clone()])
+            .await
+            .expect("project direct conversation");
+        assert_eq!(projected[0].title, "Comunicados");
+
+        // A later catalog refresh that still lacks the bot profile must retain
+        // the recovered name in the durable conversation row.
+        database
+            .save_conversations(vec![chat.clone()])
+            .await
+            .expect("refresh direct conversation");
+        let chat_id = chat.id.clone();
+        let persisted_title = database
+            .run(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT title FROM conversations WHERE id=?1",
+                        [chat_id.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(AppError::from)
+            })
+            .await
+            .expect("read persisted title");
+        assert_eq!(persisted_title, "Comunicados");
+
+        drop(database);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -1111,7 +1248,7 @@ mod qt_migration_tests {
             })
             .await
             .expect("read migrated schema version");
-        assert_eq!(schema_version, 4);
+        assert_eq!(schema_version, LOCAL_SCHEMA_VERSION);
         migrated
             .set_conversation_muted("chat-after-migration".into(), true)
             .await
@@ -1308,10 +1445,8 @@ mod qt_migration_tests {
 
     #[tokio::test]
     async fn unread_non_muted_chat_count_excludes_muted_hidden_channels_and_activity_feed() {
-        let path = std::env::temp_dir().join(format!(
-            "superior-unread-badge-{}.db",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("superior-unread-badge-{}.db", uuid::Uuid::new_v4()));
         let database = Database::open(&path).await.expect("open Turso database");
         database
             .save_current_user_id("account-1".into())
@@ -1450,10 +1585,8 @@ mod qt_migration_tests {
         use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
         use image::{ImageBuffer, ImageFormat, Rgba};
 
-        let path = std::env::temp_dir().join(format!(
-            "superior-avatar-disk-{}.db",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("superior-avatar-disk-{}.db", uuid::Uuid::new_v4()));
         let account_id = format!("disk-acct-{}", uuid::Uuid::new_v4());
         let database = Database::open(&path).await.expect("open Turso database");
         database

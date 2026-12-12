@@ -107,6 +107,16 @@ pub fn ui_issue_json(code: &str) -> String {
     serde_json::json!({"key": key}).to_string()
 }
 
+pub fn ui_issue_json_retryable(code: &str) -> String {
+    let issue = serde_json::from_str::<serde_json::Value>(&ui_issue_json(code))
+        .unwrap_or_else(|_| serde_json::json!({"key": "errors.generic"}));
+    let key = issue
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("errors.generic");
+    serde_json::json!({"key": key, "retryable": true}).to_string()
+}
+
 /// Group the remaining domain error codes under an appropriate localized UI
 /// message. Detailed code and diagnostics remain available in Rust logs.
 fn fallback_issue_key(code: &str) -> &'static str {

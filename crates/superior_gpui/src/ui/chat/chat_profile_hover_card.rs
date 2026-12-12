@@ -3,11 +3,11 @@ use crate::ui::{
     i18n::{Locale, tr, tr_args},
     theme::Theme,
 };
+use chrono::{DateTime, Datelike, Days, Local, NaiveTime, TimeZone, Utc};
 use gpui::{
     Context, FocusHandle, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Render, SharedString,
     Window, div, img, prelude::*, px, rgb,
 };
-use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -49,33 +49,66 @@ pub(crate) fn profile_schedule_labels(
 
     let last_seen = last_seen_at
         .filter(|timestamp| *timestamp <= now.timestamp_millis().max(0) as u64)
-        .filter(|_| matches!(presence, "away" | "be-right-back" | "offline" | "appear-offline" | "inactive" | "available-idle"))
+        .filter(|_| {
+            matches!(
+                presence,
+                "away"
+                    | "be-right-back"
+                    | "offline"
+                    | "appear-offline"
+                    | "inactive"
+                    | "available-idle"
+            )
+        })
         .map(|timestamp| last_seen_label(locale, now.timestamp_millis().max(0) as u64 - timestamp));
-    let busy_until = schedule
+    let available_at = schedule
         .and_then(|schedule| profile_busy_until(schedule, now))
-        .map(|timestamp| available_at_label(locale, timestamp, time_zone));
-    let summary = match (last_seen, busy_until) {
+        .map(|timestamp| DateTime::<Utc>::from_timestamp_millis(timestamp as i64))
+        .flatten()
+        .or_else(|| {
+            matches!(
+                presence,
+                "away" | "be-right-back" | "offline" | "appear-offline" | "inactive"
+            )
+            .then_some(now)
+        })
+        .and_then(|candidate| {
+            working_hours
+                .and_then(|hours| next_working_time(candidate, hours, time_zone))
+                .or(Some(candidate))
+        })
+        .filter(|available_at| *available_at > now)
+        .map(|available_at| {
+            available_at_label(
+                locale,
+                available_at.timestamp_millis().max(0) as u64,
+                time_zone,
+            )
+        });
+    let summary = match (last_seen, available_at) {
         (Some(last_seen), Some(available)) => format!("{last_seen} • {available}"),
         (Some(last_seen), None) => last_seen,
         (None, Some(available)) => available,
         (None, None) => String::new(),
     };
 
-    let working_hours_text = working_hours.and_then(|hours| {
-        let start = hours.get("startTime")?.as_str()?;
-        let end = hours.get("endTime")?.as_str()?;
-        let start = start.get(..5).unwrap_or(start);
-        let end = end.get(..5).unwrap_or(end);
-        Some(
-            tr_args(
-                locale,
-                "profile-hover.workingHours",
-                "Horário de trabalho: {start}–{end}",
-                [("start", start), ("end", end)],
+    let working_hours_text = working_hours
+        .and_then(|hours| {
+            let start = hours.get("startTime")?.as_str()?;
+            let end = hours.get("endTime")?.as_str()?;
+            let start = start.get(..5).unwrap_or(start);
+            let end = end.get(..5).unwrap_or(end);
+            Some(
+                tr_args(
+                    locale,
+                    "profile-hover.workingHours",
+                    "Horário de trabalho: {start}–{end}",
+                    [("start", start), ("end", end)],
+                )
+                .to_string(),
             )
-            .to_string(),
-        )
-    }).unwrap_or_default();
+        })
+        .unwrap_or_default();
 
     let local_time = time_zone
         .map(|zone| now.with_timezone(&zone).format("%H:%M").to_string())
@@ -99,7 +132,9 @@ fn profile_busy_until(schedule: &Value, now: DateTime<Utc>) -> Option<u64> {
         .filter(|item| {
             item.get("status")
                 .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status.to_ascii_lowercase().as_str(), "busy" | "oof"))
+                .is_some_and(|status| {
+                    matches!(status.to_ascii_lowercase().as_str(), "busy" | "oof")
+                })
         })
         .filter_map(|item| {
             let start = schedule_instant(item.get("startsAt")?.as_str()?)?;
@@ -124,6 +159,71 @@ fn schedule_instant(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|date| date.with_timezone(&Utc))
+}
+
+fn next_working_time(
+    candidate: DateTime<Utc>,
+    working_hours: &Value,
+    time_zone: Option<chrono_tz::Tz>,
+) -> Option<DateTime<Utc>> {
+    let time_zone = time_zone?;
+    let start = parse_work_time(working_hours.get("startTime")?.as_str()?)?;
+    let end = parse_work_time(working_hours.get("endTime")?.as_str()?)?;
+    if end <= start {
+        return None;
+    }
+    let work_days = working_hours
+        .get("daysOfWeek")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|day| day.to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    if work_days.is_empty() {
+        return None;
+    }
+    let local_candidate = candidate.with_timezone(&time_zone);
+    let current_date = local_candidate.date_naive();
+    for offset in 0..14 {
+        let date = current_date.checked_add_days(Days::new(offset))?;
+        let day_name = match date.weekday() {
+            chrono::Weekday::Mon => "monday",
+            chrono::Weekday::Tue => "tuesday",
+            chrono::Weekday::Wed => "wednesday",
+            chrono::Weekday::Thu => "thursday",
+            chrono::Weekday::Fri => "friday",
+            chrono::Weekday::Sat => "saturday",
+            chrono::Weekday::Sun => "sunday",
+        };
+        if !work_days.iter().any(|day| day == day_name) {
+            continue;
+        }
+        let local_start = date.and_time(start);
+        let local_end = date.and_time(end);
+        if offset == 0 {
+            let local_now = local_candidate.naive_local();
+            if local_now < local_start {
+                return time_zone
+                    .from_local_datetime(&local_start)
+                    .earliest()
+                    .map(|value| value.with_timezone(&Utc));
+            }
+            if local_now < local_end {
+                return Some(candidate);
+            }
+            continue;
+        }
+        if let Some(start) = time_zone.from_local_datetime(&local_start).earliest() {
+            return Some(start.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+fn parse_work_time(value: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(value, "%H:%M:%S%.f")
+        .or_else(|_| NaiveTime::parse_from_str(value, "%H:%M"))
+        .ok()
 }
 
 fn last_seen_label(locale: Locale, elapsed_ms: u64) -> String {
@@ -810,7 +910,7 @@ fn presence_detail(
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(10.))
                 .px(px(10.))
                 .py(px(8.))
@@ -869,21 +969,23 @@ fn presence_detail(
                         ),
                 ),
         )
-        .when(!local_time.is_empty(), |element| element.child(div().h(px(1.)).bg(rgb(theme.line))).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(9.))
-                .child(fluent_icon("ClockRegular", icon_tone(theme), 16.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(theme.text))
-                        .child(local_time),
-                ),
-        ))
+        .when(!local_time.is_empty(), |element| {
+            element.child(div().h(px(1.)).bg(rgb(theme.line))).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .py(px(9.))
+                    .child(fluent_icon("ClockRegular", icon_tone(theme), 16.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.text))
+                            .child(local_time),
+                    ),
+            )
+        })
 }
 
 fn quick_message_input(

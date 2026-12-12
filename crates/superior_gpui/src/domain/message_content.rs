@@ -14,7 +14,7 @@ pub struct MessageContent {
     /// This is optional so existing `content_json` rows remain compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_event: Option<Value>,
-    /// ChatSvc can omit the Graph attachment for bot and announcement cards.
+    /// ChatSvc can omit the rich-card attachment for bot and announcement messages.
     /// Keep those messages eligible for recovery on later refreshes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub card_attachment_pending: bool,
@@ -162,7 +162,7 @@ impl MessageContent {
     /// ChatSvc can flatten announcement cards into an adjacent duplicate of
     /// their text while omitting the attachment that carries the card layout.
     /// This identifies that shape so the remote adapter can recover the
-    /// structured attachment through Graph before treating the page as fresh.
+    /// structured attachment through the provider's detail route before treating the page as fresh.
     pub fn needs_card_attachment_recovery(&self, body: &str) -> bool {
         if self.attachments.iter().any(is_teams_card_attachment)
             || self
@@ -318,6 +318,16 @@ impl MessageContent {
     /// Structured content wins over the provider's flattened body so quotes
     /// and attachment summaries are not replaced by quoted or raw body text.
     pub fn sidebar_preview_body(&self, body: &str) -> String {
+        let event_type = self
+            .meeting_event
+            .as_ref()
+            .and_then(|event| event.pointer("/detail/@odata.type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if event_type.ends_with("callEndedEventMessageDetail") {
+            return crate::domain::message::MEETING_ENDED_LABEL.to_owned();
+        }
+
         let content_preview = self.preview();
         let preview = if !content_preview.trim().is_empty() {
             content_preview

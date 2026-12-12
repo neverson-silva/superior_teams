@@ -475,7 +475,10 @@ impl AppRoot {
         policy.configure_window_options(&mut options);
         WindowRole::LoginBrowser.configure_options(&mut options);
         options.is_resizable = false;
-        let owner = self.authentication_window.map(Into::into);
+        let owner: Option<gpui::AnyWindowHandle> = self
+            .authentication_window
+            .map(Into::into)
+            .or_else(|| self.main_window.map(Into::into));
 
         self.cancel_window_open(WindowRole::LoginBrowser);
         self.open_tracked_window(

@@ -276,17 +276,57 @@ impl Database {
                 .with_timezone(&chrono::Utc)
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let mut stmt = connection.prepare(
-                "SELECT data_json FROM calendar_delta_events
-                 WHERE account_id=?1 AND starts_at < ?3 AND ends_at > ?2
-                 ORDER BY starts_at ASC, event_id ASC",
+                "SELECT event.data_json,
+                        (SELECT json_extract(cached_event.value,'$.title')
+                         FROM calendar_search_entries AS entries
+                         JOIN calendar_range_cache AS cache
+                           ON cache.account_id=entries.account_id
+                          AND cache.starts_at=entries.range_start
+                          AND cache.ends_at=entries.range_end,
+                              json_each(CASE WHEN json_valid(cache.data_json) THEN cache.data_json ELSE '{}' END,'$.events') AS cached_event
+                         WHERE entries.account_id=event.account_id
+                           AND entries.event_id=event.event_id
+                           AND trim(entries.title)<>''
+                           AND entries.title<>?4
+                           AND json_extract(cached_event.value,'$.id')=event.event_id
+                           AND trim(COALESCE(json_extract(cached_event.value,'$.title'),''))<>''
+                           AND json_extract(cached_event.value,'$.title')<>?4
+                           AND lower(COALESCE(json_extract(cached_event.value,'$.sensitivity'),'normal')) NOT IN ('private','confidential')
+                         ORDER BY cache.saved_at DESC
+                         LIMIT 1)
+                 FROM calendar_delta_events AS event
+                 WHERE event.account_id=?1 AND event.starts_at < ?3 AND event.ends_at > ?2
+                 ORDER BY event.starts_at ASC, event.event_id ASC",
             )?;
-            let events = stmt
-                .query_map(params![account_id, req_start_utc, req_end_utc], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .flatten()
-                .filter_map(|json| serde_json::from_str::<CalendarEvent>(&json).ok())
-                .collect::<Vec<_>>();
+            let rows = stmt.query_map(
+                params![
+                    account_id,
+                    req_start_utc,
+                    req_end_utc,
+                    crate::domain::calendar::UNTITLED_CALENDAR_EVENT_TITLE_MARKER,
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?;
+            let mut events = Vec::new();
+            for row in rows {
+                let (json, cached_title) = row?;
+                let Ok(mut event) = serde_json::from_str::<CalendarEvent>(&json) else {
+                    continue;
+                };
+                if crate::domain::calendar::calendar_event_title_needs_fallback(&event.title)
+                    && !matches!(
+                        event.sensitivity.to_ascii_lowercase().as_str(),
+                        "private" | "confidential"
+                    )
+                {
+                    if let Some(title) = cached_title.filter(|title| {
+                        !crate::domain::calendar::calendar_event_title_needs_fallback(title)
+                    }) {
+                        event.title = title;
+                    }
+                }
+                events.push(event);
+            }
             Ok(Some(CalendarRange {
                 events,
                 truncated: false,

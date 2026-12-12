@@ -242,6 +242,16 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
+    pub(super) fn has_application_sender(&self) -> bool {
+        let sender_id = self.sender_id.trim();
+        sender_id
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("28:"))
+            || sender_id
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bot:"))
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.id.capacity()
@@ -521,6 +531,25 @@ mod chat_message_preview_tests {
             message.sidebar_preview(),
             "⟪i18n:chat-preview.you⟫: reply fixture text"
         );
+    }
+
+    #[test]
+    fn application_sender_ids_are_marked_for_rich_message_surface() {
+        assert!(ChatMessage {
+            sender_id: "28:application-id".into(),
+            ..Default::default()
+        }
+        .has_application_sender());
+        assert!(ChatMessage {
+            sender_id: "bot:application-id".into(),
+            ..Default::default()
+        }
+        .has_application_sender());
+        assert!(!ChatMessage {
+            sender_id: "8:orgid:human-id".into(),
+            ..Default::default()
+        }
+        .has_application_sender());
     }
 }
 
@@ -2571,9 +2600,19 @@ impl ChatView {
                 continue;
             }
             let last_seen_at = lookup_last_seen(&chat.profile_id);
-            let data = self.avatar_data.entry(chat.chat_id.clone()).or_default();
-            if data.last_seen_at != last_seen_at {
-                data.last_seen_at = last_seen_at;
+            if let Some(data) = self.avatar_data.get_mut(&chat.chat_id) {
+                if data.last_seen_at != last_seen_at {
+                    data.last_seen_at = last_seen_at;
+                    changed += 1;
+                }
+            } else if let Some(last_seen_at) = last_seen_at {
+                self.avatar_data.insert(
+                    chat.chat_id.clone(),
+                    ChatAvatarData {
+                        last_seen_at: Some(last_seen_at),
+                        ..ChatAvatarData::default()
+                    },
+                );
                 changed += 1;
             }
         }
@@ -2594,6 +2633,12 @@ impl ChatView {
             return;
         }
         self.profile_hover_requests.remove(&user_id);
+        if details.get("issue").is_some() {
+            // A failed profile or schedule request must not occupy the
+            // successful-details cache; reopening the card can retry it.
+            cx.notify();
+            return;
+        }
         let now = unix_now_ms();
         if self.profile_hover_details.len() >= 64
             && !self.profile_hover_details.contains_key(&user_id)
@@ -3106,14 +3151,15 @@ impl ChatView {
         if !self.showing_message_context
             && let Some(latest) = self.messages.last()
         {
-            if latest.mine
+            let latest_preview = latest.sidebar_preview();
+            if (latest.mine || latest_preview == crate::domain::message::MEETING_ENDED_LABEL)
                 && let Some(conversation) = self
                     .conversation_catalog
                     .iter_mut()
                     .find(|conversation| conversation.chat_id == chat_id)
             {
                 let conversation = Arc::make_mut(conversation);
-                conversation.preview = latest.sidebar_preview();
+                conversation.preview = latest_preview;
                 conversation.time = latest.time.clone();
                 if !latest.created_at.is_empty() {
                     conversation.effective_activity_at = latest.created_at.clone();
@@ -6402,7 +6448,7 @@ impl ChatView {
                     chat.group,
                     chat.muted,
                     chat.meeting,
-                    chat.active_meeting,
+                    chat.active_meeting || self.live_meetings.contains_key(&chat.chat_id),
                     chat.draft,
                     &typing_preview,
                     &avatar_members,
@@ -7187,9 +7233,17 @@ impl ChatView {
             .items_center()
             .h(px(chat_layout::HEADER_HEIGHT))
             .flex_none()
+            .bg(rgb(if chat.meeting {
+                theme.meeting_chat_header_background()
+            } else {
+                theme.color_rgb("surface1")
+            }))
             .pl(px(12.))
             .pr(px(16.))
             .gap(px(12.))
+            .when(chat.meeting, |header| {
+                header.border_t_1().border_color(rgb(theme.line))
+            })
             .child(header_avatar)
             .child(
                 div()
@@ -10519,48 +10573,74 @@ impl ChatView {
             .conversations
             .iter()
             .find(|chat| chat.chat_id == target_id);
-        let target_title = target.map(|chat| chat.title.clone()).unwrap_or_default();
         let unread = target.is_some_and(|chat| !chat.unread.is_empty());
         let muted = target.is_some_and(|chat| chat.muted);
         let (anchor_x, anchor_y) = self.context_menu_position;
         let viewport = window.bounds().size;
-        let x = anchor_x.clamp(8., (viewport.width / px(1.) - 302.).max(8.));
-        let expected_height = if self.context_menu_from_header {
-            300.
+        let viewport_width = viewport.width / px(1.);
+        let viewport_height = viewport.height / px(1.);
+        let rail_width = if viewport_width < 900. { 56. } else { 66. };
+        let available_sidebar_width = (viewport_width - rail_width - 12.).max(0.);
+        let menu_width = if self.context_menu_from_header {
+            286_f32.min((viewport_width - 16.).max(180.))
         } else {
-            410.
+            280_f32
+                .min(available_sidebar_width)
+                .min((viewport_width - 16.).max(180.))
+                .max(180.)
         };
-        let y = anchor_y.clamp(8., (viewport.height / px(1.) - expected_height).max(8.));
+        let x = if self.context_menu_from_header {
+            anchor_x.clamp(8., (viewport_width - menu_width - 8.).max(8.))
+        } else {
+            (rail_width + 4.).clamp(8., (viewport_width - menu_width - 8.).max(8.))
+        };
+        let expected_height = if self.context_menu_from_header {
+            320.
+        } else {
+            380.
+        };
+        let y = anchor_y.clamp(8., (viewport_height - expected_height - 8.).max(8.));
+        let max_menu_height = (viewport_height - 16.).max(180.);
         let rows = if self.context_menu_from_header {
             vec![
                 (
                     "open-window",
-                    "↗",
+                    "WindowNew20Regular",
                     tr(l, "chat-context.openWindow", "Abrir em uma nova janela"),
+                    false,
                     false,
                 ),
                 (
                     "members",
-                    "♙",
+                    "PeopleTeamRegular",
                     tr(l, "chat-list.participants", "Participantes"),
+                    false,
                     false,
                 ),
                 (
                     "search",
-                    "⌕",
+                    "SearchRegular",
                     tr(l, "chat-list.searchConversation", "Buscar nesta conversa"),
                     false,
+                    false,
                 ),
-                ("apps", "▦", tr(l, "chat-list.apps", "Apps"), false),
+                (
+                    "apps",
+                    "Apps16Regular",
+                    tr(l, "chat-list.apps", "Apps"),
+                    false,
+                    false,
+                ),
                 (
                     "calendar",
-                    "▦",
+                    "CalendarMonthRegular",
                     tr(l, "meeting.openCalendar", "Abrir calendário"),
+                    false,
                     false,
                 ),
                 (
                     "calls",
-                    "☎",
+                    "CallRegular",
                     tr(
                         l,
                         if self.calls_open {
@@ -10575,11 +10655,13 @@ impl ChatView {
                         },
                     ),
                     false,
+                    false,
                 ),
                 (
                     "pinned",
-                    "⌖",
+                    "PinRegular",
                     tr(l, "message-dialog.pinnedTitle", "Mensagens fixadas"),
+                    false,
                     false,
                 ),
             ]
@@ -10587,13 +10669,18 @@ impl ChatView {
             vec![
                 (
                     "open-window",
-                    "↗",
+                    "WindowNew20Regular",
                     tr(l, "chat-context.openWindow", "Abrir em uma nova janela"),
+                    false,
                     false,
                 ),
                 (
                     if unread { "read" } else { "unread" },
-                    "✉",
+                    if unread {
+                        "MailReadRegular"
+                    } else {
+                        "MailUnread20Regular"
+                    },
                     tr(
                         l,
                         if unread {
@@ -10608,10 +10695,22 @@ impl ChatView {
                         },
                     ),
                     false,
+                    true,
+                ),
+                (
+                    "move",
+                    "Star20Regular",
+                    tr(l, "chat-context.moveToSection", "Mover para a seção"),
+                    false,
+                    false,
                 ),
                 (
                     "mute",
-                    if muted { "◉" } else { "◌" },
+                    if muted {
+                        "AlertRegular"
+                    } else {
+                        "AlertOff20Regular"
+                    },
                     tr(
                         l,
                         if muted {
@@ -10626,217 +10725,247 @@ impl ChatView {
                         },
                     ),
                     false,
-                ),
-                (
-                    "move",
-                    "☆",
-                    tr(l, "chat-context.moveToSection", "Mover para a seção"),
                     false,
                 ),
                 (
                     "apps",
-                    "▦",
+                    "Apps16Regular",
                     tr(l, "chat-context.manageApps", "Gerenciar aplicativos"),
+                    false,
                     false,
                 ),
                 (
                     "workflows",
-                    "↝",
+                    "Flow20Regular",
                     tr(l, "chat-context.workflows", "Definir fluxos de trabalho"),
+                    false,
                     false,
                 ),
                 (
                     "copy-link",
-                    "↗",
+                    "Link20Regular",
                     tr(l, "chat-context.copyLink", "Copiar link"),
+                    false,
                     false,
                 ),
                 (
-                    "remove",
-                    "⌫",
-                    tr(
-                        l,
-                        "chat-context.removeHistory",
-                        "Remover histórico de chats",
-                    ),
+                    "hide",
+                    "EyeOff20Regular",
+                    tr(l, "chat-context.hide", "Ocultar"),
+                    false,
                     true,
                 ),
-                ("hide", "◉", tr(l, "chat-context.hide", "Ocultar"), false),
+                (
+                    "report",
+                    "FlagRegular",
+                    tr(l, "chat-context.reportConcern", "Denunciar uma preocupação"),
+                    false,
+                    true,
+                ),
             ]
         };
-        let items = rows.into_iter().map(|(id, icon, label, danger)| {
-            div()
-                .id(SharedString::from(format!("conversation-menu-{id}")))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(9.))
-                .py(px(8.))
-                .rounded(px(4.))
-                .hover(|s| s.bg(rgb(t.surface)))
-                .text_size(px(11.))
-                .text_color(rgb(if danger { t.danger } else { t.text }))
-                .child(
+        let items = rows
+            .into_iter()
+            .flat_map(|(id, icon, label, danger, divider_before)| {
+                let separator = divider_before.then(|| {
                     div()
-                        .w(px(18.))
-                        .flex()
-                        .justify_center()
-                        .text_size(px(14.))
-                        .text_color(rgb(if danger { t.danger } else { t.muted }))
-                        .child(icon),
-                )
-                .child(div().flex_1().child(label))
-                .on_click(cx.listener(move |this, _, window, cx| match id {
-                    "open-window" => {
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            let title = this
-                                .conversations
-                                .iter()
-                                .find(|chat| chat.chat_id == chat_id)
-                                .map(|chat| chat.title.clone())
-                                .unwrap_or_default();
-                            this.emit(ChatAction::OpenDetachedChat { chat_id, title });
+                        .mx(px(2.))
+                        .my(px(6.))
+                        .h(px(1.))
+                        .bg(rgb(0x454545))
+                        .into_any_element()
+                });
+                let item = div()
+                    .id(SharedString::from(format!("conversation-menu-{id}")))
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(36.))
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(rgb(0x383838)))
+                    .text_size(px(13.))
+                    .text_color(rgb(if danger { t.danger } else { 0xd6d6d6 }))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::ui::assets::fluent_icon(icon, "muted", 17.)),
+                    )
+                    .child(div().flex_1().child(label))
+                    .when(id == "move", |row| {
+                        row.child(crate::ui::assets::fluent_icon(
+                            "ChevronRight20Regular",
+                            "muted",
+                            16.,
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| match id {
+                        "open-window" => {
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                let title = this
+                                    .conversations
+                                    .iter()
+                                    .find(|chat| chat.chat_id == chat_id)
+                                    .map(|chat| chat.title.clone())
+                                    .unwrap_or_default();
+                                this.emit(ChatAction::OpenDetachedChat { chat_id, title });
+                            }
+                            this.context_menu_open = false;
+                            cx.notify();
                         }
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "search" => {
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            if let Some(index) = this
-                                .conversations
-                                .iter()
-                                .position(|chat| chat.chat_id == chat_id)
-                            {
-                                if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
-                                    this.choose_chat(index, cx);
+                        "search" => {
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                if let Some(index) = this
+                                    .conversations
+                                    .iter()
+                                    .position(|chat| chat.chat_id == chat_id)
+                                {
+                                    if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                                        this.choose_chat(index, cx);
+                                    }
                                 }
                             }
+                            this.open_conversation_search(window, cx);
+                            this.context_menu_open = false;
                         }
-                        this.open_conversation_search(window, cx);
-                        this.context_menu_open = false;
-                    }
-                    "members" => {
-                        this.members_open = true;
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            this.emit(ChatAction::OpenMembers { chat_id });
+                        "members" => {
+                            this.members_open = true;
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                this.emit(ChatAction::OpenMembers { chat_id });
+                            }
+                            this.context_menu_open = false;
+                            cx.notify();
                         }
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "calendar" => {
-                        this.emit(ChatAction::OpenCalendar);
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "calls" => {
-                        this.toggle_calls(cx);
-                        this.context_menu_open = false;
-                    }
-                    "pinned" => {
-                        this.pinned_messages_open = true;
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "read" => this.update_context_unread(false, cx),
-                    "unread" => this.update_context_unread(true, cx),
-                    "mute" => this.toggle_context_mute(cx),
-                    "move" => {
-                        this.move_section_open = true;
-                        this.move_section_target_id = this
-                            .sections
-                            .first()
-                            .map(|section| section.section_id.clone());
-                        this.move_section_new_section_open = false;
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "apps" => {
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            if let Some(index) = this
-                                .conversations
-                                .iter()
-                                .position(|chat| chat.chat_id == chat_id)
-                            {
-                                if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
-                                    this.choose_chat(index, cx);
+                        "calendar" => {
+                            this.emit(ChatAction::OpenCalendar);
+                            this.context_menu_open = false;
+                            cx.notify();
+                        }
+                        "calls" => {
+                            this.toggle_calls(cx);
+                            this.context_menu_open = false;
+                        }
+                        "pinned" => {
+                            this.pinned_messages_open = true;
+                            this.context_menu_open = false;
+                            cx.notify();
+                        }
+                        "read" => this.update_context_unread(false, cx),
+                        "unread" => this.update_context_unread(true, cx),
+                        "mute" => this.toggle_context_mute(cx),
+                        "move" => {
+                            this.move_section_open = true;
+                            this.move_section_target_id = this
+                                .sections
+                                .first()
+                                .map(|section| section.section_id.clone());
+                            this.move_section_new_section_open = false;
+                            this.context_menu_open = false;
+                            cx.notify();
+                        }
+                        "apps" => {
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                if let Some(index) = this
+                                    .conversations
+                                    .iter()
+                                    .position(|chat| chat.chat_id == chat_id)
+                                {
+                                    if this.selected_chat_id.as_deref() != Some(chat_id.as_str()) {
+                                        this.choose_chat(index, cx);
+                                    }
                                 }
                             }
+                            this.selected_tab = "apps".into();
+                            this.emit(ChatAction::OpenConversationTab { tab: "apps".into() });
+                            this.context_menu_open = false;
+                            cx.notify();
                         }
-                        this.selected_tab = "apps".into();
-                        this.emit(ChatAction::OpenConversationTab { tab: "apps".into() });
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "workflows" => {
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            this.emit(ChatAction::OpenWorkflows { chat_id });
+                        "workflows" => {
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                this.emit(ChatAction::OpenWorkflows { chat_id });
+                            }
+                            this.notice = Some(
+                                tr(
+                                    this.locale,
+                                    "chat-context.workflows",
+                                    "Definir fluxos de trabalho",
+                                )
+                                .to_string(),
+                            );
+                            this.context_menu_open = false;
+                            cx.notify();
                         }
-                        this.notice = Some(
-                            tr(
-                                this.locale,
-                                "chat-context.workflows",
-                                "Definir fluxos de trabalho",
-                            )
-                            .to_string(),
-                        );
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "copy-link" => {
-                        if let Some(chat_id) = this.context_menu_chat_id.clone() {
-                            this.emit(ChatAction::CopyChatLink { chat_id });
+                        "copy-link" => {
+                            if let Some(chat_id) = this.context_menu_chat_id.clone() {
+                                this.emit(ChatAction::CopyChatLink { chat_id });
+                            }
+                            this.notice = Some(
+                                tr(this.locale, "chat-context.copyLink", "Copiar link").to_string(),
+                            );
+                            this.context_menu_open = false;
+                            cx.notify();
                         }
-                        this.notice = Some(
-                            tr(this.locale, "chat-context.copyLink", "Copiar link").to_string(),
-                        );
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    "remove" => {
-                        this.remove_history_chat_id = this.context_menu_chat_id.clone();
-                        this.remove_history_confirm_open = true;
-                        this.context_menu_open = false;
-                        cx.notify();
-                    }
-                    _ => this.hide_context_chat(cx),
-                }))
-        });
+                        "report" => {
+                            this.notice = Some(
+                                match this.locale {
+                                    Locale::PtBr | Locale::System => {
+                                        "A denúncia desta conversa ainda não está disponível no SuperiorTeams."
+                                    }
+                                    Locale::EnUs => {
+                                        "Reporting this conversation is not available in SuperiorTeams yet."
+                                    }
+                                    Locale::Es => {
+                                        "La denuncia de esta conversación aún no está disponible en SuperiorTeams."
+                                    }
+                                    Locale::Fr => {
+                                        "Le signalement de cette conversation n’est pas encore disponible dans SuperiorTeams."
+                                    }
+                                }
+                                .to_owned(),
+                            );
+                            this.context_menu_open = false;
+                            cx.notify();
+                        }
+                        _ => this.hide_context_chat(cx),
+                    }))
+                    .into_any_element();
+                separator.into_iter().chain(std::iter::once(item))
+            })
+            .collect::<Vec<_>>();
         let title = div()
-            .px(px(8.))
-            .py(px(6.))
-            .text_size(px(10.))
-            .text_color(rgb(t.muted))
-            .child(if self.context_menu_from_header {
-                tr(
-                    l,
-                    "chat-screen-labels.conversationActions",
-                    "Ações da conversa",
-                )
-            } else {
-                let chat_title = if target_title.is_empty() {
-                    self.selected_chat_title().to_owned()
-                } else {
-                    target_title
-                };
-                tr(l, "chat-context.actionsFor", "Ações para {name}")
-                    .to_string()
-                    .replace("{name}", &chat_title)
-                    .into()
-            });
+            .px(px(10.))
+            .py(px(8.))
+            .text_size(px(13.))
+            .text_color(rgb(0xd6d6d6))
+            .child(tr(
+                l,
+                "chat-screen-labels.conversationActions",
+                "Ações da conversa",
+            ));
         let menu = div()
             .id("chat-context-menu")
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(286.))
+            .w(px(menu_width))
+            .max_h(px(max_menu_height))
+            .overflow_y_scroll()
             .p(px(6.))
-            .rounded(px(7.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(rgb(t.line))
-            .bg(rgb(t.surface2))
+            .border_color(rgb(0x3b3b3b))
+            .bg(rgb(0x292929))
             .shadow_lg()
-            .child(title)
-            .child(div().mx(px(8.)).h(px(1.)).bg(rgb(t.line)))
+            .when(self.context_menu_from_header, |menu| {
+                menu.child(title)
+                    .child(div().mx(px(8.)).h(px(1.)).bg(rgb(0x454545)))
+            })
             .children(items);
         div()
             .id("chat-context-menu-overlay")

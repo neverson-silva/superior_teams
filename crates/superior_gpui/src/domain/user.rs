@@ -9,7 +9,7 @@ pub struct CurrentUserProfile {
     pub user_principal_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryPerson {
     pub id: String,
