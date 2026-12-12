@@ -219,6 +219,71 @@ pub fn participant_admission_state(participant: &Value) -> Option<bool> {
     explicit_not_waiting.then_some(false)
 }
 
+/// Resolve an explicit participant mute state from the roster shapes used by
+/// Teams. The signaling adapter may put the state on the participant, an
+/// endpoint, or an audio media stream; absence remains unknown.
+pub fn participant_microphone_muted(participant: &Value) -> Option<bool> {
+    let endpoints = match participant.get("endpoints") {
+        Some(Value::Object(endpoints)) => endpoints.values().collect::<Vec<_>>(),
+        Some(Value::Array(endpoints)) => endpoints.iter().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let endpoint_states = endpoints
+        .into_iter()
+        .filter_map(endpoint_microphone_muted)
+        .collect::<Vec<_>>();
+
+    if endpoint_states.contains(&false) {
+        Some(false)
+    } else if endpoint_states.contains(&true) {
+        Some(true)
+    } else {
+        participant
+            .get("isMuted")
+            .and_then(Value::as_bool)
+            .or_else(|| participant.get("muted").and_then(Value::as_bool))
+    }
+}
+
+fn endpoint_microphone_muted(endpoint: &Value) -> Option<bool> {
+    let endpoint_states = [
+        endpoint.get("isMuted").and_then(Value::as_bool),
+        endpoint
+            .pointer("/endpointState/state/isMuted")
+            .and_then(Value::as_bool),
+        endpoint
+            .pointer("/endpointMetadata/isMicrophoneOn")
+            .and_then(Value::as_bool)
+            .map(|microphone_on| !microphone_on),
+    ];
+    let streams = endpoint
+        .pointer("/call/mediaStreams")
+        .or_else(|| endpoint.get("mediaStreams"))
+        .and_then(Value::as_array);
+    let server_muted = streams.into_iter().flatten().filter_map(|stream| {
+        let kind = stream.get("type").and_then(Value::as_str)?;
+        matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "audio" | "audio-teleconferencing"
+        )
+        .then(|| stream.get("serverMuted").and_then(Value::as_bool))
+        .flatten()
+    });
+    let has_server_mute = server_muted.into_iter().any(|muted| muted);
+    let has_explicit_mute = endpoint_states.contains(&Some(true));
+    let has_explicit_unmute = endpoint_states.contains(&Some(false));
+
+    if has_server_mute || has_explicit_mute {
+        Some(true)
+    } else if has_explicit_unmute {
+        Some(false)
+    } else {
+        // `serverMuted == false` only rules out a server-enforced mute. It
+        // does not prove that the participant has opened their microphone.
+        None
+    }
+}
+
 pub fn participant_has_left(participant: &Value) -> bool {
     if participant.is_null() {
         return true;
@@ -242,6 +307,54 @@ impl Conversation {
             .map(String::as_str)
             .ok_or_else(|| MeetingProtocolError::new(format!("conversation has no '{name}' link")))
     }
+}
+
+/// Finds the current server-side media-control URL in signaling envelopes.
+/// Teams can place mixer links at the response root or beside a nested media
+/// answer, so walk a bounded number of protocol objects and prefer the newer
+/// `applyChannelParameters` name over its compatibility alias.
+pub fn media_control_link(body: &Value) -> Option<String> {
+    fn link(value: &Value) -> Option<String> {
+        value
+            .as_str()
+            .or_else(|| value.get("href").and_then(Value::as_str))
+            .or_else(|| value.get("url").and_then(Value::as_str))
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn collect(value: &Value, depth: usize, current: &mut Option<String>, legacy: &mut Option<String>) {
+        if depth > 8 {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::Object(links)) = map.get("links") {
+                    for (name, value) in links {
+                        if name.eq_ignore_ascii_case("applyChannelParameters") {
+                            *current = link(value);
+                        } else if name.eq_ignore_ascii_case("controlVideoStreaming") {
+                            *legacy = link(value);
+                        }
+                    }
+                }
+                for child in map.values() {
+                    collect(child, depth + 1, current, legacy);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    collect(child, depth + 1, current, legacy);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut current = None;
+    let mut legacy = None;
+    collect(body, 0, &mut current, &mut legacy);
+    current.or(legacy)
 }
 
 /// Callback routes hosted by the current Teams Trouter session.
@@ -497,6 +610,27 @@ pub fn remove_other_endpoints_body(from: &MeetingParticipant, callbacks: &Callba
     })
 }
 
+/// Body used by the organizer to deny one participant waiting in the lobby.
+/// This is the same `removeParticipant` call used by the Rust Teams client;
+/// it targets the waiting participant, rather than the organizer's endpoints.
+pub fn deny_lobby_participant_body(
+    from: &MeetingParticipant,
+    participant_id: &str,
+    display_name: &str,
+    callbacks: &CallbackLinks,
+) -> Value {
+    json!({
+        "participants": {
+            "from": from.wire(),
+            "to": [{"id": participant_id, "displayName": display_name}],
+        },
+        "links": {
+            "removeParticipantSuccess": callbacks.conversation("removeParticipantSuccess"),
+            "removeParticipantFailure": callbacks.conversation("removeParticipantFailure"),
+        },
+    })
+}
+
 /// Parse the common conversation envelope returned by epconv and join.
 pub fn conversation_from(body: &Value) -> Result<Conversation> {
     let controller = body["conversationController"]
@@ -669,6 +803,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn media_control_link_reads_nested_mixer_links_and_prefers_current_name() {
+        let body = json!({
+            "callAcceptance": {"links": {
+                "controlVideoStreaming": "https://teams.example/legacy",
+                "applyChannelParameters": {"href": "https://teams.example/current"}
+            }}
+        });
+        assert_eq!(
+            media_control_link(&body).as_deref(),
+            Some("https://teams.example/current")
+        );
+    }
+
+    #[test]
+    fn media_control_link_falls_back_to_control_video_streaming() {
+        let body = json!({
+            "mediaAnswer": {"links": {
+                "controlVideoStreaming": "https://teams.example/control"
+            }}
+        });
+        assert_eq!(
+            media_control_link(&body).as_deref(),
+            Some("https://teams.example/control")
+        );
+        assert_eq!(media_control_link(&json!({})), None);
+    }
+
+    #[test]
+    fn participant_microphone_muted_reads_roster_endpoint_states() {
+        assert_eq!(
+            participant_microphone_muted(&json!({"isMuted": true})),
+            Some(true)
+        );
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "endpoints": {
+                    "ep": {"endpointState": {"state": {"isMuted": true}}}
+                }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "endpoints": {
+                    "ep": {"endpointMetadata": {"isMicrophoneOn": false}}
+                }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "endpoints": {
+                    "ep": {"call": {"mediaStreams": [
+                        {"type": "video", "serverMuted": true},
+                        {"type": "audio", "serverMuted": true}
+                    ]}}
+                }
+            })),
+            Some(true)
+        );
+        assert_eq!(participant_microphone_muted(&json!({})), None);
+    }
+
+    #[test]
+    fn any_open_endpoint_keeps_aggregate_microphone_open() {
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "endpoints": {
+                    "muted-device": {"endpointState": {"state": {"isMuted": true}}},
+                    "open-device": {"endpointState": {"state": {"isMuted": false}}}
+                }
+            })),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn endpoint_mute_state_overrides_conflicting_participant_fallback() {
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "isMuted": false,
+                "endpoints": {
+                    "ep": {
+                        "endpointState": {"state": {"isMuted": true}},
+                        "call": {"mediaStreams": [{"type": "audio", "serverMuted": false}]}
+                    }
+                }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "isMuted": true,
+                "endpoints": {
+                    "ep": {
+                        "endpointState": {"state": {"isMuted": false}},
+                        "call": {"mediaStreams": [{"type": "audio", "serverMuted": false}]}
+                    }
+                }
+            })),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn server_mute_wins_conflicts_with_endpoint_open_state() {
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "isMuted": false,
+                "endpoints": {
+                    "ep": {
+                        "isMuted": false,
+                        "call": {"mediaStreams": [
+                            {"type": "video", "serverMuted": true},
+                            {"type": "audio", "serverMuted": true}
+                        ]}
+                    }
+                }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            participant_microphone_muted(&json!({
+                "endpoints": {
+                    "ep": {
+                        "isMuted": false,
+                        "endpointState": {"state": {"isMuted": true}}
+                    }
+                }
+            })),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn remove_other_endpoints_body_targets_self_mri_with_scope_all() {
         let participant = MeetingParticipant {
             mri: "8:orgid:user-123".to_owned(),
@@ -695,5 +964,42 @@ mod tests {
         assert!(success_link.contains("callAgent/call-99/"));
         assert!(success_link.ends_with("/conversation/removeParticipantSuccess/"));
         assert!(failure_link.ends_with("/conversation/removeParticipantFailure/"));
+    }
+
+    #[test]
+    fn deny_lobby_participant_body_targets_the_waiting_person() {
+        let organizer = MeetingParticipant {
+            mri: "8:orgid:organizer-1".to_owned(),
+            display_name: "Organizer".to_owned(),
+            endpoint_id: "ep-organizer".to_owned(),
+            participant_id: "organizer-participant".to_owned(),
+            language_id: "pt-BR".to_owned(),
+        };
+        let callbacks = CallbackLinks::new("https://trouter.example/a1b2/", "call-99");
+        let body = deny_lobby_participant_body(
+            &organizer,
+            "8:orgid:waiting-1",
+            "Waiting Person",
+            &callbacks,
+        );
+
+        assert_eq!(body["participants"]["from"]["id"], "8:orgid:organizer-1");
+        assert_eq!(
+            body["participants"]["to"],
+            json!([{"id":"8:orgid:waiting-1","displayName":"Waiting Person"}])
+        );
+        assert!(body.get("debugContent").is_none());
+        assert!(
+            body["links"]["removeParticipantSuccess"]
+                .as_str()
+                .expect("success link")
+                .ends_with("/conversation/removeParticipantSuccess/")
+        );
+        assert!(
+            body["links"]["removeParticipantFailure"]
+                .as_str()
+                .expect("failure link")
+                .ends_with("/conversation/removeParticipantFailure/")
+        );
     }
 }

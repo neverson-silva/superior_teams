@@ -1,7 +1,6 @@
 use std::sync::{Arc, mpsc::Receiver};
 
 use ruopus::{Application, OpusDecoder, OpusEncoder};
-use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 use superiorteams_media_application::ports::{
     audio::{AudioPlaybackPort, MicrophoneCapturePort},
     call_audio::{
@@ -24,10 +23,17 @@ use crate::{
 };
 
 const FRAME_SAMPLES: usize = OPUS_CALL_FRAME_SAMPLES as usize;
-const VAD_FRAME_SAMPLES: usize = (OPUS_CLOCK_HZ / 100) as usize;
-const VAD_SPEECH_PROBABILITY_THRESHOLD: f32 = 0.5;
 const MAX_DECODE_FRAMES: usize = 5760;
 const MAX_CAPTURE_CONVERSION: usize = 65_536;
+
+fn frame_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rms =
+        (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt();
+    if rms.is_finite() { rms.min(1.0) } else { 0.0 }
+}
 
 struct CoreAudioVoiceCapture {
     device: VoiceInput,
@@ -40,7 +46,6 @@ struct CoreAudioVoiceCapture {
     previous_sequence: Option<u64>,
     next_timestamp: u32,
     rate_remainder: u64,
-    voice_activity_detector: VoiceActivityDetectorWrapper,
     system_device: Option<crate::MacSystemAudioCapture>,
     system_converter: Option<AudioFormatConverter>,
     system_pcm: Vec<f32>,
@@ -116,10 +121,6 @@ impl CallAudioPort for NativePlatformAdapters {
             previous_sequence: None,
             next_timestamp: 0,
             rate_remainder: 0,
-            voice_activity_detector: VoiceActivityDetectorWrapper::new(
-                sonora_simd::detect_backend(),
-                OPUS_CLOCK_HZ as i32,
-            ),
             system_device: None,
             system_converter: None,
             system_pcm: Vec::new(),
@@ -158,10 +159,6 @@ impl CallAudioPort for NativePlatformAdapters {
             previous_sequence: None,
             next_timestamp: 0,
             rate_remainder: 0,
-            voice_activity_detector: VoiceActivityDetectorWrapper::new(
-                sonora_simd::detect_backend(),
-                OPUS_CLOCK_HZ as i32,
-            ),
             system_device: None,
             system_converter: None,
             system_pcm: Vec::new(),
@@ -213,16 +210,13 @@ impl VoiceCapture for CoreAudioVoiceCapture {
         // CoreAudio has already converted this to mono 48 kHz PCM. Score the
         // microphone-only frames before optional system-audio mixing so shared
         // computer sound cannot make the local participant appear to speak.
-        let voice_detected = if matches!(&self.device, VoiceInput::Microphone(_)) {
-            let mut speech_probability = 0.0_f32;
-            for frame in self.pcm[self.position..frame_end].chunks_exact(VAD_FRAME_SAMPLES) {
-                speech_probability =
-                    speech_probability.max(self.voice_activity_detector.analyze(frame));
-            }
-            Some(
-                speech_probability.is_finite()
-                    && speech_probability >= VAD_SPEECH_PROBABILITY_THRESHOLD,
-            )
+        let microphone_input = matches!(&self.device, VoiceInput::Microphone(_));
+        let microphone_samples = &self.pcm[self.position..frame_end];
+        let microphone_rms = microphone_input.then(|| frame_rms(microphone_samples));
+        let voice_detected = if microphone_input {
+            self.audio_processor.as_mut().and_then(|processor| {
+                processor.analyze_voice_activity(microphone_samples, OPUS_CLOCK_HZ, 1)
+            })
         } else {
             None
         };
@@ -242,9 +236,7 @@ impl VoiceCapture for CoreAudioVoiceCapture {
                 .process(&mut self.pcm[self.position..frame_end]);
         }
         let pcm = &self.pcm[self.position..frame_end];
-        let rms = (pcm.iter().map(|sample| sample * sample).sum::<f32>() / FRAME_SAMPLES as f32)
-            .sqrt()
-            .min(1.0);
+        let rms = frame_rms(pcm);
         let payload = self
             .encoder
             .encode_auto(pcm, MAX_OPUS_CALL_BYTES)
@@ -256,6 +248,7 @@ impl VoiceCapture for CoreAudioVoiceCapture {
             payload,
             timestamp,
             rms,
+            microphone_rms,
             voice_detected,
         }))
     }

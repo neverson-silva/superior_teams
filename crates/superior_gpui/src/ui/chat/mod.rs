@@ -148,6 +148,7 @@ pub struct ConversationViewModel {
     pub muted: bool,
     pub meeting: bool,
     pub active_meeting: bool,
+    pub provider_hidden: bool,
     pub presence: String,
     pub draft: bool,
     pub section_id: String,
@@ -3644,6 +3645,7 @@ impl ChatView {
                 attachment_names: Vec::new(),
                 quote: None,
                 edited: false,
+                format_bold_markdown: false,
             };
             for request in content.protected_image_requests(chat_id) {
                 self.emit(ChatAction::LoadMessageImage {
@@ -5713,7 +5715,8 @@ impl ChatView {
         self.conversations = projected
             .into_iter()
             .filter(|chat| {
-                !self.hidden_chat_ids.contains(&chat.chat_id)
+                !chat.provider_hidden
+                    && !self.hidden_chat_ids.contains(&chat.chat_id)
                     && !self.backend_hidden_chat_ids.contains(&chat.chat_id)
             })
             .map(|mut chat| {
@@ -6429,6 +6432,14 @@ impl ChatView {
                 let click_chat_id = context_chat_id.clone();
                 let typing_preview =
                     self.typing_preview_for(&chat.chat_id, chat.group, &chat.title);
+                // A stored "call started" event can outlive the actual meeting
+                // when no matching end event is present. Scheduled meeting
+                // rows must use the event-driven live-state monitor instead.
+                let active_meeting = if chat.meeting {
+                    self.live_meetings.contains_key(&chat.chat_id)
+                } else {
+                    chat.active_meeting
+                };
                 let row = chat_list_item::render_row_with_profile_hover(
                     theme,
                     locale,
@@ -6448,7 +6459,7 @@ impl ChatView {
                     chat.group,
                     chat.muted,
                     chat.meeting,
-                    chat.active_meeting || self.live_meetings.contains_key(&chat.chat_id),
+                    active_meeting,
                     chat.draft,
                     &typing_preview,
                     &avatar_members,
@@ -7090,13 +7101,18 @@ impl ChatView {
             &header_initials,
             chat.tint,
             group_conversation,
+            chat.meeting,
             &header_members,
             avatar_data.profile_photo.as_deref(),
-            crate::domain::message::ConversationParticipantKind::from_provider_id(
-                &chat.profile_id,
-            ) == crate::domain::message::ConversationParticipantKind::Application,
+            crate::domain::message::ConversationParticipantKind::from_provider_id(&chat.profile_id)
+                == crate::domain::message::ConversationParticipantKind::Application,
             avatar_data.custom_avatar.as_deref(),
             &chat.chat_id,
+            rgb(if chat.meeting {
+                theme.meeting_chat_header_background()
+            } else {
+                theme.color_rgb("surface1")
+            }),
         );
         let sender_photos = self.message_sender_photo_sources(&chat);
         let tabs = [

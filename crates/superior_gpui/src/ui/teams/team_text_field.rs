@@ -198,6 +198,32 @@ impl TeamTextField {
         self
     }
 
+    pub fn with_corner_radius(mut self, corner_radius: f32) -> Self {
+        self.corner_radius = corner_radius;
+        self
+    }
+
+    pub fn set_layout_metrics(
+        &mut self,
+        height: f32,
+        font_size: f32,
+        horizontal_insets: (f32, f32),
+        corner_radius: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = (self.height - height).abs() > f32::EPSILON
+            || (self.font_size - font_size).abs() > f32::EPSILON
+            || self.horizontal_padding != horizontal_insets
+            || (self.corner_radius - corner_radius).abs() > f32::EPSILON;
+        if changed {
+            self.height = height;
+            self.font_size = font_size;
+            self.horizontal_padding = horizontal_insets;
+            self.corner_radius = corner_radius;
+            cx.notify();
+        }
+    }
+
     pub fn with_line_height(mut self, line_height: f32) -> Self {
         self.line_height = Some(line_height);
         self

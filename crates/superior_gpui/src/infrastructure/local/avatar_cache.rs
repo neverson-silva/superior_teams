@@ -96,7 +96,10 @@ fn format_for_mime(mime: &str) -> Option<ImageFormat> {
 
 /// Downscales oversized static avatars to `MAX_AVATAR_DIMENSION` so decoded GPUI
 /// textures stay ~64 KB RGBA instead of megabytes per avatar.
-pub(crate) fn prepare_avatar_disk_bytes(mime: &str, bytes: &[u8]) -> Option<(Vec<u8>, &'static str)> {
+pub(crate) fn prepare_avatar_disk_bytes(
+    mime: &str,
+    bytes: &[u8],
+) -> Option<(Vec<u8>, &'static str)> {
     if bytes.is_empty() {
         return None;
     }
@@ -191,6 +194,32 @@ pub(crate) fn save_avatar_bytes_to_disk(
     Url::from_file_path(target)
         .map(|url| url.to_string())
         .map_err(|_| AppError::new("avatar_cache_path", "O caminho do avatar salvo é inválido."))
+}
+
+/// Reads a bounded image file only when it belongs to this app's avatar cache.
+/// Avatar sources can also be remote profile data, so a `file://` source must
+/// never be treated as permission to read an arbitrary local path.
+pub(crate) fn read_cached_avatar_file_url(source: &str) -> Option<Vec<u8>> {
+    const MAX_CACHED_AVATAR_BYTES: u64 = 4 * 1024 * 1024;
+
+    let url = Url::parse(source).ok()?;
+    if url.scheme() != "file"
+        || url
+            .host_str()
+            .is_some_and(|host| !host.is_empty() && host != "localhost")
+    {
+        return None;
+    }
+    let source_path = url.to_file_path().ok()?.canonicalize().ok()?;
+    let avatars_root = cache_root_dir().ok()?.join("avatars").canonicalize().ok()?;
+    if !source_path.starts_with(avatars_root) {
+        return None;
+    }
+    let metadata = std::fs::metadata(&source_path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CACHED_AVATAR_BYTES {
+        return None;
+    }
+    std::fs::read(source_path).ok()
 }
 
 pub(crate) fn persist_avatar_data_url_to_disk(
@@ -327,8 +356,8 @@ mod tests {
             .unwrap();
         let data_url = format!("data:image/png;base64,{}", BASE64.encode(&raw));
 
-        let file_url = persist_avatar_data_url_to_disk(&account, "user-1", &data_url)
-            .expect("disk file url");
+        let file_url =
+            persist_avatar_data_url_to_disk(&account, "user-1", &data_url).expect("disk file url");
         assert!(file_url.starts_with("file://"));
         assert_eq!(
             resolve_stored_avatar(Some(&account), "user-1", &file_url),

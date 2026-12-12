@@ -656,6 +656,7 @@ pub fn conversations_json(items: &[Conversation]) -> String {
                     "mention": false,
                     "meeting": meeting,
                     "activeMeeting": item.is_active_meeting.unwrap_or(false),
+                    "providerHidden": item.provider_hidden.unwrap_or(false),
                     "effectiveActivityAt": item.effective_activity_at.as_deref().unwrap_or(""),
                     "catalogOrder": item.catalog_order.unwrap_or(i64::MAX),
                     "hasCustomAvatar": item.has_custom_avatar,

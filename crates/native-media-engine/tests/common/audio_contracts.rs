@@ -10,6 +10,75 @@ use superiorteams_media_core::audio::{
     AudioBlock, AudioBlockError, AudioBlockQueue, AudioBlockQueueError,
     AudioBlockQueuePushErrorKind, AudioFormat, AudioFormatConverter, NativeAudioSamples,
 };
+use superiorteams_media_core::processing::{AudioProcessor, ProcessorError};
+
+struct LegacyAudioProcessor;
+
+impl AudioProcessor for LegacyAudioProcessor {
+    fn process(&mut self, _block: &mut AudioBlock) -> Result<(), ProcessorError> {
+        Ok(())
+    }
+
+    fn process_render_reference(&mut self, _block: &AudioBlock) -> Result<(), ProcessorError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) {}
+}
+
+struct VoiceActivityAudioProcessor;
+
+impl AudioProcessor for VoiceActivityAudioProcessor {
+    fn analyze_voice_activity(
+        &mut self,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        channels: u16,
+    ) -> Option<bool> {
+        (sample_rate_hz == 48_000 && channels == 1)
+            .then(|| samples.iter().any(|sample| sample.abs() >= 0.1))
+    }
+
+    fn process(&mut self, _block: &mut AudioBlock) -> Result<(), ProcessorError> {
+        Ok(())
+    }
+
+    fn process_render_reference(&mut self, _block: &AudioBlock) -> Result<(), ProcessorError> {
+        Ok(())
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn audio_processor_vad_hook_is_optional_for_existing_implementations() {
+    let mut processor = LegacyAudioProcessor;
+    assert_eq!(
+        processor.analyze_voice_activity(&[0.0; 480], 48_000, 1),
+        None
+    );
+}
+
+#[test]
+fn audio_processor_vad_hook_accepts_mono_pcm_and_returns_detected_state() {
+    let mut processor = VoiceActivityAudioProcessor;
+    assert_eq!(
+        processor.analyze_voice_activity(&[0.0; 480], 48_000, 1),
+        Some(false)
+    );
+    assert_eq!(
+        processor.analyze_voice_activity(&[0.0; 479], 48_000, 1),
+        Some(false)
+    );
+    assert_eq!(
+        processor.analyze_voice_activity(&[0.0, 0.25], 48_000, 2),
+        None
+    );
+    assert_eq!(
+        processor.analyze_voice_activity(&[0.0, 0.25], 48_000, 1),
+        Some(true)
+    );
+}
 
 struct RetainedSamples(Vec<f32>);
 

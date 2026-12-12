@@ -46,6 +46,19 @@ impl std::error::Error for ProcessorError {}
 /// allocations inside [`AudioProcessor::process`] and
 /// [`AudioProcessor::process_render_reference`].
 pub trait AudioProcessor: Send {
+    /// Analyzes microphone-only PCM for speech activity before it is mixed or
+    /// processed. The default keeps existing processors source-compatible and
+    /// lets capture adapters fall back to their own level measurement.
+    /// Implementations should use bounded, allocation-free work.
+    fn analyze_voice_activity(
+        &mut self,
+        _samples: &[f32],
+        _sample_rate_hz: u32,
+        _channels: u16,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Processes a captured microphone audio block in place.
     fn process(&mut self, block: &mut AudioBlock) -> Result<(), ProcessorError>;
 

@@ -14,6 +14,8 @@ superiorteams-media-core = { path = "../native-media-engine/crates/media-core" }
 
 # Audio DSP (pure Rust WebRTC APM: AEC3, NS, AGC2, HPF, SIMD)
 sonora = "0.3.0"
+sonora-agc2 = "0.3.0"
+sonora-simd = "0.3.0"
 
 # Neural person segmentation (pure Rust ONNX across macOS, Windows, and Linux)
 tract-onnx = "0.23"
@@ -24,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 # Cross-platform GPU compute shaders (Metal on macOS, DX12 on Windows, Vulkan on Linux)
 wgpu = "31.0.1"
+pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 
 # Telemetry

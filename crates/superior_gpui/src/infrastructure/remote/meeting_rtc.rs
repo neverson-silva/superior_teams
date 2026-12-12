@@ -44,7 +44,7 @@ use rtc::{
     },
     turn::proto::{PROTO_UDP, allocate_request, reqtrans::RequestedTransport},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, RwLock};
 use uuid::Uuid;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
@@ -57,6 +57,7 @@ use webrtc::{
         RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceErrorEvent,
         RTCPeerConnectionIceEvent, RTCStatsReportEntry, StatsSelector,
     },
+    rtp_transceiver::RTCRtpReceiverId,
 };
 
 const GATHERING_TIMEOUT: Duration = Duration::from_secs(20);
@@ -281,6 +282,19 @@ pub struct InboundStreamQuality {
     pub packet_loss_percent: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutboundStreamQuality {
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_percent: Option<f32>,
+}
+
+#[derive(Debug, Default)]
+pub struct StreamQualitySnapshot {
+    pub inbound: Vec<InboundStreamQuality>,
+    /// Receiver reports describe how the meeting service receives this client.
+    pub outbound: Vec<OutboundStreamQuality>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionState {
     Connecting,
@@ -297,6 +311,7 @@ pub enum Event {
         track_id: String,
         codec: Codec,
         screen_share: bool,
+        mid: Option<String>,
     },
     TrackClosed(String),
     Media {
@@ -305,12 +320,14 @@ pub enum Event {
     },
     VideoAccessUnit {
         track_id: String,
+        mid: Option<String>,
         source_id: u32,
         timestamp: u32,
         annex_b: Bytes,
     },
     ScreenShareAccessUnit {
         track_id: String,
+        mid: Option<String>,
         source_id: u32,
         timestamp: u32,
         annex_b: Bytes,
@@ -401,6 +418,7 @@ impl PeerConnectionEventHandler for MeetingPeerHandler {
 
 pub struct RtcPeer {
     peer: Arc<dyn PeerConnection>,
+    receiver_mids: Arc<RwLock<HashMap<RTCRtpReceiverId, String>>>,
     events: mpsc::Sender<PeerEvent>,
     event_receiver: mpsc::Receiver<PeerEvent>,
     gathering_complete: watch::Receiver<bool>,
@@ -480,9 +498,11 @@ impl RtcPeer {
             .build()
             .await
             .map_err(io::Error::other)?;
+        let receiver_mids = Arc::new(RwLock::new(HashMap::new()));
 
         Ok(Self {
             peer: Arc::new(peer),
+            receiver_mids,
             events,
             event_receiver,
             gathering_complete,
@@ -498,10 +518,26 @@ impl RtcPeer {
         self.audio_level_extension_id = extension_id;
     }
 
-    pub async fn inbound_stream_qualities(&self) -> Vec<InboundStreamQuality> {
-        self.peer
+    async fn refresh_receiver_mids(&self) {
+        let mut receiver_mids = HashMap::new();
+        for transceiver in self.peer.get_transceivers().await {
+            let Ok(Some(mid)) = transceiver.mid().await else {
+                continue;
+            };
+            let Ok(Some(receiver)) = transceiver.receiver().await else {
+                continue;
+            };
+            receiver_mids.insert(receiver.id(), mid);
+        }
+        *self.receiver_mids.write().await = receiver_mids;
+    }
+
+    pub async fn stream_quality_snapshot(&self) -> StreamQualitySnapshot {
+        let report = self
+            .peer
             .get_stats(Instant::now(), StatsSelector::None)
-            .await
+            .await;
+        let inbound = report
             .inbound_rtp_streams()
             .map(|stream| {
                 let received = stream.received_rtp_stream_stats.packets_received as f64;
@@ -516,7 +552,30 @@ impl RtcPeer {
                         .then_some((lost / expected * 100.0) as f32),
                 }
             })
-            .collect()
+            .collect();
+        let outbound = report
+            .iter()
+            .filter_map(|entry| {
+                let RTCStatsReportEntry::RemoteInboundRtp(stream) = entry else {
+                    return None;
+                };
+                let stats = &stream.received_rtp_stream_stats;
+                // No receiver report means we have no evidence of outbound
+                // quality yet; don't render a misleading full-strength icon.
+                if stats.packets_received == 0 && stats.packets_reported_as_lost == 0 {
+                    return None;
+                }
+                let jitter_seconds = stats.jitter;
+                let fraction_lost = stream.fraction_lost;
+                Some(OutboundStreamQuality {
+                    jitter_ms: (jitter_seconds.is_finite() && jitter_seconds >= 0.0)
+                        .then_some((jitter_seconds * 1000.0) as f32),
+                    packet_loss_percent: (fraction_lost.is_finite() && fraction_lost >= 0.0)
+                        .then_some((fraction_lost.clamp(0.0, 1.0) * 100.0) as f32),
+                })
+            })
+            .collect();
+        StreamQualitySnapshot { inbound, outbound }
     }
 
     /// Opt-in shape and packet counters; never log candidate addresses or ICE credentials.
@@ -676,6 +735,7 @@ impl RtcPeer {
                 "Teams TURN gathering completed without a relay candidate",
             ));
         }
+        self.refresh_receiver_mids().await;
         Ok(sdp)
     }
 
@@ -685,7 +745,9 @@ impl RtcPeer {
         self.peer
             .set_remote_description(answer)
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        self.refresh_receiver_mids().await;
+        Ok(())
     }
 
     pub async fn add_remote_candidate(
@@ -744,19 +806,26 @@ impl RtcPeer {
                         _ => continue,
                     };
                     let screen_share = is_screen_share_track(&stream_id, &track_id);
+                    crate::startup_trace::meeting_event(
+                        "meeting_remote_track_opened",
+                        self.generation,
+                        &self.operation,
+                        &format!(
+                            "codec={codec:?} screen_share={screen_share} track_hash={}",
+                            crate::startup_trace::short_hash(&track_id)
+                        ),
+                    );
                     spawn_remote_track(
                         track,
                         track_id.clone(),
                         codec,
                         screen_share,
                         self.audio_level_extension_id,
+                        self.receiver_mids.clone(),
+                        self.generation,
+                        self.operation.clone(),
                         self.events.clone(),
                     );
-                    return Ok(Event::TrackOpened {
-                        track_id,
-                        codec,
-                        screen_share,
-                    });
                 }
                 Some(PeerEvent::DataChannel(channel)) => {
                     let id = channel.id();
@@ -817,12 +886,32 @@ fn spawn_remote_track(
     codec: Codec,
     screen_share: bool,
     audio_level_extension_id: Option<u8>,
+    receiver_mids: Arc<RwLock<HashMap<RTCRtpReceiverId, String>>>,
+    generation: u64,
+    operation: String,
     events: mpsc::Sender<PeerEvent>,
 ) {
     tokio::spawn(async move {
         let mut depacketizer = H264Depacketizer::default();
+        let mut traced_first_video_access_unit = false;
+        let mut mid = None;
         while let Some(event) = track.poll().await {
             match event {
+                TrackRemoteEvent::OnOpen(info) => {
+                    mid = receiver_mids.read().await.get(&info.receiver_id).cloned();
+                    if events
+                        .send(PeerEvent::Application(Event::TrackOpened {
+                            track_id: track_id.clone(),
+                            codec,
+                            screen_share,
+                            mid: mid.clone(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::H264 => {
                     let sequence = packet.header.sequence_number;
                     let timestamp = packet.header.timestamp;
@@ -833,9 +922,25 @@ fn spawn_remote_track(
                     else {
                         continue;
                     };
+                    if !traced_first_video_access_unit {
+                        traced_first_video_access_unit = true;
+                        crate::startup_trace::meeting_event(
+                            "meeting_remote_video_access_unit",
+                            generation,
+                            &operation,
+                            &format!(
+                                "screen_share={screen_share} mid={} track_hash={} source_hash={} bytes={}",
+                                mid.as_deref().unwrap_or("unknown"),
+                                crate::startup_trace::short_hash(&track_id),
+                                crate::startup_trace::short_hash(&source_id.to_string()),
+                                annex_b.len()
+                            ),
+                        );
+                    }
                     let event = if screen_share {
                         Event::ScreenShareAccessUnit {
                             track_id: track_id.clone(),
+                            mid: mid.clone(),
                             source_id,
                             timestamp,
                             annex_b,
@@ -843,6 +948,7 @@ fn spawn_remote_track(
                     } else {
                         Event::VideoAccessUnit {
                             track_id: track_id.clone(),
+                            mid: mid.clone(),
                             source_id,
                             timestamp,
                             annex_b,

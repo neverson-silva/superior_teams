@@ -865,7 +865,11 @@ impl AppRoot {
         let section_projection = sections_changed.then(|| self.projected_sections.clone());
         // The backend restores the saved chat by ID. A partial catalog can
         // arrive before that row, so only choose a default for an empty selection.
-        let selected_is_hidden = state.hidden_chat_ids.contains(&state.selected_chat_id);
+        let selected_is_hidden = state.hidden_chat_ids.contains(&state.selected_chat_id)
+            || self
+                .chat_catalog
+                .find(&state.selected_chat_id)
+                .is_some_and(|chat| chat.provider_hidden);
         let auto_selected_chat_id = if state.auth_state == AUTHENTICATED
             && state.startup_ready
             && (state.selected_chat_id.is_empty() || selected_is_hidden)
@@ -947,6 +951,16 @@ impl AppRoot {
             custom_avatar_updates,
             avatar_rosters,
         ));
+        if (chat_profiles_changed || current_user_photo_changed)
+            && state.meeting_call_state.as_ref() == "connected"
+        {
+            let participants = project_meeting_participants(
+                &state.meeting_call_roster_json,
+                &self.chat_profile_cache,
+            );
+            self.meeting
+                .update(cx, |view, cx| view.set_live_participants(cx, participants));
+        }
         let current_user_photo = self.chat_profile_cache.current_photo().cloned();
         self.last_chat_auth_state = state.auth_state;
         let current_user_presence = self
@@ -1059,6 +1073,7 @@ impl AppRoot {
                         attachment_names: Vec::new(),
                         quote: None,
                         edited: false,
+                        format_bold_markdown: false,
                     }
                     .protected_image_requests(&state.selected_chat_id)
                 })

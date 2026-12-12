@@ -169,6 +169,12 @@ impl AppRoot {
         };
         WindowRole::Authentication.configure_options(&mut options);
         policy.configure_window_options(&mut options);
+        // This view has no custom titlebar. Keep native controls and window
+        // movement on Linux, where the shared app policy uses client chrome.
+        #[cfg(target_os = "linux")]
+        {
+            options.window_decorations = Some(gpui::WindowDecorations::Server);
+        }
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
@@ -473,6 +479,11 @@ impl AppRoot {
             ..Default::default()
         };
         policy.configure_window_options(&mut options);
+        // The embedded sign-in page does not draw window controls itself.
+        #[cfg(target_os = "linux")]
+        {
+            options.window_decorations = Some(gpui::WindowDecorations::Server);
+        }
         WindowRole::LoginBrowser.configure_options(&mut options);
         options.is_resizable = false;
         let owner: Option<gpui::AnyWindowHandle> = self

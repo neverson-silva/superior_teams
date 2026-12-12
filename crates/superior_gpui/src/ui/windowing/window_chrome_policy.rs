@@ -1,7 +1,7 @@
 use gpui::{SharedString, TitlebarOptions, WindowDecorations, WindowOptions};
 
-/// Physical-pixel height reserved for the live-meeting custom titlebar.
-pub const LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL: f32 = 46.;
+/// Logical point height shared by the prejoin and live-meeting titlebars.
+pub const MEETING_TITLEBAR_HEIGHT_POINTS: f32 = 30.;
 
 const MACOS_TRAFFIC_LIGHT_HEIGHT_POINTS: f32 = 14.;
 const MACOS_TRAFFIC_LIGHT_LEFT_INSET_POINTS: f32 = 9.;
@@ -11,10 +11,8 @@ fn traffic_light_vertical_inset(titlebar_height_points: f32) -> f32 {
 }
 
 #[cfg(target_os = "macos")]
-pub fn position_live_meeting_traffic_lights(window: &gpui::Window) {
-    let scale_factor = window.scale_factor().max(1.);
-    let titlebar_height_points = LIVE_MEETING_TITLEBAR_HEIGHT_PHYSICAL / scale_factor;
-    let vertical_inset = traffic_light_vertical_inset(titlebar_height_points);
+pub fn position_meeting_titlebar_traffic_lights(window: &gpui::Window) {
+    let vertical_inset = traffic_light_vertical_inset(MEETING_TITLEBAR_HEIGHT_POINTS);
 
     // GPUI forwards this point to AppKit and sizes the native titlebar container
     // around the controls. Center them inside the measured custom titlebar row.
@@ -116,8 +114,8 @@ mod tests {
     use super::traffic_light_vertical_inset;
 
     #[test]
-    fn traffic_lights_are_centered_in_the_live_titlebar() {
-        assert_eq!(traffic_light_vertical_inset(23.), 4.5);
+    fn traffic_lights_are_centered_in_the_meeting_titlebar() {
+        assert_eq!(traffic_light_vertical_inset(MEETING_TITLEBAR_HEIGHT_POINTS), 8.);
     }
 
     #[test]

@@ -1,5 +1,59 @@
 use super::*;
 
+fn meeting_roster_avatar_ids(roster: &serde_json::Value, current_user_id: &str) -> Vec<String> {
+    let Some(participants) = roster
+        .get("participants")
+        .or_else(|| roster.pointer("/roster/participants"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let current_user_key = crate::infrastructure::remote::teams::profile_photo_key(current_user_id);
+    let mut ids = std::collections::HashSet::new();
+    for (roster_id, row) in participants {
+        let user_id = row
+            .get("userId")
+            .or_else(|| row.pointer("/details/userId"))
+            .or_else(|| row.get("id"))
+            .or_else(|| row.pointer("/details/id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(roster_id)
+            .trim();
+        if user_id.is_empty() {
+            continue;
+        }
+        let photo_key = crate::infrastructure::remote::teams::profile_photo_key(user_id);
+        if !photo_key.is_empty() && photo_key != current_user_key {
+            ids.insert(photo_key);
+        }
+    }
+    let mut ids = ids.into_iter().collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
+#[cfg(test)]
+mod meeting_roster_avatar_tests {
+    use super::meeting_roster_avatar_ids;
+
+    #[test]
+    fn roster_avatar_ids_are_normalized_deduplicated_and_exclude_local_user() {
+        let roster = serde_json::json!({
+            "participants": {
+                "endpoint-a": {"details": {"userId": "8:orgid:USER-A"}},
+                "endpoint-b": {"userId": "user-a"},
+                "endpoint-local": {"id": "8:orgid:LOCAL-USER"},
+                "user-b": {}
+            }
+        });
+
+        assert_eq!(
+            meeting_roster_avatar_ids(&roster, "8:orgid:local-user"),
+            vec![String::from("user-a"), String::from("user-b"),]
+        );
+    }
+}
+
 pub(super) fn load_calendar_range(
     mut this: Pin<&mut backend_model::AppBackend>,
     starts_at: String,
@@ -666,6 +720,18 @@ pub(super) fn join_meeting(
     }
 
     let media_effects = this.rust().media_effects.clone();
+    let avatar_startup_data = StartupData::new(auth.clone());
+    let avatar_message_engine = this.rust().message_engine.clone();
+    let current_user_id = serde_json::from_str::<serde_json::Value>(this.profile_json())
+        .ok()
+        .and_then(|profile| {
+            profile
+                .get("id")
+                .or_else(|| profile.get("userId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     let dispatcher_runtime = runtime.clone();
     let dispatcher_operation = operation.clone();
     runtime.spawn(async move {
@@ -747,8 +813,119 @@ pub(super) fn join_meeting(
                 let _ = applied_rx.await;
             }
         });
+        let avatar_startup_data = avatar_startup_data.clone();
+        let avatar_message_engine = avatar_message_engine.clone();
+        let avatar_call_generation = generation.clone();
+        let avatar_startup_generation = startup_generation.clone();
+        let avatar_update_thread = update_thread.clone();
+        let avatar_runtime = dispatcher_runtime.clone();
+        let current_user_id = current_user_id.clone();
+        let requested_avatar_ids = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
         let dispatcher = dispatcher_runtime.spawn(async move {
             while let Some(update) = updates_rx.recv().await {
+                if update.kind == "roster" {
+                    let avatar_ids = {
+                        let mut requested = requested_avatar_ids.lock().await;
+                        meeting_roster_avatar_ids(&update.data, &current_user_id)
+                            .into_iter()
+                            .filter(|id| requested.insert(id.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    for avatar_batch in avatar_ids.chunks(64).map(<[String]>::to_vec) {
+                        let startup_data = avatar_startup_data.clone();
+                        let message_engine = avatar_message_engine.clone();
+                        let requested_avatar_ids = requested_avatar_ids.clone();
+                        let call_generation = avatar_call_generation.clone();
+                        let startup_generation = avatar_startup_generation.clone();
+                        let ui_dispatcher = avatar_update_thread.clone();
+                        avatar_runtime.spawn(async move {
+                            let Some(engine) = message_engine.lock().await.clone() else {
+                                let mut requested = requested_avatar_ids.lock().await;
+                                for id in &avatar_batch {
+                                    requested.remove(id);
+                                }
+                                return;
+                            };
+                            let cached = match engine
+                                .cached_profile_photos(avatar_batch.clone())
+                                .await
+                            {
+                                Ok(cached) => cached,
+                                Err(error) => {
+                                    eprintln!(
+                                        "[meeting-avatar] participant photo cache lookup failed code={}",
+                                        error.code
+                                    );
+                                    let mut requested = requested_avatar_ids.lock().await;
+                                    for id in &avatar_batch {
+                                        requested.remove(id);
+                                    }
+                                    return;
+                                }
+                            };
+                            let missing = avatar_batch
+                                .iter()
+                                .into_iter()
+                                .filter(|id| !cached.contains_key(*id))
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            let mut photos = cached;
+                            let mut retry_ids = Vec::new();
+                            if !missing.is_empty() {
+                                match startup_data.chat_avatar_photos(missing.clone()).await {
+                                    Ok(fetched) => {
+                                        if let Err(error) =
+                                            engine.save_profile_photos(fetched.clone()).await
+                                        {
+                                            eprintln!(
+                                                "[meeting-avatar] participant photo cache failed code={}",
+                                                error.code
+                                            );
+                                        }
+                                        photos.extend(fetched);
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[meeting-avatar] participant photo lookup failed code={}",
+                                            error.code
+                                        );
+                                        retry_ids.extend(missing);
+                                    }
+                                }
+                            }
+                            if !retry_ids.is_empty() {
+                                let mut requested = requested_avatar_ids.lock().await;
+                                for id in retry_ids {
+                                    requested.remove(&id);
+                                }
+                            }
+                            if call_generation.load(Ordering::Acquire) != expected
+                                || startup_generation.load(Ordering::Acquire) != expected_startup
+                            {
+                                return;
+                            }
+                            let profile_updates =
+                                crate::infrastructure::remote::teams::chat_profile_photo_updates_json(
+                                    &photos,
+                                );
+                            if profile_updates == "{}" {
+                                return;
+                            }
+                            let call_generation = call_generation.clone();
+                            let startup_generation = startup_generation.clone();
+                            let _ = ui_dispatcher.queue(move |mut object| {
+                                if call_generation.load(Ordering::Acquire) == expected
+                                    && startup_generation.load(Ordering::Acquire)
+                                        == expected_startup
+                                {
+                                    object
+                                        .as_mut()
+                                        .queue_chat_profile_updates(profile_updates);
+                                }
+                            });
+                        });
+                    }
+                }
                 match update.kind.as_str() {
                     "state" => crate::startup_trace::meeting_event(
                         "meeting_state",

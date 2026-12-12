@@ -58,10 +58,15 @@ pub struct VoicePacket {
     pub payload: Vec<u8>,
     /// Monotonic capture time expressed in 48 kHz Opus ticks. Wraps at 2^32.
     pub timestamp: u32,
+    /// RMS of the encoded output frame, which may include effects or mixed
+    /// system audio depending on the platform adapter.
     pub rms: f32,
+    /// RMS of microphone-only input before effects or system-audio mixing.
+    /// `None` means the adapter cannot provide a microphone-only level.
+    pub microphone_rms: Option<f32>,
     /// Voice activity measured from this capture frame, when the platform has
     /// a speech detector. `Some(false)` is confirmed non-speech; `None` means
-    /// the consumer may use a level-based fallback.
+    /// the consumer may use `microphone_rms` as a level-based fallback.
     pub voice_detected: Option<bool>,
 }
 

@@ -107,6 +107,7 @@ struct LocalVideoWorker {
 enum LocalVideoEvent {
     Packet {
         kind: LocalVideoKind,
+        generation: u64,
         data: Bytes,
         duration: Duration,
         preview: Option<VideoPreviewFrame>,
@@ -116,6 +117,7 @@ enum LocalVideoEvent {
 
 struct LocalVideoFailure {
     kind: LocalVideoKind,
+    generation: u64,
     detail: String,
 }
 
@@ -177,23 +179,27 @@ impl SpeakingActivityTracker {
     }
 
     fn clear_unavailable(&mut self, available: &HashSet<String>) -> Vec<String> {
-        self.participants
-            .iter_mut()
-            .filter_map(|(participant_id, activity)| {
-                if available.contains(participant_id) {
-                    return None;
-                }
+        let mut stopped_speakers = Vec::new();
+        self.participants.retain(|participant_id, activity| {
+            if available.contains(participant_id) {
+                true
+            } else {
                 activity.consecutive_voice_packets = 0;
                 activity.last_voice_packet = None;
-                std::mem::replace(&mut activity.speaking, false).then(|| participant_id.clone())
-            })
-            .collect()
+                if std::mem::replace(&mut activity.speaking, false) {
+                    stopped_speakers.push(participant_id.clone());
+                }
+                false
+            }
+        });
+        stopped_speakers
     }
 }
 
 impl LocalVideoWorker {
     fn start(
         kind: LocalVideoKind,
+        generation: u64,
         source: VideoSourceId,
         events: mpsc::Sender<LocalVideoEvent>,
         failures: mpsc::UnboundedSender<LocalVideoFailure>,
@@ -247,6 +253,7 @@ impl LocalVideoWorker {
                         if let Err(error) = encoder.encode(&next) {
                             let _ = failures.send(LocalVideoFailure {
                                 kind,
+                                generation,
                                 detail: error.to_string(),
                             });
                             break;
@@ -267,6 +274,7 @@ impl LocalVideoWorker {
                                 if let Err(error) = encoder.encode(&next) {
                                     let _ = failures.send(LocalVideoFailure {
                                         kind,
+                                        generation,
                                         detail: error.to_string(),
                                     });
                                     break;
@@ -276,6 +284,7 @@ impl LocalVideoWorker {
                             Err(error) => {
                                 let _ = failures.send(LocalVideoFailure {
                                     kind,
+                                    generation,
                                     detail: error.to_string(),
                                 });
                                 break;
@@ -291,6 +300,7 @@ impl LocalVideoWorker {
                         let Some(stream_config) = encoder.stream_config() else {
                             let _ = failures.send(LocalVideoFailure {
                                 kind,
+                                generation,
                                 detail: String::from(
                                     "video encoder did not publish its H.264 stream configuration",
                                 ),
@@ -304,7 +314,11 @@ impl LocalVideoWorker {
                         ) {
                             Ok(payload) => payload,
                             Err(detail) => {
-                                let _ = failures.send(LocalVideoFailure { kind, detail });
+                                let _ = failures.send(LocalVideoFailure {
+                                    kind,
+                                    generation,
+                                    detail,
+                                });
                                 worker_stop.store(true, Ordering::Release);
                                 break;
                             }
@@ -313,6 +327,7 @@ impl LocalVideoWorker {
                         let preview = captured_preview.take();
                         match events.try_send(LocalVideoEvent::Packet {
                             kind,
+                            generation,
                             data: payload,
                             duration,
                             preview,
@@ -463,13 +478,14 @@ fn length_prefixed_h264_to_annex_b(data: &[u8], length_bytes: u8) -> Result<Byte
 
 async fn start_local_video_worker(
     kind: LocalVideoKind,
+    generation: u64,
     source: VideoSourceId,
     events: mpsc::Sender<LocalVideoEvent>,
     failures: mpsc::UnboundedSender<LocalVideoFailure>,
     media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
 ) -> Result<LocalVideoWorker, String> {
     tokio::task::spawn_blocking(move || {
-        LocalVideoWorker::start(kind, source, events, failures, media_effects)
+        LocalVideoWorker::start(kind, generation, source, events, failures, media_effects)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -495,7 +511,11 @@ struct VoiceIoWorker {
 }
 
 impl VoiceIoWorker {
-    fn start(microphone_id: Option<String>, speaker_id: Option<String>) -> Self {
+    fn start(
+        microphone_id: Option<String>,
+        speaker_id: Option<String>,
+        media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
+    ) -> Self {
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
         let (event_tx, event_rx) = mpsc::channel(8);
         let worker = thread::Builder::new()
@@ -511,6 +531,11 @@ impl VoiceIoWorker {
                             None
                         }
                     };
+                if let (Some(effects), Some(playback)) = (media_effects.as_ref(), playback.as_mut())
+                {
+                    let _ = playback
+                        .set_render_reference_sink(Some(effects.audio_render_reference_sink()));
+                }
 
                 loop {
                     match command_rx.recv_timeout(Duration::from_millis(5)) {
@@ -526,7 +551,16 @@ impl VoiceIoWorker {
                                             microphone_id.as_deref(),
                                             VoiceProcessingSettings::default(),
                                         )
-                                        .map(|capture| microphone = Some(capture))
+                                        .map(|mut capture| {
+                                            if let Some(effects) = media_effects.as_ref()
+                                                && let Ok(processor) =
+                                                    effects.create_audio_pipeline()
+                                            {
+                                                let _ = capture
+                                                    .set_audio_processor(Some(Box::new(processor)));
+                                            }
+                                            microphone = Some(capture);
+                                        })
                                         .map_err(|error| error.to_string())
                                 }
                             } else {
@@ -602,6 +636,7 @@ impl Drop for VoiceIoWorker {
 pub enum MeetingCallCommand {
     Leave,
     AdmitParticipant(String, oneshot::Sender<Result<(), AppError>>),
+    DenyParticipant(String, oneshot::Sender<Result<(), AppError>>),
     InviteParticipants(
         Vec<crate::domain::user::DirectoryPerson>,
         oneshot::Sender<Result<(), AppError>>,
@@ -1283,6 +1318,63 @@ impl MeetingCall {
         Ok((url, body))
     }
 
+    fn deny_lobby_participant_request(
+        &self,
+        participant_id: &str,
+    ) -> Result<(String, Value), AppError> {
+        let participant_id = participant_id.trim();
+        if participant_id.is_empty()
+            || participant_id.len() > 512
+            || participant_id.chars().any(char::is_control)
+            || participant_id.eq_ignore_ascii_case(&self.participant.mri)
+        {
+            return Err(AppError::new(
+                "meeting_denial_target",
+                "O participante selecionado não pode ser removido do lobby.",
+            ));
+        }
+        let roster_participant = self
+            .roster
+            .get("participants")
+            .or_else(|| self.roster.pointer("/roster/participants"))
+            .and_then(Value::as_object)
+            .and_then(|participants| participants.get(participant_id))
+            .ok_or_else(|| {
+                AppError::new(
+                    "meeting_denial_target",
+                    "O participante não está mais aguardando no lobby.",
+                )
+            })?;
+        if meeting_protocol::participant_admission_state(roster_participant) != Some(true) {
+            return Err(AppError::new(
+                "meeting_denial_target",
+                "O participante não está mais aguardando no lobby.",
+            ));
+        }
+
+        let details = roster_participant
+            .get("details")
+            .or_else(|| roster_participant.get("user"))
+            .unwrap_or(roster_participant);
+        let display_name = details
+            .get("displayName")
+            .or_else(|| details.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let url = self
+            .conversation
+            .link("removeParticipant")
+            .map_err(protocol_error)?
+            .to_owned();
+        let body = meeting_protocol::deny_lobby_participant_body(
+            &self.participant,
+            participant_id,
+            display_name,
+            &self.callbacks,
+        );
+        Ok((url, body))
+    }
+
     /// Owns the live event pump until Teams ends the call or the user leaves.
     pub async fn run(
         mut self,
@@ -1316,12 +1408,15 @@ impl MeetingCall {
         let (video_failures_tx, mut video_failures) = mpsc::unbounded_channel();
         let mut camera_worker: Option<LocalVideoWorker> = None;
         let mut screen_worker: Option<LocalVideoWorker> = None;
+        let mut local_camera_generation = 0_u64;
+        let mut local_screen_generation = 0_u64;
         let mut local_camera_enabled = false;
         let mut local_screen_active = false;
         let mut voice_worker = self.computer_audio.then(|| {
             VoiceIoWorker::start(
                 self.microphone_device_id.clone(),
                 self.speaker_device_id.clone(),
+                media_effects.clone(),
             )
         });
         if self.microphone_enabled {
@@ -1340,6 +1435,7 @@ impl MeetingCall {
             }
         }
         if self.camera_enabled {
+            local_camera_generation = local_camera_generation.wrapping_add(1);
             let source = self
                 .camera_device_id
                 .as_deref()
@@ -1348,6 +1444,7 @@ impl MeetingCall {
                 .unwrap_or(VideoSourceId::DefaultCamera);
             match start_local_video_worker(
                 LocalVideoKind::Camera,
+                local_camera_generation,
                 source,
                 video_events_tx.clone(),
                 video_failures_tx.clone(),
@@ -1382,6 +1479,13 @@ impl MeetingCall {
             let mut screen_source_ids = screen_sources_from_roster(&self.roster);
             let mut video_source_participants = video_sources_from_roster(&self.roster);
             let mut audio_source_participants = audio_sources_from_roster(&self.roster);
+            let mut traced_video_mapping_states = HashSet::new();
+            crate::startup_trace::meeting_event(
+                "meeting_video_roster_sources",
+                crate::startup_trace::generation(),
+                "meeting-video",
+                &format!("source_count={}", video_source_participants.len()),
+            );
             let mut speaking_activity = SpeakingActivityTracker::default();
             let mut speaking_expiry = tokio::time::interval(Duration::from_millis(100));
             speaking_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1398,6 +1502,20 @@ impl MeetingCall {
                     Some(MeetingCallCommand::Leave) | None => break,
                     Some(MeetingCallCommand::AdmitParticipant(participant_id, reply)) => {
                         match self.admit_participant_request(&participant_id) {
+                            Ok((url, body)) => {
+                                let client = TeamsSignalingClient::new(self.auth.clone());
+                                tokio::spawn(async move {
+                                    let result = client.post_json(&url, body).await.map(|_| ());
+                                    let _ = reply.send(result);
+                                });
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
+                    }
+                    Some(MeetingCallCommand::DenyParticipant(participant_id, reply)) => {
+                        match self.deny_lobby_participant_request(&participant_id) {
                             Ok((url, body)) => {
                                 let client = TeamsSignalingClient::new(self.auth.clone());
                                 tokio::spawn(async move {
@@ -1469,6 +1587,7 @@ impl MeetingCall {
                             updates.remove_participant_video_frame(&local_participant_id);
                         }
                         let result = if enabled && !local_camera_enabled {
+                            local_camera_generation = local_camera_generation.wrapping_add(1);
                             let source = self
                                 .camera_device_id
                                 .as_deref()
@@ -1477,6 +1596,7 @@ impl MeetingCall {
                                 .unwrap_or(VideoSourceId::DefaultCamera);
                             match start_local_video_worker(
                                 LocalVideoKind::Camera,
+                                local_camera_generation,
                                 source,
                                 video_events_tx.clone(),
                                 video_failures_tx.clone(),
@@ -1492,6 +1612,7 @@ impl MeetingCall {
                                 Err(error) => Err(error),
                             }
                         } else if !enabled && local_camera_enabled {
+                            local_camera_generation = local_camera_generation.wrapping_add(1);
                             if let Some(worker) = camera_worker.take() {
                                 worker.stop().await;
                             }
@@ -1520,6 +1641,7 @@ impl MeetingCall {
                         });
                     }
                     Some(MeetingCallCommand::StopScreenShare) => {
+                        local_screen_generation = local_screen_generation.wrapping_add(1);
                         if let Some(worker) = screen_worker.take() {
                             worker.stop().await;
                         }
@@ -1530,12 +1652,14 @@ impl MeetingCall {
                         });
                     }
                     Some(MeetingCallCommand::StartScreenShare(source)) => {
+                        local_screen_generation = local_screen_generation.wrapping_add(1);
                         if let Some(worker) = screen_worker.take() {
                             worker.stop().await;
                         }
                         local_screen_active = false;
                         let result = start_local_video_worker(
                             LocalVideoKind::Screen,
+                            local_screen_generation,
                             source,
                             video_events_tx.clone(),
                             video_failures_tx.clone(),
@@ -1569,7 +1693,7 @@ impl MeetingCall {
                             let speaking = local_voice_activity_detected(
                                 self.microphone_enabled,
                                 packet.voice_detected,
-                                packet.rms,
+                                packet.microphone_rms,
                             );
                             if let Some(is_speaking) = speaking_activity.observe(
                                 &local_participant_id,
@@ -1604,7 +1728,18 @@ impl MeetingCall {
                 },
                 video_event = video_events.recv() => {
                     match video_event {
-                        Some(LocalVideoEvent::Packet { kind, data, duration, preview, timestamp_ms }) => {
+                        Some(LocalVideoEvent::Packet { kind, generation, data, duration, preview, timestamp_ms }) => {
+                            let generation_is_current = match kind {
+                                LocalVideoKind::Camera => {
+                                    generation == local_camera_generation && local_camera_enabled
+                                }
+                                LocalVideoKind::Screen => {
+                                    generation == local_screen_generation && local_screen_active
+                                }
+                            };
+                            if !generation_is_current {
+                                continue;
+                            }
                             let track = match kind {
                                 LocalVideoKind::Camera => &self.camera_track,
                                 LocalVideoKind::Screen => &self.screen_track,
@@ -1632,9 +1767,17 @@ impl MeetingCall {
                     }
                 },
                 video_failure = video_failures.recv() => {
-                    if let Some(LocalVideoFailure { kind, detail }) = video_failure {
+                    if let Some(LocalVideoFailure { kind, generation, detail }) = video_failure {
+                        let generation_is_current = match kind {
+                            LocalVideoKind::Camera => generation == local_camera_generation,
+                            LocalVideoKind::Screen => generation == local_screen_generation,
+                        };
+                        if !generation_is_current {
+                            continue;
+                        }
                         match kind {
                             LocalVideoKind::Camera => {
+                                local_camera_generation = local_camera_generation.wrapping_add(1);
                                 if let Some(worker) = camera_worker.take() {
                                     worker.stop().await;
                                 }
@@ -1648,6 +1791,7 @@ impl MeetingCall {
                                 });
                             }
                             LocalVideoKind::Screen => {
+                                local_screen_generation = local_screen_generation.wrapping_add(1);
                                 if let Some(worker) = screen_worker.take() {
                                     worker.stop().await;
                                 }
@@ -1707,6 +1851,29 @@ impl MeetingCall {
                             let is_screen = screen_source_ids.contains(&source_id)
                                 || screen_tracks.contains(&track_id);
                             if !is_screen {
+                                let mapped_participant = video_source_participants
+                                    .get(&source_id)
+                                    .map(|participant_id| {
+                                        crate::startup_trace::short_hash(participant_id)
+                                    });
+                                if traced_video_mapping_states.insert((
+                                    source_id,
+                                    mapped_participant.clone(),
+                                )) {
+                                    crate::startup_trace::meeting_event(
+                                        "meeting_video_source_mapping",
+                                        crate::startup_trace::generation(),
+                                        "meeting-video",
+                                        &format!(
+                                            "source_hash={} mapped={} participant_hash={}",
+                                            crate::startup_trace::short_hash(
+                                                &source_id.to_string()
+                                            ),
+                                            mapped_participant.is_some(),
+                                            mapped_participant.as_deref().unwrap_or("none")
+                                        ),
+                                    );
+                                }
                                 let Some(participant_id) =
                                     video_source_participants.get(&source_id).cloned()
                                 else {
@@ -1874,12 +2041,12 @@ impl MeetingCall {
                 _ = network_quality_poll.tick() => {
                     let qualities = self.peer.as_ref()
                         .expect("live RTC peer")
-                        .inbound_stream_qualities()
+                        .stream_quality_snapshot()
                         .await;
                     let mut source_participants = audio_source_participants.clone();
                     source_participants.extend(video_source_participants.iter().map(|(source, id)| (*source, id.clone())));
                     let mut participant_levels: HashMap<String, u8> = HashMap::new();
-                    for quality in qualities {
+                    for quality in qualities.inbound {
                         let Some(participant_id) = source_participants.get(&quality.source_id) else {
                             continue;
                         };
@@ -1890,6 +2057,12 @@ impl MeetingCall {
                             .entry(participant_id.clone())
                             .and_modify(|existing| *existing = (*existing).min(level))
                             .or_insert(level);
+                    }
+                    participant_levels.remove(&local_participant_id);
+                    if let Some(level) = aggregate_network_quality(qualities.outbound.iter().map(
+                        |quality| (quality.jitter_ms, quality.packet_loss_percent),
+                    )) {
+                        participant_levels.insert(local_participant_id.clone(), level);
                     }
                     let participant_ids = self.roster
                         .get("participants")
@@ -1911,10 +2084,21 @@ impl MeetingCall {
                     let in_lobby = callback.body.pointer("/callAcceptance/callState").and_then(Value::as_str) == Some("inLobby");
                     self.handle_callback(callback, &updates).await?;
                     screen_source_ids = screen_sources_from_roster(&self.roster);
+                    let next_video_source_participants = video_sources_from_roster(&self.roster);
+                    let video_source_mapping_changed =
+                        video_source_participants != next_video_source_participants;
                     let previous_video_source_participants = std::mem::replace(
                         &mut video_source_participants,
-                        video_sources_from_roster(&self.roster),
+                        next_video_source_participants,
                     );
+                    if video_source_mapping_changed {
+                        crate::startup_trace::meeting_event(
+                            "meeting_video_roster_sources",
+                            crate::startup_trace::generation(),
+                            "meeting-video",
+                            &format!("source_count={}", video_source_participants.len()),
+                        );
+                    }
                     audio_source_participants = audio_sources_from_roster(&self.roster);
                     let mut available_speakers = audio_source_participants
                         .values()
@@ -2614,6 +2798,9 @@ fn screen_decoder_worker(
     let mut sequence = 0_u64;
     let mut announced = false;
     let mut last_participant_preview_at = None;
+    let mut traced_decoder_config_failure = false;
+    let mut traced_decoder_decode_failure = false;
+    let mut traced_first_participant_frame = false;
 
     while let Ok(access_unit) = packets.recv() {
         if let Some(previous) = last_rtp_timestamp {
@@ -2675,6 +2862,22 @@ fn screen_decoder_worker(
                     Some(decoder)
                 }
                 Err(_) => {
+                    if !traced_decoder_config_failure {
+                        traced_decoder_config_failure = true;
+                        let target = match &target {
+                            VideoFrameTarget::ScreenShare => "screen-share".to_owned(),
+                            VideoFrameTarget::Participant(participant_id) => format!(
+                                "participant:{}",
+                                crate::startup_trace::short_hash(participant_id)
+                            ),
+                        };
+                        crate::startup_trace::meeting_event(
+                            "meeting_video_decoder_config_failed",
+                            crate::startup_trace::generation(),
+                            "video-decoder",
+                            &format!("target={target} has_parameter_sets={}", !latest_parameter_sets.is_empty()),
+                        );
+                    }
                     if let Some(mut active_decoder) = decoder.take() {
                         let _ = active_decoder.finish();
                     }
@@ -2713,6 +2916,22 @@ fn screen_decoder_worker(
             continue;
         };
         if active_decoder.decode(&packet).is_err() {
+            if !traced_decoder_decode_failure {
+                traced_decoder_decode_failure = true;
+                let target = match &target {
+                    VideoFrameTarget::ScreenShare => "screen-share".to_owned(),
+                    VideoFrameTarget::Participant(participant_id) => format!(
+                        "participant:{}",
+                        crate::startup_trace::short_hash(participant_id)
+                    ),
+                };
+                crate::startup_trace::meeting_event(
+                    "meeting_video_decoder_decode_failed",
+                    crate::startup_trace::generation(),
+                    "video-decoder",
+                    &format!("target={target}"),
+                );
+            }
             let _ = updates.send(MeetingCallUpdate {
                 kind: "issue".into(),
                 data: json!({"code":"meeting_request"}),
@@ -2745,6 +2964,18 @@ fn screen_decoder_worker(
                         }
                     }
                     VideoFrameTarget::Participant(participant_id) => {
+                        if !traced_first_participant_frame {
+                            traced_first_participant_frame = true;
+                            crate::startup_trace::meeting_event(
+                                "meeting_video_frame_published",
+                                crate::startup_trace::generation(),
+                                "video-decoder",
+                                &format!(
+                                    "participant_hash={} timestamp_ms={timestamp_ms}",
+                                    crate::startup_trace::short_hash(participant_id)
+                                ),
+                            );
+                        }
                         updates.publish_participant_video_frame(
                             participant_id,
                             preview,
@@ -2980,9 +3211,7 @@ fn roster_participant_muted(roster: &Value, participant_id: &str) -> Option<bool
         .iter()
         .find(|(id, _)| id.eq_ignore_ascii_case(participant_id))
         .map(|(_, row)| row)?;
-    row.get("isMuted")
-        .and_then(Value::as_bool)
-        .or_else(|| row.get("muted").and_then(Value::as_bool))
+    meeting_protocol::participant_microphone_muted(row)
 }
 
 /// Produces a coarse display tier from measured inbound RTP loss and jitter.
@@ -3007,6 +3236,15 @@ fn network_quality_level(jitter_ms: Option<f32>, packet_loss_percent: Option<f32
     })
 }
 
+fn aggregate_network_quality(
+    metrics: impl IntoIterator<Item = (Option<f32>, Option<f32>)>,
+) -> Option<u8> {
+    metrics
+        .into_iter()
+        .filter_map(|(jitter, loss)| network_quality_level(jitter, loss))
+        .min()
+}
+
 fn remote_voice_activity_allowed(muted: Option<bool>, voice_detected: Option<bool>) -> bool {
     muted == Some(false) && voice_detected == Some(true)
 }
@@ -3014,12 +3252,14 @@ fn remote_voice_activity_allowed(muted: Option<bool>, voice_detected: Option<boo
 fn local_voice_activity_detected(
     microphone_enabled: bool,
     voice_detected: Option<bool>,
-    rms: f32,
+    microphone_rms: Option<f32>,
 ) -> bool {
     if !microphone_enabled {
         return false;
     }
-    voice_detected.unwrap_or_else(|| rms.is_finite() && rms >= LOCAL_SPEAKING_RMS_THRESHOLD)
+    voice_detected.unwrap_or_else(|| {
+        microphone_rms.is_some_and(|rms| rms.is_finite() && rms >= LOCAL_SPEAKING_RMS_THRESHOLD)
+    })
 }
 
 fn should_publish_participant_preview(last: &mut Option<StdInstant>, now: StdInstant) -> bool {
@@ -3653,6 +3893,28 @@ mod participant_experience_tests {
     }
 
     #[test]
+    fn speaking_tracker_discards_departed_participant_state() {
+        let start = Instant::now();
+        let mut tracker = SpeakingActivityTracker::default();
+        for index in 0..SPEAKING_ATTACK_PACKETS {
+            tracker.observe(
+                "participant-a",
+                true,
+                start + Duration::from_millis(u64::from(index) * 20),
+            );
+        }
+        tracker.observe("participant-b", false, start);
+
+        let available = HashSet::from([String::from("participant-b")]);
+        assert_eq!(
+            tracker.clear_unavailable(&available),
+            vec![String::from("participant-a")]
+        );
+        assert!(!tracker.participants.contains_key("participant-a"));
+        assert!(tracker.participants.contains_key("participant-b"));
+    }
+
+    #[test]
     fn muted_and_unknown_roster_states_are_not_treated_as_open() {
         let roster = json!({"participants": {
             "participant-a": {"isMuted": true},
@@ -3679,20 +3941,21 @@ mod participant_experience_tests {
         assert!(!remote_voice_activity_allowed(Some(false), Some(false)));
         assert!(remote_voice_activity_allowed(Some(false), Some(true)));
 
-        assert!(!local_voice_activity_detected(false, Some(true), 0.5));
-        assert!(!local_voice_activity_detected(true, None, f32::NAN));
+        assert!(!local_voice_activity_detected(false, Some(true), Some(0.5)));
+        assert!(!local_voice_activity_detected(true, None, None));
+        assert!(!local_voice_activity_detected(true, None, Some(f32::NAN)));
         assert!(!local_voice_activity_detected(
             true,
             None,
-            LOCAL_SPEAKING_RMS_THRESHOLD / 2.0
+            Some(LOCAL_SPEAKING_RMS_THRESHOLD / 2.0)
         ));
         assert!(local_voice_activity_detected(
             true,
             None,
-            LOCAL_SPEAKING_RMS_THRESHOLD
+            Some(LOCAL_SPEAKING_RMS_THRESHOLD)
         ));
-        assert!(local_voice_activity_detected(true, Some(true), 0.001));
-        assert!(!local_voice_activity_detected(true, Some(false), 0.5));
+        assert!(local_voice_activity_detected(true, Some(true), Some(0.001)));
+        assert!(!local_voice_activity_detected(true, Some(false), Some(0.5)));
     }
 
     #[test]
@@ -3749,6 +4012,20 @@ mod participant_experience_tests {
         assert_eq!(
             network_quality_level(Some(f32::NAN), Some(f32::INFINITY)),
             None
+        );
+    }
+
+    #[test]
+    fn local_network_quality_uses_worst_reported_outbound_stream_and_stays_unknown_without_reports()
+    {
+        assert_eq!(aggregate_network_quality([]), None);
+        assert_eq!(
+            aggregate_network_quality([(Some(10.0), Some(0.0)), (Some(55.0), Some(0.0))]),
+            Some(2)
+        );
+        assert_eq!(
+            aggregate_network_quality([(None, None), (Some(20.0), Some(4.0))]),
+            Some(2)
         );
     }
 

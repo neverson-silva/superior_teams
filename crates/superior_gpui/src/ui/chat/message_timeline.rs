@@ -650,6 +650,7 @@ impl ChatView {
             attachment_names: Vec::new(),
             quote: None,
             edited: false,
+            format_bold_markdown: message.has_application_sender(),
         };
         let (media_only, standalone_card, has_rich_card, intrinsic_width) =
             body_view.layout_metrics(window);

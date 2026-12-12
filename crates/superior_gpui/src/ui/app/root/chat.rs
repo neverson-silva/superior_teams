@@ -508,6 +508,12 @@ impl AppRoot {
             ..Default::default()
         };
         policy.configure_window_options(&mut options);
+        // Detached chat renders its own conversation header, not window
+        // controls. Preserve the Linux compositor titlebar for moving/closing.
+        #[cfg(target_os = "linux")]
+        {
+            options.window_decorations = Some(gpui::WindowDecorations::Server);
+        }
         self.open_tracked_window(
             WindowOpenKey::DetachedChat(detached_chat_id.clone()),
             options,

@@ -23,6 +23,7 @@ pub struct MessageContentView {
     pub attachment_names: Vec<String>,
     pub quote: Option<String>,
     pub edited: bool,
+    pub format_bold_markdown: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +317,7 @@ impl MessageContentView {
             attachment_names: Vec::new(),
             quote: None,
             edited: false,
+            format_bold_markdown: false,
         }
     }
 
@@ -517,7 +519,7 @@ impl MessageContentView {
                                 .hover(|button| {
                                     button.bg(rgb(theme.rich_card_action_hover_background_rgb()))
                                 })
-                                .child(label)
+                                .child(styled_markdown_text(locale, &label, true))
                                 .child(fluent_icon("OpenRegular", icon_tone(theme), 13.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     open_link(this, url.clone(), cx);
@@ -561,7 +563,7 @@ impl MessageContentView {
                                     .line_height(px(25.))
                                     .text_color(rgb(theme.text))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(localize_backend_text(locale, heading)),
+                                    .child(styled_markdown_text(locale, heading, true)),
                             )
                         })
                         .when(has_body, |card| card.child(body))
@@ -636,6 +638,7 @@ impl MessageContentView {
                 rendered_blocks.push(render_inline_segments(
                     &blocks[start..index],
                     locale,
+                    card_body || self.format_bold_markdown,
                     cx,
                     actions.open_link.clone(),
                     actions.open_profile.clone(),
@@ -855,7 +858,11 @@ impl MessageContentView {
                 div()
                     .text_size(px(14.))
                     .line_height(px(20.))
-                    .child(localize_backend_text(locale, body))
+                    .child(styled_markdown_text(
+                        locale,
+                        body,
+                        self.format_bold_markdown,
+                    ))
                     .into_any_element(),
             );
         }
@@ -1428,6 +1435,7 @@ enum InlineAction {
 fn render_inline_segments<T: 'static>(
     blocks: &[Value],
     locale: Locale,
+    strong_markdown: bool,
     cx: &Context<T>,
     on_open_link: Rc<dyn Fn(&mut T, String, &mut Context<T>)>,
     on_profile_requested: Rc<dyn Fn(&mut T, String, String, &mut Context<T>)>,
@@ -1450,8 +1458,23 @@ fn render_inline_segments<T: 'static>(
             .filter(|value| !value.is_empty())
             .unwrap_or(url);
         let start = text.len();
-        text.push_str(&localize_backend_text(locale, label));
+        let localized = localize_backend_text(locale, label);
+        let (localized, strong_ranges) = if strong_markdown {
+            strip_markdown_bold(&localized)
+        } else {
+            (localized, Vec::new())
+        };
+        text.push_str(&localized);
         let range = start..text.len();
+        highlights.extend(strong_ranges.into_iter().map(|strong_range| {
+            (
+                (start + strong_range.start)..(start + strong_range.end),
+                HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            )
+        }));
         if range.is_empty() {
             continue;
         }
@@ -1500,7 +1523,7 @@ fn render_inline_segments<T: 'static>(
             _ => {}
         }
     }
-    let text = StyledText::new(text).with_highlights(highlights);
+    let text = StyledText::new(text).with_highlights(merge_highlights(highlights));
     if actions.is_empty() {
         text.into_any_element()
     } else {
@@ -1520,6 +1543,53 @@ fn render_inline_segments<T: 'static>(
         })
         .into_any_element()
     }
+}
+
+fn merge_highlights(
+    highlights: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let mut boundaries = highlights
+        .iter()
+        .flat_map(|(range, _)| [range.start, range.end])
+        .collect::<Vec<_>>();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut merged: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        let mut style = HighlightStyle::default();
+        let mut has_style = false;
+        for (range, next) in &highlights {
+            if range.start >= end || range.end <= start {
+                continue;
+            }
+            has_style = true;
+            style.color = next.color.or(style.color);
+            style.font_weight = match (style.font_weight, next.font_weight) {
+                (Some(FontWeight::BOLD), _) | (_, Some(FontWeight::BOLD)) => Some(FontWeight::BOLD),
+                (_, weight) => weight.or(style.font_weight),
+            };
+            style.font_style = next.font_style.or(style.font_style);
+            style.background_color = next.background_color.or(style.background_color);
+            style.underline = next.underline.or(style.underline);
+            style.strikethrough = next.strikethrough.or(style.strikethrough);
+            style.fade_out = next.fade_out.or(style.fade_out);
+        }
+        if !has_style {
+            continue;
+        }
+        if let Some((previous_range, previous_style)) = merged.last_mut()
+            && previous_range.end == start
+            && *previous_style == style
+        {
+            previous_range.end = end;
+        } else {
+            merged.push((start..end, style));
+        }
+    }
+    merged
 }
 
 fn body_fallback_if_needed(rendered_blocks_empty: bool, body: &str) -> Option<&str> {
@@ -1542,6 +1612,57 @@ pub(super) fn localize_backend_text(locale: Locale, value: &str) -> String {
     }
     output.push_str(remaining);
     output
+}
+
+fn styled_markdown_text(locale: Locale, value: &str, strong_markdown: bool) -> StyledText {
+    let localized = localize_backend_text(locale, value);
+    let (text, ranges) = if strong_markdown {
+        strip_markdown_bold(&localized)
+    } else {
+        (localized, Vec::new())
+    };
+    StyledText::new(text).with_highlights(ranges.into_iter().map(|range| {
+        (
+            range,
+            HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        )
+    }))
+}
+
+/// Removes paired Markdown strong markers while retaining byte ranges for GPUI styling.
+/// Unmatched or empty markers stay visible so incomplete text is not silently changed.
+fn strip_markdown_bold(value: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut output = String::with_capacity(value.len());
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(relative_open) = value[cursor..].find("**") {
+        let open = cursor + relative_open;
+        output.push_str(&value[cursor..open]);
+        let content_start = open + 2;
+        let Some(relative_close) = value[content_start..].find("**") else {
+            output.push_str(&value[open..]);
+            return (output, ranges);
+        };
+        let close = content_start + relative_close;
+        if close == content_start {
+            output.push_str("****");
+            cursor = close + 2;
+            continue;
+        }
+
+        let start = output.len();
+        output.push_str(&value[content_start..close]);
+        let end = output.len();
+        ranges.push(start..end);
+        cursor = close + 2;
+    }
+
+    output.push_str(&value[cursor..]);
+    (output, ranges)
 }
 
 #[derive(gpui::IntoElement)]

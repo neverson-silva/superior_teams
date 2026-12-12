@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use sonora_agc2::vad_wrapper::VoiceActivityDetectorWrapper;
 use superiorteams_media_core::audio::AudioBlock;
 use superiorteams_media_core::frame::VideoFrame;
 use superiorteams_media_core::processing::{
@@ -19,6 +20,14 @@ use crate::application::pipelines::video::VideoPipelineOrchestrator;
 use crate::domain::errors::EffectsError;
 
 const MAX_RENDER_REF_QUEUE: usize = 64;
+const VAD_SAMPLE_RATE_HZ: u32 = 48_000;
+const VAD_CHANNELS: u16 = 1;
+const VAD_FRAME_SAMPLES: usize = (VAD_SAMPLE_RATE_HZ / 100) as usize;
+const VAD_SPEECH_PROBABILITY_THRESHOLD: f32 = 0.5;
+
+fn new_voice_activity_detector() -> VoiceActivityDetectorWrapper {
+    VoiceActivityDetectorWrapper::new(sonora_simd::detect_backend(), VAD_SAMPLE_RATE_HZ as i32)
+}
 
 /// Bounded, non-blocking bridge delivering speaker playback blocks from
 /// `VoicePlayback` to `AudioEffectsProcessor` for Acoustic Echo Cancellation.
@@ -80,6 +89,7 @@ pub struct AudioEffectsProcessor {
     orchestrator: AudioPipelineOrchestrator,
     render_bridge: Arc<AudioRenderReferenceBridge>,
     render_drain_scratch: Vec<AudioBlock>,
+    voice_activity_detector: VoiceActivityDetectorWrapper,
 }
 
 impl AudioEffectsProcessor {
@@ -91,6 +101,7 @@ impl AudioEffectsProcessor {
             orchestrator,
             render_bridge,
             render_drain_scratch: Vec::with_capacity(MAX_RENDER_REF_QUEUE),
+            voice_activity_detector: new_voice_activity_detector(),
         }
     }
 
@@ -100,6 +111,31 @@ impl AudioEffectsProcessor {
 }
 
 impl AudioProcessor for AudioEffectsProcessor {
+    fn analyze_voice_activity(
+        &mut self,
+        samples: &[f32],
+        sample_rate_hz: u32,
+        channels: u16,
+    ) -> Option<bool> {
+        if sample_rate_hz != VAD_SAMPLE_RATE_HZ
+            || channels != VAD_CHANNELS
+            || samples.len() < VAD_FRAME_SAMPLES
+            || !samples.len().is_multiple_of(VAD_FRAME_SAMPLES)
+        {
+            return None;
+        }
+
+        let mut speech_probability = 0.0_f32;
+        for frame in samples.chunks_exact(VAD_FRAME_SAMPLES) {
+            speech_probability =
+                speech_probability.max(self.voice_activity_detector.analyze(frame));
+        }
+        Some(
+            speech_probability.is_finite()
+                && speech_probability >= VAD_SPEECH_PROBABILITY_THRESHOLD,
+        )
+    }
+
     fn process(&mut self, block: &mut AudioBlock) -> Result<(), ProcessorError> {
         self.render_bridge
             .drain_into(&mut self.orchestrator, &mut self.render_drain_scratch);
@@ -119,6 +155,7 @@ impl AudioProcessor for AudioEffectsProcessor {
             guard.clear();
         }
         self.orchestrator.reset();
+        self.voice_activity_detector = new_voice_activity_detector();
     }
 }
 

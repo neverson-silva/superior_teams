@@ -13,7 +13,8 @@ pub use meeting_control::{MeetingControl, MeetingControlAction};
 pub use meeting_effects_panel::{CameraAdjustment, MeetingEffectsAction, MeetingEffectsPanel};
 pub use meeting_live::{
     MeetingLive, MeetingLiveAction, MeetingNetworkStats, MeetingPanel, MeetingParticipant,
-    ParticipantMicrophoneState,
+    ParticipantCameraState, ParticipantIdentityTrust, ParticipantMicrophoneState,
+    ParticipantVideoPresentationState,
 };
 pub use meeting_prejoin::{
     AudioMode, CameraPreviewState, MediaDevice, MeetingPrejoin, MeetingPrejoinAction,

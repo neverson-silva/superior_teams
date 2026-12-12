@@ -4,6 +4,7 @@ use crate::ui::{
     i18n::{Locale, localize_backend_text, tr},
     shared::StyledToolTip,
     theme::{Theme, ThemeVariant},
+    windowing::MEETING_TITLEBAR_HEIGHT_POINTS,
 };
 use gpui::{
     Anchor, Animation, AnimationExt, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable,
@@ -1952,7 +1953,7 @@ impl Render for MeetingPrejoin {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(42.))
+                    .h(px(MEETING_TITLEBAR_HEIGHT_POINTS))
                     .flex()
                     .items_center()
                     .gap(px(8.))

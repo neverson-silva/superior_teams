@@ -853,6 +853,29 @@ pub fn stream_lines(teams_sdp: &str, lines: &[SignaledLine]) -> Result<Vec<Strea
     Ok(streams)
 }
 
+/// Maps each receiving gallery MID to the Teams stream id advertised for it.
+/// The first main-video line is the local camera; subsequent lines are remote
+/// receive slots, matching the Teams client receive-plan contract.
+pub fn remote_video_slots_from_answer(
+    teams_sdp: &str,
+    offer: &SignaledOffer,
+) -> Result<Vec<(String, u32)>> {
+    let streams = stream_lines(teams_sdp, &offer.lines)?;
+    let main_video_count = streams
+        .iter()
+        .filter(|line| line.role == LineRole::MainVideo)
+        .count();
+    let skip_local_camera = usize::from(main_video_count > 1);
+    Ok(streams
+        .iter()
+        .filter(|line| line.role == LineRole::MainVideo)
+        .skip(skip_local_camera)
+        .filter_map(|line| {
+            Some((line.browser_mid.clone(), line.source_stream_id?))
+        })
+        .collect())
+}
+
 fn transport_attributes(teams_line: &Media, session: &Session) -> Vec<Attribute> {
     ["setup", "ice-ufrag", "ice-pwd", "fingerprint"]
         .into_iter()
@@ -1498,5 +1521,56 @@ mod participant_audio_extension_tests {
     fn accepts_audio_level_extension_at_session_scope() {
         let sdp = "v=0\r\na=extmap:4 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio\r\n";
         assert_eq!(audio_level_extension_id(sdp), Some(4));
+    }
+}
+
+#[cfg(test)]
+mod remote_video_receive_plan_tests {
+    use super::{LineRole, SignaledLine, SignaledOffer, remote_video_slots_from_answer};
+
+    #[test]
+    fn maps_remote_video_source_ids_to_receive_mids_and_skips_local_camera() {
+        let answer = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "t=0 0\r\n",
+            "m=video 9 RTP/SAVP 102\r\n",
+            "a=label:main-video\r\n",
+            "a=mid:1\r\n",
+            "a=x-source-streamid:100\r\n",
+            "m=video 9 RTP/SAVP 102\r\n",
+            "a=label:main-video\r\n",
+            "a=mid:2\r\n",
+            "a=x-source-streamid:201\r\n",
+            "m=video 9 RTP/SAVP 102\r\n",
+            "a=label:main-video\r\n",
+            "a=mid:3\r\n",
+            "a=x-source-streamid:202\r\n",
+            "m=video 9 RTP/SAVP 102\r\n",
+            "a=label:applicationsharing-video\r\n",
+            "a=mid:4\r\n",
+            "a=x-source-streamid:301\r\n",
+        );
+        let offer = SignaledOffer {
+            sdp: String::new(),
+            lines: [
+                ("1", LineRole::MainVideo),
+                ("2", LineRole::MainVideo),
+                ("3", LineRole::MainVideo),
+                ("4", LineRole::ScreenShare),
+            ]
+            .into_iter()
+            .map(|(mid, role)| SignaledLine {
+                browser_mids: vec![mid.to_owned()],
+                role,
+            })
+            .collect(),
+        };
+
+        assert_eq!(
+            remote_video_slots_from_answer(answer, &offer).unwrap(),
+            vec![("2".to_owned(), 201), ("3".to_owned(), 202)]
+        );
     }
 }

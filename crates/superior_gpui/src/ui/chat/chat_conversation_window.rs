@@ -447,6 +447,7 @@ impl Render for ChatConversationWindow {
                     },
                     quote: None,
                     edited: false,
+                    format_bold_markdown: message.has_application_sender(),
                 };
                 let rich_content_surface =
                     message.has_application_sender() || body_view.has_rich_card_content();

@@ -82,6 +82,8 @@ struct RawCatalogRow {
     #[serde(deserialize_with = "deserialize_null_default")]
     active_meeting: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
+    provider_hidden: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     presence: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     draft: bool,
@@ -130,6 +132,8 @@ struct RawCatalogRowPatch {
     meeting: Option<Option<bool>>,
     #[serde(deserialize_with = "deserialize_some")]
     active_meeting: Option<Option<bool>>,
+    #[serde(deserialize_with = "deserialize_some")]
+    provider_hidden: Option<Option<bool>>,
     #[serde(deserialize_with = "deserialize_some")]
     presence: Option<Option<String>>,
     #[serde(deserialize_with = "deserialize_some")]
@@ -228,6 +232,7 @@ fn catalog_row_from_raw(
         muted: raw.muted,
         meeting: raw.meeting,
         active_meeting: raw.active_meeting,
+        provider_hidden: raw.provider_hidden,
         presence: raw.presence,
         draft: raw.draft,
         section_id: String::new(),
@@ -303,6 +308,9 @@ fn apply_patch_to_entry(
     }
     if let Some(active_meeting) = patch.active_meeting {
         model.active_meeting = active_meeting.unwrap_or(false);
+    }
+    if let Some(provider_hidden) = patch.provider_hidden {
+        model.provider_hidden = provider_hidden.unwrap_or(false);
     }
     if let Some(presence) = patch.presence {
         model.presence = presence.unwrap_or_default();
@@ -1163,7 +1171,9 @@ pub(super) fn first_sectioned_chat_id(
     sections: &[ChatSectionViewModel],
     hidden_chat_ids: &HashSet<String>,
 ) -> Option<String> {
-    let visible = |chat: &&Arc<ConversationViewModel>| !hidden_chat_ids.contains(&chat.chat_id);
+    let visible = |chat: &&Arc<ConversationViewModel>| {
+        !chat.provider_hidden && !hidden_chat_ids.contains(&chat.chat_id)
+    };
     if sections.is_empty() {
         return conversations
             .iter()

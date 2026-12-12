@@ -426,6 +426,100 @@ impl Theme {
         }
     }
 
+    pub const fn meeting_participants_panel_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            0x1f1f1f
+        } else {
+            self.surface
+        }
+    }
+
+    pub const fn meeting_participants_input_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0x000000 } else { 0xffffff }
+        } else if self.is_dark {
+            0x292929
+        } else {
+            self.surface2
+        }
+    }
+
+    pub const fn meeting_active_accent(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.brand
+        } else if self.is_dark {
+            0x7f85f5
+        } else {
+            self.brand
+        }
+    }
+
+    pub const fn meeting_secondary_text(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            if self.is_dark { 0xffffff } else { 0x000000 }
+        } else if self.is_dark {
+            0xc7c7c7
+        } else {
+            self.muted
+        }
+    }
+
+    pub const fn meeting_participant_tile_start(self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x2b2727
+        } else {
+            self.meeting_content_background()
+        }
+    }
+
+    pub const fn meeting_participant_tile_end(self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x202126
+        } else {
+            self.meeting_content_background()
+        }
+    }
+
+    pub const fn meeting_lobby_card_background(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.surface
+        } else if self.is_dark {
+            0x252525
+        } else {
+            self.surface
+        }
+    }
+
+    pub const fn meeting_lobby_card_border(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.line
+        } else if self.is_dark {
+            0x404040
+        } else {
+            self.line
+        }
+    }
+
+    pub const fn meeting_lobby_primary_action(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.brand
+        } else if self.is_dark {
+            0x514fac
+        } else {
+            self.brand
+        }
+    }
+
+    pub const fn meeting_lobby_link(self) -> u32 {
+        if self.is_dark && !matches!(self.variant, ThemeVariant::HighContrast) {
+            0x9597ff
+        } else {
+            self.brand_bright
+        }
+    }
+
     pub const fn meeting_toolbar_divider(self) -> u32 {
         if matches!(self.variant, ThemeVariant::HighContrast) {
             if self.is_dark { 0xffffff } else { 0x000000 }
@@ -463,6 +557,26 @@ impl Theme {
             0x383838
         } else {
             0xe8e8e8
+        }
+    }
+
+    pub const fn meeting_leave_main_hover(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.meeting_control_hover()
+        } else if self.is_dark {
+            0x411200
+        } else {
+            0xfce8e6
+        }
+    }
+
+    pub const fn meeting_leave_menu_hover(self) -> u32 {
+        if matches!(self.variant, ThemeVariant::HighContrast) {
+            self.meeting_control_hover()
+        } else if self.is_dark {
+            0x3c0509
+        } else {
+            0xfce8e6
         }
     }
 }

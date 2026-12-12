@@ -9,7 +9,9 @@ use std::{
 
 use gpui::{Context, Render, Window, div, prelude::*, px, rgb};
 #[cfg(target_os = "linux")]
-use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use wry::raw_window_handle::{
+    HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle,
+};
 use wry::{
     NewWindowFeatures, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
     dpi::{LogicalPosition, LogicalSize},
@@ -29,6 +31,21 @@ const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBVIEW_EVENT_INTERVAL: Duration = Duration::from_millis(16);
 #[cfg(not(target_os = "linux"))]
 const WEBVIEW_EVENT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// GPUI exposes its X11 window as XCB, while Wry's Linux child-WebView adapter
+/// currently accepts an Xlib handle. The XID is shared by both APIs.
+#[cfg(target_os = "linux")]
+struct WryX11ParentWindow(u32);
+
+#[cfg(target_os = "linux")]
+impl HasWindowHandle for WryX11ParentWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let handle = XlibWindowHandle::new(self.0 as _);
+        // SAFETY: the XID belongs to the live GPUI window while this adapter is
+        // used synchronously by `build_as_child` in `create_webview`.
+        Ok(unsafe { WindowHandle::borrow_raw(handle.into()) })
+    }
+}
 
 #[derive(Default)]
 struct LoginBrowserSession {
@@ -131,18 +148,30 @@ impl LoginBrowserWindow {
         }
 
         #[cfg(target_os = "linux")]
-        {
-            let is_x11 = window
+        let wry_x11_parent = {
+            let x11_window = window
                 .window_handle()
-                .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_)));
-            if !is_x11 || gtk::init().is_err() {
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+                    _ => None,
+                });
+            let Some(x11_window) = x11_window else {
+                self.loading = false;
+                self.load_failed = true;
+                self.load_started_at = None;
+                cx.notify();
+                return;
+            };
+            if gtk::init().is_err() {
                 self.loading = false;
                 self.load_failed = true;
                 self.load_started_at = None;
                 cx.notify();
                 return;
             }
-        }
+            WryX11ParentWindow(x11_window)
+        };
 
         let size = window.bounds().size;
         let bounds = Rect {
@@ -154,7 +183,7 @@ impl LoginBrowserWindow {
         let callback_handler = self.intent_handler.clone();
         let load_session = self.session.clone();
 
-        let result = WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             .with_url(&self.auth_url)
             .with_bounds(bounds)
             .with_visible(false)
@@ -185,8 +214,11 @@ impl LoginBrowserWindow {
                         .load_state
                         .store(LOAD_FINISHED, Ordering::Release);
                 }
-            })
-            .build_as_child(window);
+            });
+        #[cfg(target_os = "linux")]
+        let result = builder.build_as_child(&wry_x11_parent);
+        #[cfg(not(target_os = "linux"))]
+        let result = builder.build_as_child(window);
 
         match result {
             Ok(webview) => {

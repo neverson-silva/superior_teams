@@ -408,6 +408,55 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MeetingViewAction::Live(MeetingLiveAction::DenyParticipant(participant_id)) => {
+                let live = self
+                    .meeting
+                    .read_with(cx, |view, _| view.live())
+                    .downgrade();
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_denial_submission_result(&participant_id, false, cx);
+                    });
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(
+                        crate::application::meeting_call::MeetingCallCommand::DenyParticipant(
+                            participant_id.clone(),
+                            reply,
+                        ),
+                    )
+                    .is_err()
+                {
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_denial_submission_result(&participant_id, false, cx);
+                    });
+                    return;
+                }
+                cx.spawn(async move |_, cx| {
+                    let success = response.await.is_ok_and(|result| result.is_ok());
+                    let _ = live.update(cx, |view, cx| {
+                        view.set_denial_submission_result(&participant_id, success, cx);
+                    });
+                    if success {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(15))
+                            .await;
+                        let _ = live.update(cx, |view, cx| {
+                            view.expire_denial_submission(&participant_id, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
             MeetingViewAction::Live(MeetingLiveAction::SelectScreenShareSource { id, kind }) => {
                 let source = match kind {
                     superiorteams_media_engine::VideoSourceKind::Display => id
@@ -664,6 +713,8 @@ impl AppRoot {
             options,
             move |window, cx| {
                 WindowRole::MeetingPrejoin.configure_native(window, owner, cx);
+                #[cfg(target_os = "macos")]
+                crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&title);
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Prejoin(
@@ -746,6 +797,8 @@ impl AppRoot {
             options,
             move |window, cx| {
                 WindowRole::MeetingPrejoin.configure_native(window, owner, cx);
+                #[cfg(target_os = "macos")]
+                crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&window_title);
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Companion(
@@ -847,7 +900,7 @@ impl AppRoot {
                 WindowRole::LiveMeeting.configure_native(window, owner, cx);
                 window.set_window_title(&title);
                 #[cfg(target_os = "macos")]
-                crate::ui::windowing::position_live_meeting_traffic_lights(window);
+                crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.on_window_should_close(cx, move |window, _| {
                     WindowRole::release_native_window(window);
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Live(

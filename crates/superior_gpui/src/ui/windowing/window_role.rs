@@ -75,6 +75,14 @@ impl WindowRole {
                 modality: WindowModality::ApplicationModal,
                 topmost: false,
             },
+            // The meeting is a first-class macOS window, like Teams' call
+            // window. Attaching it as a child of Main makes it behave like an
+            // overlay and prevents normal window cycling/full-screen behavior.
+            Self::LiveMeeting if cfg!(target_os = "macos") => WindowRelationship {
+                transient_owner: None,
+                modality: WindowModality::Modeless,
+                topmost: false,
+            },
             Self::LiveMeeting => WindowRelationship {
                 transient_owner: Some(Self::Main),
                 modality: WindowModality::Modeless,
@@ -90,6 +98,9 @@ impl WindowRole {
     /// Select the closest GPUI window kind for a platform.
     pub const fn gpui_kind_for_platform(self, platform: WindowPlatform) -> WindowKind {
         match (self, platform) {
+            // Use a regular NSWindow so macOS exposes it in the window
+            // switcher and provides the standard zoom/full-screen control.
+            (Self::LiveMeeting, WindowPlatform::MacOs) => WindowKind::Normal,
             // GPUI 0.3.0 creates an NSPanel for Floating, which its macOS window
             // enumeration does not report as a main window. Keep these windows
             // listable; native_window still applies their topmost and modal policy.
@@ -219,5 +230,38 @@ impl WindowRole {
             (Self::Main | Self::Splash | Self::LiveMeeting, _) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WindowModality, WindowRole};
+    use crate::ui::windowing::window_chrome_policy::WindowPlatform;
+    use gpui::WindowKind;
+
+    #[test]
+    fn live_meeting_is_a_regular_independent_macos_window() {
+        assert_eq!(
+            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::MacOs),
+            WindowKind::Normal
+        );
+
+        if cfg!(target_os = "macos") {
+            let relationship = WindowRole::LiveMeeting.relationship();
+            assert_eq!(relationship.transient_owner, None);
+            assert_eq!(relationship.modality, WindowModality::Modeless);
+        }
+    }
+
+    #[test]
+    fn live_meeting_keeps_platform_specific_floating_kind_elsewhere() {
+        assert_eq!(
+            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::Linux),
+            WindowKind::Floating
+        );
+        assert_eq!(
+            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::Windows),
+            WindowKind::Floating
+        );
     }
 }

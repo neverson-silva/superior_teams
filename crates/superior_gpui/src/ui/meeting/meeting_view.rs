@@ -120,6 +120,20 @@ impl MeetingView {
             }
             view
         });
+        #[cfg(target_os = "macos")]
+        {
+            let live = live.downgrade();
+            cx.spawn(async move |_, cx| {
+                let action = cx
+                    .background_executor()
+                    .spawn(async { crate::ui::navigation::mac_titlebar_double_click_action() })
+                    .await;
+                let _ = live.update(cx, |view, cx| {
+                    view.set_mac_titlebar_double_click_action(action, cx)
+                });
+            })
+            .detach();
+        }
         let effects_panel = cx.new(|_| MeetingEffectsPanel::new(theme, locale));
         let resize_handles = cx.new(|_| {
             WindowResizeHandlesView::new(WindowChromePolicy::current().needs_resize_handles)
@@ -609,6 +623,17 @@ impl MeetingView {
             view.set_participants(participants);
             view.set_media_state(microphone_on, camera_on, screen_share_active);
             view.sync_waiting_prompt(cx);
+            cx.notify();
+        });
+    }
+
+    pub fn set_live_participants(
+        &self,
+        cx: &mut Context<Self>,
+        participants: Vec<MeetingParticipant>,
+    ) {
+        self.live.update(cx, move |view, cx| {
+            view.set_participants(participants);
             cx.notify();
         });
     }

@@ -551,13 +551,13 @@ pub struct WgpuVideoCompositor {
 impl WgpuVideoCompositor {
     pub fn new() -> Self {
         let instance = wgpu::Instance::default();
-        if let Some(adapter) = poll_adapter(&instance) {
+        if let Some(adapter) = request_adapter_blocking(&instance) {
             let info = adapter.get_info();
             let is_hw = matches!(
                 info.device_type,
                 wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
             );
-            if let Ok((device, queue)) = poll_device(&adapter) {
+            if let Ok((device, queue)) = request_device_blocking(&adapter) {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("native-media-effects-studio"),
                     source: wgpu::ShaderSource::Wgsl(STUDIO_WGSL.into()),
@@ -1132,45 +1132,16 @@ fn quick_bytes_hash(data: &[u8]) -> u64 {
     h ^ (data.len() as u64)
 }
 
-fn poll_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
-    use std::future::Future;
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn noop(_: *const ()) {}
-    fn clone(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    // SAFETY: No-op vtable never dereferences the null data pointer.
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(instance.request_adapter(&wgpu::RequestAdapterOptions {
+fn request_adapter_blocking(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
-    }));
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(Ok(adapter)) => Some(adapter),
-        _ => None,
-    }
+    }))
+    .ok()
 }
 
-fn poll_device(
+fn request_device_blocking(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
-    use std::future::Future;
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn noop(_: *const ()) {}
-    fn clone(p: *const ()) -> RawWaker {
-        RawWaker::new(p, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    // SAFETY: No-op vtable never dereferences the null data pointer.
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(adapter.request_device(&wgpu::DeviceDescriptor::default()));
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(res) => res,
-        Poll::Pending => unreachable!("wgpu request_device resolves synchronously on native"),
-    }
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
 }

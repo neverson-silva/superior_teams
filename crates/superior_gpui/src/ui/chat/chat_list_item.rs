@@ -350,19 +350,21 @@ pub(super) fn render_conversation_avatar(
     initials: &str,
     tint: u32,
     group: bool,
+    meeting: bool,
     members: &[ChatAvatarMember],
     profile_photo: Option<&str>,
     application_identity: bool,
     custom_avatar: Option<&str>,
     chat_id: &str,
+    surface_color: Rgba,
 ) -> AnyElement {
-    if group {
+    let avatar = if group {
         match project_group_avatar(custom_avatar, !members.is_empty()) {
             GroupAvatarProjection::CustomPhoto(source) => {
                 photo_avatar(source, initials, tint, true)
             }
             GroupAvatarProjection::MemberMosaic => {
-                render_member_mosaic(theme, members, false, chat_id, theme.color("surface1"))
+                render_member_mosaic(theme, members, false, chat_id, surface_color)
             }
             GroupAvatarProjection::Fallback => photo_avatar("", initials, tint, true),
         }
@@ -378,6 +380,17 @@ pub(super) fn render_conversation_avatar(
             false,
             configured_photo.is_none(),
         )
+    };
+
+    if meeting {
+        div()
+            .size(px(AVATAR_SIZE))
+            .rounded_full()
+            .overflow_hidden()
+            .child(avatar)
+            .into_any_element()
+    } else {
+        avatar
     }
 }
 

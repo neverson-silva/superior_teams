@@ -3943,6 +3943,10 @@ async fn start_realtime_listener(
                                     {
                                         chat.is_unread = Some(true);
                                     }
+                                    let provider_hidden = sync_result
+                                        .conversation
+                                        .as_ref()
+                                        .and_then(|chat| chat.provider_hidden);
                                     let update_json = match sync_result.conversation.as_ref() {
                                         Some(chat)
                                             if !engine.chat_is_hidden(chat.id.clone()).await.unwrap_or(true) =>
@@ -3964,7 +3968,7 @@ async fn start_realtime_listener(
                                         })
                                     });
                                     eprintln!(
-                                        "[teams-realtime] reconciled kind={kind} chat={conversation_id} inline={} event_in_page={event_message_in_page} page_messages={}",
+                                        "[teams-realtime] reconciled kind={kind} chat={conversation_id} inline={} provider_hidden={provider_hidden:?} event_in_page={event_message_in_page} page_messages={}",
                                         sync_result.applied_inline,
                                         sync_result.messages.as_ref().map(|page| page.items.len()).unwrap_or(0),
                                     );
