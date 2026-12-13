@@ -1,0 +1,13 @@
+[mcp_servers.kwin-mcp]
+command = "bash"
+args = ["-c", '''
+set -e
+root=$(git rev-parse --show-toplevel)
+server="$root/artifacts/kwin-mcp/venv/bin/kwin-mcp"
+if [ ! -x "$server" ]; then
+    echo "Install the project's kwin-mcp environment as described in README.md." >&2
+    exit 1
+fi
+exec "$server" --default-live-session
+''']
+env_vars = ["DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]
