@@ -1,0 +1,76 @@
+{
+  "date": "2026-12-03",
+  "platform": {
+    "os": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "test": {
+    "name": "camera_frames_report_applied_orientation_mirroring_and_metadata",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_frame_transform -- --ignored --nocapture",
+    "result": "passed",
+    "captures_image_data": false
+  },
+  "inventory": {
+    "connected_devices": 3,
+    "external_devices": 2,
+    "suspended_devices": 1,
+    "busy_devices": 0
+  },
+  "verified_external_captures": [
+    {
+      "device_index": 0,
+      "frames_verified": 3,
+      "format": {
+        "width": 1280,
+        "height": 720,
+        "pixel_format": "Bgra8",
+        "bit_depth": 8,
+        "colorimetry": {
+          "primaries": "Unknown",
+          "transfer": "Unknown",
+          "matrix": "Identity",
+          "range": "Full"
+        }
+      },
+      "frame_transform": {
+        "rotation_degrees": 0,
+        "mirrored": false
+      },
+      "sequence_monotonic": true,
+      "timestamp_monotonic": true,
+      "session_metrics_match_frames": true,
+      "stop": "clean"
+    },
+    {
+      "device_index": 1,
+      "frames_verified": 3,
+      "format": {
+        "width": 1920,
+        "height": 1080,
+        "pixel_format": "Nv12",
+        "bit_depth": 8,
+        "colorimetry": {
+          "primaries": "SmpteC",
+          "transfer": "Bt709",
+          "matrix": "Bt601",
+          "range": "Limited"
+        }
+      },
+      "frame_transform": {
+        "rotation_degrees": 0,
+        "mirrored": false
+      },
+      "sequence_monotonic": true,
+      "timestamp_monotonic": true,
+      "session_metrics_match_frames": true,
+      "stop": "clean"
+    }
+  ],
+  "limitations": [
+    "One connected camera was suspended and was not captured.",
+    "Colorimetry fields reported as Unknown by the source remain Unknown; the adapter does not infer primaries or transfer function."
+  ]
+}

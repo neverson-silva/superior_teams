@@ -1,0 +1,44 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "app": {
+    "name": "SuperiorTeams Screen TCC Test",
+    "bundle_identifier": "com.superiorteams.native-media-engine.screen-tcc-test",
+    "bundle_path": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "designated_requirement": "identifier com.superiorteams.native-media-engine.screen-tcc-test"
+  },
+  "display": {
+    "display_id": 3,
+    "resolution": "3440x1440"
+  },
+  "live_revocation": {
+    "user_reported_disabled_duration_seconds_at_least": 10,
+    "runner_action": "After the user confirmed the permission was off, an external stop marker asked the app to stop cleanly so a fresh process could test the denied state.",
+    "preflight_at_controlled_stop": true,
+    "stream_failures_at_controlled_stop": 0,
+    "is_capturing_at_controlled_stop": true,
+    "cumulative_frames_complete": 410,
+    "cumulative_frames_received": 985,
+    "stop": "Ok",
+    "interpretation": "The already-running process did not observe TCC revocation: its preflight stayed true and ScreenCaptureKit reported no stream failure when stopped. Counters are cumulative and do not establish the exact frame count during the disabled interval."
+  },
+  "fresh_process_denial": {
+    "permission_was_still_disabled": true,
+    "preflight_granted": false,
+    "start_display_result": "PermissionNotGranted",
+    "status": "passed"
+  },
+  "reconsent_recovery": {
+    "user_reenabled_test_app": true,
+    "preflight_granted": true,
+    "complete_frames_received": 1,
+    "stream_failures": 0,
+    "stop": "Ok",
+    "status": "passed"
+  },
+  "result": "Fresh-process denial and recovery passed. On this Mac, toggling Screen & System Audio Recording off did not update the already-running process or terminate its active stream; that behavior is recorded separately from the successful denied-start and reconsent checks."
+}

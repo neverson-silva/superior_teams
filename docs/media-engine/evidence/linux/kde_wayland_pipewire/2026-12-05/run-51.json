@@ -1,0 +1,23 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T21:52:47-03:00",
+  "test": "camera_portal_passive_preflight",
+  "command": "busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.Camera; pw-cli ls Node",
+  "result": "passed: XDG Camera portal is available and reports a camera",
+  "camera_portal": {
+    "interface_version": 1,
+    "is_camera_present": true,
+    "permission_requested": false,
+    "pipewire_remote_opened": false,
+    "frames_captured": 0
+  },
+  "pipewire_camera_node": {
+    "id": 84,
+    "name": "v4l2_input.pci-0000_00_14.0-usb-0_6_1.0",
+    "description": "Integrated_Webcam_HD (V4L2)",
+    "media_class": "Video/Source",
+    "media_role": "Camera"
+  },
+  "profile_status": "partial",
+  "remaining_gate": "obtain user consent, open the Camera portal-scoped PipeWire remote, and capture a frame without saving media"
+}

@@ -1,0 +1,64 @@
+{
+  "recorded_at_utc": "2026-12-02T18:55:44Z",
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "aarch64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1",
+    "camera": "HD Pro Webcam C920",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "name": "selected_yuvs_mode_composes_native_yuyv_frames_and_restores_previous_mode",
+    "path": "native-media-engine/tests/macos/camera_yuyv_capture.rs",
+    "status": "passed",
+    "run": 3,
+    "duration_seconds": 7.52,
+    "ignored_by_default": true,
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release -p superiorteams-media-engine-tests --test macos_camera_yuyv_capture -- --ignored --nocapture",
+    "permission": "used existing authorized AVFoundation camera permission"
+  },
+  "capture": {
+    "camera_mode": {
+      "width": 640,
+      "height": 480,
+      "pixel_format_fourcc": "yuvs",
+      "engine_pixel_format": "Yuyv"
+    },
+    "callback_frames_received": 211,
+    "new_frames_composited": 210,
+    "monotonic_sequence_and_timestamps": true,
+    "queue_drops": 0,
+    "rejected_frames": 0,
+    "previous_camera_mode_restored": {
+      "width": 1920,
+      "height": 1080,
+      "pixel_format_fourcc": "420v"
+    }
+  },
+  "composition": {
+    "output": {
+      "width": 640,
+      "height": 360,
+      "pixel_format": "BGRA8 private Metal texture"
+    },
+    "tiles_per_composition": 2,
+    "warmup_samples": 5,
+    "measured_samples": 100,
+    "compositions_submitted": 105,
+    "tiles_submitted": 210,
+    "compute_dispatches_submitted": 315,
+    "gpu_blits": 0,
+    "cpu_readbacks": 0,
+    "gpu_execution_time_milliseconds": {
+      "p50": 0.074,
+      "p95": 0.094,
+      "max": 0.2889
+    }
+  },
+  "scope": "Each two-tile composition consumes a distinct pair of newly delivered AVFoundation frames. GPU timing covers command-buffer execution for YUYV import and Metal composition; it does not measure capture-to-compose latency, camera FPS in isolation, presentation, energy, or long-duration stability."
+}

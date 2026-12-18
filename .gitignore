@@ -1,0 +1,46 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+/src-tauri/target
+/crates/native-media-engine/target
+/crates/target
+/crates/video-effects/target
+/superior_qt/crates/app-desktop/target
+/src-tauri/gen/schemas
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+artifacts/
+docs/media-engine/evidence/linux/*
+!docs/media-engine/evidence/linux/gnome_pipewire/
+docs/media-engine/evidence/linux/gnome_pipewire/*
+!docs/media-engine/evidence/linux/gnome_pipewire/2026-12-13/
+docs/media-engine/evidence/linux/gnome_pipewire/2026-12-13/*
+!docs/media-engine/evidence/linux/gnome_pipewire/2026-12-13/run-01.json
+.github/
+
+vendor/
+crates/desktop/docs/visual-validation/
+crates/desktop/docs/memory-audit/
+target/
+.playwright-mcp/
+# Archived frontend checkouts
+crates/*_tauri/

@@ -1,0 +1,57 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "captured_at": "2026-12-05T12:36:33-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "validation_after_linux_vulkan_preview": {
+    "format": {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    "workspace_check": {
+      "command": "cargo check --workspace --locked",
+      "result": "passed"
+    },
+    "workspace_tests": {
+      "command": "cargo test --workspace --all-targets --locked --quiet",
+      "test_groups": 96,
+      "passed": 186,
+      "failed": 0,
+      "ignored": 13
+    },
+    "workspace_build": {
+      "command": "cargo build --workspace --locked",
+      "result": "passed"
+    },
+    "strict_clippy": {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    }
+  },
+  "physical_run_evidence": {
+    "camera_vulkan_h264": "run-03.json",
+    "cpu_fallback": "run-04.json",
+    "wayland_vulkan_preview": "run-05.json",
+    "screen_and_system_audio": "run-02.json"
+  },
+  "portal_window_selection": {
+    "last_successful_source_kind": "Monitor",
+    "window_capture": "not verified",
+    "picker_attempts": "two parented --pick runs and one normal Portal run timed out; the ScreenCast request did not return a new selection"
+  },
+  "ci": {
+    "workflow": ".github/workflows/native-media-engine-linux.yml",
+    "hosted_run": "pending; workflow was not triggered from this local workspace"
+  },
+  "remaining_profile_limits": [
+    "Portal window confirmation and runtime permission denial/revocation are pending.",
+    "Camera-source recovery and physical external camera/monitor hotplug are pending; external hotplug remains TODO by user agreement.",
+    "Native Linux hardware codec integration and DMA-BUF import for the current camera format/modifier are unavailable; software codec fallback and staged Vulkan copies are measured.",
+    "Preview resize/occlusion lifecycle, multi-source composition, soak, and performance baseline remain pending."
+  ]
+}

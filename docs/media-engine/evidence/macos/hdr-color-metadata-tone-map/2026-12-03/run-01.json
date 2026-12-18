@@ -1,0 +1,87 @@
+{
+  "schema": "superiorteams.native-media-engine.hdr-color-metadata-tone-map.v1",
+  "captured_at_utc": "2026-12-03T16:51:36Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4 Pro",
+    "hdr_display": "Built-in 14-inch Liquid Retina XDR"
+  },
+  "physical_screen_capture": {
+    "test": "tests/macos/hdr_screen_capture.rs::screencapturekit_hdr_modes_preserve_metadata_and_tone_map_on_metal",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_hdr_screen_capture -- --ignored --exact --nocapture screencapturekit_hdr_modes_preserve_metadata_and_tone_map_on_metal",
+    "result": "passed",
+    "modes": [
+      {
+        "mode": "HdrCanonicalDisplay",
+        "captured_frames": 1,
+        "non_complete_callbacks": 1,
+        "rejected_frames": 0,
+        "stream_failures": 0,
+        "dimensions": "1512x982",
+        "pixel_format": "P010",
+        "bit_depth": 10,
+        "colorimetry": {
+          "primaries": "Display P3",
+          "transfer": "SMPTE ST 2084 PQ",
+          "matrix": "BT.709",
+          "range": "full"
+        }
+      },
+      {
+        "mode": "HdrLocalDisplay",
+        "captured_frames": 1,
+        "non_complete_callbacks": 0,
+        "rejected_frames": 0,
+        "stream_failures": 0,
+        "dimensions": "1512x982",
+        "pixel_format": "P010",
+        "bit_depth": 10,
+        "colorimetry": {
+          "primaries": "Display P3",
+          "transfer": "SMPTE ST 2084 PQ",
+          "matrix": "BT.709",
+          "range": "full"
+        }
+      }
+    ],
+    "metal": {
+      "p010_iosurface_imported": true,
+      "hdr_to_sdr_compute_dispatches": 2,
+      "frames_in_flight_after_stop": 0,
+      "output": "BGRA8 sRGB diagnostic texture"
+    },
+    "captured_content": "The live built-in display while showing the ordinary desktop; the test did not play a known HDR video or measure display luminance."
+  },
+  "synthetic_hdr_color_pipeline": {
+    "test": "tests/macos/color_metadata.rs",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_color_metadata -- --nocapture",
+    "result": "passed",
+    "tests_passed": 3,
+    "input": "Synthetic 4x4 P010 Core Video/IOSurface buffers with explicit attachments",
+    "primaries": ["BT.2020", "Display P3"],
+    "transfers": ["PQ", "HLG"],
+    "pipeline": "Metal P010 decode, transfer linearization, primary conversion, bounded highlight shoulder, sRGB output encoding",
+    "sampled_srgb_red_channel": {
+      "bt2020_pq": [0, 231, 254, 255],
+      "bt2020_hlg": [0, 174, 239, 255],
+      "display_p3_pq": [0, 231, 254, 255],
+      "display_p3_hlg": [0, 174, 239, 255]
+    },
+    "neutrality_tolerance_channels": 2,
+    "luminance_order_monotonic": true
+  },
+  "colorimetry_selection": {
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_colorimetry_selection -- --nocapture",
+    "result": "passed",
+    "tests_passed": 3,
+    "coverage": "Supported Core Video matrices and full/limited ranges; observable BT.709/limited fallback for missing metadata; RGB identity matrix does not masquerade as YCbCr."
+  },
+  "scope_limits": [
+    "Both ScreenCaptureKit HDR presets emitted Display P3/PQ on this Mac; the physical ScreenCaptureKit run did not produce HLG metadata.",
+    "HLG is validated using explicit synthetic P010 attachments and real Metal compute, not a physical HLG video source.",
+    "No actual HDR movie/camera source, peak luminance measurement, or visual HDR presentation test was performed."
+  ]
+}

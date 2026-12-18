@@ -1,0 +1,74 @@
+{
+  "recorded_at_utc": "2026-12-03T13:26:08Z",
+  "git": {
+    "commit": "978b396",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "metal_device": "Apple M4"
+  },
+  "test": {
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_compute_videotoolbox_pool camera_frames_compute_into_videotoolbox_pool_and_encode_without_cpu_readback -- --ignored --nocapture",
+    "test_name": "camera_frames_compute_into_videotoolbox_pool_and_encode_without_cpu_readback",
+    "status": "passed",
+    "execution_seconds": 2.58,
+    "test_file": "native-media-engine/tests/macos/compute_videotoolbox_pool.rs",
+    "architecture_path": [
+      "NativeMediaEngine::for_host",
+      "DeviceService::discover_devices",
+      "CameraService::start_capture",
+      "VideoService::open_frame_importer",
+      "VideoService::import_native_frame",
+      "VideoService::open_processor",
+      "VideoService::submit_processing",
+      "VideoService::open_encoder",
+      "VideoService::create_encoder_frame_pool",
+      "VideoService::submit_encoder_frame",
+      "VideoService::finish_encoder"
+    ]
+  },
+  "pipeline": {
+    "source": "physical AVFoundation camera already authorized on this Mac",
+    "camera_name": "HD Pro Webcam C920",
+    "camera_external": true,
+    "source_pixel_format": "NV12",
+    "dimensions": "1920x1080",
+    "gpu_processing": "Metal compute writes BGRA directly into IOSurface-backed Core Video buffers from the same VideoToolbox encoder session's source pool",
+    "encoder": "VideoToolbox H.264 Main",
+    "hardware_accelerated": true,
+    "frames_submitted": 6,
+    "frames_encoded": 6,
+    "native_encoded_packets": 6,
+    "frames_dropped": 0,
+    "callback_errors": 0,
+    "metal_compute_dispatches": 6,
+    "metal_frames_retired": 6,
+    "metal_frames_in_flight_at_end": 0,
+    "native_packet_bytes_wrapped": 207586,
+    "native_packet_bytes_metric_semantics": "Bytes represented by retained native CoreMedia segments in the adapter; not copied bytes and not a measurement of internal framework/driver transfers.",
+    "cpu_pixel_readback": false,
+    "description": "Six external C920 AVFoundation NV12 frames were imported into Metal, written as BGRA into the VideoToolbox session's own IOSurface pool, and encoded into six native packets.",
+    "native_packet_bytes_match_drained_packets": true
+  },
+  "hexagonal_boundary": {
+    "application_services_used_for_pipeline": true,
+    "macos_specific_request_and_gpu_types_exposed_via": "superiorteams_media_engine::host (cfg(target_os = \"macos\"))",
+    "media_core_knows_about_corevideo_metal_or_videotoolbox": false,
+    "linux_or_windows_code_changed": false
+  },
+  "interpretation": {
+    "proven": [
+      "On this M4, six external Logitech C920 AVFoundation NV12 1920x1080 frames were imported into Metal, written into the VideoToolbox session's own Core Video pool, and encoded by hardware VideoToolbox without CPU pixel readback.",
+      "All six submitted frames produced native encoded packets; no encoder drops or callback errors were reported.",
+      "The public composition/application-service path was used for camera discovery and start, GPU import/processing, encoder setup, frame submission, packet drain, and finish."
+    ],
+    "not_proven": [
+      "Metal conversion writes a new GPU destination surface, so this operation is GPU-first and avoids CPU readback but is not literal zero-copy.",
+      "The test cannot observe transfers internal to AVFoundation, Core Video, VideoToolbox, Metal, the driver, or hardware.",
+      "This result is specific to this Mac, external C920 camera mode, H.264 Main session, and six-frame run; Linux and Windows are not validated by it."
+    ]
+  }
+}

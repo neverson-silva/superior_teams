@@ -1,0 +1,43 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T01:35:43-03:00",
+  "test": "Linux CI dependency and workspace gates in Ubuntu 24.04",
+  "runner": "Podman Ubuntu 24.04 container with read-only project mount; no desktop, PipeWire session, GPU, camera, monitor, or FFmpeg CLI",
+  "toolchain": {
+    "rustc": "1.100.1",
+    "cargo": "1.100.1"
+  },
+  "packages_installed": [
+    "build-essential",
+    "clang",
+    "libasound2-dev",
+    "libdrm-dev",
+    "libjack-jackd2-dev",
+    "libpipewire-0.3-dev",
+    "libpulse-dev",
+    "libspa-0.2-dev",
+    "libudev-dev",
+    "libva-dev",
+    "libvulkan-dev",
+    "libwayland-dev",
+    "libxkbcommon-dev",
+    "pkg-config"
+  ],
+  "commands": [
+    "cargo fmt --all -- --check",
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked"
+  ],
+  "result": "passed",
+  "tests": {
+    "test_binaries": 99,
+    "passed": 232,
+    "failed": 0,
+    "ignored": 25
+  },
+  "runtime_only_tests": "PipeWire registry inventory is opt-in and excluded from headless CI; Portal, camera, live audio and GPU tests remain separately ignored unless a matching desktop/device is present",
+  "hosted_github_actions": "not run",
+  "interpretation": "The Ubuntu dependency list and locked Rust workspace gates are reproducible in a clean Ubuntu 24.04 environment. The container verifies build/tests/lints only, not the KDE runtime profile or hosted GitHub Actions service.",
+  "profile_status": "partial"
+}

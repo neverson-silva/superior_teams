@@ -1,0 +1,35 @@
+{
+  "date": "2026-12-03",
+  "platform": "macOS arm64",
+  "implementation": "CoreAudio AudioQueue output buffers",
+  "results": [
+    {
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_audio_playback_lifecycle default_output_renders_queued_tone_and_stops_cleanly -- --ignored --exact --nocapture",
+      "status": "passed",
+      "assertions": [
+        "AudioQueue completion callbacks received",
+        "440 Hz low-amplitude diagnostic buffers submitted and consumed",
+        "silence underruns observed",
+        "no invalid or oversized output buffers",
+        "no concurrent callbacks observed",
+        "playback stop was idempotent",
+        "a lease held across stop was rejected safely"
+      ]
+    },
+    {
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_system_audio_capture authorized_core_audio_tap_captures_output_tone_and_stops -- --ignored --exact --nocapture",
+      "status": "passed",
+      "assertions": [
+        "CoreAudio process tap detected the 440 Hz output tone",
+        "playback queue drained the submitted frames",
+        "capture reported no render failures",
+        "capture and playback stopped idempotently"
+      ]
+    }
+  ],
+  "zero_copy_boundary": {
+    "application_sample_copy_into_separate_hal_buffer": "removed from macOS playback implementation",
+    "coreaudio_or_driver_internal_transfers": "not observable or proven absent",
+    "gpu_first_audio": "not applicable; audio playback is CPU/realtime"
+  }
+}

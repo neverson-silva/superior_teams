@@ -1,0 +1,58 @@
+{
+  "recorded_at_utc": "2026-12-02T18:28:00Z",
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "cpu": "Apple M4",
+    "camera": "HD Pro Webcam C920"
+  },
+  "test": {
+    "name": "selected_yuvs_mode_composes_native_yuyv_frames_and_restores_previous_mode",
+    "path": "native-media-engine/tests/macos/camera_yuyv_capture.rs",
+    "status": "passed",
+    "duration_seconds": 1.61,
+    "ignored_by_default": true,
+    "permission": "used existing authorized AVFoundation camera permission",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_yuyv_capture -- --ignored --nocapture"
+  },
+  "format_selection": {
+    "matching_fields": [
+      "width",
+      "height",
+      "media_subtype_fourcc"
+    ],
+    "requested": {
+      "width": 640,
+      "height": 480,
+      "media_subtype_fourcc": "yuvs"
+    },
+    "delivered_cv_pixel_buffer": {
+      "width": 640,
+      "height": 480,
+      "pixel_format_fourcc": "yuvs",
+      "engine_pixel_format": "Yuyv",
+      "storage": "CoreVideoPixelBuffer"
+    },
+    "previous_active_format": {
+      "width": 1920,
+      "height": 1080,
+      "media_subtype_fourcc": "420v"
+    },
+    "restored_after_stop": true,
+    "device_configuration_lock_held_during_capture": true
+  },
+  "metal_pipeline": {
+    "core_video_import": "two AVFoundation CVPixelBuffers passed as MTLPixelFormatGBGR422",
+    "gpu_composition": "two YUYV tiles composed to one private BGRA8 texture",
+    "output_dimensions": "640x360",
+    "compute_dispatches": 3,
+    "tiles": 2,
+    "gpu_blits": 0,
+    "observed_gpu_execution_seconds": 0.000065
+  },
+  "scope": "Two frames in one alternate C920 YUYV format were captured, imported into Metal as GBGR422, composed into a private BGRA8 texture, and the prior camera mode was restored on this Mac. The 0.065 ms GPU time is one isolated observation, not a performance baseline; this does not validate other advertised formats, sustained throughput, frame-rate selection, other camera models, hotplug, or long-duration capture."
+}

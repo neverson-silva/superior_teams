@@ -1,0 +1,49 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:09:18-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "nvidia_driver": "620.73.04",
+    "intel_vaapi_driver": "iHD 26.3.5"
+  },
+  "command": "target/debug/media-engine-lab capabilities",
+  "result": "vulkan_compute_devices_present_video_codec_extensions_absent",
+  "devices": [
+    {
+      "device": "NVIDIA GeForce MX450",
+      "vulkan_api": "1.4.357",
+      "logical_device_probe": "present",
+      "vulkan_video_queue_advertised": false,
+      "vulkan_video_encode_queue_advertised": false,
+      "vulkan_video_decode_queue_advertised": false,
+      "vulkan_video_h264_encode_advertised": false,
+      "vulkan_video_h264_decode_advertised": false
+    },
+    {
+      "device": "Intel Iris Xe (TigerLake-LP GT2)",
+      "vulkan_api": "1.4.354",
+      "logical_device_probe": "present",
+      "vulkan_video_queue_advertised": false,
+      "vulkan_video_encode_queue_advertised": false,
+      "vulkan_video_decode_queue_advertised": false,
+      "vulkan_video_h264_encode_advertised": false,
+      "vulkan_video_h264_decode_advertised": false
+    },
+    {
+      "device": "llvmpipe (LLVM 23.1.5, 256 bits)",
+      "vulkan_video_queue_advertised": false,
+      "vulkan_video_encode_queue_advertised": false,
+      "vulkan_video_decode_queue_advertised": false,
+      "vulkan_video_h264_encode_advertised": false,
+      "vulkan_video_h264_decode_advertised": false
+    }
+  ],
+  "limits": [
+    "The new engine report distinguishes Vulkan Video queue/codec extension advertisement from the Vulkan compute device probe.",
+    "This report does not probe VA-API/NVENC session usability; those host-specific probes are recorded separately in run-18.",
+    "Extension advertisement alone would not prove a codec session or active encode/decode pipeline."
+  ]
+}

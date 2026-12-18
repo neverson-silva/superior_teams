@@ -1,0 +1,53 @@
+{
+  "schema": "superiorteams.native-media-engine.preview-window-lifecycle.v1",
+  "recorded_at_utc": "2026-12-03T16:01:35Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "architecture": "arm64",
+    "gpu": "Apple M4",
+    "display_count": 2
+  },
+  "camera": {
+    "device_name": "Logitech C920 (USB)",
+    "device_selector": "0x141200046d082d",
+    "dimensions": "1920x1080"
+  },
+  "automated_window_lifecycle": {
+    "test": "tests/macos/preview_window_lifecycle.rs::camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore",
+    "result": "blocked",
+    "duration_seconds": 10.62,
+    "window_validation_events": [
+      "preview focus requested",
+      "AppKit reported visible_window=true, key_window=false, active_app=false and native_occluded=true",
+      "initial visibility gate stopped the run before resize/display/occlusion assertions"
+    ],
+    "blocked_reason": "The macOS session was locked at the Touch ID screen. The locked session prevented foreground activation and visible-window validation; this is not recorded as a product or rendering pass."
+  },
+  "diagnostic_rerun": {
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_preview_window_lifecycle camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore -- --ignored --exact --nocapture",
+    "result": "blocked_by_locked_session",
+    "duration_seconds": 10.84,
+    "app_active": false,
+    "window_visible": true,
+    "window_key": false,
+    "native_occluded": true,
+    "note": "The test's failure now includes the AppKit activation/window state, confirming that this run stopped before lifecycle assertions because the session was locked."
+  },
+  "direct_preview_during_locked_session": {
+    "command": "media-engine-lab camera-preview --device-id 0x141200046d082d --seconds 60",
+    "result": "inconclusive_for_visible_window_lifecycle",
+    "duration_seconds": 60,
+    "camera_frames_received": 1426,
+    "frames_rejected": 0,
+    "queue_replacements": 0,
+    "metal_presentations_submitted": 1422,
+    "metal_presentations_completed": 1422,
+    "frames_skipped_at_metal_inflight_limit": 0,
+    "last_camera_frame": "1920x1080",
+    "drawable_geometry_physical_pixels": [1280, 720],
+    "backing_scale": 1.0,
+    "visibility_note": "Metal command completions were observed while the session was locked; they do not prove that pixels were visibly presented on the desktop. Native visibility/occlusion telemetry is enabled only with --window-validation."
+  },
+  "required_follow_up": "Unlock the macOS session, then rerun the full two-display preview_window_lifecycle test before completing CAM-004."
+}

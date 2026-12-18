@@ -1,0 +1,36 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T02:58:50-03:00",
+  "test": "physical PipeWire DMA-BUF camera → Vulkan compute → H.264 encode/decode",
+  "command": "SUPERIORTEAMS_PIPEWIRE_VIDEO_TARGET=84 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_pipewire_video_capture pipewire_dma_buf_camera_frames_round_trip_through_vulkan_and_h264 -- --ignored --exact --nocapture",
+  "result": "passed",
+  "pipewire_source": {
+    "target_node_id": 84,
+    "stream_node_id": 98,
+    "device": "Integrated_Webcam_HD (/dev/video0)",
+    "memory_type": "DmaBuf",
+    "format": "1280x720 YUYV",
+    "frames_processed": 2,
+    "source_buffers_retained_until_processing_completed": true,
+    "cpu_copy_bytes": 0
+  },
+  "vulkan_compute": {
+    "adapter": "Intel(R) Iris(R) Xe Graphics (TGL GT2)",
+    "direct_frames": 2,
+    "shader_input_bytes": 3686400,
+    "cpu_source_read_bytes": 0,
+    "row_pack_bytes": 0,
+    "upload_bytes": 0,
+    "output_readback_bytes": 2764800,
+    "upload_path_byte_parity_frames": 1
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_frames": 2,
+    "decoded_frames": 2
+  },
+  "privacy": "Frames were processed in memory and not saved; no audio was recorded.",
+  "profile_status": "partial",
+  "media_saved": false
+}

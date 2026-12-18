@@ -1,0 +1,27 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/permission_denial.rs",
+    "name": "denied_tcc_permissions_are_reported_and_block_native_start_without_prompt",
+    "command": "cargo test --manifest-path native-media-engine/tests/Cargo.toml --test macos_permission_denial -- --nocapture",
+    "status": "passed",
+    "result": "1 passed"
+  },
+  "simulated_states": {
+    "camera": "denied",
+    "microphone": "denied",
+    "screen_recording": "not_authorized"
+  },
+  "assertions": [
+    "passive inventory did not request permission or start capture",
+    "permission request callbacks returned denial without opening streams",
+    "camera, microphone, and screen capture starts returned their explicit permission errors"
+  ],
+  "actual_tcc_state_changed": false,
+  "remaining": "This validates denied startup behavior through the test-only fault-injection feature; it does not validate revocation of permission during an active stream or cleanup/retry for audio and screen partial startup."
+}

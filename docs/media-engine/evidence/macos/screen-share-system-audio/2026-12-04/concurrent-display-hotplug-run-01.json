@@ -1,0 +1,53 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/screen_share_system_audio.rs",
+    "name": "concurrent_media_recovers_after_lowest_resolution_display_hotplug",
+    "command": "SUPERIORTEAMS_CONCURRENT_DISPLAY_HOTPLUG_CHILD=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --release --manifest-path tests/Cargo.toml --test macos_screen_share_system_audio concurrent_media_recovers_after_lowest_resolution_display_hotplug -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 61.13
+  },
+  "streams": {
+    "camera": {
+      "name": "HD Pro Webcam C920",
+      "format": "NV12 1920x1080",
+      "native_gpu_surface": true,
+      "cpu_readback": false,
+      "frames_during_display_loss": 55,
+      "stop": "clean"
+    },
+    "microphone": {
+      "blocks_during_display_loss": 110,
+      "stop": "clean"
+    },
+    "system_audio": {
+      "blocks_during_display_loss": 107,
+      "recovered_blocks": 99,
+      "stop": "clean"
+    },
+    "playback": {
+      "session_kept_open_during_display_loss": true,
+      "stop": "clean"
+    },
+    "screen": {
+      "display_id": 2,
+      "resolution": "1920x1080",
+      "stream_failures_after_removal": 1,
+      "error_returned_by_frame_poll": false,
+      "frames_after_reconnect": 61,
+      "stop": "clean"
+    }
+  },
+  "recovery": {
+    "display_physically_removed": true,
+    "display_physically_reconnected": true,
+    "screen_and_system_audio_restarted": true,
+    "result": "passed"
+  },
+  "data_handling": "Only stream counters, native format metadata and lifecycle states were retained; no media or screen pixels were saved."
+}

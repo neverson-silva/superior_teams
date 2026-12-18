@@ -1,0 +1,76 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T14:03:42-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "gpu": "NVIDIA GeForce MX450",
+    "gpu_driver": "620.73.04",
+    "vulkan_backend": "Vulkan"
+  },
+  "result": "passed",
+  "checks": [
+    {
+      "command": "target/debug/media-engine-lab camera-roundtrip --frames 5 --require-vulkan",
+      "scope": "Five real V4L2 YUYV 1280x720 camera frames passed Vulkan YUYV-to-NV12 compute and H.264 OpenH264 encode/decode.",
+      "metrics": {
+        "camera_frames_received": 6,
+        "camera_frames_submitted": 5,
+        "capture_queue_drops": 0,
+        "vulkan_frames_processed": 5,
+        "dma_buf_imports_accepted": 0,
+        "dma_buf_imports_refused": 5,
+        "source_bytes_read": 9216000,
+        "row_pack_bytes_copied": 9216000,
+        "vulkan_upload_bytes": 9216000,
+        "vulkan_readback_bytes": 6912000,
+        "codec_backend": "OpenH264Software",
+        "hardware_fallback_reason": "Linux H.264 hardware encoder adapters (VA-API, NVENC and V4L2 M2M) are not implemented; OpenH264 software selected",
+        "encoded_packets": 5,
+        "decoded_frames": 5,
+        "encoded_payload_bytes_copied": 34947,
+        "codec_queue_drops": 0
+      }
+    },
+    {
+      "command": "cargo test -p superiorteams-media-engine-tests --test linux_vulkan_video_compositor vulkan_composes_timestamp_aligned_nv12_sources_and_counts_copies --locked -- --ignored --exact --nocapture",
+      "scope": "Two synthetic NV12 sources were composed on Vulkan into a 4x2 BGRA8 frame. The test checked output pixels, timestamp selection/skew rejection, retained sources and transfer metrics.",
+      "metrics": {
+        "synthetic_tiles": 2,
+        "timestamp_skew_ns": 1000,
+        "source_bytes_read": 12,
+        "row_pack_bytes_copied": 12,
+        "upload_bytes": 16,
+        "readback_bytes": 32,
+        "compute_dispatches": 1,
+        "source_tiles_retained_through_completion": 2
+      }
+    },
+    {
+      "commands": [
+        "cargo fmt --all -- --check",
+        "cargo clippy --workspace --all-targets --locked -- -D warnings",
+        "cargo test --workspace --all-targets --locked --quiet",
+        "cargo build --workspace --release --locked"
+      ],
+      "result": "passed",
+      "scope": "Formatting, strict Clippy, the workspace test suite, and the optimized workspace release build passed after the Vulkan compositor and explicit codec fallback-reason changes."
+    },
+    {
+      "commands": [
+        "vulkaninfo 2>/dev/null | rg '^[[:space:]]*VK_KHR_video_(queue|decode|encode)'",
+        "ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=64x64:rate=1 -frames:v 1 -c:v h264_nvenc -f null -"
+      ],
+      "result": "hardware_codec_unavailable",
+      "scope": "No Vulkan Video device extension was advertised. FFmpeg H.264 NVENC failed to open with No capable devices found (exit status 187); Vulkan compute remained functional."
+    }
+  ],
+  "limits": [
+    "The current NVIDIA driver runs Vulkan compute, but FFmpeg h264_nvenc still returns No capable devices found on this host.",
+    "The host did not advertise Vulkan Video device extensions.",
+    "The Vulkan compositor currently accepts CPU-readable NV12 frames and reports its row-pack, upload and readback copies; it is not zero-copy.",
+    "The compositor test used synthetic sources. Independent physical camera/screen source synchronization and presentation from a GPU-resident composition output remain unvalidated."
+  ]
+}

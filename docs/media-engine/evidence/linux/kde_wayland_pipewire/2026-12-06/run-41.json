@@ -1,0 +1,35 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T07:33:08-03:00",
+  "test": "Locked workspace verification after Vulkan DMA-BUF fence-error ownership tests and checklist reconciliation",
+  "result": "passed",
+  "vulkan_dmabuf_fence_error_path": {
+    "fence_wait_error": "quarantine the Vulkan device and transfer in-flight resources plus the source-frame lease to a bounded reaper",
+    "queue_idle_confirmed": "the reaper releases in-flight resources and re-enables the Vulkan device",
+    "queue_idle_failed": "the reaper retains ownership and retries after a bounded delay",
+    "reaper_thread_start_failure": "one in-flight resource tuple remains retained until process exit",
+    "physical_timeout_injection_available": false,
+    "submission_mode": "synchronous"
+  },
+  "targeted_vulkan_dmabuf_tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_vulkan_dmabuf_import",
+    "passed": 4,
+    "failed": 0,
+    "ignored": 0
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "test_targets_with_result_summaries": 107,
+    "passed": 249,
+    "failed": 0,
+    "ignored": 28
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

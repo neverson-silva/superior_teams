@@ -1,0 +1,27 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T00:03:11-03:00",
+  "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_managed_session_pauses_without_ending_portal_consent_and_resumes_frames -- --ignored --exact --nocapture",
+  "result": "passed: a managed Portal session received a frame, paused the PipeWire stream without ending the session, delivered no additional frames during a 500 ms pause, resumed and received another frame, then stopped cleanly",
+  "source_selection": {
+    "requested_kinds": ["Monitor", "Window"],
+    "returned_kind": "not asserted by this test"
+  },
+  "pause_resume": {
+    "frame_received_before_pause": true,
+    "stream_paused_metric": true,
+    "frames_received_during_500ms_pause": 0,
+    "try_next_frame_during_pause": null,
+    "stream_resumed_metric": true,
+    "frame_received_after_resume": true,
+    "portal_consent_session_reused": true,
+    "stop": "passed"
+  },
+  "media_storage": "No screen media was saved; only stream state and frame availability were checked.",
+  "profile_status": "partial",
+  "remaining_screen_lifecycle_gates": [
+    "Physical source close/disconnect and recovery",
+    "Cursor and window move/occlusion behavior",
+    "External monitor hotplug is unavailable on this host"
+  ]
+}

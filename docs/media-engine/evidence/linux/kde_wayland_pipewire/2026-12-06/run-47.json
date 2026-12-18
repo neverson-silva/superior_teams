@@ -1,0 +1,20 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T08:12:50-03:00",
+  "test": "repeat the Firefox window plus default PipeWire sink synchronized 15-minute soak after the user prepared YouTube playback",
+  "result": "portal_source_selection_timed_out_before_capture",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "requested_soak_seconds": 900,
+  "selection_timeout_seconds": 120,
+  "portal_error": "timed out waiting for the system ScreenCast picker",
+  "portal_selection_returned": false,
+  "picker_visibility_confirmed": false,
+  "capture_session_started": false,
+  "frames_captured": 0,
+  "audio_blocks_captured": 0,
+  "pipewire_audio_stream_active_at_preflight": false,
+  "pipewire_audio_preflight": "wpctl status showed Firefox as a client but no active audio stream",
+  "media_saved": false,
+  "prior_successful_soak": "../2026-12-05/run-61.json",
+  "profile_status": "partial"
+}

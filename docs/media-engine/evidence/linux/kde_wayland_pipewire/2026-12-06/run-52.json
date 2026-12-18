@@ -1,0 +1,40 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T09:01:30-03:00",
+  "test": "re-probe installed Vulkan devices and hardware H.264 routes",
+  "command": "target/debug/media-engine-lab capabilities",
+  "result": "vulkan_devices_available_hardware_h264_unavailable",
+  "vulkan_devices": [
+    {
+      "name": "NVIDIA GeForce MX450",
+      "api_version": "1.4.357",
+      "logical_device_probe": "present",
+      "dma_buf_image_import_extensions_advertised": true,
+      "video_encode_queue_advertised": false,
+      "video_decode_queue_advertised": false
+    },
+    {
+      "name": "Intel Iris Xe Graphics (TGL GT2)",
+      "api_version": "1.4.354",
+      "logical_device_probe": "present",
+      "dma_buf_image_import_extensions_advertised": true,
+      "video_encode_queue_advertised": false,
+      "video_decode_queue_advertised": false
+    }
+  ],
+  "hardware_h264": {
+    "nvenc": "session probe failed with unsupported device on MX450; NVIDIA's support matrix lists zero NVENC and zero NVDEC units for this model",
+    "vaapi_intel_encode": "Intel iHD 26.3.5 initialized successfully on renderD128, but advertised no H.264 encode profile",
+    "vaapi_nvidia": "driver failed to initialize on renderD129",
+    "vulkan_video": "VK_KHR_video_encode_queue and decode queue absent on all enumerated devices",
+    "ffmpeg_hardware_decoder": "no usable H.264 hardware decoder found"
+  },
+  "device_capability_reference": "https://developer.nvidia.com/video-encode-decode-support-matrix",
+  "software_fallback": {
+    "backend": "OpenH264Software",
+    "implemented": true
+  },
+  "active_media_pipeline_started": false,
+  "media_saved": false,
+  "profile_status": "partial"
+}

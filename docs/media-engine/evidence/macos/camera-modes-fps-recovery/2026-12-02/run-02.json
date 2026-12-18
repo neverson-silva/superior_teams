@@ -1,0 +1,127 @@
+{
+  "schema": "superiorteams.native-media-engine.camera-modes-fps-recovery.v2",
+  "captured_at_utc": "2026-12-03T00:33:31Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4"
+  },
+  "camera_inventory": [
+    {
+      "device_name": "Iriun Camera",
+      "unique_id": "5A0B78EA-4C72-485C-B87D-086EC8E5E180",
+      "manufacturer": "Iriun",
+      "external": true,
+      "formats": 7,
+      "fourcc": "BGRA",
+      "advertised_fps_range": [30, 60]
+    },
+    {
+      "device_name": "Câmera do MacBook Pro",
+      "unique_id": "6C707041-05AC-0010-0001-000000000001",
+      "external": false,
+      "formats": 7,
+      "fourcc": "420v",
+      "advertised_fps_range": [15, 30]
+    }
+  ],
+  "mode_fps_sweep": {
+    "test": "tests/macos/camera_modes_fps_and_recovery.rs::advertised_camera_modes_and_fps_deliver_exact_frames_and_restore_device_state",
+    "result": "passed",
+    "duration_seconds": 46.14,
+    "mode_fps_pairs": 28,
+    "format_and_rate_settings_restored_after_each_capture": true,
+    "built_in_camera": {
+      "mode_fps_pairs": 14,
+      "observed_rates": [15, 30],
+      "all_requested_dimensions_and_rates_delivered": true
+    },
+    "iriun_virtual_camera": {
+      "mode_fps_pairs": 14,
+      "all_requested_avfoundation_formats_and_rates_accepted": true,
+      "upstream_limited_rates_or_dimensions": true,
+      "observations": [
+        { "mode": "1280x720 BGRA", "requested_fps": 30, "observed_fps": 29.39, "dimensions_exact": true },
+        { "mode": "1280x720 BGRA", "requested_fps": 60, "observed_fps": 12.27, "dimensions_exact": true },
+        { "mode": "640x360 BGRA", "requested_fps": 30, "observed_fps": 12.01, "dimensions_exact": true },
+        { "mode": "640x360 BGRA", "requested_fps": 60, "observed_fps": 29.06, "dimensions_exact": true },
+        { "mode": "640x480 BGRA", "requested_fps": 30, "observed_fps": 14.09, "dimensions_exact": false },
+        { "mode": "640x480 BGRA", "requested_fps": 60, "observed_fps": 30.36, "dimensions_exact": true },
+        { "mode": "1920x1080 BGRA", "requested_fps": 30, "observed_fps": 13.39, "dimensions_exact": false },
+        { "mode": "1920x1080 BGRA", "requested_fps": 60, "observed_fps": 30.54, "dimensions_exact": true },
+        { "mode": "3840x2160 BGRA", "requested_fps": 30, "observed_fps": 13.71, "dimensions_exact": false },
+        { "mode": "3840x2160 BGRA", "requested_fps": 60, "observed_fps": 12.85, "dimensions_exact": true },
+        { "mode": "720x1280 BGRA", "requested_fps": 30, "observed_fps": 27.95, "dimensions_exact": true },
+        { "mode": "720x1280 BGRA", "requested_fps": 60, "observed_fps": 13.14, "dimensions_exact": true },
+        { "mode": "1080x1920 BGRA", "requested_fps": 30, "observed_fps": 11.43, "dimensions_exact": true },
+        { "mode": "1080x1920 BGRA", "requested_fps": 60, "observed_fps": 12.90, "dimensions_exact": true }
+      ]
+    }
+  },
+  "iriun_capture_and_metal_import": {
+    "duration_seconds": 5,
+    "callbacks": 126,
+    "frames_consumed": 126,
+    "frames_rejected": 0,
+    "last_core_video_fourcc_hex": "0x00000020",
+    "normalized_pixel_format": "BGRA8",
+    "metal_texture_imports": 126
+  },
+  "virtual_source_interruption_and_recovery": {
+    "phone": "Samsung SM-S938B",
+    "phone_source_paused_by_user": true,
+    "mac_app_state_during_pause": "No phone available",
+    "avfoundation_device_connected_during_pause": true,
+    "capture_seconds_without_phone": 15,
+    "callbacks_without_phone": 13,
+    "frames_consumed_without_phone": 13,
+    "frames_rejected_without_phone": 0,
+    "device_disconnected_error": false,
+    "capture_after_user_reconnected_phone": {
+      "duration_seconds": 10,
+      "callbacks": 252,
+      "frames_rejected": 0,
+      "recovered": true
+    },
+    "interpretation": "Iriun restores its virtual source, but pausing the phone does not remove the AVFoundation device or produce DeviceDisconnected."
+  },
+  "stale_device_id": {
+    "test": "tests/macos/camera_capture_lifecycle.rs::stale_camera_unique_id_fails_without_selecting_a_different_device",
+    "result": "passed",
+    "error": "DeviceIdNotFound",
+    "fallback_camera_selected": false
+  },
+  "device_switch": {
+    "test": "tests/macos/camera_device_switch.rs::capture_releases_each_camera_before_switching_to_another_device",
+    "result": "passed",
+    "sequence": ["Iriun Camera", "Câmera do MacBook Pro", "Câmera do MacBook Pro", "Iriun Camera"],
+    "identity_matched_selected_device": true,
+    "all_stops_clean": true
+  },
+  "concurrent_use": {
+    "other_application_preview": true,
+    "avfoundation_in_use_by_another_application": false,
+    "concurrent_capture_delivered_frame": true,
+    "result": "passed; exclusive DeviceBusy branch not exercised"
+  },
+  "queue_pressure_cleanup": {
+    "test": "tests/macos/camera_queue_pressure_cleanup.rs::queue_overflow_releases_frames_and_restores_camera_configuration",
+    "result": "passed",
+    "device": "Câmera do MacBook Pro",
+    "mode": "640x480 420v",
+    "requested_fps": 15,
+    "queue_capacity": 1,
+    "dropped_oldest_frames": 11,
+    "deferred_release_overflows": 0,
+    "previous_format_and_fps_restored": true,
+    "camera_reopened_after_stop": true
+  },
+  "not_exercised_on_this_host": [
+    "physical removable-camera disconnect/reconnect and DeviceDisconnected",
+    "AVFoundation exclusive-device DeviceBusy branch",
+    "startup failure after format/FPS lease mutation",
+    "camera inventory with zero devices present"
+  ]
+}

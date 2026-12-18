@@ -1,0 +1,108 @@
+{
+  "configuration": {
+    "bitrate_bps": 4000000,
+    "capture_queue_capacity": 4,
+    "codec": "H.264 Main",
+    "device_id": "0x3112000046d082d",
+    "device_index": 0,
+    "encoder_fps": 24,
+    "encoder_input": "Nv12",
+    "hardware": true,
+    "height": 1080,
+    "keyframe_interval": 60,
+    "measurement_seconds": 10.001083875,
+    "packet_queue_capacity": 16,
+    "pool_allocation_threshold": null,
+    "requested_camera_mode": "None",
+    "requested_route": "auto",
+    "route": "direct",
+    "route_reason": "native encoder input matches source",
+    "source_colorimetry": "Colorimetry { primaries: SmpteC, transfer: Bt709, matrix: Bt601, range: Limited }",
+    "source_format": "Nv12",
+    "source_fourcc": "420v",
+    "source_plane_layout": "[VideoPlaneLayout { offset: None, row_stride: 1920, rows: 1080 }, VideoPlaneLayout { offset: None, row_stride: 1920, rows: 540 }]",
+    "target_seconds": 10,
+    "warmup_seconds": 3,
+    "width": 1920
+  },
+  "explicit_pixel_transfers": {
+    "cpu_copy_bytes": 0,
+    "cpu_readback_bytes": 0,
+    "gpu_conversions": 0,
+    "gpu_destination_logical_bytes": 0,
+    "pool_acquisitions": 0
+  },
+  "frames": {
+    "camera_dropped_oldest": 0,
+    "camera_rejected": 0,
+    "camera_timestamp_fallbacks": 0,
+    "delivered_fps": 23.997398981917847,
+    "encoded_bytes": 4957682,
+    "encoder_callback_errors": 0,
+    "encoder_dropped": 0,
+    "packet_queue_full": 0,
+    "packets_including_flush": 240,
+    "packets_realtime": 240,
+    "submitted": 240
+  },
+  "host": {
+    "architecture": "aarch64",
+    "cpu": "Apple M4",
+    "macos_version": "27.2.1",
+    "metal_device": "system default",
+    "metal_recommended_max_working_set_bytes": 0,
+    "model": "Mac16,1",
+    "operating_system": "macOS",
+    "physical_memory_bytes": 25769803776
+  },
+  "latency_ms": {
+    "capture_pts_to_dequeue": {
+      "p50": 68.834125,
+      "p95": 86.224958,
+      "p99": 88.217041,
+      "samples": 240
+    },
+    "capture_pts_to_encoder_call": {
+      "p50": 68.834875,
+      "p95": 86.225875,
+      "p99": 88.218583,
+      "samples": 240
+    },
+    "capture_pts_to_packet_observed": {
+      "p50": 77.93375,
+      "p95": 94.392333,
+      "p99": 97.730833,
+      "samples": 240
+    },
+    "dequeue_processing_wall": {
+      "p50": 0.00020800000000000001,
+      "p95": 0.000375,
+      "p99": 0.0005,
+      "samples": 240
+    },
+    "encoder_call_wall": {
+      "p50": 0.539917,
+      "p95": 0.7991670000000001,
+      "p99": 0.860959,
+      "samples": 240
+    },
+    "metal_compute_gpu_only": {
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "samples": 0
+    }
+  },
+  "memory_and_cpu": {
+    "capture_queue_peak_sampled": 1,
+    "cpu_percent_one_core": 3.958720924135836,
+    "encoder_outstanding_peak_sampled": 1,
+    "packet_queue_peak_sampled": 1,
+    "rss_peak_bytes": 134889472
+  },
+  "revision": {
+    "commit": "995ea59",
+    "dirty": true
+  },
+  "schema": "superiorteams.native-media-engine.camera-encode.v1"
+}

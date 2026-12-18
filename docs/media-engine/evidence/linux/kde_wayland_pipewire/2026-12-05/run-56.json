@@ -1,0 +1,28 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T22:35:49-03:00",
+  "commands": [
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked",
+    "cargo test -p superiorteams-media-platform linux::video_capture::recovery_tests --locked -- --nocapture"
+  ],
+  "result": "workspace tests, strict Clippy, release build, and targeted PipeWire video recovery tests passed",
+  "pipewire_video_recovery": {
+    "behavior": "recreate the same explicitly selected PipeWire Video/Source stream at most once after it has delivered frames and then leaves Streaming or errors",
+    "startup_failure": "no retry",
+    "no_frames": "no retry",
+    "camera_portal_remote": "no automatic retry because the scoped FD is one-use and a fresh user grant is required",
+    "numeric_node_id": "no automatic retry because the ID may be reused for a different source",
+    "stable_non_numeric_target": "eligible for the bounded retry",
+    "metric": "recovery_attempts added to LinuxPipeWireVideoCaptureMetrics"
+  },
+  "verification_limit": "recovery policy and worker retry loop were unit tested; physical PipeWire video source interruption/recreation was not exercised",
+  "profile_status": "partial",
+  "remaining_gates": [
+    "interactive Portal window selection and combined screen/system-audio soak",
+    "Camera Portal consent and scoped remote capture",
+    "physical external camera/monitor hotplug is unavailable on this host",
+    "hosted CI runner result"
+  ]
+}

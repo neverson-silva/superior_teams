@@ -1,0 +1,50 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:23:18-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "camera": "/dev/video0",
+    "gpu": "NVIDIA GeForce MX450",
+    "gpu_driver": "620.73.04"
+  },
+  "command": "target/debug/media-engine-lab camera-roundtrip --frames 5 --seconds 10",
+  "result": "physical_camera_vulkan_compute_h264_software_encode_decode_passed",
+  "camera": {
+    "format": "YUYV",
+    "width": 1280,
+    "height": 720,
+    "frames_submitted": 5,
+    "frames_received": 7,
+    "capture_queue_drops": 0,
+    "dmabuf_imports_accepted": 0,
+    "dmabuf_imports_refused": 5
+  },
+  "vulkan": {
+    "processor": "NVIDIA GeForce MX450",
+    "driver": "620.73.04",
+    "format_conversion": "YUYV_to_NV12",
+    "frames_processed": 5,
+    "fallback_frames": 0,
+    "source_bytes_read": 9216000,
+    "row_pack_copy_bytes": 9216000,
+    "upload_bytes": 9216000,
+    "readback_bytes": 6912000
+  },
+  "codec": {
+    "backend": "OpenH264Software",
+    "packets": 5,
+    "decoded_frames": 5,
+    "queue_drops": 0,
+    "source_bytes_read": 6912000,
+    "i420_conversion_bytes_written": 6912000,
+    "encoded_payload_bytes_copied": 14274,
+    "hardware_fallback_reason": "Linux H.264 hardware encoder adapters (VA-API, NVENC and V4L2 M2M) are not implemented; OpenH264 software selected"
+  },
+  "limits": [
+    "The NVIDIA driver is working for Vulkan compute and presentation; the camera DMA-BUF import is still refused for the negotiated format/modifier.",
+    "This verifies the local physical-camera pipeline and software H.264 fallback, not a hardware codec route or zero-copy pipeline."
+  ]
+}

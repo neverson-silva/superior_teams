@@ -1,0 +1,102 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T18:17:38-03:00",
+  "host": {
+    "os": "Fedora Linux 45 (7.3.6-300.fc45.x86_64)",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "nvidia_gpu": "GeForce MX450",
+    "nvidia_driver": "620.73.04",
+    "intel_gpu": "Iris Xe Graphics"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "failures": 0
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "camera_roundtrip": {
+    "command": "target/release/media-engine-lab camera-roundtrip --frames 5 --seconds 10",
+    "result": "passed",
+    "device": "/dev/video0",
+    "format": "YUYV 1280x720",
+    "v4l2_frames_received": 8,
+    "frames_submitted": 5,
+    "capture_queue_drops": 0,
+    "vulkan_processor": "NVIDIA GeForce MX450 / Vulkan compute",
+    "vulkan_frames_processed": 5,
+    "vulkan_fallbacks": 0,
+    "source_read_bytes": 9216000,
+    "row_pack_copy_bytes": 9216000,
+    "vulkan_upload_bytes": 9216000,
+    "vulkan_readback_bytes": 6912000,
+    "dma_buf_imports_accepted": 0,
+    "dma_buf_imports_refused": 5,
+    "encoder_backend": "OpenH264Software",
+    "encoded_packets": 5,
+    "decoder_backend": "OpenH264Software",
+    "decoded_frames": 5,
+    "codec_queue_drops": 0
+  },
+  "hardware_codec_probe": {
+    "ffmpeg_package": "ffmpeg-free-9.0.2-4.fc45.x86_64",
+    "h264_decoders_listed": [
+      "libopenh264"
+    ],
+    "native_h264_decoder_or_h264_cuvid": false,
+    "nvenc": "session probe failed: unsupported device on GeForce MX450",
+    "vaapi_intel_renderD128": "no H.264 encode or decode profile advertised by the active iHD driver",
+    "vaapi_nvidia_renderD129": "NVIDIA VA-API driver did not initialize",
+    "nvdec_library": "/usr/lib64/libnvcuvid.so.1",
+    "nvdec_session": "not created; FFmpeg exposes no native H.264 or h264_cuvid decoder",
+    "selected_fallback": "OpenH264 software",
+    "require_hardware_policy": "fails with the probe reason"
+  },
+  "vulkan": {
+    "compute": "working; camera conversion processed 5/5 frames on the NVIDIA MX450",
+    "video_h264_encode_queue": "not advertised by NVIDIA, Intel or llvmpipe",
+    "video_h264_decode_queue": "not advertised by NVIDIA, Intel or llvmpipe",
+    "dma_buf_format_modifier_import": "refused by Intel Iris Xe and NVIDIA MX450 for this camera buffer"
+  },
+  "portal_window_picker": {
+    "attempt": "reopened at the user's request with --window-only",
+    "result": "timed out after 120 seconds",
+    "picker_visible": false,
+    "selected_source": null,
+    "portal_backend_service": "org.freedesktop.impl.portal.desktop.kde (present)",
+    "capture_frames": 0
+  },
+  "capability_report_correction": {
+    "result": "VA-API H.264 decoder adapter is now correctly reported as integrated; NVDEC failure includes the FFmpeg decoder-probe reason",
+    "session_created": false
+  },
+  "profile_status": "partial",
+  "remaining_gates": [
+    "DMA-BUF import and a zero-copy camera-to-GPU path",
+    "runtime denial, cancellation and permission-revocation cases",
+    "fresh physical Portal window capture and sustained screen-plus-system-audio sync/soak",
+    "physical camera source-loss recovery and independent-source clock drift validation",
+    "preview occlusion and confirmed fullscreen/minimize lifecycle",
+    "hosted Linux CI execution and performance baseline",
+    "external camera/monitor hotplug, unavailable on this host by agreement"
+  ]
+}

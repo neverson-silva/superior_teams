@@ -1,0 +1,12 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:29:37-03:00",
+  "test": "physical V4L2 concurrent camera access policy and clean reopen",
+  "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_concurrent_capture_reports_the_device_policy -- --ignored --exact --nocapture",
+  "result": "passed",
+  "device": "/dev/video0 (integrated camera)",
+  "policy": "second active stream rejected as DeviceBusy during MMAP buffer allocation (EBUSY)",
+  "first_stream": "delivered frames before second open",
+  "cleanup": "both sessions stopped; device reopened successfully afterward",
+  "media_saved": false
+}

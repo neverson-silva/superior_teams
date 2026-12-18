@@ -1,0 +1,26 @@
+{
+  "schema": "superiorteams.native-media-engine.camera-soak-attempt.v1",
+  "status": "inconclusive_cancelled",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "model": "Mac16,1",
+    "cpu": "Apple M4"
+  },
+  "scenario": {
+    "device": "Câmera do MacBook Pro",
+    "unique_id": "6C707041-05AC-0010-0001-000000000001",
+    "format": "1920x1080 NV12",
+    "requested_fps": 30,
+    "requested_measurement_seconds": 1800,
+    "command": "media-engine-lab camera-benchmark --device-id 6C707041-05AC-0010-0001-000000000001 --pixel-format 420v --width 1920 --height 1080 --fps 30 --warmup-seconds 30 --seconds 1800"
+  },
+  "observation": {
+    "elapsed_before_cancel_seconds": 419,
+    "display_was_already_off_before_test": true,
+    "avfoundation_reported_camera_suspended": true,
+    "process_sample": "The benchmark remained in its idle wait for frames while the AVFoundation worker waited for capture commands.",
+    "result": "No final benchmark JSON was produced; this attempt does not count as a soak pass."
+  },
+  "samples": "macbook-camera-1080p30-soak-attempt-01-process-samples.csv",
+  "required_follow_up": "Repeat the 30-minute run while the macOS session stays unlocked and the camera remains active; do not count this attempt toward QA-005 or QA-006."
+}

@@ -1,0 +1,47 @@
+{
+  "schema": "superiorteams.native-media-engine.multi-display-capture.v1",
+  "captured_at": "2026-12-03",
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "reported_cpu": "Apple M4"
+  },
+  "execution": {
+    "scenario": "Capture every display returned as shareable by ScreenCaptureKit, import NV12 into Metal, process one frame, and stop each stream",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_multi_display_capture every_discovered_display_captures_and_processes_a_frame_on_metal -- --ignored --exact --nocapture",
+    "result": "passed",
+    "shareable_display_count": 2,
+    "displays": [
+      {
+        "display_id": 3,
+        "display_index": 0,
+        "width_pixels": 3440,
+        "height_pixels": 1440,
+        "frames_received": 1,
+        "pixel_format": "NV12",
+        "imported_planes": 2,
+        "metal_output": "BGRA",
+        "rejected_frames": 0,
+        "stop": "clean"
+      },
+      {
+        "display_id": 2,
+        "display_index": 1,
+        "width_pixels": 1920,
+        "height_pixels": 1080,
+        "frames_received": 1,
+        "pixel_format": "NV12",
+        "imported_planes": 2,
+        "metal_output": "BGRA",
+        "rejected_frames": 0,
+        "stop": "clean"
+      }
+    ]
+  },
+  "scope_and_limits": [
+    "The test captured every display ScreenCaptureKit reported as shareable during this run. It reported two targets; an earlier passive capability inventory had shown three display entries, so this run does not establish that the third entry was shareable or active.",
+    "This validates one captured frame per display through native IOSurface/CoreVideo import and Metal compute. It does not validate sustained FPS, cursor inclusion, display hotplug, pause/resume, or lifecycle after a target disappears."
+  ]
+}

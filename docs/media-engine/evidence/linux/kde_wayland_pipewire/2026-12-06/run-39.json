@@ -1,0 +1,41 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T07:06:04-03:00",
+  "test": "V4L2 single/multi-planar adapter build, contract tests, and locked workspace validation",
+  "result": "passed",
+  "v4l2_multiplanar": {
+    "implementation": [
+      "multi-planar format negotiation for NV12/NV12M/P010/YUYV/GREY",
+      "per-plane MMAP/QBUF/DQBUF and DMA-BUF export when supported",
+      "native VideoFrame leases and bounded pool cleanup",
+      "plane payload and data-offset validation"
+    ],
+    "physical_multiplanar_device_available": false,
+    "physical_multiplanar_stream_exercised": false
+  },
+  "vulkan_multiplanar_import": {
+    "implementation": "the DMA-BUF importer accepts per-plane NV12/P010 descriptors and handles shared or disjoint plane fds",
+    "physical_multiplanar_import_exercised": false
+  },
+  "v4l2_tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture -- --nocapture",
+    "passed": 18,
+    "failed": 0,
+    "ignored": 5
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "test_targets_with_result_summaries": 107,
+    "passed": 247,
+    "failed": 0,
+    "ignored": 28
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

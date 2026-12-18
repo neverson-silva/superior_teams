@@ -1,0 +1,47 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T12:52:52-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "camera": "/dev/video0"
+  },
+  "command": "cargo run --locked -p superiorteams-media-engine-lab -- camera-preview --window-validation",
+  "preview_duration_seconds": 8,
+  "camera": {
+    "format": "1280x720 YUYV 8-bit",
+    "frames_received": 73,
+    "frames_processed": 71,
+    "frames_presented": 76,
+    "queue_drops": 0,
+    "v4l2_owned_cpu_copy_bytes": 0
+  },
+  "vulkan_transfer_bytes": {
+    "source_bytes_read": 130867200,
+    "cpu_row_pack_copy_bytes": 130867200,
+    "upload_bytes": 130867200,
+    "nv12_readback_bytes": 98150400,
+    "presentation_texture_upload_bytes": 98150400
+  },
+  "window_lifecycle": {
+    "resize_requests": 3,
+    "resize_events": 3,
+    "fullscreen_requests": 2,
+    "fullscreen_state_events_instrumented": false,
+    "minimize_restore_requests": 2,
+    "minimize_restore_state_events_instrumented": false,
+    "scale_factor_events": 1,
+    "scale_factor_value_recorded": false,
+    "occlusion_events": 0,
+    "manual_close_tested": false
+  },
+  "result": "Preview remained active while the harness issued resize, fullscreen, minimize, restore, and final resize requests. Three resulting resize events and one scale-factor event were observed. Fullscreen/minimized state was not independently confirmed; no occlusion event occurred. This is partial lifecycle evidence, not a complete lifecycle pass.",
+  "limitations": [
+    "The Vulkan preview uses CPU-readable V4L2 frames, a row-pack copy, GPU upload, compute conversion, GPU readback, and presentation texture upload; it is not zero-copy.",
+    "This short run is neither a soak nor a performance baseline.",
+    "Portal window selection, permission denial/revocation, camera stream recovery, multi-source composition, hosted CI, and physical external camera/monitor hotplug remain unverified; external hotplug remains TODO by agreement."
+  ]
+}

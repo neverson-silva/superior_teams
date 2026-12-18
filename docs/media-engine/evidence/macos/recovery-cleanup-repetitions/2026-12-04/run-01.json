@@ -1,0 +1,52 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "execution": {
+    "method": "Three serial hardware executions per case, one adapter at a time. Runs 02 and 03 are reruns after the original run 01.",
+    "rerun_logs": "/tmp/superiorteams-macos-recovery-reruns-20261204/",
+    "concurrent_cross_adapter_load": false
+  },
+  "camera_partial_startup": {
+    "test": "startup_failure_after_format_lease_restores_mode_and_reopens_camera",
+    "device": "HD Pro Webcam C920",
+    "requested_mode": "160x90 yuvs",
+    "runs": [
+      {"run": 1, "status": "passed", "duration_seconds": 2.04, "previous_format_restored": true, "previous_fps_restored": true, "reopened_frames": 5, "clean_stop": true},
+      {"run": 2, "status": "passed", "duration_seconds": 3.07, "previous_format_restored": true, "previous_fps_restored": true, "reopened_frames": 2, "clean_stop": true},
+      {"run": 3, "status": "passed", "duration_seconds": 1.72, "previous_format_restored": true, "previous_fps_restored": true, "reopened_frames": 2, "clean_stop": true}
+    ]
+  },
+  "camera_queue_pressure_cleanup": {
+    "test": "queue_overflow_releases_frames_and_restores_camera_configuration",
+    "device": "HD Pro Webcam C920",
+    "requested_mode": "160x90 yuvs",
+    "requested_fps": 20,
+    "runs": [
+      {"run": 1, "status": "passed", "duration_seconds": 3.85, "queue_dropped_oldest": 13, "deferred_release_overflows": 0, "configuration_restored": true, "reopened_frame": true, "clean_stop": true},
+      {"run": 2, "status": "passed", "duration_seconds": 3.83, "queue_dropped_oldest": 13, "deferred_release_overflows": 0, "configuration_restored": true, "reopened_frame": true, "clean_stop": true},
+      {"run": 3, "status": "passed", "duration_seconds": 2.73, "queue_dropped_oldest": 13, "deferred_release_overflows": 0, "configuration_restored": true, "reopened_frame": true, "clean_stop": true}
+    ]
+  },
+  "microphone_partial_startup": {
+    "test": "startup_failure_after_audio_unit_initialize_releases_input_and_reopens",
+    "runs": [
+      {"run": 1, "status": "passed", "duration_seconds": 1.76, "frames_rendered_after_reopen": 1024, "render_failures": 0, "clean_stop": true},
+      {"run": 2, "status": "passed", "duration_seconds": 1.77, "frames_rendered_after_reopen": 1024, "render_failures": 0, "clean_stop": true},
+      {"run": 3, "status": "passed", "duration_seconds": 0.65, "frames_rendered_after_reopen": 512, "render_failures": 0, "clean_stop": true}
+    ]
+  },
+  "screen_partial_startup": {
+    "test": "startup_failure_after_screen_stream_start_stops_and_reopens",
+    "display_id": 3,
+    "resolution": "3440x1440",
+    "runs": [
+      {"run": 1, "status": "passed", "duration_seconds": 2.21, "failed_stream_stopped": true, "reopened_complete_frames": 1, "clean_stop": true},
+      {"run": 2, "status": "passed", "duration_seconds": 2.10, "failed_stream_stopped": true, "reopened_complete_frames": 1, "clean_stop": true},
+      {"run": 3, "status": "passed", "duration_seconds": 1.60, "failed_stream_stopped": true, "reopened_complete_frames": 1, "clean_stop": true}
+    ]
+  }
+}

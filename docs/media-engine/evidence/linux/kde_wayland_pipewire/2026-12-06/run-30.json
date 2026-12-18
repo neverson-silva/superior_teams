@@ -1,0 +1,41 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T04:47:29-03:00",
+  "test": "externalize Linux adapter tests and validate the KDE/PipeWire workspace after Portal session lifecycle work",
+  "result": "passed",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "workspace_tests": "cargo test --workspace --offline --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --offline",
+    "diff_check": "git diff --check",
+    "live_portal_session_subscription": "cargo test -p superiorteams-media-engine-tests --test linux_portal_session_lifecycle live_portal_session_closed_signal_subscription_is_installed --offline -- --ignored --nocapture"
+  },
+  "workspace_tests": {
+    "targets_with_summary": 109,
+    "passed": 237,
+    "failed": 0,
+    "ignored": 28
+  },
+  "test_architecture": {
+    "production_source_test_modules": 0,
+    "linux_policy_and_adapter_tests": "registered explicitly in tests/Cargo.toml and run from tests/",
+    "feature_gated_test_support": "enabled only by the tests package dependency"
+  },
+  "portal_session_lifecycle": {
+    "synthetic_closed_signal": "passed",
+    "live_session_subscription": "passed; session created and closed without content capture",
+    "actual_service_revocation_during_capture": "not exercised"
+  },
+  "capabilities_probe": {
+    "profile": "kde_pipewire",
+    "nvidia_mx450_driver": "620.73.04; Vulkan device and logical device available",
+    "intel_iris_xe_driver": "Mesa 26.2.8; Vulkan device and logical device available",
+    "vulkan_video_h264_encode_decode": "not advertised by NVIDIA, Intel, or llvmpipe",
+    "nvenc_h264": "unsupported device",
+    "intel_vaapi_h264_encode": "no encode profile advertised",
+    "software_fallback": "OpenH264Software implemented; camera roundtrip evidence remains run-18"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

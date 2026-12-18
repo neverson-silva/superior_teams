@@ -1,0 +1,89 @@
+[package]
+name = "native-media-effects"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.94"
+description = "Hexagonal, hardware-accelerated real-time audio and video effects SDK for Superior Teams"
+
+[features]
+default = ["linux-openvino", "linux-wgpu-inference"]
+linux-openvino = ["dep:openvino"]
+linux-wgpu-inference = ["dep:yscv-onnx", "dep:yscv-kernels", "dep:yscv-tensor", "dep:rustc-hash"]
+
+[dependencies]
+superiorteams-media-core = { path = "../native-media-engine/crates/media-core" }
+
+# Audio DSP (pure Rust WebRTC APM: AEC3, NS, AGC2, HPF, SIMD)
+sonora = "0.3.0"
+sonora-agc2 = "0.3.0"
+sonora-simd = "0.3.0"
+
+# Neural person segmentation (pure Rust ONNX across macOS, Windows, and Linux)
+tract-onnx = "0.23"
+
+# Video CPU SIMD processing & image decoding
+fast_image_resize = "6.2.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# Cross-platform GPU compute shaders (Metal on macOS, DX12 on Windows, Vulkan on Linux)
+wgpu = "31.0.1"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+# Telemetry
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSError", "NSString", "NSArray"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes", "CFBase"] }
+objc2-core-video = { version = "0.3.2", features = ["CVPixelBuffer", "CVBuffer", "CVReturn", "CVBase"] }
+objc2-vision = { version = "0.3.2", features = ["VNRequest", "VNGeneratePersonSegmentationRequest", "VNRequestHandler", "VNObservation", "VNTypes"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+superiorteams-media-application = { path = "../native-media-engine/crates/media-application" }
+superiorteams-media-platform = { path = "../native-media-engine/crates/media-platform" }
+openvino = { version = "0.11.2", features = ["runtime-linking"], optional = true }
+yscv-onnx = { version = "0.2", features = ["gpu"], optional = true }
+yscv-kernels = { version = "0.2", default-features = false, features = ["gpu"], optional = true }
+yscv-tensor = { version = "0.2", optional = true }
+rustc-hash = { version = "2.1.3", optional = true }
+
+[dev-dependencies]
+superiorteams-media-engine = { path = "../native-media-engine/crates/media-engine" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Align heavy media/ML/GPU opt-levels with desktop so both share
+# identical compiled artifacts inside the shared crates/target directory.
+[profile.dev.package.tract-onnx]
+opt-level = 3
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-hir]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.naga]
+opt-level = 2
+
+[profile.dev.package.wgpu-core]
+opt-level = 2

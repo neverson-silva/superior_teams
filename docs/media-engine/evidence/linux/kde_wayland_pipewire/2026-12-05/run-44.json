@@ -1,0 +1,31 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T20:43:02-03:00",
+  "command": "target/release/media-engine-lab screen-capture --window-only --seconds 3",
+  "result": "interrupted before a Portal response",
+  "portal": {
+    "backend": "KDE ScreenCast",
+    "request_mode": "window-only",
+    "dialog_visible_in_one_transient_internal_screen_inspection": true,
+    "listed_sources": [
+      "Visual Studio Code project window",
+      "Konsole native-media-engine terminal"
+    ],
+    "selection_returned": false,
+    "pipewire_stream_created": false,
+    "frames_received": 0,
+    "recent_kde_portal_error": null
+  },
+  "process": {
+    "exit_code": 143,
+    "termination": "SIGTERM",
+    "portal_metrics_returned": false
+  },
+  "privacy": {
+    "screen_inspection": "single screenshot of internal eDP-1, authorized by the user",
+    "temporary_screenshot_deleted": true,
+    "remember_permission_checkbox_was_checked_in_dialog": true
+  },
+  "profile_status": "partial",
+  "remaining_gate": "choose one listed window with persistent remember permission unchecked, then verify source metadata and returned frames"
+}

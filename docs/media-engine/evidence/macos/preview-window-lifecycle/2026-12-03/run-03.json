@@ -1,0 +1,63 @@
+{
+  "schema": "superiorteams.native-media-engine.preview-window-lifecycle.v1",
+  "captured_at_utc": "2026-12-03T16:22:12Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4",
+    "display_count": 2,
+    "displays": [
+      {
+        "name": "Built-in Liquid Retina XDR Display",
+        "resolution": "3024x1964 Retina",
+        "backing_scale": 2.0
+      },
+      {
+        "name": "DELL U3425WE",
+        "resolution": "3440x1440",
+        "refresh_rate_hz": 120,
+        "backing_scale": 1.0
+      }
+    ]
+  },
+  "camera": {
+    "device_name": "Logitech C920 (USB)",
+    "device_selector": "0x141200046d082d",
+    "pixel_format": "420v",
+    "dimensions": "1920x1080"
+  },
+  "automated_window_lifecycle": {
+    "test": "tests/macos/preview_window_lifecycle.rs::camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_preview_window_lifecycle camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore -- --ignored --exact --nocapture",
+    "result": "passed",
+    "duration_seconds": 48.59,
+    "camera_frames_received": 969,
+    "frames_rejected": 0,
+    "queue_replacements": 261,
+    "metal_presentations_submitted": 695,
+    "metal_presentations_completed": 695,
+    "frames_skipped_at_metal_inflight_limit": 0,
+    "matrix_fallback_frames": 693,
+    "range_fallback_frames": 0,
+    "last_color_conversion": "BT.709 limited; matrix inferred, range explicit",
+    "window_resize_events": 14,
+    "backing_scale_changes": 2,
+    "display_changes": 1,
+    "occlusion_transitions": 8,
+    "frames_captured_while_occluded": 273,
+    "final_drawable_geometry_physical_pixels": [1100, 650],
+    "final_backing_scale": 1.0,
+    "automated_actions": [
+      "resize to 960x540 physical pixels",
+      "enter borderless fullscreen",
+      "restore windowed mode at 1100x650 physical pixels",
+      "hide and restore the preview to exercise AppKit occlusion",
+      "move the preview fullscreen from the built-in 2x display to the external 1x display",
+      "restore the windowed preview on the external display"
+    ],
+    "assertion_summary": "All lifecycle assertions passed, including >=600 camera frames, >=one-third Metal presentation completion, resize, backing-scale and display changes, occlusion transitions, and frames captured while occluded."
+  },
+  "interpretation": "This proves the diagnostic CAMetalLayer window lifecycle with the C920, built-in Retina XDR display and Dell U3425WE on this Mac. It is not a benchmark, does not prove driver-level zero-copy, and does not validate HDR input."
+}

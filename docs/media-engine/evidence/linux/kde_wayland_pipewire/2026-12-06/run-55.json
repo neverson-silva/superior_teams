@@ -1,0 +1,24 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:22:43-03:00",
+  "test": "live Portal window capture after the user selected a window",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "result": "failed_runtime_panic_then_fixed",
+  "portal": {
+    "selection_response_received": true,
+    "source_selection": "Window",
+    "pipewire_session_started": true
+  },
+  "failure": {
+    "panic": "there is no reactor running",
+    "location": "crates/media-platform/src/linux/screencast.rs:2050",
+    "cause": "tokio::time::sleep was constructed before entering the moved current-thread runtime"
+  },
+  "fix": "construct and poll the Tokio sleep inside an async block via drive_portal_runtime_for",
+  "capture": {
+    "frames_delivered": 0,
+    "soak_started": false,
+    "media_saved": false
+  },
+  "profile_status": "partial"
+}

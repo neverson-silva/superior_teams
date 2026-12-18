@@ -1,0 +1,55 @@
+{
+  "schema": "superiorteams.native-media-engine.hdr-color-metadata-tone-map.v1",
+  "captured_at_utc": "2026-12-03T01:41:17Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4"
+  },
+  "test": {
+    "path": "tests/macos/color_metadata.rs",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_color_metadata -- --nocapture",
+    "result": "passed",
+    "tests": 2,
+    "failed": 0,
+    "ignored": 0
+  },
+  "evidence_level": "CoreVideo synthetic P010 + real Metal compute; no HDR camera or display source was involved",
+  "metadata_readback": {
+    "pixel_format": "P010",
+    "bit_depth": 10,
+    "primaries": "BT.2020",
+    "matrix": "BT.2020 non-constant luminance",
+    "range": "limited",
+    "transfers": ["SMPTE ST 2084 PQ", "ITU-R BT.2100 HLG"],
+    "attachments_preserved_by_frame_wrapper": true
+  },
+  "gpu_tone_mapping": {
+    "input": "4x4 CoreVideo P010 with neutral chroma and four luma levels",
+    "output": "BGRA8 sRGB diagnostic texture",
+    "stages": [
+      "limited-range P010 decode",
+      "BT.2020 YCbCr to encoded RGB",
+      "PQ EOTF or HLG inverse OETF plus 1,000-nit display system gamma",
+      "BT.2020 linear primaries to BT.709",
+      "luminance-preserving shoulder with 100-nit SDR reference white at 80% linear output",
+      "sRGB output transfer"
+    ],
+    "diagnostic_readback_bytes": 64,
+    "samples_srgb_red_channel": {
+      "pq": {"black": 0, "reference": 231, "highlight": 254, "peak": 255},
+      "hlg": {"black": 0, "reference": 174, "highlight": 239, "peak": 255}
+    },
+    "neutral_input_remained_neutral_within": 2,
+    "monotonic_luminance": true,
+    "full_peak_reached_output_white": true,
+    "compute_dispatches": 2
+  },
+  "not_exercised_on_this_host": [
+    "physical AVFoundation or ScreenCaptureKit source carrying PQ/HLG metadata",
+    "physical HDR capture path metadata propagation from source device",
+    "wide-gamut HDR display presentation and visual judgment"
+  ]
+}

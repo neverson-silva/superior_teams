@@ -1,0 +1,31 @@
+{
+  "recorded_at_utc": "2026-12-03T15:10:54Z",
+  "git": {"dirty": true},
+  "host": {
+    "operating_system": "macOS",
+    "architecture": "arm64",
+    "camera": "Logitech HD Pro Webcam C920"
+  },
+  "attempt": {
+    "command": "SUPERIORTEAMS_CAMERA_HOTPLUG_TEST_CHILD=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_disconnect_hotplug camera_disconnect_stops_capture_and_reconnect_restores_discovery -- --ignored --exact --nocapture",
+    "test_file": "native-media-engine/tests/macos/camera_disconnect_hotplug.rs",
+    "duration_seconds": 182.82,
+    "test_timeout_seconds": 180,
+    "last_observed_frame_count": 4325,
+    "result": "no disconnect event observed; stream continued for the full unplug window",
+    "interpretation": "This attempt does not validate hotplug or indicate an adapter regression. The device remained active for the entire window, so no reconnect assertions ran."
+  },
+  "test_revision_after_attempt": {
+    "child_process_timeout_seconds": 480,
+    "reconnect_first_frame_retry_seconds": 90,
+    "capture_mode": "The next run selects an advertised alternate camera mode before waiting for USB removal, so disconnect cleanup also exercises an active camera-format lease.",
+    "validation": "cargo test -p superiorteams-media-engine-tests --test macos_camera_disconnect_hotplug --no-run passed"
+  },
+  "previous_physical_evidence_remains": {
+    "reference": "run-01.json",
+    "disconnect_status": "passed",
+    "reopen_capture_frames": 105,
+    "reopen_capture_seconds": 5,
+    "reopen_capture_format": "1920x1080 NV12"
+  }
+}

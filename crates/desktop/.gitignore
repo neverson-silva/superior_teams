@@ -1,0 +1,4 @@
+target/
+packaging/*
+!packaging/generate-macos-icon.sh
+!packaging/run-macos-app.sh

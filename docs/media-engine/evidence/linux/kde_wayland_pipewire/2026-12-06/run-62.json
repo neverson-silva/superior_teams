@@ -1,0 +1,47 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:47:37-03:00",
+  "test": "live integrated webcam -> direct DMA-BUF Vulkan compute -> H.264 encode/decode",
+  "command": "cargo run --locked --offline -p superiorteams-media-engine-lab -- camera-roundtrip --require-vulkan --frames 3 --seconds 5",
+  "result": "passed",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV 8-bit",
+    "frames_submitted_to_pipeline": 3,
+    "frames_received_by_v4l2": 20,
+    "capture_queue_drops": 11,
+    "camera_content_saved": false
+  },
+  "gpu": {
+    "processing_path": "direct DMA-BUF import as VkBuffer -> Vulkan compute YUYV to NV12",
+    "direct_dma_buf_adapter": "Intel Iris Xe Graphics (TGL GT2)",
+    "direct_frames_processed": 3,
+    "direct_frame_refusals": 0,
+    "cpu_source_read_bytes": 0,
+    "dma_buf_shader_input_bytes": 5529600,
+    "row_pack_bytes_copied": 0,
+    "upload_bytes": 0,
+    "readback_bytes": 4147200,
+    "upload_fallback_processor_available_but_unused": "NVIDIA GeForce MX450, driver 620.73.04"
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_packets": 3,
+    "decoded_frames": 3,
+    "hardware_encoder_fallback": "NVENC returned unsupported device; Intel VA-API has no advertised H.264 encode profile; FFmpeg Vulkan Video devices lack VK_KHR_video_encode_queue",
+    "hardware_decoder_fallback": "FFmpeg has no native H.264 or h264_cuvid decoder; libopenh264 is available",
+    "encoder_source_bytes_read": 4147200,
+    "encoder_conversion_bytes_written": 4147200,
+    "hardware_input_bytes_written": 0,
+    "encoded_packet_bytes_copied": 10877,
+    "encoder_queue_drops": 0,
+    "decoder_frames_dropped": 0
+  },
+  "limitations": [
+    "This proves an end-to-end software-codec roundtrip on the integrated webcam, not zero-copy through encode/decode.",
+    "The camera DMA-BUF is imported and processed by Vulkan without CPU source read, row packing or upload; readback and I420 conversion are required by OpenH264.",
+    "The NVENC/Vulkan upload processor available on the MX450 was not used for this direct-import path; the direct DMA-BUF adapter used Intel Iris Xe.",
+    "The V4L2 capture queue recorded 11 dropped frames while the three-frame diagnostic finished and stopped the live source."
+  ]
+}

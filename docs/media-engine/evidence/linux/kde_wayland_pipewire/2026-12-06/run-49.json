@@ -1,0 +1,35 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T08:45:13-03:00",
+  "test": "implement cancellable XDG Camera permission requests with bounded Portal Request.Close cleanup",
+  "result": "passed_code_and_contract_validation",
+  "implementation": {
+    "request_handle": "LinuxCameraPermissionRequest exposes cancel(); Drop also signals cancellation",
+    "portal_request": "AccessCamera uses a caller-chosen handle token, subscribes before invocation, and verifies the returned request path",
+    "cancellation_cleanup": "caller cancellation and response timeout issue bounded org.freedesktop.portal.Request.Close; close failures remain attached to the original outcome",
+    "response_mapping": "Camera Portal Cancelled/Other responses map through the production error classifier"
+  },
+  "camera_permission_contract_tests": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_permission_classification",
+    "passed": 10,
+    "failed": 0
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "targets": 107,
+    "passed": 257,
+    "failed": 0,
+    "ignored": 28
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check",
+    "json_validation": "jq empty"
+  },
+  "live_camera_permission_portal_request_exercised": false,
+  "permission_prompt_opened": false,
+  "profile_status": "partial",
+  "media_saved": false
+}

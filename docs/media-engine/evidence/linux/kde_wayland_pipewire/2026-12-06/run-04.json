@@ -1,0 +1,27 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T00:35:51-03:00",
+  "test": "synthetic YUYV -> Vulkan compute -> H.264 encode -> H.264 decode",
+  "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_vulkan_yuyv_to_nv12 vulkan_processed_frames_complete_h264_encode_decode_with_explicit_fallback -- --ignored --exact --nocapture",
+  "result": "passed",
+  "gpu": {
+    "adapter": "NVIDIA GeForce MX450",
+    "driver": "NVIDIA 620.73.04",
+    "vulkan_video_encode_queue": false,
+    "vulkan_video_decode_queue": false,
+    "vulkan_h264_encode": false,
+    "vulkan_h264_decode": false
+  },
+  "pipeline": {
+    "input": "three synthetic YUYV frames",
+    "compute": "Vulkan YUYV -> NV12",
+    "upload_bytes": 18432,
+    "readback_bytes": 13824,
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "decoded_frames": 3
+  },
+  "interpretation": "The installed NVIDIA driver and Vulkan compute path are functional. This host's MX450 does not expose Vulkan Video H.264 queues; the tested pipeline therefore uses the explicit OpenH264 software fallback for encode and decode. Synthetic input only; no camera permission was requested.",
+  "nvidia_encode_decode_matrix": "https://developer.nvidia.com/video-encode-decode-support-matrix",
+  "profile_status": "partial"
+}

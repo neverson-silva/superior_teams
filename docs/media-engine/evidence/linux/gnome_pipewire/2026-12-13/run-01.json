@@ -1,0 +1,208 @@
+{
+  "schema": "superiorteams.native-media-engine.gnome-pipewire-run.v1",
+  "captured_at": "2026-12-13",
+  "host": {
+    "operating_system": "Ubuntu",
+    "version": "26.04.1",
+    "architecture": "x86_64",
+    "session_type": "Wayland",
+    "desktop": "GNOME Shell 50.1",
+    "compositor": "Mutter",
+    "pipewire": {
+      "server": "pipewire-0",
+      "version": "1.6.2",
+      "protocol": "native"
+    },
+    "portal": {
+      "service": "org.freedesktop.impl.portal.desktop.gnome",
+      "interface": "ScreenCast",
+      "version": 5
+    },
+    "displays": [
+      {
+        "connector": "HDMI-1",
+        "label": "Samsung Electric Company 21\"",
+        "resolution": "1920x1080",
+        "role": "external second display"
+      },
+      {
+        "connector": "eDP-1",
+        "role": "internal display"
+      }
+    ],
+    "camera": {
+      "model": "Logitech HD Pro Webcam C920",
+      "serial": "32EB7C0F",
+      "capture_node": "/dev/video0",
+      "format": "YUYV",
+      "resolution": "1920x1080",
+      "v4l2_mode": "single-planar"
+    },
+    "gpu_paths_observed": [
+      "Intel Iris Xe Vulkan compute and DMA-BUF import"
+    ]
+  },
+  "profile_probe": {
+    "result": "passed",
+    "selected_profile": "gnome_pipewire",
+    "environment_consistent": true,
+    "wayland_connection": true,
+    "compositor_family": "Gnome",
+    "portal_screencast_version": 5,
+    "pipewire_core_identity_observed": true,
+    "command": "media-engine-lab capabilities --json"
+  },
+  "readiness": {
+    "scope": "14 defined local MVP gates for GNOME + Wayland + native PipeWire on this host",
+    "passed": 11,
+    "total": 14,
+    "percent_rounded": 79,
+    "calculation": "11 / 14 = 78.57%, rounded to 79%; this is gate completion, not code coverage or release readiness",
+    "pending_gates": [
+      "Camera preview in a GNOME window, including resize and occlusion",
+      "Portal consent cancellation, denial, and revocation on GNOME",
+      "Physical HDMI or USB cable removal while capture is active"
+    ],
+    "additional_open_quality_work": [
+      "GNOME soak and approved performance thresholds",
+      "Hosted CI execution"
+    ]
+  },
+  "screen_capture": {
+    "portal_picker": "GNOME ScreenCast chooser opened and Samsung HDMI-1 was selected through desktop automation",
+    "resolution": "1920x1080",
+    "combined_screen_and_system_audio": {
+      "command": "media-engine-lab screen-capture --system-audio --device 64 --seconds 5",
+      "result": "passed",
+      "screen_frames": 40,
+      "audio_blocks": 1595,
+      "audio_sample_rate_hz": 48000,
+      "audio_channels": 2,
+      "screen_cpu_copy_bytes": 0,
+      "audio_queue_overflows": 0,
+      "screen_graph_clock_timestamps": 10,
+      "screen_host_fallback_timestamps": 30,
+      "audio_graph_clock_timestamps": 1595,
+      "known_clock_pairs": 4,
+      "nearest_pts_skew_median_ms": 7.003,
+      "nearest_pts_skew_max_ms": 7.548,
+      "nearest_pts_max_jitter_ms": 10.148,
+      "note": "Timestamp comparison only; it is not acoustic or display presentation latency."
+    },
+    "monitor_output_cycle": {
+      "command": "./hotplug-test.sh --monitor --connector HDMI-1 --source 'Samsung Electric Company 21\"' --monitor-capture-seconds 20 --disconnect-wait-seconds 5",
+      "result": "passed",
+      "method": "Mutter logical output disable/restore",
+      "physical_cable_removed": false,
+      "active_capture_survived_logical_loss_seconds": 5,
+      "old_pipewire_capture_node_cleaned": true,
+      "portal_reopened_after_restore": true,
+      "reopened_capture_frames": 45,
+      "reopened_capture_resolution": "1920x1080"
+    }
+  },
+  "audio": {
+    "microphone": {
+      "command": "media-engine-lab audio-capture --device 55 --seconds 5",
+      "result": "passed",
+      "stream_node": 107,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "blocks": 226,
+      "frames_per_channel": 231424,
+      "peak": 0.384097,
+      "queue_overflows": 0,
+      "starvation_events": 0,
+      "malformed_buffers": 0
+    },
+    "playback": {
+      "command": "media-engine-lab audio-playback --device 64 --seconds 2",
+      "result": "passed",
+      "stream_node": 107,
+      "sample_rate_hz": 48000,
+      "channels": 2,
+      "frames_submitted": 123600,
+      "frames_played": 123600,
+      "underruns": 0,
+      "overflows": 0,
+      "starvation_events": 0,
+      "default_sink_volume_before": 0.4,
+      "default_sink_volume_after": 0.4
+    },
+    "system_audio_source": {
+      "application": "Chrome playing YouTube on external HDMI-1 second display",
+      "volume_was_increased": false
+    }
+  },
+  "camera_hotplug": {
+    "command": "./hotplug-test.sh --camera --camera-serial 32EB7C0F --camera-capture-seconds 20",
+    "result": "passed",
+    "method": "USB sysfs authorization cycle",
+    "physical_cable_removed": false,
+    "usb_device": "3-4",
+    "authorized_values": [0, 1],
+    "captured_before_removal": 90,
+    "recovery_attempts": 2,
+    "recovery_successes": 1,
+    "transient_failures_while_device_absent": 1,
+    "fresh_capture_after_restore_frames_consumed": 23,
+    "fresh_capture_after_restore_frames_received": 24,
+    "mode_restoration_device_disconnect_is_clean": true
+  },
+  "camera_video_roundtrip": {
+    "command": "media-engine-lab camera-roundtrip --device 0 --frames 3",
+    "result": "passed",
+    "source_frames": 3,
+    "source_format": "YUYV 1920x1080",
+    "dma_buf_imports": 3,
+    "vulkan_nv12_conversions": 3,
+    "h264_encoder": "OpenH264 software",
+    "encoded_frames": 3,
+    "decoded_frames": 3,
+    "source_cpu_reads": 0,
+    "source_row_packs": 0,
+    "processor_upload_bytes": 0,
+    "processor_readback_bytes": 0,
+    "software_codec_boundary_readback_bytes": 9331200,
+    "usable_hardware_h264_encoder_found": false,
+    "note": "The reported readback is at the software codec boundary. This run does not prove an accelerated H.264 encoder."
+  },
+  "validation": {
+    "gnome_profile_probe": {
+      "command": "cargo test --locked --manifest-path crates/native-media-engine/Cargo.toml -p superiorteams-media-engine-tests --test linux_gnome_wayland_pipewire_session_probe -- --ignored --exact --nocapture",
+      "result": "passed",
+      "tests_passed": 1
+    },
+    "workspace_tests": {
+      "command": "cargo test --locked --offline --manifest-path crates/native-media-engine/Cargo.toml --workspace --all-targets --no-fail-fast --quiet",
+      "result": "passed",
+      "note": "Hardware- and permission-dependent integration tests remain opt-in/ignored by default; the total is not represented as full live GNOME coverage."
+    },
+    "clippy": {
+      "command": "cargo clippy --locked --offline --manifest-path crates/native-media-engine/Cargo.toml --workspace --all-targets -- -D warnings",
+      "result": "passed"
+    },
+    "release_build": {
+      "command": "cargo build --release --locked --offline --manifest-path crates/native-media-engine/Cargo.toml --workspace",
+      "result": "passed"
+    },
+    "format": {
+      "command": "cargo fmt --manifest-path crates/native-media-engine/Cargo.toml --all -- --check",
+      "result": "passed"
+    },
+    "python_helper_syntax": {
+      "command": "python3 -m py_compile .codex/test-gnome-monitor-output-cycle.py",
+      "result": "passed"
+    }
+  },
+  "limitations": [
+    "Monitor hotplug evidence uses Mutter output disable/restore, not physical HDMI unplug.",
+    "Camera hotplug evidence uses sysfs USB authorization, not physical USB cable removal.",
+    "GNOME Portal denial, cancellation, and revocation were not exercised.",
+    "GNOME camera preview, resize, and occlusion were not exercised.",
+    "No usable hardware H.264 encoder was found on this host; OpenH264 software passed.",
+    "VA-API availability remains unknown because vainfo was not installed.",
+    "The timestamp skew result has only four pairs with known clocks and is not end-to-end latency.",
+    "No GNOME soak, release performance threshold, or hosted CI run is claimed."
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T13:33:59-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "rustc": "1.100.0",
+    "cargo": "1.100.0"
+  },
+  "command": "cargo build --release --workspace --locked",
+  "result": "passed",
+  "duration_seconds": 134,
+  "scope": "Optimized release artifacts for all workspace crates, including Linux PipeWire/V4L2/Vulkan adapters, software H.264 codec, and the lab executable were built on the target Fedora host.",
+  "limits": [
+    "A successful release build does not provide hosted CI results.",
+    "Hardware encoding remains unavailable through the current Linux adapter path; OpenH264 is the exercised H.264 software fallback."
+  ]
+}

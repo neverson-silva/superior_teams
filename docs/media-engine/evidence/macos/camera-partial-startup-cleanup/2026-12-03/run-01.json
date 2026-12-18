@@ -1,0 +1,30 @@
+{
+  "recorded_at_utc": "2026-12-03T15:18:05Z",
+  "host": {
+    "operating_system": "macOS",
+    "architecture": "arm64",
+    "device": "Logitech HD Pro Webcam C920",
+    "device_unique_id": "0x141200046d082d"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/camera_partial_startup_failure.rs",
+    "name": "startup_failure_after_format_lease_restores_mode_and_reopens_camera",
+    "command": "SUPERIORTEAMS_TEST_CAMERA_FAIL_AFTER_FORMAT_LEASE=1 SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_partial_startup_failure startup_failure_after_format_lease_restores_mode_and_reopens_camera -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 2.41
+  },
+  "failure_injection": {
+    "compile_time_feature": "test-fault-injection on the tests package's media-platform dependency; disabled by default",
+    "stage": "after AVFoundation applied and committed an alternate active camera format, before AVCaptureSession.startRunning",
+    "returned_error": "SessionDidNotStart"
+  },
+  "lease_cleanup": {
+    "requested_mode": "160x90 yuvs",
+    "previous_mode_restored": true,
+    "previous_frame_rate_restored": true,
+    "reopened_same_unique_id": true,
+    "native_frames_after_reopen": 2,
+    "stop_after_reopen": "clean"
+  },
+  "scope": "Physical C920 configuration/cleanup and reopen; does not simulate USB removal in this test."
+}

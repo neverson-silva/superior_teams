@@ -1,0 +1,73 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "app": {
+    "name": "SuperiorTeams Screen TCC Test",
+    "bundle_identifier": "com.superiorteams.native-media-engine.screen-tcc-test",
+    "bundle_path": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "designated_requirement": "identifier com.superiorteams.native-media-engine.screen-tcc-test"
+  },
+  "permission_request": {
+    "result": "granted=true"
+  },
+  "device": {
+    "name": "HUAWEI FreeBuds Pro 5",
+    "audio_object_id": 131,
+    "format": "F32 interleaved, 16000 Hz, mono"
+  },
+  "revocation_discovery_before_fix": {
+    "user_disabled_app_permission": true,
+    "in_process_permission_query": false,
+    "user_repeated_short_word_during_denied_window": true,
+    "frames_rendered_at_stop": 1471040,
+    "blocks_queued_at_stop": 4597,
+    "blocks_delivered_after_revocation_grace_period": 694,
+    "samples_observed_after_revocation_grace_period": 222080,
+    "aggregate_peak": 0.044647217,
+    "aggregate_rms": 0.0033780978387899082,
+    "raw_audio_stored": false,
+    "conclusion": "The existing AudioUnit continued delivering the spoken signal after the in-process TCC query changed to denied. This exposed a privacy gap in the adapter and triggered the fix below."
+  },
+  "adapter_fix": {
+    "permission_api": "AVAudioApplication.recordPermission on macOS 14+; AVFoundation authorization status remains the legacy fallback",
+    "monitor_interval_ms": 100,
+    "callback_behavior": "A non-realtime monitor sets an atomic gate; the realtime callback checks it before AudioUnitRender and does not read or enqueue microphone samples after revocation is observed.",
+    "consumer_behavior": "The next try_next_block call stops the AudioUnit and discards queued pre-revocation blocks; metrics expose permission_revoked.",
+    "scope": "macOS physical microphone adapter only; system-audio capture bypasses the microphone permission monitor"
+  },
+  "corrected_live_revocation": {
+    "user_disabled_app_permission": true,
+    "user_repeated_short_word_during_denied_window": true,
+    "permission_query": false,
+    "permission_revoked_metric": true,
+    "frames_rendered_at_stop": 276800,
+    "callbacks_at_stop": 866,
+    "callbacks_and_frames_advanced_after_adapter_stop": false,
+    "blocks_delivered_after_revocation": 0,
+    "render_failures": 0,
+    "queue_overflows": 0,
+    "stop": "Ok",
+    "raw_audio_stored": false,
+    "status": "passed"
+  },
+  "fresh_process_denial": {
+    "permission_was_still_disabled": true,
+    "permission_query": false,
+    "start_result": "MicrophonePermission: microphone access is denied",
+    "status": "passed"
+  },
+  "reconsent_recovery": {
+    "attempted": true,
+    "user_reenabled_test_app": true,
+    "preflight_result": true,
+    "device_id": 131,
+    "frames_rendered": 320,
+    "render_failures": 0,
+    "stop": "Ok",
+    "status": "passed"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:07:40-03:00",
+  "test": "final local workspace validation after PipeWire DMA-BUF Vulkan H.264 roundtrip integration",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "tests": "cargo test --workspace --all-targets --locked --offline -- --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "check": "cargo check --workspace --all-targets --locked --offline",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff": "git diff --check"
+  },
+  "result": "passed",
+  "workspace_tests": {
+    "targets_with_summary": 99,
+    "passed": 233,
+    "failed": 0,
+    "ignored": 26
+  },
+  "physical_pipewire_dma_buf_roundtrip": {
+    "evidence": "run-18.json",
+    "frames": 2,
+    "vulkan_adapter": "Intel Iris Xe",
+    "cpu_source_read_bytes": 0,
+    "row_pack_bytes": 0,
+    "upload_bytes": 0,
+    "nv12_readback_bytes": 2764800,
+    "openh264_encode_decode": "2/2",
+    "parity_checked_frames": 1
+  },
+  "hosted_ci": "pending",
+  "profile_status": "partial",
+  "media_saved": false
+}

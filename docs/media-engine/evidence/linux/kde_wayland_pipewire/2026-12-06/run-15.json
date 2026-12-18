@@ -1,0 +1,50 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T02:36:07-03:00",
+  "test": "15-second physical V4L2 DMA-BUF-first camera/video benchmark",
+  "command": "cargo run --release --locked --offline -p superiorteams-media-engine-lab -- camera-benchmark --warmup-seconds 2 --seconds 15 --require-vulkan --prefer-dma-buf --output /tmp/native-media-engine-direct-camera-benchmark.json",
+  "result": "passed",
+  "camera": {
+    "device": "/dev/video0",
+    "format": "1280x720 YUYV",
+    "warmup_seconds": 2,
+    "measurement_seconds": 15.001678994,
+    "frames_received": 150,
+    "frames_processed": 150,
+    "queue_drops": 0,
+    "camera_content_saved": false
+  },
+  "native_dma_buf_vulkan_compute": {
+    "adapter": "Intel Iris Xe Graphics (TGL GT2)",
+    "direct_frames": 150,
+    "direct_refusals": 0,
+    "shader_input_bytes": 276480000,
+    "cpu_source_read_bytes": 0,
+    "row_pack_bytes": 0,
+    "upload_bytes": 0,
+    "readback_bytes": 207360000,
+    "compute_submit_wall_ms_p50": 2.623997,
+    "compute_submit_wall_ms_p95": 3.174402,
+    "compute_submit_wall_ms_max": 3.363709
+  },
+  "performance": {
+    "throughput_fps": 9.99888079594246,
+    "camera_negotiated_rate_fps": 10,
+    "cpu_percent_of_one_core": 16.26484609473307,
+    "process_max_rss_bytes": 213708800,
+    "process_max_rss_delta_bytes": 3207168,
+    "frame_submit_wall_ms_p50": 19.860561,
+    "frame_submit_wall_ms_p95": 27.185766
+  },
+  "codec": {
+    "encoder": "OpenH264Software",
+    "decoder": "OpenH264Software",
+    "encoded_frames": 150,
+    "decoded_frames": 150,
+    "hardware_encoder_fallback": "NVENC rejected the MX450; Intel VA-API exposes no H.264 encode profile; Vulkan Video encode queue is unavailable",
+    "hardware_decoder_fallback": "FFmpeg has no native or CUVID H.264 decoder"
+  },
+  "interpretation": "This is a short host-specific measurement, not an approved Linux performance baseline. It confirms 150 direct V4L2 DMA-BUF-to-Vulkan compute frames at the camera's negotiated 10 FPS with no queue drops. The NV12 output still incurs a 207360000-byte readback for the software encoder, so the camera-to-codec path is not end-to-end zero-copy.",
+  "profile_status": "partial",
+  "media_saved": false
+}

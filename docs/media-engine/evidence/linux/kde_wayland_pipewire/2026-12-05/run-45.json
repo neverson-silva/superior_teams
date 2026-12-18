@@ -1,0 +1,38 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T20:49:10-03:00",
+  "validation_scope": "compile, lint, formatting and repository diff; no tests were executed",
+  "checks": [
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo build --workspace --all-targets --release --locked",
+      "result": "passed"
+    },
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    },
+    {
+      "command": "python3 -m json.tool run-43.json and run-44.json",
+      "result": "passed"
+    }
+  ],
+  "changes": [
+    "Preview validation now confirms fullscreen entry/exit from KWin configure state and reports minimization as unobservable on Wayland when winit returns None.",
+    "The Wayland harness no longer claims that set_minimized(false) restores the window.",
+    "Added an ignored passive PipeWire sink-monitor soak that checks bounded queues, retained-buffer cleanup, RSS, threads, and descriptors."
+  ],
+  "not_executed": [
+    "Workspace test suite",
+    "15-minute sink-monitor soak",
+    "Portal selection after the visible picker returned SIGTERM in run-44"
+  ],
+  "profile_status": "partial"
+}

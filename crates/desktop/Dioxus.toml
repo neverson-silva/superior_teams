@@ -1,0 +1,13 @@
+[application]
+name = "Superior Teams"
+
+[bundle]
+identifier = "io.github.neverson-silva.superior-teams"
+publisher = "Superior Teams"
+icon = ["assets/icon-256.png", "assets/icon.icns"]
+category = "Productivity"
+short_description = "Mensagens, reuniões e colaboração em equipe."
+long_description = "Aplicativo de comunicação e colaboração do Superior Teams."
+
+[bundle.macos]
+info_plist_path = "Info.plist"

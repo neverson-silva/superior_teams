@@ -1,0 +1,181 @@
+[package]
+name = "superior-teams-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[[bin]]
+name = "superior-teams-desktop"
+path = "src/main.rs"
+
+[features]
+hot-reload = ["gpui/hot-reload"]
+# GPUI layout test support is opt-in so it does not affect normal app builds.
+test-support = ["gpui/test-support"]
+# Explicit debug-only diagnostic build. No profiling dependencies are enabled by default.
+dev-profiling = [
+    "dep:gpui_renderer_wgpu",
+    "gpui_renderer_wgpu/dev-profiling",
+    "dep:sysinfo",
+    "dep:tracing-subscriber",
+]
+# Global allocator interception adds work to every allocation, so keep it opt-in.
+dev-profiling-allocations = ["dev-profiling", "dep:tracy-client"]
+# Tokio runtime instrumentation requires RUSTFLAGS="--cfg tokio_unstable".
+dev-profiling-tokio = [
+    "dev-profiling",
+    "dep:console-subscriber",
+    "tokio/tracing",
+]
+# High-overhead forensic mode: allocation events plus Tokio task/resource
+# instrumentation. Build with RUSTFLAGS="--cfg tokio_unstable".
+dev-profiling-full = ["dev-profiling-allocations", "dev-profiling-tokio"]
+
+[dependencies]
+raw-window-handle = "0.6.2"
+# Temporary interactive login only; use system WebKit/WebView2, no bundled browser.
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }
+hayro = "=0.10.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+mp4 = "=0.14.0"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+directories = "6"
+emojis = "=0.9.1"
+# The Teams CDN returns the effects catalog with Content-Encoding: gzip.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+flate2 = "1"
+percent-encoding = "2"
+async-trait = "0.1"
+# The connection driver is provided by `webrtc`; `rtc` names codec/sample types it does not reexport.
+rtc = "0.21.3"
+superior-local-persistence = { path = "crates/local-persistence" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "=0.3.2"
+scraper = { version = "0.23", default-features = false }
+ego-tree = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-default-fancy"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"] }
+webrtc = "0.21.3"
+superiorteams-media-engine = { path = "../native-media-engine/crates/media-engine" }
+native-media-effects = { path = "../native-media-effects" }
+gpui_renderer_wgpu = { version = "=0.3.0", optional = true }
+sysinfo = { version = "=0.40.5", optional = true, default-features = false, features = ["system"] }
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["registry", "fmt", "json"] }
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = ["enable", "ondemand", "only-localhost"] }
+console-subscriber = { version = "=0.5.0", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-foundation = "0.3.2"
+objc2-user-notifications = "0.3.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow", "NSApplication", "NSDockTile", "NSAppearance", "NSColor", "NSWorkspace", "block2"] }
+resvg = "=0.49.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation_Collections", "UI_Notifications", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Variant", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "multithreaded", "wayland", "x11"] }
+keyring = { version = "3.6.3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"] }
+gtk = "0.19"
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+x11rb = { version = "=0.13.2", features = ["shape"] }
+
+# Trim DWARF debug info on external dependencies while keeping file:line
+# backtraces in workspace code (also inherited by hot-reload).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Keep Linux's GPUI renderer/platform debug footprint smaller while retaining
+# debug assertions and line-table backtraces in the application crate.
+[profile.dev.package.gpui_platform_linux]
+opt-level = 1
+
+[profile.dev.package.gpui_renderer_wgpu]
+opt-level = 1
+
+# Optimize heavy real-time media and GPU shader crates even in dev/hot-reload
+# builds so camera preview open, WGSL compilation, and effects stay snappy.
+[profile.dev.package.native-media-effects]
+opt-level = 3
+
+[profile.dev.package.tract-onnx]
+opt-level = 3
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-hir]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.superiorteams-media-platform]
+opt-level = 3
+
+[profile.dev.package.naga]
+opt-level = 2
+
+[profile.dev.package.wgpu-core]
+opt-level = 2
+
+# Keep artifacts for dx hot patching separate from ordinary cargo run builds.
+[profile.hot-reload]
+inherits = "dev"
+
+[profile.profiling]
+inherits = "release"
+debug = 2
+debug-assertions = true
+strip = "none"
+lto = false
+incremental = false
+
+[patch.crates-io]
+gpui_renderer_wgpu = { path = "gpui_patches/gpui_renderer_wgpu" }
+
+# Opt-in Linux UI iteration profile: optimize this crate's GPUI code while
+# leaving the default dev profile and dependency optimization unchanged.
+[profile.linux-dev]
+inherits = "dev"
+
+[profile.linux-dev.package.superior-teams-desktop]
+opt-level = 1
+

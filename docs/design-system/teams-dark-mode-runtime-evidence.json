@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 2,
+  "capturedOn": "2026-11-27",
+  "tooling": [
+    "REA observe_native_ui",
+    "REA list_browser_targets",
+    "REA inspect_web_page (structural DOM; policy-filtered text)",
+    "Chrome DevTools Protocol Runtime.evaluate (computed styles and geometry only)",
+    "Chrome DevTools Protocol CSS.getPlatformFontsForNode"
+  ],
+  "targets": [
+    {
+      "application": "Microsoft Teams desktop",
+      "teamsBuild": "26304.1206.5384.1209",
+      "webViewRuntime": "Microsoft Edge WebView 157.0.4341.57",
+      "platform": "macOS arm64",
+      "capture": {
+        "windowPixels": { "width": 1512, "height": 882 },
+        "screenshotSha256": "818667386910a964a9c400c6c629ed9c448aff0991a86826d7f9ae911caf3364",
+        "reaEvidenceId": "ev_45db1a82ec29e4e0f3c6c864a418d916f31b3a4102250166c5b03c286d347e41",
+        "includedInRepository": false,
+        "reason": "Capture contains private chat content."
+      },
+      "inspection": {
+        "nativeAccessibilityTree": "WebView container only; no page DOM descendants",
+        "computedStyles": null,
+        "platformFonts": null,
+        "elementBounds": null,
+        "zoom": null,
+        "devicePixelRatio": null,
+        "internalViewport": null
+      },
+      "confidence": "observed"
+    },
+    {
+      "application": "Microsoft Teams web",
+      "origin": "https://teams.cloud.microsoft",
+      "browser": "Vivaldi 8.3.4191.47 / Chromium 156.0.8078.110",
+      "session": "Authenticated user session; group conversation rendered; content not retained",
+      "captureWindow": {
+        "viewportCssPixels": { "width": 1318, "height": 932 },
+        "devicePixelRatio": 1,
+        "visualViewportScale": 1,
+        "themeClass": "theme-darkV2",
+        "reaEvidenceId": "ev_502fc4cb6787622e7fd102407ddd4b69e3e130fbaf76b2e478f7c30fedea4d97",
+        "reaStructuralEvidenceId": "ev_20e39e34fdab4707f850633fb390c9a96e08c3abcffba105cd7ec66515350274",
+        "normalizedWindow": false,
+        "reason": "Vivaldi window dimensions differ from the desktop reference capture; browser zoom was not established."
+      },
+      "computedStyles": {
+        "body": {
+          "fontFamily": "-apple-system, system-ui, Segoe UI, Apple Color Emoji, Segoe UI Emoji, Segoe UI Web, sans-serif",
+          "fontSize": "14px",
+          "fontWeight": "400",
+          "lineHeight": "20.0004px",
+          "color": "rgb(255, 255, 255)",
+          "backgroundColor": "rgb(20, 20, 20)"
+        },
+        "chatTitle": {
+          "fontFamily": "-apple-system, system-ui, Segoe UI, system-ui, Apple Color Emoji, Segoe UI Emoji, sans-serif",
+          "fontSize": "18px",
+          "fontWeight": "700",
+          "lineHeight": "25.7148px",
+          "color": "rgb(255, 255, 255)",
+          "boundsCssPixels": { "width": 253, "height": 26 }
+        },
+        "messageBody": {
+          "fontFamily": "-apple-system, system-ui, Segoe UI, system-ui, Apple Color Emoji, Segoe UI Emoji, sans-serif",
+          "fontSize": "14px",
+          "fontWeight": "400",
+          "lineHeight": "20.0004px",
+          "color": "rgb(255, 255, 255)",
+          "incomingBackground": "rgb(41, 41, 41)",
+          "outgoingBackground": "rgb(43, 43, 64)",
+          "padding": "6px 15px 8px",
+          "borderRadius": "6px",
+          "wordBreak": "break-word",
+          "observedIncomingGroupRadii": ["6px 6px 6px 0px", "0px 6px 6px 0px", "0px 6px 6px 6px"],
+          "observedOutgoingGroupRadii": ["6px 6px 0px 6px", "6px 0px 6px 6px"],
+          "groupedMessageMarginBottom": "0px",
+          "adjacentGroupedBodyGapCssPixels": 2,
+          "isolatedMessageBottomMarginSample": "21px"
+        },
+        "messagePane": {
+          "boundsCssPixels": { "width": 930, "height": 787 }
+        },
+        "composer": {
+          "footerBoundsCssPixels": { "width": 930, "height": 90 },
+          "editorViewportBoundsCssPixels": { "width": 577, "height": 38 },
+          "note": "Editor width depends on available composer actions and viewport."
+        },
+        "chatListConversationRowSample": {
+          "boundsCssPixels": { "width": 288, "height": 52 },
+          "avatarBoundsCssPixels": { "width": 36, "height": 36 },
+          "layoutPaddingRight": "12px",
+          "layoutBorderRadius": "4px",
+          "note": "One rendered navigation row sample; not a complete direct/group/unread state inventory."
+        },
+        "chatNavigationTreeItemSamples": {
+          "observedWidthsCssPixels": [288],
+          "observedHeightsCssPixels": [32, 128],
+          "note": "The tree includes both section/group containers and child items; a direct-chat row inventory is still pending."
+        },
+        "themeCustomProperties": {
+          "--themeLoadingScreenColor": "#1f1f1f",
+          "--themeTitleBarBackgroundColor": "#0a0a0a",
+          "--themeColor": "#FFF",
+          "--themeBackgroundColor": "#141414",
+          "--themeCarouselTextColor": "#adadad"
+        }
+      },
+      "fontRendering": {
+        "platformFontQuery": "CSS.getPlatformFontsForNode returned no platform-font entries for sampled title and message nodes",
+        "fontFaceInventory": "62 @font-face definitions found; Segoe UI Web (West European) weight 400 reported loaded; several other weights were unloaded or errored",
+        "effectiveRenderedFont": null,
+        "confidence": "declared/computed font stack observed; actual rendered face not proven"
+      },
+      "reaInspection": {
+        "domNodeCount": 3052,
+        "accessibilityExcludedCount": 1789,
+        "sensitiveDataPolicy": "No chat text, message bodies, names, credentials, cookies, or storage values were retained in this repository."
+      },
+      "confidence": "observed"
+    }
+  ],
+  "limitations": [
+    "Teams desktop exposed only a WebView container to native accessibility inspection.",
+    "Browser REA inspection was policy-filtered; computed-style collection used direct read-only CDP and returned only element geometry, computed style values, and class fragments.",
+    "The browser viewport was not normalized against the desktop capture; Vivaldi zoom is unknown, so dimensions are not used as direct pixel-diff baselines.",
+    "Actual platform font rendering could not be established: CSS.getPlatformFontsForNode returned empty arrays.",
+    "Only a group-chat session was measured. Individual-chat-specific states and the full ChatList element taxonomy remain pending.",
+    "No interaction states, pseudo-elements, SVG icon geometry, screenshots, or pixel diffs have yet been captured in a sanitized, normalized comparison fixture.",
+    "Browser values are runtime observations for this Teams web build and may differ from the installed desktop Teams build."
+  ]
+}

@@ -1,0 +1,2110 @@
+{
+  "repository": "microsoft/fluentui",
+  "commit": "24d5de1820cf21c3336cdea945c8142571ad95ba",
+  "license": "MIT",
+  "umbrellaPackage": "@fluentui/react-components",
+  "umbrellaVersion": "9.75.3",
+  "exportSource": "packages/react-components/react-components/src/index.ts",
+  "componentCount": 199,
+  "components": [
+    {
+      "name": "Accordion",
+      "sourceName": "Accordion",
+      "package": "@fluentui/react-accordion",
+      "source": "packages/react-components/react-accordion/library/src/components/Accordion/Accordion.tsx",
+      "types": "packages/react-components/react-accordion/library/src/components/Accordion/Accordion.types.ts",
+      "tests": [
+        "packages/react-components/react-accordion/library/src/components/Accordion/Accordion.test.tsx",
+        "packages/react-components/react-accordion/library/src/components/Accordion/useAccordion.test.tsx",
+        "packages/react-components/react-accordion/library/src/components/Accordion/useAccordionContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "AccordionHeader",
+      "sourceName": "AccordionHeader",
+      "package": "@fluentui/react-accordion",
+      "source": "packages/react-components/react-accordion/library/src/components/AccordionHeader/AccordionHeader.tsx",
+      "types": "packages/react-components/react-accordion/library/src/components/AccordionHeader/AccordionHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-accordion/library/src/components/AccordionHeader/AccordionHeader.test.tsx",
+        "packages/react-components/react-accordion/library/src/components/AccordionHeader/useAccordionHeader.test.tsx",
+        "packages/react-components/react-accordion/library/src/components/AccordionHeader/useAccordionHeaderContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "AccordionItem",
+      "sourceName": "AccordionItem",
+      "package": "@fluentui/react-accordion",
+      "source": "packages/react-components/react-accordion/library/src/components/AccordionItem/AccordionItem.tsx",
+      "types": "packages/react-components/react-accordion/library/src/components/AccordionItem/AccordionItem.types.ts",
+      "tests": [
+        "packages/react-components/react-accordion/library/src/components/AccordionItem/AccordionItem.test.tsx",
+        "packages/react-components/react-accordion/library/src/components/AccordionItem/useAccordionItemContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "AccordionPanel",
+      "sourceName": "AccordionPanel",
+      "package": "@fluentui/react-accordion",
+      "source": "packages/react-components/react-accordion/library/src/components/AccordionPanel/AccordionPanel.tsx",
+      "types": "packages/react-components/react-accordion/library/src/components/AccordionPanel/AccordionPanel.types.ts",
+      "tests": [
+        "packages/react-components/react-accordion/library/src/components/AccordionPanel/AccordionPanel.test.tsx"
+      ]
+    },
+    {
+      "name": "Avatar",
+      "sourceName": "Avatar",
+      "package": "@fluentui/react-avatar",
+      "source": "packages/react-components/react-avatar/library/src/components/Avatar/Avatar.tsx",
+      "types": "packages/react-components/react-avatar/library/src/components/Avatar/Avatar.types.ts",
+      "tests": [
+        "packages/react-components/react-avatar/library/src/components/Avatar/Avatar.test.tsx",
+        "packages/react-components/react-avatar/library/src/components/Avatar/useAvatar.test.tsx"
+      ]
+    },
+    {
+      "name": "AvatarGroup",
+      "sourceName": "AvatarGroup",
+      "package": "@fluentui/react-avatar",
+      "source": "packages/react-components/react-avatar/library/src/components/AvatarGroup/AvatarGroup.tsx",
+      "types": "packages/react-components/react-avatar/library/src/components/AvatarGroup/AvatarGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-avatar/library/src/components/AvatarGroup/AvatarGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "AvatarGroupItem",
+      "sourceName": "AvatarGroupItem",
+      "package": "@fluentui/react-avatar",
+      "source": "packages/react-components/react-avatar/library/src/components/AvatarGroupItem/AvatarGroupItem.tsx",
+      "types": "packages/react-components/react-avatar/library/src/components/AvatarGroupItem/AvatarGroupItem.types.ts",
+      "tests": [
+        "packages/react-components/react-avatar/library/src/components/AvatarGroupItem/AvatarGroupItem.test.tsx"
+      ]
+    },
+    {
+      "name": "AvatarGroupPopover",
+      "sourceName": "AvatarGroupPopover",
+      "package": "@fluentui/react-avatar",
+      "source": "packages/react-components/react-avatar/library/src/components/AvatarGroupPopover/AvatarGroupPopover.tsx",
+      "types": "packages/react-components/react-avatar/library/src/components/AvatarGroupPopover/AvatarGroupPopover.types.ts",
+      "tests": [
+        "packages/react-components/react-avatar/library/src/components/AvatarGroupPopover/AvatarGroupPopover.test.tsx"
+      ]
+    },
+    {
+      "name": "Badge",
+      "sourceName": "Badge",
+      "package": "@fluentui/react-badge",
+      "source": "packages/react-components/react-badge/library/src/components/Badge/Badge.tsx",
+      "types": "packages/react-components/react-badge/library/src/components/Badge/Badge.types.ts",
+      "tests": [
+        "packages/react-components/react-badge/library/src/components/Badge/Badge.test.tsx"
+      ]
+    },
+    {
+      "name": "CounterBadge",
+      "sourceName": "CounterBadge",
+      "package": "@fluentui/react-badge",
+      "source": "packages/react-components/react-badge/library/src/components/CounterBadge/CounterBadge.tsx",
+      "types": "packages/react-components/react-badge/library/src/components/CounterBadge/CounterBadge.types.ts",
+      "tests": [
+        "packages/react-components/react-badge/library/src/components/CounterBadge/CounterBadge.test.tsx"
+      ]
+    },
+    {
+      "name": "PresenceBadge",
+      "sourceName": "PresenceBadge",
+      "package": "@fluentui/react-badge",
+      "source": "packages/react-components/react-badge/library/src/components/PresenceBadge/PresenceBadge.tsx",
+      "types": "packages/react-components/react-badge/library/src/components/PresenceBadge/PresenceBadge.types.ts",
+      "tests": [
+        "packages/react-components/react-badge/library/src/components/PresenceBadge/PresenceBadge.test.tsx"
+      ]
+    },
+    {
+      "name": "Breadcrumb",
+      "sourceName": "Breadcrumb",
+      "package": "@fluentui/react-breadcrumb",
+      "source": "packages/react-components/react-breadcrumb/library/src/components/Breadcrumb/Breadcrumb.tsx",
+      "types": "packages/react-components/react-breadcrumb/library/src/components/Breadcrumb/Breadcrumb.types.ts",
+      "tests": [
+        "packages/react-components/react-breadcrumb/library/src/components/Breadcrumb/Breadcrumb.test.tsx"
+      ]
+    },
+    {
+      "name": "BreadcrumbButton",
+      "sourceName": "BreadcrumbButton",
+      "package": "@fluentui/react-breadcrumb",
+      "source": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbButton/BreadcrumbButton.tsx",
+      "types": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbButton/BreadcrumbButton.types.ts",
+      "tests": [
+        "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbButton/BreadcrumbButton.test.tsx"
+      ]
+    },
+    {
+      "name": "BreadcrumbDivider",
+      "sourceName": "BreadcrumbDivider",
+      "package": "@fluentui/react-breadcrumb",
+      "source": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbDivider/BreadcrumbDivider.tsx",
+      "types": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbDivider/BreadcrumbDivider.types.ts",
+      "tests": [
+        "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbDivider/BreadcrumbDivider.test.tsx"
+      ]
+    },
+    {
+      "name": "BreadcrumbItem",
+      "sourceName": "BreadcrumbItem",
+      "package": "@fluentui/react-breadcrumb",
+      "source": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbItem/BreadcrumbItem.tsx",
+      "types": "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbItem/BreadcrumbItem.types.ts",
+      "tests": [
+        "packages/react-components/react-breadcrumb/library/src/components/BreadcrumbItem/BreadcrumbItem.test.tsx"
+      ]
+    },
+    {
+      "name": "Button",
+      "sourceName": "Button",
+      "package": "@fluentui/react-button",
+      "source": "packages/react-components/react-button/library/src/components/Button/Button.tsx",
+      "types": "packages/react-components/react-button/library/src/components/Button/Button.types.ts",
+      "tests": [
+        "packages/react-components/react-button/library/src/components/Button/Button.test.tsx",
+        "packages/react-components/react-button/library/src/components/Button/useButton.test.tsx"
+      ]
+    },
+    {
+      "name": "CompoundButton",
+      "sourceName": "CompoundButton",
+      "package": "@fluentui/react-button",
+      "source": "packages/react-components/react-button/library/src/components/CompoundButton/CompoundButton.tsx",
+      "types": "packages/react-components/react-button/library/src/components/CompoundButton/CompoundButton.types.ts",
+      "tests": [
+        "packages/react-components/react-button/library/src/components/CompoundButton/CompoundButton.test.tsx",
+        "packages/react-components/react-button/library/src/components/CompoundButton/useCompoundButton.test.tsx",
+        "packages/react-components/react-button/library/src/components/CompoundButton/useCompoundButtonBase.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuButton",
+      "sourceName": "MenuButton",
+      "package": "@fluentui/react-button",
+      "source": "packages/react-components/react-button/library/src/components/MenuButton/MenuButton.tsx",
+      "types": "packages/react-components/react-button/library/src/components/MenuButton/MenuButton.types.ts",
+      "tests": [
+        "packages/react-components/react-button/library/src/components/MenuButton/MenuButton.test.tsx",
+        "packages/react-components/react-button/library/src/components/MenuButton/useMenuButton.test.tsx",
+        "packages/react-components/react-button/library/src/components/MenuButton/useMenuButtonBase.test.tsx"
+      ]
+    },
+    {
+      "name": "SplitButton",
+      "sourceName": "SplitButton",
+      "package": "@fluentui/react-button",
+      "source": "packages/react-components/react-button/library/src/components/SplitButton/SplitButton.tsx",
+      "types": "packages/react-components/react-button/library/src/components/SplitButton/SplitButton.types.ts",
+      "tests": [
+        "packages/react-components/react-button/library/src/components/SplitButton/SplitButton.test.tsx"
+      ]
+    },
+    {
+      "name": "ToggleButton",
+      "sourceName": "ToggleButton",
+      "package": "@fluentui/react-button",
+      "source": "packages/react-components/react-button/library/src/components/ToggleButton/ToggleButton.tsx",
+      "types": "packages/react-components/react-button/library/src/components/ToggleButton/ToggleButton.types.ts",
+      "tests": [
+        "packages/react-components/react-button/library/src/components/ToggleButton/ToggleButton.test.tsx"
+      ]
+    },
+    {
+      "name": "Card",
+      "sourceName": "Card",
+      "package": "@fluentui/react-card",
+      "source": "packages/react-components/react-card/library/src/components/Card/Card.tsx",
+      "types": "packages/react-components/react-card/library/src/components/Card/Card.types.ts",
+      "tests": [
+        "packages/react-components/react-card/library/src/components/Card/Card.test.tsx",
+        "packages/react-components/react-card/library/src/components/Card/useCard.test.ts",
+        "packages/react-components/react-card/library/src/components/Card/useCardSelectable.test.ts"
+      ]
+    },
+    {
+      "name": "CardFooter",
+      "sourceName": "CardFooter",
+      "package": "@fluentui/react-card",
+      "source": "packages/react-components/react-card/library/src/components/CardFooter/CardFooter.tsx",
+      "types": "packages/react-components/react-card/library/src/components/CardFooter/CardFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-card/library/src/components/CardFooter/CardFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "CardHeader",
+      "sourceName": "CardHeader",
+      "package": "@fluentui/react-card",
+      "source": "packages/react-components/react-card/library/src/components/CardHeader/CardHeader.tsx",
+      "types": "packages/react-components/react-card/library/src/components/CardHeader/CardHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-card/library/src/components/CardHeader/CardHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "CardPreview",
+      "sourceName": "CardPreview",
+      "package": "@fluentui/react-card",
+      "source": "packages/react-components/react-card/library/src/components/CardPreview/CardPreview.tsx",
+      "types": "packages/react-components/react-card/library/src/components/CardPreview/CardPreview.types.ts",
+      "tests": [
+        "packages/react-components/react-card/library/src/components/CardPreview/CardPreview.test.tsx"
+      ]
+    },
+    {
+      "name": "Carousel",
+      "sourceName": "Carousel",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/Carousel/Carousel.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/Carousel/Carousel.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/Carousel/Carousel.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselAutoplayButton",
+      "sourceName": "CarouselAutoplayButton",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselAutoplayButton/CarouselAutoplayButton.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselAutoplayButton/CarouselAutoplayButton.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselAutoplayButton/CarouselAutoplayButton.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselButton",
+      "sourceName": "CarouselButton",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselButton/CarouselButton.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselButton/CarouselButton.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselButton/CarouselButton.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselCard",
+      "sourceName": "CarouselCard",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselCard/CarouselCard.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselCard/CarouselCard.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselCard/CarouselCard.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselNav",
+      "sourceName": "CarouselNav",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselNav/CarouselNav.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselNav/CarouselNav.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselNav/CarouselNav.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselNavButton",
+      "sourceName": "CarouselNavButton",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselNavButton/CarouselNavButton.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselNavButton/CarouselNavButton.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselNavButton/CarouselNavButton.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselNavContainer",
+      "sourceName": "CarouselNavContainer",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselNavContainer/CarouselNavContainer.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselNavContainer/CarouselNavContainer.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselNavContainer/CarouselNavContainer.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselNavImageButton",
+      "sourceName": "CarouselNavImageButton",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselNavImageButton/CarouselNavImageButton.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselNavImageButton/CarouselNavImageButton.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselNavImageButton/CarouselNavImageButton.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselSlider",
+      "sourceName": "CarouselSlider",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselSlider/CarouselSlider.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselSlider/CarouselSlider.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselSlider/CarouselSlider.test.tsx"
+      ]
+    },
+    {
+      "name": "CarouselViewport",
+      "sourceName": "CarouselViewport",
+      "package": "@fluentui/react-carousel",
+      "source": "packages/react-components/react-carousel/library/src/components/CarouselViewport/CarouselViewport.tsx",
+      "types": "packages/react-components/react-carousel/library/src/components/CarouselViewport/CarouselViewport.types.ts",
+      "tests": [
+        "packages/react-components/react-carousel/library/src/components/CarouselViewport/CarouselViewport.test.tsx"
+      ]
+    },
+    {
+      "name": "Checkbox",
+      "sourceName": "Checkbox",
+      "package": "@fluentui/react-checkbox",
+      "source": "packages/react-components/react-checkbox/library/src/components/Checkbox/Checkbox.tsx",
+      "types": "packages/react-components/react-checkbox/library/src/components/Checkbox/Checkbox.types.ts",
+      "tests": [
+        "packages/react-components/react-checkbox/library/src/components/Checkbox/Checkbox.test.tsx"
+      ]
+    },
+    {
+      "name": "AlphaSlider",
+      "sourceName": "AlphaSlider",
+      "package": "@fluentui/react-color-picker",
+      "source": "packages/react-components/react-color-picker/library/src/components/AlphaSlider/AlphaSlider.tsx",
+      "types": "packages/react-components/react-color-picker/library/src/components/AlphaSlider/AlphaSlider.types.ts",
+      "tests": [
+        "packages/react-components/react-color-picker/library/src/components/AlphaSlider/AlphaSlider.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/AlphaSlider/alphaSliderUtils.test.ts",
+        "packages/react-components/react-color-picker/library/src/components/AlphaSlider/useAlphaSlider.test.tsx"
+      ]
+    },
+    {
+      "name": "ColorArea",
+      "sourceName": "ColorArea",
+      "package": "@fluentui/react-color-picker",
+      "source": "packages/react-components/react-color-picker/library/src/components/ColorArea/ColorArea.tsx",
+      "types": "packages/react-components/react-color-picker/library/src/components/ColorArea/ColorArea.types.ts",
+      "tests": [
+        "packages/react-components/react-color-picker/library/src/components/ColorArea/ColorArea.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/ColorArea/useColorArea.test.tsx"
+      ]
+    },
+    {
+      "name": "ColorPicker",
+      "sourceName": "ColorPicker",
+      "package": "@fluentui/react-color-picker",
+      "source": "packages/react-components/react-color-picker/library/src/components/ColorPicker/ColorPicker.tsx",
+      "types": "packages/react-components/react-color-picker/library/src/components/ColorPicker/ColorPicker.types.ts",
+      "tests": [
+        "packages/react-components/react-color-picker/library/src/components/ColorPicker/ColorPicker.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/ColorPicker/ColorPickerDomAttributes.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/ColorPicker/colorControls.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/ColorPicker/useColorPicker.test.tsx"
+      ]
+    },
+    {
+      "name": "ColorSlider",
+      "sourceName": "ColorSlider",
+      "package": "@fluentui/react-color-picker",
+      "source": "packages/react-components/react-color-picker/library/src/components/ColorSlider/ColorSlider.tsx",
+      "types": "packages/react-components/react-color-picker/library/src/components/ColorSlider/ColorSlider.types.ts",
+      "tests": [
+        "packages/react-components/react-color-picker/library/src/components/ColorSlider/ColorSlider.test.tsx",
+        "packages/react-components/react-color-picker/library/src/components/ColorSlider/useColorSlider.test.tsx"
+      ]
+    },
+    {
+      "name": "Combobox",
+      "sourceName": "Combobox",
+      "package": "@fluentui/react-combobox",
+      "source": "packages/react-components/react-combobox/library/src/components/Combobox/Combobox.tsx",
+      "types": "packages/react-components/react-combobox/library/src/components/Combobox/Combobox.types.ts",
+      "tests": [
+        "packages/react-components/react-combobox/library/src/components/Combobox/Combobox.test.tsx"
+      ]
+    },
+    {
+      "name": "Dropdown",
+      "sourceName": "Dropdown",
+      "package": "@fluentui/react-combobox",
+      "source": "packages/react-components/react-combobox/library/src/components/Dropdown/Dropdown.tsx",
+      "types": "packages/react-components/react-combobox/library/src/components/Dropdown/Dropdown.types.ts",
+      "tests": [
+        "packages/react-components/react-combobox/library/src/components/Dropdown/Dropdown.test.tsx"
+      ]
+    },
+    {
+      "name": "Listbox",
+      "sourceName": "Listbox",
+      "package": "@fluentui/react-combobox",
+      "source": "packages/react-components/react-combobox/library/src/components/Listbox/Listbox.tsx",
+      "types": "packages/react-components/react-combobox/library/src/components/Listbox/Listbox.types.ts",
+      "tests": [
+        "packages/react-components/react-combobox/library/src/components/Listbox/Listbox.test.tsx",
+        "packages/react-components/react-combobox/library/src/components/Listbox/ListboxDomAttributes.test.tsx"
+      ]
+    },
+    {
+      "name": "Option",
+      "sourceName": "Option",
+      "package": "@fluentui/react-combobox",
+      "source": "packages/react-components/react-combobox/library/src/components/Option/Option.tsx",
+      "types": "packages/react-components/react-combobox/library/src/components/Option/Option.types.ts",
+      "tests": [
+        "packages/react-components/react-combobox/library/src/components/Option/Option.test.tsx"
+      ]
+    },
+    {
+      "name": "OptionGroup",
+      "sourceName": "OptionGroup",
+      "package": "@fluentui/react-combobox",
+      "source": "packages/react-components/react-combobox/library/src/components/OptionGroup/OptionGroup.tsx",
+      "types": "packages/react-components/react-combobox/library/src/components/OptionGroup/OptionGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-combobox/library/src/components/OptionGroup/OptionGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "Dialog",
+      "sourceName": "Dialog",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/Dialog/Dialog.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/Dialog/Dialog.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/Dialog/Dialog.test.tsx",
+        "packages/react-components/react-dialog/library/src/components/Dialog/useDialog.test.ts"
+      ]
+    },
+    {
+      "name": "DialogActions",
+      "sourceName": "DialogActions",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogActions/DialogActions.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogActions/DialogActions.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogActions/DialogActions.test.tsx"
+      ]
+    },
+    {
+      "name": "DialogBody",
+      "sourceName": "DialogBody",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogBody/DialogBody.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogBody/DialogBody.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogBody/DialogBody.test.tsx"
+      ]
+    },
+    {
+      "name": "DialogContent",
+      "sourceName": "DialogContent",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogContent/DialogContent.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogContent/DialogContent.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogContent/DialogContent.test.tsx"
+      ]
+    },
+    {
+      "name": "DialogSurface",
+      "sourceName": "DialogSurface",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogSurface/DialogSurface.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogSurface/DialogSurface.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogSurface/DialogSurface.test.tsx"
+      ]
+    },
+    {
+      "name": "DialogTitle",
+      "sourceName": "DialogTitle",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogTitle/DialogTitle.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogTitle/DialogTitle.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogTitle/DialogTitle.test.tsx"
+      ]
+    },
+    {
+      "name": "DialogTrigger",
+      "sourceName": "DialogTrigger",
+      "package": "@fluentui/react-dialog",
+      "source": "packages/react-components/react-dialog/library/src/components/DialogTrigger/DialogTrigger.tsx",
+      "types": "packages/react-components/react-dialog/library/src/components/DialogTrigger/DialogTrigger.types.ts",
+      "tests": [
+        "packages/react-components/react-dialog/library/src/components/DialogTrigger/DialogTrigger.test.tsx"
+      ]
+    },
+    {
+      "name": "Divider",
+      "sourceName": "Divider",
+      "package": "@fluentui/react-divider",
+      "source": "packages/react-components/react-divider/library/src/components/Divider/Divider.tsx",
+      "types": "packages/react-components/react-divider/library/src/components/Divider/Divider.types.ts",
+      "tests": [
+        "packages/react-components/react-divider/library/src/components/Divider/Divider.test.tsx"
+      ]
+    },
+    {
+      "name": "Drawer",
+      "sourceName": "Drawer",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/Drawer/Drawer.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/Drawer/Drawer.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/Drawer/Drawer.test.tsx"
+      ]
+    },
+    {
+      "name": "DrawerBody",
+      "sourceName": "DrawerBody",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/DrawerBody/DrawerBody.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/DrawerBody/DrawerBody.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/DrawerBody/DrawerBody.test.tsx"
+      ]
+    },
+    {
+      "name": "DrawerFooter",
+      "sourceName": "DrawerFooter",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/DrawerFooter/DrawerFooter.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/DrawerFooter/DrawerFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/DrawerFooter/DrawerFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "DrawerHeader",
+      "sourceName": "DrawerHeader",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/DrawerHeader/DrawerHeader.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/DrawerHeader/DrawerHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/DrawerHeader/DrawerHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "DrawerHeaderNavigation",
+      "sourceName": "DrawerHeaderNavigation",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/DrawerHeaderNavigation/DrawerHeaderNavigation.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/DrawerHeaderNavigation/DrawerHeaderNavigation.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/DrawerHeaderNavigation/DrawerHeaderNavigation.test.tsx"
+      ]
+    },
+    {
+      "name": "DrawerHeaderTitle",
+      "sourceName": "DrawerHeaderTitle",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/DrawerHeaderTitle/DrawerHeaderTitle.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/DrawerHeaderTitle/DrawerHeaderTitle.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/DrawerHeaderTitle/DrawerHeaderTitle.test.tsx"
+      ]
+    },
+    {
+      "name": "InlineDrawer",
+      "sourceName": "InlineDrawer",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/InlineDrawer/InlineDrawer.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/InlineDrawer/InlineDrawer.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/InlineDrawer/InlineDrawer.test.tsx"
+      ]
+    },
+    {
+      "name": "OverlayDrawer",
+      "sourceName": "OverlayDrawer",
+      "package": "@fluentui/react-drawer",
+      "source": "packages/react-components/react-drawer/library/src/components/OverlayDrawer/OverlayDrawer.tsx",
+      "types": "packages/react-components/react-drawer/library/src/components/OverlayDrawer/OverlayDrawer.types.ts",
+      "tests": [
+        "packages/react-components/react-drawer/library/src/components/OverlayDrawer/OverlayDrawer.test.tsx"
+      ]
+    },
+    {
+      "name": "Field",
+      "sourceName": "Field",
+      "package": "@fluentui/react-field",
+      "source": "packages/react-components/react-field/library/src/components/Field/Field.tsx",
+      "types": "packages/react-components/react-field/library/src/components/Field/Field.types.ts",
+      "tests": [
+        "packages/react-components/react-field/library/src/components/Field/Field.test.tsx",
+        "packages/react-components/react-field/library/src/components/Field/useField.test.tsx",
+        "packages/react-components/react-field/library/src/components/Field/useFieldBase.test.tsx"
+      ]
+    },
+    {
+      "name": "Image",
+      "sourceName": "Image",
+      "package": "@fluentui/react-image",
+      "source": "packages/react-components/react-image/library/src/components/Image/Image.tsx",
+      "types": "packages/react-components/react-image/library/src/components/Image/Image.types.ts",
+      "tests": [
+        "packages/react-components/react-image/library/src/components/Image/Image.test.tsx"
+      ]
+    },
+    {
+      "name": "InfoButton",
+      "sourceName": "InfoButton",
+      "package": "@fluentui/react-infolabel",
+      "source": "packages/react-components/react-infolabel/library/src/components/InfoButton/InfoButton.tsx",
+      "types": "packages/react-components/react-infolabel/library/src/components/InfoButton/InfoButton.types.ts",
+      "tests": [
+        "packages/react-components/react-infolabel/library/src/components/InfoButton/InfoButton.test.tsx"
+      ]
+    },
+    {
+      "name": "InfoLabel",
+      "sourceName": "InfoLabel",
+      "package": "@fluentui/react-infolabel",
+      "source": "packages/react-components/react-infolabel/library/src/components/InfoLabel/InfoLabel.tsx",
+      "types": "packages/react-components/react-infolabel/library/src/components/InfoLabel/InfoLabel.types.ts",
+      "tests": [
+        "packages/react-components/react-infolabel/library/src/components/InfoLabel/InfoLabel.test.tsx"
+      ]
+    },
+    {
+      "name": "Input",
+      "sourceName": "Input",
+      "package": "@fluentui/react-input",
+      "source": "packages/react-components/react-input/library/src/components/Input/Input.tsx",
+      "types": "packages/react-components/react-input/library/src/components/Input/Input.types.ts",
+      "tests": [
+        "packages/react-components/react-input/library/src/components/Input/Input.test.tsx",
+        "packages/react-components/react-input/library/src/components/Input/useInput.test.tsx"
+      ]
+    },
+    {
+      "name": "Label",
+      "sourceName": "Label",
+      "package": "@fluentui/react-label",
+      "source": "packages/react-components/react-label/library/src/components/Label/Label.tsx",
+      "types": "packages/react-components/react-label/library/src/components/Label/Label.types.ts",
+      "tests": [
+        "packages/react-components/react-label/library/src/components/Label/Label.test.tsx"
+      ]
+    },
+    {
+      "name": "Link",
+      "sourceName": "Link",
+      "package": "@fluentui/react-link",
+      "source": "packages/react-components/react-link/library/src/components/Link/Link.tsx",
+      "types": "packages/react-components/react-link/library/src/components/Link/Link.types.ts",
+      "tests": [
+        "packages/react-components/react-link/library/src/components/Link/Link.test.tsx",
+        "packages/react-components/react-link/library/src/components/Link/useLink.test.tsx"
+      ]
+    },
+    {
+      "name": "List",
+      "sourceName": "List",
+      "package": "@fluentui/react-list",
+      "source": "packages/react-components/react-list/library/src/components/List/List.tsx",
+      "types": "packages/react-components/react-list/library/src/components/List/List.types.ts",
+      "tests": [
+        "packages/react-components/react-list/library/src/components/List/List.test.tsx",
+        "packages/react-components/react-list/library/src/components/List/useList.test.tsx"
+      ]
+    },
+    {
+      "name": "ListItem",
+      "sourceName": "ListItem",
+      "package": "@fluentui/react-list",
+      "source": "packages/react-components/react-list/library/src/components/ListItem/ListItem.tsx",
+      "types": "packages/react-components/react-list/library/src/components/ListItem/ListItem.types.ts",
+      "tests": [
+        "packages/react-components/react-list/library/src/components/ListItem/ListItem.test.tsx",
+        "packages/react-components/react-list/library/src/components/ListItem/useListItem.test.tsx",
+        "packages/react-components/react-list/library/src/components/ListItem/useListItemBase.test.tsx"
+      ]
+    },
+    {
+      "name": "Menu",
+      "sourceName": "Menu",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/Menu/Menu.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/Menu/Menu.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/Menu/Menu.test.tsx",
+        "packages/react-components/react-menu/library/src/components/Menu/MenuSurfaceMotion.test.ts",
+        "packages/react-components/react-menu/library/src/components/Menu/useMenu.test.tsx",
+        "packages/react-components/react-menu/library/src/components/Menu/useMenuContextValues.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuDivider",
+      "sourceName": "MenuDivider",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuDivider/MenuDivider.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuDivider/MenuDivider.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuDivider/MenuDivider.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuGroup",
+      "sourceName": "MenuGroup",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuGroup/MenuGroup.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuGroup/MenuGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuGroup/MenuGroup.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuGroup/useMenuGroupContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "MenuGroupHeader",
+      "sourceName": "MenuGroupHeader",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuGroupHeader/MenuGroupHeader.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuGroupHeader/MenuGroupHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuGroupHeader/MenuGroupHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuItem",
+      "sourceName": "MenuItem",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuItem/MenuItem.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuItem/MenuItem.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuItem/MenuItem.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuItem/useMenuItem.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuItemCheckbox",
+      "sourceName": "MenuItemCheckbox",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuItemCheckbox/MenuItemCheckbox.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuItemCheckbox/MenuItemCheckbox.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuItemCheckbox/MenuItemCheckbox.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuItemCheckbox/useMenuItemCheckbox.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuItemLink",
+      "sourceName": "MenuItemLink",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuItemLink/MenuItemLink.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuItemLink/MenuItemLink.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuItemLink/MenuItemLink.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuItemLink/useMenuItemLink.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuItemRadio",
+      "sourceName": "MenuItemRadio",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuItemRadio/MenuItemRadio.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuItemRadio/MenuItemRadio.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuItemRadio/MenuItemRadio.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuItemRadio/useMenuItemRadio.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuItemSwitch",
+      "sourceName": "MenuItemSwitch",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuItemSwitch/MenuItemSwitch.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuItemSwitch/MenuItemSwitch.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuItemSwitch/MenuItemSwitch.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuItemSwitch/useMenuItemSwitch.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuList",
+      "sourceName": "MenuList",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuList/MenuList.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuList/MenuList.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuList/MenuDomAttributes.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuList/MenuList.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuList/useMenuList.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuList/useMenuListContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "MenuPopover",
+      "sourceName": "MenuPopover",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuPopover/MenuPopover.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuPopover/MenuPopover.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuPopover/MenuPopover.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuPopover/useMenuPopover.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuSplitGroup",
+      "sourceName": "MenuSplitGroup",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuSplitGroup/MenuSplitGroup.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuSplitGroup/MenuSplitGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuSplitGroup/MenuSplitGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "MenuTrigger",
+      "sourceName": "MenuTrigger",
+      "package": "@fluentui/react-menu",
+      "source": "packages/react-components/react-menu/library/src/components/MenuTrigger/MenuTrigger.tsx",
+      "types": "packages/react-components/react-menu/library/src/components/MenuTrigger/MenuTrigger.types.ts",
+      "tests": [
+        "packages/react-components/react-menu/library/src/components/MenuTrigger/MenuTrigger.test.tsx",
+        "packages/react-components/react-menu/library/src/components/MenuTrigger/useMenuTrigger.test.tsx"
+      ]
+    },
+    {
+      "name": "MessageBar",
+      "sourceName": "MessageBar",
+      "package": "@fluentui/react-message-bar",
+      "source": "packages/react-components/react-message-bar/library/src/components/MessageBar/MessageBar.tsx",
+      "types": "packages/react-components/react-message-bar/library/src/components/MessageBar/MessageBar.types.ts",
+      "tests": [
+        "packages/react-components/react-message-bar/library/src/components/MessageBar/MessageBar.test.tsx",
+        "packages/react-components/react-message-bar/library/src/components/MessageBar/useMessageBar.test.tsx"
+      ]
+    },
+    {
+      "name": "MessageBarActions",
+      "sourceName": "MessageBarActions",
+      "package": "@fluentui/react-message-bar",
+      "source": "packages/react-components/react-message-bar/library/src/components/MessageBarActions/MessageBarActions.tsx",
+      "types": "packages/react-components/react-message-bar/library/src/components/MessageBarActions/MessageBarActions.types.ts",
+      "tests": [
+        "packages/react-components/react-message-bar/library/src/components/MessageBarActions/MessageBarActions.test.tsx"
+      ]
+    },
+    {
+      "name": "MessageBarBody",
+      "sourceName": "MessageBarBody",
+      "package": "@fluentui/react-message-bar",
+      "source": "packages/react-components/react-message-bar/library/src/components/MessageBarBody/MessageBarBody.tsx",
+      "types": "packages/react-components/react-message-bar/library/src/components/MessageBarBody/MessageBarBody.types.ts",
+      "tests": [
+        "packages/react-components/react-message-bar/library/src/components/MessageBarBody/MessageBarBody.test.tsx"
+      ]
+    },
+    {
+      "name": "MessageBarGroup",
+      "sourceName": "MessageBarGroup",
+      "package": "@fluentui/react-message-bar",
+      "source": "packages/react-components/react-message-bar/library/src/components/MessageBarGroup/MessageBarGroup.tsx",
+      "types": "packages/react-components/react-message-bar/library/src/components/MessageBarGroup/MessageBarGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-message-bar/library/src/components/MessageBarGroup/MessageBarGroup.motions.test.ts",
+        "packages/react-components/react-message-bar/library/src/components/MessageBarGroup/MessageBarGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "MessageBarTitle",
+      "sourceName": "MessageBarTitle",
+      "package": "@fluentui/react-message-bar",
+      "source": "packages/react-components/react-message-bar/library/src/components/MessageBarTitle/MessageBarTitle.tsx",
+      "types": "packages/react-components/react-message-bar/library/src/components/MessageBarTitle/MessageBarTitle.types.ts",
+      "tests": [
+        "packages/react-components/react-message-bar/library/src/components/MessageBarTitle/MessageBarTitle.test.tsx"
+      ]
+    },
+    {
+      "name": "AppItem",
+      "sourceName": "AppItem",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/AppItem/AppItem.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/AppItem/AppItem.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/AppItem/AppItem.test.tsx",
+        "packages/react-components/react-nav/library/src/components/AppItem/useAppItem.test.tsx"
+      ]
+    },
+    {
+      "name": "AppItemStatic",
+      "sourceName": "AppItemStatic",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/AppItemStatic/AppItemStatic.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/AppItemStatic/AppItemStatic.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/AppItemStatic/AppItemStatic.test.tsx",
+        "packages/react-components/react-nav/library/src/components/AppItemStatic/useAppItemStatic.test.tsx"
+      ]
+    },
+    {
+      "name": "Hamburger",
+      "sourceName": "Hamburger",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/Hamburger/Hamburger.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/Hamburger/Hamburger.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/Hamburger/Hamburger.test.tsx"
+      ]
+    },
+    {
+      "name": "Nav",
+      "sourceName": "Nav",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/Nav/Nav.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/Nav/Nav.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/Nav/Nav.test.tsx",
+        "packages/react-components/react-nav/library/src/components/Nav/NavDomAttributes.test.tsx",
+        "packages/react-components/react-nav/library/src/components/Nav/useNav.test.tsx"
+      ]
+    },
+    {
+      "name": "NavCategory",
+      "sourceName": "NavCategory",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavCategory/NavCategory.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavCategory/NavCategory.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavCategory/NavCategory.test.tsx"
+      ]
+    },
+    {
+      "name": "NavCategoryItem",
+      "sourceName": "NavCategoryItem",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavCategoryItem/NavCategoryItem.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavCategoryItem/NavCategoryItem.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavCategoryItem/useNavCategoryItem.test.tsx"
+      ]
+    },
+    {
+      "name": "NavDivider",
+      "sourceName": "NavDivider",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavDivider/NavDivider.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavDivider/NavDivider.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavDivider/NavDivider.test.tsx"
+      ]
+    },
+    {
+      "name": "NavDrawer",
+      "sourceName": "NavDrawer",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavDrawer/NavDrawer.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavDrawer/NavDrawer.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavDrawer/NavDrawer.test.tsx"
+      ]
+    },
+    {
+      "name": "NavDrawerBody",
+      "sourceName": "NavDrawerBody",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavDrawerBody/NavDrawerBody.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavDrawerBody/NavDrawerBody.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavDrawerBody/NavDrawerBody.test.tsx"
+      ]
+    },
+    {
+      "name": "NavDrawerFooter",
+      "sourceName": "NavDrawerFooter",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavDrawerFooter/NavDrawerFooter.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavDrawerFooter/NavDrawerFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavDrawerFooter/NavDrawerFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "NavDrawerHeader",
+      "sourceName": "NavDrawerHeader",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavDrawerHeader/NavDrawerHeader.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavDrawerHeader/NavDrawerHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavDrawerHeader/NavDrawerHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "NavItem",
+      "sourceName": "NavItem",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavItem/NavItem.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavItem/NavItem.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavItem/NavItem.test.tsx",
+        "packages/react-components/react-nav/library/src/components/NavItem/useNavItem.test.tsx"
+      ]
+    },
+    {
+      "name": "NavSectionHeader",
+      "sourceName": "NavSectionHeader",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavSectionHeader/NavSectionHeader.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavSectionHeader/NavSectionHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavSectionHeader/NavSectionHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "NavSubItem",
+      "sourceName": "NavSubItem",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavSubItem/NavSubItem.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavSubItem/NavSubItem.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavSubItem/NavSubItem.test.tsx",
+        "packages/react-components/react-nav/library/src/components/NavSubItem/useNavSubItem.test.tsx"
+      ]
+    },
+    {
+      "name": "NavSubItemGroup",
+      "sourceName": "NavSubItemGroup",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/NavSubItemGroup/NavSubItemGroup.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/NavSubItemGroup/NavSubItemGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/NavSubItemGroup/NavSubItemGroup.test.tsx",
+        "packages/react-components/react-nav/library/src/components/NavSubItemGroup/useNavSubItemGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "SplitNavItem",
+      "sourceName": "SplitNavItem",
+      "package": "@fluentui/react-nav",
+      "source": "packages/react-components/react-nav/library/src/components/SplitNavItem/SplitNavItem.tsx",
+      "types": "packages/react-components/react-nav/library/src/components/SplitNavItem/SplitNavItem.types.ts",
+      "tests": [
+        "packages/react-components/react-nav/library/src/components/SplitNavItem/SplitNavItem.test.tsx"
+      ]
+    },
+    {
+      "name": "Overflow",
+      "sourceName": "Overflow",
+      "package": "@fluentui/react-overflow",
+      "source": "packages/react-components/react-overflow/library/src/components/Overflow/Overflow.tsx",
+      "types": "packages/react-components/react-overflow/library/src/components/Overflow/Overflow.types.ts",
+      "tests": [
+        "packages/react-components/react-overflow/library/src/components/Overflow/Overflow.test.tsx"
+      ]
+    },
+    {
+      "name": "OverflowDivider",
+      "sourceName": "OverflowDivider",
+      "package": "@fluentui/react-overflow",
+      "source": "packages/react-components/react-overflow/library/src/components/OverflowDivider/OverflowDivider.tsx",
+      "types": "packages/react-components/react-overflow/library/src/components/OverflowDivider/OverflowDivider.types.ts",
+      "tests": []
+    },
+    {
+      "name": "OverflowItem",
+      "sourceName": "OverflowItem",
+      "package": "@fluentui/react-overflow",
+      "source": "packages/react-components/react-overflow/library/src/components/OverflowItem/OverflowItem.tsx",
+      "types": "packages/react-components/react-overflow/library/src/components/OverflowItem/OverflowItem.types.ts",
+      "tests": [
+        "packages/react-components/react-overflow/library/src/components/OverflowItem/OverflowItem.test.tsx"
+      ]
+    },
+    {
+      "name": "OverflowReorderObserver",
+      "sourceName": "OverflowReorderObserver",
+      "package": "@fluentui/react-overflow",
+      "source": "packages/react-components/react-overflow/library/src/components/OverflowReorderObserver/OverflowReorderObserver.tsx",
+      "types": null,
+      "tests": []
+    },
+    {
+      "name": "Persona",
+      "sourceName": "Persona",
+      "package": "@fluentui/react-persona",
+      "source": "packages/react-components/react-persona/library/src/components/Persona/Persona.tsx",
+      "types": "packages/react-components/react-persona/library/src/components/Persona/Persona.types.ts",
+      "tests": [
+        "packages/react-components/react-persona/library/src/components/Persona/Persona.test.tsx"
+      ]
+    },
+    {
+      "name": "Popover",
+      "sourceName": "Popover",
+      "package": "@fluentui/react-popover",
+      "source": "packages/react-components/react-popover/library/src/components/Popover/Popover.tsx",
+      "types": "packages/react-components/react-popover/library/src/components/Popover/Popover.types.ts",
+      "tests": [
+        "packages/react-components/react-popover/library/src/components/Popover/Popover.test.tsx",
+        "packages/react-components/react-popover/library/src/components/Popover/PopoverSurfaceMotion.test.ts"
+      ]
+    },
+    {
+      "name": "PopoverSurface",
+      "sourceName": "PopoverSurface",
+      "package": "@fluentui/react-popover",
+      "source": "packages/react-components/react-popover/library/src/components/PopoverSurface/PopoverSurface.tsx",
+      "types": "packages/react-components/react-popover/library/src/components/PopoverSurface/PopoverSurface.types.ts",
+      "tests": [
+        "packages/react-components/react-popover/library/src/components/PopoverSurface/PopoverSurface.test.tsx"
+      ]
+    },
+    {
+      "name": "PopoverTrigger",
+      "sourceName": "PopoverTrigger",
+      "package": "@fluentui/react-popover",
+      "source": "packages/react-components/react-popover/library/src/components/PopoverTrigger/PopoverTrigger.tsx",
+      "types": "packages/react-components/react-popover/library/src/components/PopoverTrigger/PopoverTrigger.types.ts",
+      "tests": [
+        "packages/react-components/react-popover/library/src/components/PopoverTrigger/PopoverTrigger.test.tsx"
+      ]
+    },
+    {
+      "name": "Portal",
+      "sourceName": "Portal",
+      "package": "@fluentui/react-portal",
+      "source": "packages/react-components/react-portal/library/src/components/Portal/Portal.tsx",
+      "types": "packages/react-components/react-portal/library/src/components/Portal/Portal.types.ts",
+      "tests": [
+        "packages/react-components/react-portal/library/src/components/Portal/Portal-node.test.tsx",
+        "packages/react-components/react-portal/library/src/components/Portal/Portal.test.tsx",
+        "packages/react-components/react-portal/library/src/components/Portal/usePortalMountNode.test.tsx"
+      ]
+    },
+    {
+      "name": "ProgressBar",
+      "sourceName": "ProgressBar",
+      "package": "@fluentui/react-progress",
+      "source": "packages/react-components/react-progress/library/src/components/ProgressBar/ProgressBar.tsx",
+      "types": "packages/react-components/react-progress/library/src/components/ProgressBar/ProgressBar.types.ts",
+      "tests": [
+        "packages/react-components/react-progress/library/src/components/ProgressBar/ProgressBar.test.tsx"
+      ]
+    },
+    {
+      "name": "FluentProvider",
+      "sourceName": "FluentProvider",
+      "package": "@fluentui/react-provider",
+      "source": "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider.tsx",
+      "types": "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider.types.ts",
+      "tests": [
+        "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider-hydrate.test.tsx",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider-node.test.tsx",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider-prefix-node.test.tsx",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/FluentProvider.test.tsx",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/createCSSRuleFromTheme.test.ts",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/useFluentProvider.test.tsx",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/useFluentProviderContextValues.test.ts",
+        "packages/react-components/react-provider/library/src/components/FluentProvider/useFluentProviderThemeStyleTag.test.tsx"
+      ]
+    },
+    {
+      "name": "Radio",
+      "sourceName": "Radio",
+      "package": "@fluentui/react-radio",
+      "source": "packages/react-components/react-radio/library/src/components/Radio/Radio.tsx",
+      "types": "packages/react-components/react-radio/library/src/components/Radio/Radio.types.ts",
+      "tests": [
+        "packages/react-components/react-radio/library/src/components/Radio/Radio.test.tsx"
+      ]
+    },
+    {
+      "name": "RadioGroup",
+      "sourceName": "RadioGroup",
+      "package": "@fluentui/react-radio",
+      "source": "packages/react-components/react-radio/library/src/components/RadioGroup/RadioGroup.tsx",
+      "types": "packages/react-components/react-radio/library/src/components/RadioGroup/RadioGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-radio/library/src/components/RadioGroup/RadioGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "Rating",
+      "sourceName": "Rating",
+      "package": "@fluentui/react-rating",
+      "source": "packages/react-components/react-rating/library/src/components/Rating/Rating.tsx",
+      "types": "packages/react-components/react-rating/library/src/components/Rating/Rating.types.ts",
+      "tests": [
+        "packages/react-components/react-rating/library/src/components/Rating/Rating.test.tsx"
+      ]
+    },
+    {
+      "name": "RatingDisplay",
+      "sourceName": "RatingDisplay",
+      "package": "@fluentui/react-rating",
+      "source": "packages/react-components/react-rating/library/src/components/RatingDisplay/RatingDisplay.tsx",
+      "types": "packages/react-components/react-rating/library/src/components/RatingDisplay/RatingDisplay.types.ts",
+      "tests": [
+        "packages/react-components/react-rating/library/src/components/RatingDisplay/RatingDisplay.test.tsx"
+      ]
+    },
+    {
+      "name": "RatingItem",
+      "sourceName": "RatingItem",
+      "package": "@fluentui/react-rating",
+      "source": "packages/react-components/react-rating/library/src/components/RatingItem/RatingItem.tsx",
+      "types": "packages/react-components/react-rating/library/src/components/RatingItem/RatingItem.types.ts",
+      "tests": [
+        "packages/react-components/react-rating/library/src/components/RatingItem/RatingItem.test.tsx"
+      ]
+    },
+    {
+      "name": "SearchBox",
+      "sourceName": "SearchBox",
+      "package": "@fluentui/react-search",
+      "source": "packages/react-components/react-search/library/src/components/SearchBox/SearchBox.tsx",
+      "types": "packages/react-components/react-search/library/src/components/SearchBox/SearchBox.types.ts",
+      "tests": [
+        "packages/react-components/react-search/library/src/components/SearchBox/SearchBox.test.tsx"
+      ]
+    },
+    {
+      "name": "Select",
+      "sourceName": "Select",
+      "package": "@fluentui/react-select",
+      "source": "packages/react-components/react-select/library/src/components/Select/Select.tsx",
+      "types": "packages/react-components/react-select/library/src/components/Select/Select.types.ts",
+      "tests": [
+        "packages/react-components/react-select/library/src/components/Select/Select.test.tsx"
+      ]
+    },
+    {
+      "name": "Skeleton",
+      "sourceName": "Skeleton",
+      "package": "@fluentui/react-skeleton",
+      "source": "packages/react-components/react-skeleton/library/src/components/Skeleton/Skeleton.tsx",
+      "types": "packages/react-components/react-skeleton/library/src/components/Skeleton/Skeleton.types.ts",
+      "tests": [
+        "packages/react-components/react-skeleton/library/src/components/Skeleton/Skeleton.test.tsx"
+      ]
+    },
+    {
+      "name": "SkeletonItem",
+      "sourceName": "SkeletonItem",
+      "package": "@fluentui/react-skeleton",
+      "source": "packages/react-components/react-skeleton/library/src/components/SkeletonItem/SkeletonItem.tsx",
+      "types": "packages/react-components/react-skeleton/library/src/components/SkeletonItem/SkeletonItem.types.ts",
+      "tests": [
+        "packages/react-components/react-skeleton/library/src/components/SkeletonItem/SkeletonItem.test.tsx"
+      ]
+    },
+    {
+      "name": "Slider",
+      "sourceName": "Slider",
+      "package": "@fluentui/react-slider",
+      "source": "packages/react-components/react-slider/library/src/components/Slider/Slider.tsx",
+      "types": "packages/react-components/react-slider/library/src/components/Slider/Slider.types.ts",
+      "tests": [
+        "packages/react-components/react-slider/library/src/components/Slider/Slider.test.tsx"
+      ]
+    },
+    {
+      "name": "SpinButton",
+      "sourceName": "SpinButton",
+      "package": "@fluentui/react-spinbutton",
+      "source": "packages/react-components/react-spinbutton/library/src/components/SpinButton/SpinButton.tsx",
+      "types": "packages/react-components/react-spinbutton/library/src/components/SpinButton/SpinButton.types.ts",
+      "tests": [
+        "packages/react-components/react-spinbutton/library/src/components/SpinButton/SpinButton.test.tsx"
+      ]
+    },
+    {
+      "name": "Spinner",
+      "sourceName": "Spinner",
+      "package": "@fluentui/react-spinner",
+      "source": "packages/react-components/react-spinner/library/src/components/Spinner/Spinner.tsx",
+      "types": "packages/react-components/react-spinner/library/src/components/Spinner/Spinner.types.ts",
+      "tests": [
+        "packages/react-components/react-spinner/library/src/components/Spinner/Spinner.test.tsx"
+      ]
+    },
+    {
+      "name": "ColorSwatch",
+      "sourceName": "ColorSwatch",
+      "package": "@fluentui/react-swatch-picker",
+      "source": "packages/react-components/react-swatch-picker/library/src/components/ColorSwatch/ColorSwatch.tsx",
+      "types": "packages/react-components/react-swatch-picker/library/src/components/ColorSwatch/ColorSwatch.types.ts",
+      "tests": [
+        "packages/react-components/react-swatch-picker/library/src/components/ColorSwatch/ColorSwatch.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/ColorSwatch/useColorSwatch.test.tsx"
+      ]
+    },
+    {
+      "name": "EmptySwatch",
+      "sourceName": "EmptySwatch",
+      "package": "@fluentui/react-swatch-picker",
+      "source": "packages/react-components/react-swatch-picker/library/src/components/EmptySwatch/EmptySwatch.tsx",
+      "types": "packages/react-components/react-swatch-picker/library/src/components/EmptySwatch/EmptySwatch.types.ts",
+      "tests": [
+        "packages/react-components/react-swatch-picker/library/src/components/EmptySwatch/EmptySwatch.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/EmptySwatch/useEmptySwatch.test.tsx"
+      ]
+    },
+    {
+      "name": "ImageSwatch",
+      "sourceName": "ImageSwatch",
+      "package": "@fluentui/react-swatch-picker",
+      "source": "packages/react-components/react-swatch-picker/library/src/components/ImageSwatch/ImageSwatch.tsx",
+      "types": "packages/react-components/react-swatch-picker/library/src/components/ImageSwatch/ImageSwatch.types.ts",
+      "tests": [
+        "packages/react-components/react-swatch-picker/library/src/components/ImageSwatch/ImageSwatch.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/ImageSwatch/useImageSwatch.test.tsx"
+      ]
+    },
+    {
+      "name": "SwatchPicker",
+      "sourceName": "SwatchPicker",
+      "package": "@fluentui/react-swatch-picker",
+      "source": "packages/react-components/react-swatch-picker/library/src/components/SwatchPicker/SwatchPicker.tsx",
+      "types": "packages/react-components/react-swatch-picker/library/src/components/SwatchPicker/SwatchPicker.types.ts",
+      "tests": [
+        "packages/react-components/react-swatch-picker/library/src/components/SwatchPicker/SwatchPicker.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/SwatchPicker/SwatchPickerDomAttributes.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/SwatchPicker/useSwatchPicker.test.tsx"
+      ]
+    },
+    {
+      "name": "SwatchPickerRow",
+      "sourceName": "SwatchPickerRow",
+      "package": "@fluentui/react-swatch-picker",
+      "source": "packages/react-components/react-swatch-picker/library/src/components/SwatchPickerRow/SwatchPickerRow.tsx",
+      "types": "packages/react-components/react-swatch-picker/library/src/components/SwatchPickerRow/SwatchPickerRow.types.ts",
+      "tests": [
+        "packages/react-components/react-swatch-picker/library/src/components/SwatchPickerRow/SwatchPickerRow.test.tsx",
+        "packages/react-components/react-swatch-picker/library/src/components/SwatchPickerRow/useSwatchPickerRow.test.tsx"
+      ]
+    },
+    {
+      "name": "Switch",
+      "sourceName": "Switch",
+      "package": "@fluentui/react-switch",
+      "source": "packages/react-components/react-switch/library/src/components/Switch/Switch.tsx",
+      "types": "packages/react-components/react-switch/library/src/components/Switch/Switch.types.ts",
+      "tests": [
+        "packages/react-components/react-switch/library/src/components/Switch/Switch.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGrid",
+      "sourceName": "DataGrid",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGrid/DataGrid.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGrid/DataGrid.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGrid/DataGrid.test.tsx",
+        "packages/react-components/react-table/library/src/components/DataGrid/DataGridBehavior.test.tsx",
+        "packages/react-components/react-table/library/src/components/DataGrid/useDataGrid.test.tsx",
+        "packages/react-components/react-table/library/src/components/DataGrid/useDataGridBase.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridBody",
+      "sourceName": "DataGridBody",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridBody/DataGridBody.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridBody/DataGridBody.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridBody/DataGridBody.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridCell",
+      "sourceName": "DataGridCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridCell/DataGridCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridCell/DataGridCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridCell/DataGridCell.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridHeader",
+      "sourceName": "DataGridHeader",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridHeader/DataGridHeader.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridHeader/DataGridHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridHeader/DataGridHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridHeaderCell",
+      "sourceName": "DataGridHeaderCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridHeaderCell/DataGridHeaderCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridHeaderCell/DataGridHeaderCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridHeaderCell/DataGridHeaderCell.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridRow",
+      "sourceName": "DataGridRow",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridRow/DataGridRow.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridRow/DataGridRow.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridRow/DataGridRow.test.tsx"
+      ]
+    },
+    {
+      "name": "DataGridSelectionCell",
+      "sourceName": "DataGridSelectionCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/DataGridSelectionCell/DataGridSelectionCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/DataGridSelectionCell/DataGridSelectionCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/DataGridSelectionCell/DataGridSelectionCell.test.tsx"
+      ]
+    },
+    {
+      "name": "Table",
+      "sourceName": "Table",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/Table/Table.tsx",
+      "types": "packages/react-components/react-table/library/src/components/Table/Table.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/Table/Table.test.tsx",
+        "packages/react-components/react-table/library/src/components/Table/tableSimpleHooks.test.tsx",
+        "packages/react-components/react-table/library/src/components/Table/useTable.test.tsx",
+        "packages/react-components/react-table/library/src/components/Table/useTableBase.test.tsx",
+        "packages/react-components/react-table/library/src/components/Table/useTableContextValues.test.ts"
+      ]
+    },
+    {
+      "name": "TableBody",
+      "sourceName": "TableBody",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableBody/TableBody.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableBody/TableBody.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableBody/TableBody.test.tsx"
+      ]
+    },
+    {
+      "name": "TableCell",
+      "sourceName": "TableCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableCell/TableCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableCell/TableCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableCell/TableCell.test.tsx"
+      ]
+    },
+    {
+      "name": "TableCellActions",
+      "sourceName": "TableCellActions",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableCellActions/TableCellActions.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableCellActions/TableCellActions.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableCellActions/TableCellActions.test.tsx"
+      ]
+    },
+    {
+      "name": "TableCellLayout",
+      "sourceName": "TableCellLayout",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableCellLayout/TableCellLayout.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableCellLayout/TableCellLayout.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableCellLayout/TableCellLayout.test.tsx",
+        "packages/react-components/react-table/library/src/components/TableCellLayout/useTableCellLayout.test.tsx"
+      ]
+    },
+    {
+      "name": "TableHeader",
+      "sourceName": "TableHeader",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableHeader/TableHeader.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableHeader/TableHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableHeader/TableHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "TableHeaderCell",
+      "sourceName": "TableHeaderCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableHeaderCell/TableHeaderCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableHeaderCell/TableHeaderCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableHeaderCell/TableHeaderCell.test.tsx",
+        "packages/react-components/react-table/library/src/components/TableHeaderCell/useTableHeaderCell.test.tsx"
+      ]
+    },
+    {
+      "name": "TableResizeHandle",
+      "sourceName": "TableResizeHandle",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableResizeHandle/TableResizeHandle.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableResizeHandle/TableResizeHandle.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableResizeHandle/TableResizeHandle.test.tsx"
+      ]
+    },
+    {
+      "name": "TableRow",
+      "sourceName": "TableRow",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableRow/TableRow.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableRow/TableRow.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableRow/TableRow.test.tsx",
+        "packages/react-components/react-table/library/src/components/TableRow/useTableRow.test.tsx"
+      ]
+    },
+    {
+      "name": "TableSelectionCell",
+      "sourceName": "TableSelectionCell",
+      "package": "@fluentui/react-table",
+      "source": "packages/react-components/react-table/library/src/components/TableSelectionCell/TableSelectionCell.tsx",
+      "types": "packages/react-components/react-table/library/src/components/TableSelectionCell/TableSelectionCell.types.ts",
+      "tests": [
+        "packages/react-components/react-table/library/src/components/TableSelectionCell/TableSelectionCell.test.tsx",
+        "packages/react-components/react-table/library/src/components/TableSelectionCell/useTableSelectionCell.test.tsx",
+        "packages/react-components/react-table/library/src/components/TableSelectionCell/useTableSelectionCellBase.test.tsx"
+      ]
+    },
+    {
+      "name": "Tab",
+      "sourceName": "Tab",
+      "package": "@fluentui/react-tabs",
+      "source": "packages/react-components/react-tabs/library/src/components/Tab/Tab.tsx",
+      "types": "packages/react-components/react-tabs/library/src/components/Tab/Tab.types.ts",
+      "tests": [
+        "packages/react-components/react-tabs/library/src/components/Tab/Tab.test.tsx"
+      ]
+    },
+    {
+      "name": "TabList",
+      "sourceName": "TabList",
+      "package": "@fluentui/react-tabs",
+      "source": "packages/react-components/react-tabs/library/src/components/TabList/TabList.tsx",
+      "types": "packages/react-components/react-tabs/library/src/components/TabList/TabList.types.ts",
+      "tests": [
+        "packages/react-components/react-tabs/library/src/components/TabList/TabList.test.tsx",
+        "packages/react-components/react-tabs/library/src/components/TabList/useTabList.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPicker",
+      "sourceName": "TagPicker",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPicker/TagPicker.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPicker/TagPicker.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPicker/TagPicker.test.tsx",
+        "packages/react-components/react-tag-picker/library/src/components/TagPicker/TagPickerDomAttributes.test.tsx",
+        "packages/react-components/react-tag-picker/library/src/components/TagPicker/useTagPicker.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerButton",
+      "sourceName": "TagPickerButton",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerButton/TagPickerButton.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerButton/TagPickerButton.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerButton/TagPickerButton.test.tsx",
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerButton/useTagPickerButton.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerControl",
+      "sourceName": "TagPickerControl",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerControl/TagPickerControl.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerControl/TagPickerControl.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerControl/TagPickerControl.test.tsx",
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerControl/useTagPickerControl.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerGroup",
+      "sourceName": "TagPickerGroup",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerGroup/TagPickerGroup.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerGroup/TagPickerGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerGroup/TagPickerGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerInput",
+      "sourceName": "TagPickerInput",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerInput/TagPickerInput.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerInput/TagPickerInput.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerInput/TagPickerInput.test.tsx",
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerInput/useTagPickerInput.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerList",
+      "sourceName": "TagPickerList",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerList/TagPickerList.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerList/TagPickerList.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerList/TagPickerList.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerOption",
+      "sourceName": "TagPickerOption",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerOption/TagPickerOption.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerOption/TagPickerOption.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerOption/TagPickerOption.test.tsx"
+      ]
+    },
+    {
+      "name": "TagPickerOptionGroup",
+      "sourceName": "TagPickerOptionGroup",
+      "package": "@fluentui/react-tag-picker",
+      "source": "packages/react-components/react-tag-picker/library/src/components/TagPickerOptionGroup/TagPickerOptionGroup.tsx",
+      "types": "packages/react-components/react-tag-picker/library/src/components/TagPickerOptionGroup/TagPickerOptionGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-tag-picker/library/src/components/TagPickerOptionGroup/TagPickerOptionGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "InteractionTag",
+      "sourceName": "InteractionTag",
+      "package": "@fluentui/react-tags",
+      "source": "packages/react-components/react-tags/library/src/components/InteractionTag/InteractionTag.tsx",
+      "types": "packages/react-components/react-tags/library/src/components/InteractionTag/InteractionTag.types.ts",
+      "tests": [
+        "packages/react-components/react-tags/library/src/components/InteractionTag/InteractionTag.test.tsx",
+        "packages/react-components/react-tags/library/src/components/InteractionTag/useInteractionTag.test.tsx"
+      ]
+    },
+    {
+      "name": "InteractionTagPrimary",
+      "sourceName": "InteractionTagPrimary",
+      "package": "@fluentui/react-tags",
+      "source": "packages/react-components/react-tags/library/src/components/InteractionTagPrimary/InteractionTagPrimary.tsx",
+      "types": "packages/react-components/react-tags/library/src/components/InteractionTagPrimary/InteractionTagPrimary.types.ts",
+      "tests": [
+        "packages/react-components/react-tags/library/src/components/InteractionTagPrimary/InteractionTagPrimary.test.tsx",
+        "packages/react-components/react-tags/library/src/components/InteractionTagPrimary/useInteractionTagPrimary.test.tsx"
+      ]
+    },
+    {
+      "name": "InteractionTagSecondary",
+      "sourceName": "InteractionTagSecondary",
+      "package": "@fluentui/react-tags",
+      "source": "packages/react-components/react-tags/library/src/components/InteractionTagSecondary/InteractionTagSecondary.tsx",
+      "types": "packages/react-components/react-tags/library/src/components/InteractionTagSecondary/InteractionTagSecondary.types.ts",
+      "tests": [
+        "packages/react-components/react-tags/library/src/components/InteractionTagSecondary/InteractionTagSecondary.test.tsx",
+        "packages/react-components/react-tags/library/src/components/InteractionTagSecondary/useInteractionTagSecondary.test.tsx"
+      ]
+    },
+    {
+      "name": "Tag",
+      "sourceName": "Tag",
+      "package": "@fluentui/react-tags",
+      "source": "packages/react-components/react-tags/library/src/components/Tag/Tag.tsx",
+      "types": "packages/react-components/react-tags/library/src/components/Tag/Tag.types.ts",
+      "tests": [
+        "packages/react-components/react-tags/library/src/components/Tag/Tag.test.tsx",
+        "packages/react-components/react-tags/library/src/components/Tag/useTag.test.tsx"
+      ]
+    },
+    {
+      "name": "TagGroup",
+      "sourceName": "TagGroup",
+      "package": "@fluentui/react-tags",
+      "source": "packages/react-components/react-tags/library/src/components/TagGroup/TagGroup.tsx",
+      "types": "packages/react-components/react-tags/library/src/components/TagGroup/TagGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-tags/library/src/components/TagGroup/TagGroup.test.tsx",
+        "packages/react-components/react-tags/library/src/components/TagGroup/useTagGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopover",
+      "sourceName": "TeachingPopover",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopover/TeachingPopover.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopover/TeachingPopover.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopover/TeachingPopover.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverBody",
+      "sourceName": "TeachingPopoverBody",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverBody/TeachingPopoverBody.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverBody/TeachingPopoverBody.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverBody/TeachingPopoverBody.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarousel",
+      "sourceName": "TeachingPopoverCarousel",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarousel/TeachingPopoverCarousel.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarousel/TeachingPopoverCarousel.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarousel/Carousel/createCarouselStore.test.ts",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarousel/TeachingPopoverCarousel.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarousel/useTeachingPopoverCarousel.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarouselCard",
+      "sourceName": "TeachingPopoverCarouselCard",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselCard/TeachingPopoverCarouselCard.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselCard/TeachingPopoverCarouselCard.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselCard/TeachingPopoverCarouselCard.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarouselFooter",
+      "sourceName": "TeachingPopoverCarouselFooter",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselFooter/TeachingPopoverCarouselFooter.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselFooter/TeachingPopoverCarouselFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselFooter/TeachingPopoverCarouselFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarouselNav",
+      "sourceName": "TeachingPopoverCarouselNav",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNav/TeachingPopoverCarouselNav.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNav/TeachingPopoverCarouselNav.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNav/TeachingPopoverCarouselNav.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNav/useTeachingPopoverCarouselNav.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarouselNavButton",
+      "sourceName": "TeachingPopoverCarouselNavButton",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNavButton/TeachingPopoverCarouselNavButton.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNavButton/TeachingPopoverCarouselNavButton.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNavButton/TeachingPopoverCarouselNavButton.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselNavButton/useTeachingPopoverCarouselNavButton.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverCarouselPageCount",
+      "sourceName": "TeachingPopoverCarouselPageCount",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselPageCount/TeachingPopoverCarouselPageCount.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselPageCount/TeachingPopoverCarouselPageCount.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverCarouselPageCount/TeachingPopoverCarouselPageCount.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverFooter",
+      "sourceName": "TeachingPopoverFooter",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverFooter/TeachingPopoverFooter.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverFooter/TeachingPopoverFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverFooter/TeachingPopoverFooter.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverFooter/useTeachingPopoverFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverHeader",
+      "sourceName": "TeachingPopoverHeader",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverHeader/TeachingPopoverHeader.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverHeader/TeachingPopoverHeader.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverHeader/TeachingPopoverHeader.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverHeader/useTeachingPopoverHeader.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverSurface",
+      "sourceName": "TeachingPopoverSurface",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverSurface/TeachingPopoverSurface.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverSurface/TeachingPopoverSurface.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverSurface/TeachingPopoverSurface.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverTitle",
+      "sourceName": "TeachingPopoverTitle",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTitle/TeachingPopoverTitle.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTitle/TeachingPopoverTitle.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTitle/TeachingPopoverTitle.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTitle/useTeachingPopoverTitle.test.tsx",
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTitle/useTeachingPopoverTitleBase.test.tsx"
+      ]
+    },
+    {
+      "name": "TeachingPopoverTrigger",
+      "sourceName": "TeachingPopoverTrigger",
+      "package": "@fluentui/react-teaching-popover",
+      "source": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTrigger/TeachingPopoverTrigger.tsx",
+      "types": "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTrigger/TeachingPopoverTrigger.types.ts",
+      "tests": [
+        "packages/react-components/react-teaching-popover/library/src/components/TeachingPopoverTrigger/TeachingPopoverTrigger.test.tsx"
+      ]
+    },
+    {
+      "name": "Text",
+      "sourceName": "Text",
+      "package": "@fluentui/react-text",
+      "source": "packages/react-components/react-text/library/src/components/Text/Text.tsx",
+      "types": "packages/react-components/react-text/library/src/components/Text/Text.types.ts",
+      "tests": [
+        "packages/react-components/react-text/library/src/components/Text/Text.test.tsx"
+      ]
+    },
+    {
+      "name": "Textarea",
+      "sourceName": "Textarea",
+      "package": "@fluentui/react-textarea",
+      "source": "packages/react-components/react-textarea/library/src/components/Textarea/Textarea.tsx",
+      "types": "packages/react-components/react-textarea/library/src/components/Textarea/Textarea.types.ts",
+      "tests": [
+        "packages/react-components/react-textarea/library/src/components/Textarea/Textarea.test.tsx",
+        "packages/react-components/react-textarea/library/src/components/Textarea/useTextarea.test.tsx"
+      ]
+    },
+    {
+      "name": "Toast",
+      "sourceName": "Toast",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/Toast/Toast.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/Toast/Toast.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/Toast/Toast.test.tsx",
+        "packages/react-components/react-toast/library/src/components/Toast/ToastDomAttributes.test.tsx",
+        "packages/react-components/react-toast/library/src/components/Toast/useToast.test.tsx"
+      ]
+    },
+    {
+      "name": "ToastBody",
+      "sourceName": "ToastBody",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/ToastBody/ToastBody.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/ToastBody/ToastBody.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/ToastBody/ToastBody.test.tsx",
+        "packages/react-components/react-toast/library/src/components/ToastBody/useToastBody.test.tsx"
+      ]
+    },
+    {
+      "name": "ToastFooter",
+      "sourceName": "ToastFooter",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/ToastFooter/ToastFooter.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/ToastFooter/ToastFooter.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/ToastFooter/ToastFooter.test.tsx"
+      ]
+    },
+    {
+      "name": "ToastTitle",
+      "sourceName": "ToastTitle",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/ToastTitle/ToastTitle.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/ToastTitle/ToastTitle.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/ToastTitle/ToastTitle.test.tsx",
+        "packages/react-components/react-toast/library/src/components/ToastTitle/useToastTitle.test.tsx"
+      ]
+    },
+    {
+      "name": "ToastTrigger",
+      "sourceName": "ToastTrigger",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/ToastTrigger/ToastTrigger.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/ToastTrigger/ToastTrigger.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/ToastTrigger/ToastTrigger.test.tsx"
+      ]
+    },
+    {
+      "name": "Toaster",
+      "sourceName": "Toaster",
+      "package": "@fluentui/react-toast",
+      "source": "packages/react-components/react-toast/library/src/components/Toaster/Toaster.tsx",
+      "types": "packages/react-components/react-toast/library/src/components/Toaster/Toaster.types.ts",
+      "tests": [
+        "packages/react-components/react-toast/library/src/components/Toaster/Toaster.test.tsx",
+        "packages/react-components/react-toast/library/src/components/Toaster/useToastAnnounce.test.ts"
+      ]
+    },
+    {
+      "name": "Toolbar",
+      "sourceName": "Toolbar",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/Toolbar/Toolbar.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/Toolbar/Toolbar.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/Toolbar/Toolbar.test.tsx",
+        "packages/react-components/react-toolbar/library/src/components/Toolbar/useToolbar.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarButton",
+      "sourceName": "ToolbarButton",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarButton/ToolbarButton.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarButton/ToolbarButton.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarButton/ToolbarButton.test.tsx",
+        "packages/react-components/react-toolbar/library/src/components/ToolbarButton/useToolbarButton.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarDivider",
+      "sourceName": "ToolbarDivider",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarDivider/ToolbarDivider.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarDivider/ToolbarDivider.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarDivider/ToolbarDivider.test.tsx",
+        "packages/react-components/react-toolbar/library/src/components/ToolbarDivider/useToolbarDivider.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarGroup",
+      "sourceName": "ToolbarGroup",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarGroup/ToolbarGroup.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarGroup/ToolbarGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarGroup/ToolbarGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarRadioButton",
+      "sourceName": "ToolbarRadioButton",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarRadioButton/ToolbarRadioButton.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarRadioButton/ToolbarRadioButton.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarRadioButton/ToolbarRadioButton.test.tsx",
+        "packages/react-components/react-toolbar/library/src/components/ToolbarRadioButton/useToolbarRadioButton.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarRadioGroup",
+      "sourceName": "ToolbarRadioGroup",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarRadioGroup/ToolbarRadioGroup.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarRadioGroup/ToolbarRadioGroup.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarRadioGroup/ToolbarRadioGroup.test.tsx"
+      ]
+    },
+    {
+      "name": "ToolbarToggleButton",
+      "sourceName": "ToolbarToggleButton",
+      "package": "@fluentui/react-toolbar",
+      "source": "packages/react-components/react-toolbar/library/src/components/ToolbarToggleButton/ToolbarToggleButton.tsx",
+      "types": "packages/react-components/react-toolbar/library/src/components/ToolbarToggleButton/ToolbarToggleButton.types.ts",
+      "tests": [
+        "packages/react-components/react-toolbar/library/src/components/ToolbarToggleButton/ToolbarToggleButton.test.tsx",
+        "packages/react-components/react-toolbar/library/src/components/ToolbarToggleButton/useToolbarToggleButton.test.tsx"
+      ]
+    },
+    {
+      "name": "Tooltip",
+      "sourceName": "Tooltip",
+      "package": "@fluentui/react-tooltip",
+      "source": "packages/react-components/react-tooltip/library/src/components/Tooltip/Tooltip.tsx",
+      "types": "packages/react-components/react-tooltip/library/src/components/Tooltip/Tooltip.types.ts",
+      "tests": [
+        "packages/react-components/react-tooltip/library/src/components/Tooltip/Tooltip.test.tsx"
+      ]
+    },
+    {
+      "name": "FlatTree",
+      "sourceName": "FlatTree",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/FlatTree/FlatTree.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/FlatTree/FlatTree.types.ts",
+      "tests": [
+        "packages/react-components/react-tree/library/src/components/FlatTree/FlatTree.test.tsx"
+      ]
+    },
+    {
+      "name": "FlatTreeItem",
+      "sourceName": "FlatTreeItem",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/FlatTreeItem/FlatTreeItem.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/FlatTreeItem/FlatTreeItem.types.ts",
+      "tests": []
+    },
+    {
+      "name": "Tree",
+      "sourceName": "Tree",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/Tree/Tree.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/Tree/Tree.types.ts",
+      "tests": [
+        "packages/react-components/react-tree/library/src/components/Tree/Tree.test.tsx",
+        "packages/react-components/react-tree/library/src/components/Tree/TreeDomAttributes.test.tsx",
+        "packages/react-components/react-tree/library/src/components/Tree/useTree.test.tsx",
+        "packages/react-components/react-tree/library/src/components/Tree/useTreeBase.test.tsx"
+      ]
+    },
+    {
+      "name": "TreeItem",
+      "sourceName": "TreeItem",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/TreeItem/TreeItem.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/TreeItem/TreeItem.types.ts",
+      "tests": [
+        "packages/react-components/react-tree/library/src/components/TreeItem/TreeItem.test.tsx"
+      ]
+    },
+    {
+      "name": "TreeItemLayout",
+      "sourceName": "TreeItemLayout",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/TreeItemLayout/TreeItemLayout.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/TreeItemLayout/TreeItemLayout.types.ts",
+      "tests": [
+        "packages/react-components/react-tree/library/src/components/TreeItemLayout/TreeItemLayout.test.tsx",
+        "packages/react-components/react-tree/library/src/components/TreeItemLayout/useTreeItemLayout.test.tsx",
+        "packages/react-components/react-tree/library/src/components/TreeItemLayout/useTreeItemLayoutBase.test.tsx"
+      ]
+    },
+    {
+      "name": "TreeItemPersonaLayout",
+      "sourceName": "TreeItemPersonaLayout",
+      "package": "@fluentui/react-tree",
+      "source": "packages/react-components/react-tree/library/src/components/TreeItemPersonaLayout/TreeItemPersonaLayout.tsx",
+      "types": "packages/react-components/react-tree/library/src/components/TreeItemPersonaLayout/TreeItemPersonaLayout.types.ts",
+      "tests": [
+        "packages/react-components/react-tree/library/src/components/TreeItemPersonaLayout/TreeItemPersonaLayout.test.tsx"
+      ]
+    }
+  ]
+}

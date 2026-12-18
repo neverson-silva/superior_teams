@@ -1,0 +1,27 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T22:23:02-03:00",
+  "commands": [
+    "cargo fmt --all",
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked",
+    "target/release/media-engine-lab capabilities --json"
+  ],
+  "result": "formatting, workspace tests, strict Clippy, release build, and capability probe passed",
+  "hardware_codec_probe": {
+    "encoder": "no usable hardware H.264 encoder on this host",
+    "decoder": "no native H.264 or h264_cuvid decoder in this FFmpeg build",
+    "vulkan_video": "Intel Iris Xe and NVIDIA MX450 lack VK_KHR_video_encode_queue",
+    "nvenc": "unsupported device on MX450",
+    "vaapi": "Intel has no H.264 encode profile; NVIDIA VA-API did not initialize"
+  },
+  "fallback_report": {
+    "backend": "OpenH264Software",
+    "implemented": true,
+    "selected_by_this_passive_probe": false,
+    "real_camera_roundtrip_evidence": "run-52"
+  },
+  "probe_scope": "synthetic codec probes only; no camera, screen, microphone, or Portal permission opened",
+  "profile_status": "partial"
+}

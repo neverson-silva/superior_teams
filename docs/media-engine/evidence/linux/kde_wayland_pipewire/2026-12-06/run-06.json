@@ -1,0 +1,22 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T00:49:36-03:00",
+  "commands": [
+    "cargo fmt --all -- --check",
+    "cargo test --workspace --all-targets --locked --offline -- --quiet",
+    "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked --offline",
+    "git diff --check",
+    "jq empty ../docs/media-engine/evidence/linux/kde_wayland_pipewire/2026-12-06/*.json"
+  ],
+  "result": "all commands passed",
+  "ignored_hardware_tests": "not run as part of the workspace suite; interactive Portal soak and Vulkan GPU roundtrip are tracked separately",
+  "intel_qsv_h264_probe": {
+    "result": "failed before producing a packet",
+    "probe": "FFmpeg h264_qsv on /dev/dri/renderD128, Intel oneVPL 2.17",
+    "detail": "oneVPL session initialized, but its internal VPP session could not open and hwupload failed with -1313558101",
+    "selection_policy": "do not report QSV as a usable hardware encoder until a synthetic frame session succeeds"
+  },
+  "linux_workflow": ".github/workflows/native-media-engine-linux.yml added for Ubuntu 24.04 hosted build, workspace tests, Clippy and release build; hosted execution is pending",
+  "profile_status": "partial"
+}

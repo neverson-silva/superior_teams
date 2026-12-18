@@ -1,0 +1,330 @@
+// Opt-in profiling fields are intentionally compiled out by the default build.
+#![cfg_attr(
+    not(feature = "dev-profiling"),
+    allow(unused_variables, unused_assignments)
+)]
+
+use std::collections::{HashMap, VecDeque};
+
+#[cfg(feature = "dev-profiling")]
+macro_rules! notification_profile {
+    ($level:ident, $($fields:tt)*) => {
+        tracing::$level!(target: "superior_teams::notifications", $($fields)*);
+    };
+}
+
+#[cfg(not(feature = "dev-profiling"))]
+macro_rules! notification_profile {
+    ($level:ident, $($fields:tt)*) => {};
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NotificationPreferences {
+    pub mentions_only: bool,
+    pub preview: bool,
+    pub sound: bool,
+    pub mute_during_calls: bool,
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            mentions_only: false,
+            preview: false,
+            sound: true,
+            mute_during_calls: false,
+        }
+    }
+}
+
+pub(crate) struct IncomingMessage {
+    pub generation: u64,
+    pub chat_id: String,
+    pub message_id: String,
+    pub title: String,
+    pub preview: String,
+    pub mentioned: bool,
+    pub muted: bool,
+}
+
+pub(crate) enum ChatNotificationUpdate {
+    Incoming(IncomingMessage),
+    Read(String),
+}
+
+impl IncomingMessage {
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn allows(&self, preferences: NotificationPreferences) -> bool {
+        let allowed = self.mentioned || (!self.muted && !preferences.mentions_only);
+        notification_profile!(
+            debug,
+            stage = "notification_policy_evaluated",
+            allowed,
+            mentioned = self.mentioned,
+            muted = self.muted,
+            mentions_only = preferences.mentions_only,
+            "incoming notification policy evaluated"
+        );
+        allowed
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Target {
+    Message {
+        chat_id: String,
+        message_id: String,
+        title: String,
+    },
+    Call(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationAuthorization {
+    NotDetermined,
+    Denied,
+    Enabled,
+    EnabledWithoutAlerts,
+    Unavailable,
+}
+
+pub(crate) struct Notice {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub sound: bool,
+    pub call: bool,
+    pub actions: Vec<(&'static str, String)>,
+}
+
+pub(crate) enum DesktopEvent {
+    Action {
+        id: String,
+        action: String,
+        reply: Option<String>,
+    },
+    Closed(String),
+    Shown(String),
+}
+
+const STACK_LIMIT: usize = 3;
+const QUEUE_LIMIT: usize = 64;
+const HISTORY_LIMIT: usize = 256;
+
+#[derive(Default)]
+pub(crate) struct NotificationQueue {
+    waiting: VecDeque<(Notice, Target)>,
+    visible: Vec<String>,
+    history: VecDeque<String>,
+    targets: HashMap<String, Target>,
+    unread: HashMap<String, String>,
+}
+
+impl NotificationQueue {
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn push(&mut self, notice: Notice, target: Target) {
+        #[cfg(feature = "dev-profiling")]
+        let waiting_before = self.waiting.len();
+        #[cfg(feature = "dev-profiling")]
+        let category = if notice.call { "call" } else { "message" };
+        #[cfg(feature = "dev-profiling")]
+        let dropped_oldest = self.waiting.len() == QUEUE_LIMIT;
+        if self.waiting.len() == QUEUE_LIMIT {
+            self.waiting.pop_front();
+        }
+        self.waiting.push_back((notice, target));
+        notification_profile!(
+            debug,
+            stage = "notification_queued",
+            category,
+            waiting_before,
+            waiting_after = self.waiting.len(),
+            dropped_oldest,
+            "desktop notification queued"
+        );
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn next(&mut self) -> Option<(Notice, Option<String>)> {
+        if self.visible.len() >= STACK_LIMIT {
+            notification_profile!(
+                debug,
+                stage = "notification_presented",
+                outcome = "visible_stack_full",
+                visible = self.visible.len(),
+                waiting = self.waiting.len(),
+                "desktop notification presentation deferred"
+            );
+            return None;
+        }
+        let (notice, target) = match self.waiting.pop_front() {
+            Some(item) => item,
+            None => {
+                notification_profile!(
+                    debug,
+                    stage = "notification_presented",
+                    outcome = "queue_empty",
+                    visible = self.visible.len(),
+                    "desktop notification queue empty"
+                );
+                return None;
+            }
+        };
+        self.visible.push(notice.id.clone());
+        let evicted = self.remember(notice.id.clone(), target);
+        notification_profile!(
+            debug,
+            stage = "notification_presented",
+            outcome = "selected_for_display",
+            visible = self.visible.len(),
+            waiting = self.waiting.len(),
+            history_eviction = evicted.is_some(),
+            "desktop notification selected for display"
+        );
+        Some((notice, evicted))
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn remember(&mut self, id: String, target: Target) -> Option<String> {
+        self.targets.insert(id.clone(), target);
+        self.history.push_back(id);
+        let evicted = (self.history.len() > HISTORY_LIMIT).then(|| {
+            let id = self.history.pop_front().expect("history exceeds its limit");
+            self.targets.remove(&id);
+            id
+        });
+        notification_profile!(
+            debug,
+            stage = "notification_target_remembered",
+            history = self.history.len(),
+            targets = self.targets.len(),
+            evicted = evicted.is_some(),
+            "desktop notification target stored"
+        );
+        evicted
+    }
+
+    pub fn target(&self, id: &str) -> Option<&Target> {
+        self.targets.get(id)
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn release_slot(&mut self, id: &str) {
+        self.visible.retain(|item| item != id);
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn shown(&mut self, id: &str) -> bool {
+        let Some(Target::Message { chat_id, .. }) = self.targets.get(id) else {
+            return false;
+        };
+        if self.unread.len() >= HISTORY_LIMIT {
+            notification_profile!(
+                warn,
+                stage = "notification_shown",
+                outcome = "unread_history_full",
+                unread = self.unread.len(),
+                "shown notification was not added to local unread history"
+            );
+            return true;
+        }
+        self.unread.insert(id.to_owned(), chat_id.clone());
+        notification_profile!(
+            debug,
+            stage = "notification_shown",
+            outcome = "tracked_unread",
+            unread = self.unread.len(),
+            "shown notification tracked as unread"
+        );
+        true
+    }
+
+    pub fn badge(&self) -> usize {
+        self.unread.len()
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn remove(&mut self, id: &str) {
+        self.release_slot(id);
+        self.history.retain(|item| item != id);
+        self.targets.remove(id);
+        notification_profile!(
+            debug,
+            stage = "notification_removed",
+            visible = self.visible.len(),
+            waiting = self.waiting.len(),
+            unread = self.unread.len(),
+            "desktop notification removed from local queue"
+        );
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn read_chat(&mut self, chat: &str) -> Vec<String> {
+        let waiting_before = self.waiting.len();
+        let unread_before = self.unread.len();
+        let for_chat =
+            |target: &Target| matches!(target, Target::Message { chat_id, .. } if chat_id == chat);
+        self.waiting.retain(|(_, target)| !for_chat(target));
+        self.unread.retain(|_, chat_id| chat_id != chat);
+        let ids: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(_, target)| for_chat(target))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.remove(id);
+        }
+        notification_profile!(
+            debug,
+            stage = "chat_notifications_cleared",
+            removed = ids.len(),
+            waiting_before,
+            waiting_after = self.waiting.len(),
+            unread_before,
+            unread_after = self.unread.len(),
+            "notifications cleared after chat was read"
+        );
+        ids
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn clear_messages(&mut self) -> Vec<String> {
+        self.waiting.clear();
+        let ids: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|(_, target)| matches!(target, Target::Message { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.remove(id);
+        }
+        notification_profile!(
+            debug,
+            stage = "message_notifications_cleared",
+            removed = ids.len(),
+            waiting = self.waiting.len(),
+            unread = self.unread.len(),
+            "message notifications cleared"
+        );
+        ids
+    }
+
+    #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+    pub fn reset(&mut self) -> Vec<String> {
+        let ids = self.targets.keys().cloned().collect();
+        notification_profile!(
+            info,
+            stage = "notification_queue_reset",
+            targets = self.targets.len(),
+            waiting = self.waiting.len(),
+            visible = self.visible.len(),
+            unread = self.unread.len(),
+            "notification state reset"
+        );
+        *self = Self::default();
+        ids
+    }
+}

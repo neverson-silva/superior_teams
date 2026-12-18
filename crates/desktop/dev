@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SHARED_TARGET_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/target"
+cd "$SCRIPT_DIR"
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$SHARED_TARGET_DIR}"
+
+mode="run"
+platform="$(uname -s)"
+trouter_trace="${SUPERIOR_TROUTER_TRACE-1}"
+
+while (($# > 0)); do
+    case "$1" in
+        -h|--help)
+            cat <<'HELP'
+Uso: ./dev [--watch|--hot-reload|--no-watch] [--no-trace] [-- <args>]
+
+Sem argumentos, abre o bundle de desenvolvimento no macOS ou executa
+`cargo run` nos demais sistemas. O build usa `CARGO_TARGET_DIR=crates/target`
+e habilita `SUPERIOR_TROUTER_TRACE=1` por padrão.
+  --watch, --hot-reload        Inicia dx serve com hot patch habilitado.
+  --no-watch, --no-hot-reload  Abre o app sem watcher (padrão).
+  --plain                      Alias para --no-watch.
+  --no-trace                   Desabilita `SUPERIOR_TROUTER_TRACE`.
+  --help                       Mostra esta ajuda.
+HELP
+            exit 0
+            ;;
+        --watch|--hot-reload)
+            mode="watch"
+            shift
+            ;;
+        --no-watch|--no-hot-reload|--plain)
+            mode="run"
+            shift
+            ;;
+        --notifications)
+            mode="run"
+            shift
+            ;;
+        --no-trace)
+            trouter_trace=""
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ "$trouter_trace" == "0" ]]; then
+    trouter_trace=""
+fi
+
+if [[ -n "$trouter_trace" ]]; then
+    export SUPERIOR_TROUTER_TRACE="$trouter_trace"
+else
+    unset SUPERIOR_TROUTER_TRACE || true
+fi
+
+if [[ "$mode" == "run" ]]; then
+    if [[ "$platform" == "Darwin" ]]; then
+        exec "$SCRIPT_DIR/packaging/run-macos-app.sh" "$@"
+    fi
+    if (($# > 0)); then
+        exec cargo run --bin superior-teams-desktop -- "$@"
+    fi
+    exec cargo run --bin superior-teams-desktop
+fi
+
+if ! command -v dx >/dev/null 2>&1; then
+    printf '%s\n' 'Instale o dx 0.7.10: https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.10' >&2
+    exit 127
+fi
+
+# dx 0.7 invalidates the old .fingerprint directory before capturing the linker
+# arguments. Cargo 1.100 moved the fingerprints into per-package directories.
+export __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1
+bundle_args=()
+if [[ "$platform" == "Darwin" ]]; then
+    "$SCRIPT_DIR/packaging/generate-macos-icon.sh"
+    bundle_args=(--bundle macos)
+fi
+exec dx serve --desktop "${bundle_args[@]}" --renderer native --hot-reload true --hot-patch \
+    --bin superior-teams-desktop --profile hot-reload --features hot-reload \
+    --cargo-args=--locked "$@"
+

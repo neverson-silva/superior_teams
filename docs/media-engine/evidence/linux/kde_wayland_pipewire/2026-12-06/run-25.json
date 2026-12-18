@@ -1,0 +1,28 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T03:31:55-03:00",
+  "test": "final workspace validation after Camera Portal permission classification and V4L2 busy-policy integration test",
+  "result": "passed",
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "tests": "cargo test --workspace --all-targets --locked --offline -- --quiet",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "check": "cargo check --workspace --all-targets --locked --offline",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff": "git diff --check"
+  },
+  "workspace_tests": {
+    "targets_with_summary": 99,
+    "passed": 235,
+    "failed": 0,
+    "ignored": 27
+  },
+  "profile_evidence": {
+    "camera_portal_outcome": "run-22 returned Cancelled without opening remote",
+    "camera_busy_policy": "run-24 returned DeviceBusy (EBUSY) for second active V4L2 session and reopened after cleanup",
+    "pipewire_dmabuf_roundtrip": "run-18 completed 2/2 H.264 frames"
+  },
+  "hosted_ci": "pending",
+  "profile_status": "partial",
+  "media_saved": false
+}

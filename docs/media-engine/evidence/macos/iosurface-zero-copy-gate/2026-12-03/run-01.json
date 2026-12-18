@@ -1,0 +1,111 @@
+{
+  "recorded_at_utc": "2026-12-03T08:55:39Z",
+  "git": {
+    "commit": "764649b",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "cpu": "Apple M4",
+    "model": "Mac16,1",
+    "metal_device": "Apple M4"
+  },
+  "implementation": {
+    "core_video": "MacCoreVideoPixelBuffer records CVPixelBufferGetIOSurface result at frame wrapping",
+    "metal_import": "MacMetalFrameImporter rejects frames without IOSurface backing; imports existing CVPixelBuffer planes through CVMetalTextureCache",
+    "video_encode": "MacVideoEncoder rejects frames without IOSurface backing; passes retained CVPixelBuffer directly to VideoToolbox",
+    "encoded_packet": "Retains CMSampleBuffer and exposes borrowed CMBlockBuffer segments; decoder appends those references with kCFAllocatorNull",
+    "gstreamer_reference": "docs/media-engine/GSTREAMER_MACOS_REFERENCE.md, fixed upstream commit f3bc493818d6886eeb32eecccb9549f02141c825"
+  },
+  "tests": [
+    {
+      "command": "cargo test -p superiorteams-media-engine-tests --test macos_iosurface_backing_policy -- --nocapture",
+      "status": "passed",
+      "assertions": [
+        "externally CPU-backed CVPixelBuffer was recognized as not IOSurface-backed",
+        "Metal import rejected the CPU-backed frame without a copy fallback",
+        "VideoToolbox encoder rejected the CPU-backed frame before submission",
+        "encoder frames_submitted stayed zero"
+      ]
+    },
+    {
+      "command": "cargo test -p superiorteams-media-engine-tests --test macos_p010_core_video_import --test macos_p010_videotoolbox_roundtrip",
+      "status": "passed",
+      "assertions": [
+        "synthetic P010 input and decoded output reported IOSurface backing",
+        "P010 planes imported into Metal and compute completed",
+        "HEVC Main10 VideoToolbox encoder and decoder completed a native P010 round trip",
+        "encoded payload remained native and adapter copy counters stayed zero"
+      ]
+    },
+    {
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_metal_frame_import avfoundation_camera_frame_imports_into_native_metal_textures -- --ignored --exact --nocapture",
+      "status": "passed",
+      "source": "physical AVFoundation camera on this Mac",
+      "assertions": [
+        "captured frame reported IOSurface backing",
+        "CVMetalTextureCache imported the native camera frame planes"
+      ]
+    },
+    {
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_screen_capture_metal_pipeline screencapturekit_frame_imports_and_runs_through_metal_compute -- --ignored --exact --nocapture",
+      "status": "passed",
+      "source": "ScreenCaptureKit display capture on this Mac; existing Screen Recording authorization used, no permission request or picker",
+      "assertions": [
+        "captured NV12 frame imported as two native Metal planes, proving it passed the IOSurface gate",
+        "Metal compute completed and retired the frame",
+        "screen capture reported received frames and zero rejected frames"
+      ]
+    },
+    {
+      "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_video_toolbox_encoder avfoundation_frames_round_trip_through_h264_and_hevc_videotoolbox -- --ignored --exact --nocapture",
+      "status": "passed",
+      "source": "physical AVFoundation camera on this Mac",
+      "h264": {
+        "frames_submitted": 24,
+        "frames_encoded": 24,
+        "encoder_hardware_accelerated": true,
+        "packets_submitted_to_decoder": 24,
+        "frames_decoded": 24,
+        "decoder_hardware_accelerated": true,
+        "bytes_copied_from_core_media": 0,
+        "bytes_copied_into_core_media": 0,
+        "drops": 0,
+        "callback_errors": 0
+      },
+      "hevc": {
+        "frames_submitted": 24,
+        "frames_encoded": 24,
+        "encoder_hardware_accelerated": true,
+        "packets_submitted_to_decoder": 24,
+        "frames_decoded": 24,
+        "decoder_hardware_accelerated": true,
+        "bytes_copied_from_core_media": 0,
+        "bytes_copied_into_core_media": 0,
+        "drops": 0,
+        "callback_errors": 0
+      }
+    }
+  ],
+  "copy_boundaries": {
+    "adapter_cpu_pixel_copies_in_tested_camera_import_and_encode_paths": 0,
+    "adapter_encoded_payload_flattening_in_tested_encoder_decoder_path": 0,
+    "one_time_codec_parameter_set_copy": "SPS/PPS/VPS copied into the platform-neutral stream configuration",
+    "gpu_conversion_or_composition": "writes to a destination surface/drawable; GPU-first, but not literal zero-copy",
+    "diagnostic_readbacks": "outside the tested real-time camera encode path",
+    "framework_driver_or_device_internal_transfers": "not observable or proven absent by these tests"
+  },
+  "metrics_note": "At the time of this run, bytes_copied_from_core_media and bytes_copied_into_core_media were initialized to zero and had no increment sites. Their recorded zeros are not independent measurements; source inspection establishes the explicit adapter path uses retained/native segments.",
+  "workspace_checks": {
+    "command": "cargo test --workspace --all-targets",
+    "status": "passed on macOS arm64; physical/device/UI tests remained ignored by default; Linux policy tests used fixtures; Windows tests were not run on this target"
+  },
+  "static_checks": {
+    "cargo_clippy_workspace_all_targets_d_warnings": "passed; Cargo also reports a future-incompatibility warning in transitive block v0.1.6",
+    "cargo_fmt_all_check": "passed",
+    "git_diff_check": "passed",
+    "evidence_json_parse": "passed"
+  },
+  "scope": "This proves IOSurface backing, successful native Metal import, active hardware encode/decode, and no explicit CPU pixel or packet-payload copy in the tested adapter paths on this M4. It does not prove absolute system-level zero-copy, other Macs, long-session performance, physical P010/HDR input, or Linux/Windows."
+}

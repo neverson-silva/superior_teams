@@ -1,0 +1,30 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4",
+    "camera": "HD Pro Webcam C920",
+    "device_unique_id": "0x3112000046d082d"
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/camera_queue_pressure_cleanup.rs",
+    "name": "queue_overflow_releases_frames_and_restores_camera_configuration",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test --manifest-path native-media-engine/tests/Cargo.toml --test macos_camera_queue_pressure_cleanup queue_overflow_releases_frames_and_restores_camera_configuration -- --ignored --exact --nocapture",
+    "status": "passed",
+    "duration_seconds": 3.85
+  },
+  "capture": {
+    "requested_mode": "160x90 yuvs",
+    "requested_fps": 20,
+    "queue_dropped_oldest": 13,
+    "deferred_release_overflows": 0
+  },
+  "cleanup_and_recovery": {
+    "previous_format_restored": true,
+    "previous_fps_restored": true,
+    "camera_reopened": true,
+    "frame_received_after_reopen": true,
+    "stop": "clean"
+  }
+}

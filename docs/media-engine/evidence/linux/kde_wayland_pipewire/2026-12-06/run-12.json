@@ -1,0 +1,62 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T02:00:57-03:00",
+  "tests": [
+    {
+      "name": "physical V4L2 DMA-BUF direct Vulkan compute and parity against upload fallback",
+      "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_stream_delivers_retained_mmap_frames_and_stops -- --ignored --exact --nocapture",
+      "result": "passed",
+      "captured_frames": 2,
+      "format": "1280x720 YUYV",
+      "direct_vulkan_compute": {
+        "result": "accepted on Intel Iris Xe Graphics",
+        "source_dma_buf_bytes_read_by_shader": 1843200,
+        "cpu_source_read_bytes": 0,
+        "row_pack_bytes_copied": 0,
+        "upload_bytes": 0,
+        "readback_bytes": 1382400,
+        "parity": "NV12 output matched the explicit Vulkan upload conversion byte-for-byte for the same physical frame"
+      },
+      "image_import_probe": "Vulkan VkImage import of YUYV modifier 0 remains unsupported on Intel Iris Xe and NVIDIA MX450; direct compute uses a separately imported DMA-BUF storage buffer",
+      "media_saved": false
+    },
+    {
+      "name": "physical camera -> direct DMA-BUF Vulkan compute -> H.264 encode -> H.264 decode",
+      "command": "cargo run --release --locked --offline -p superiorteams-media-engine-lab -- camera-roundtrip --require-vulkan --frames 30 --seconds 8",
+      "result": "passed",
+      "camera": {
+        "device": "/dev/video0",
+        "format": "1280x720 YUYV 8-bit",
+        "source_frames_submitted": 30,
+        "v4l2_frames_received": 40,
+        "capture_queue_drops": 9,
+        "camera_content_saved": false
+      },
+      "gpu": {
+        "backend": "Vulkan",
+        "direct_dma_buf_compute_adapter": "Intel Iris Xe Graphics (TGL GT2)",
+        "video_processor_adapter": "NVIDIA GeForce MX450",
+        "direct_frames_processed": 30,
+        "direct_frame_refusals": 0,
+        "cpu_source_read_bytes": 0,
+        "dma_buf_shader_input_bytes": 55296000,
+        "row_pack_bytes_copied": 0,
+        "upload_bytes": 0,
+        "readback_bytes": 41472000
+      },
+      "codec": {
+        "encoder": "OpenH264Software",
+        "decoder": "OpenH264Software",
+        "encoded_packets": 30,
+        "decoded_frames": 30,
+        "hardware_encoder_fallback": "MX450 NVENC unsupported; Intel VA-API advertises no H.264 encode profile; Vulkan Video encode queue unavailable",
+        "hardware_decoder_fallback": "FFmpeg exposes no native H.264 or h264_cuvid decoder"
+      },
+      "interpretation": "Direct DMA-BUF storage-buffer import removes explicit CPU source reads, row packing, and Vulkan upload for the camera-to-compute segment. The NV12 result is still read back to CPU for the OpenH264 software encoder, so the full camera-to-codec path is not zero-copy. Vulkan compute is available; Vulkan Video H.264 is not.",
+      "profile_status": "partial"
+    }
+  ],
+  "physical_hotplug": "not tested; no external camera or monitor is connected",
+  "portal_soak": "not repeated; the previous picker attempt timed out before selection (run-08); the approved 15-minute run-61 remains the combined screen/audio soak evidence",
+  "profile_status": "partial"
+}

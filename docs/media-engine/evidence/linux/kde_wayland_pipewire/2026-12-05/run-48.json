@@ -1,0 +1,65 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T21:18:52-03:00",
+  "validation_scope": [
+    "cargo fmt --all -- --check",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo build --workspace --all-targets --release --locked",
+    "cargo test --workspace --all-targets --locked -- --quiet",
+    "git diff --check",
+    "target/release/media-engine-lab capabilities --json",
+    "target/release/media-engine-lab camera-roundtrip --require-vulkan --frames 5 --seconds 15"
+  ],
+  "result": "passed; zero workspace test failures",
+  "runtime": {
+    "platform": "Fedora 45 x86_64",
+    "session": "KDE Plasma Wayland",
+    "pipewire_version": "1.6.12",
+    "camera": "/dev/video0, integrated webcam, YUYV 1280x720",
+    "vulkan": {
+      "processor": "NVIDIA GeForce MX450",
+      "driver": "620.73.04",
+      "api_version": "1.4.357",
+      "logical_device_probe": "present",
+      "video_encode_queue_advertised": false,
+      "video_decode_queue_advertised": false,
+      "h264_encode_advertised": false,
+      "h264_decode_advertised": false
+    },
+    "camera_to_vulkan": {
+      "source_frames_submitted": 5,
+      "camera_frames_received": 8,
+      "vulkan_frames_processed": 5,
+      "processor_fallbacks": 0,
+      "dmabuf_imports_accepted": 0,
+      "dmabuf_imports_refused": 5,
+      "bytes_read": 9216000,
+      "row_pack_copy_bytes": 9216000,
+      "upload_bytes": 9216000,
+      "readback_bytes": 6912000,
+      "queue_drops": 0
+    },
+    "h264": {
+      "encoder": "OpenH264Software",
+      "packets": 5,
+      "decoder": "OpenH264Software",
+      "decoded_frames": 5,
+      "queue_drops": 0,
+      "nvenc_probe": "failed: OpenEncodeSessionEx returned unsupported device",
+      "intel_vaapi_probe": "failed: no H.264 encode profile advertised by iHD",
+      "hardware_decoder_probe": "failed: no usable H.264 hardware decoder session"
+    }
+  },
+  "changes": [
+    "Fixed the combined Portal-window and PipeWire sink-monitor soak to pass NativePlatformAdapters to the system-audio port.",
+    "Simplified the soak frame branch to satisfy strict Clippy."
+  ],
+  "ignored_interactive_gates": [
+    "Portal window selection and capture",
+    "Camera Portal consent",
+    "15-minute PipeWire sink-monitor soak",
+    "15-minute combined Portal and system-audio soak",
+    "physical source-loss and permission denial/revocation"
+  ],
+  "profile_status": "partial"
+}

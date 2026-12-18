@@ -1,0 +1,47 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "initial_cli_probe": {
+    "status": "capture_passed_but_no_revocation_attempted",
+    "binary": "media-engine-lab",
+    "duration_seconds": 60,
+    "display": "3440x1440",
+    "frames_consumed": 1320,
+    "screen_capture_callbacks": 1755,
+    "stream_failures": 0,
+    "frames_rejected": 0,
+    "queue_drops": 0,
+    "system_permission_changed": false,
+    "reason": "The user could not find SuperiorTeams Native Media Lab in Screen Recording settings; iTerm was listed. The iTerm entry was left unchanged."
+  },
+  "isolated_app": {
+    "name": "SuperiorTeams Screen TCC Test",
+    "bundle_identifier": "com.superiorteams.native-media-engine.screen-tcc-test",
+    "signature": "local ad-hoc signature",
+    "temporary_bundle": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "permission_request_result_before_user_grant": false,
+    "status": "the instrumented app with stable identifier requirement was re-added and re-enabled after the denied-start check"
+  },
+  "instrumented_runner": {
+    "bundle_path": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "designated_requirement": "identifier com.superiorteams.native-media-engine.screen-tcc-test",
+    "build": "release",
+    "modes": ["capture", "fresh-probe", "recovery"],
+    "fresh_process_recovery_probe": "preflight returned false after the signature change; no capture was attempted",
+    "status": "authorized; live revocation, fresh-process denial, and recovery results are in screen-tcc-run-01.json"
+  },
+  "live_revocation_attempt": {
+    "runner_log": "/tmp/superiorteams-screen-tcc-test.log",
+    "initial_capture": "started; first frame received from display 3 at 3440x1440",
+    "user_action": "user disabled this isolated app's Screen & System Audio Recording permission for more than 10 seconds, then re-enabled it",
+    "result": "SCREEN_TCC_REVOKE_TIMEOUT after the runner's 120-second observation window",
+    "preflight_observation": "CGPreflightScreenCaptureAccess remained true in the already-running process; the runner therefore timed out",
+    "stream_metrics_during_revocation": "not captured by this runner version; cannot conclude whether ScreenCaptureKit stopped delivering frames or emitted a stream failure",
+    "recovery_after_reconsent": "not tested",
+    "status": "inconclusive for active-stream revocation; a fresh-process denied-start and recovery check remains required"
+  }
+}

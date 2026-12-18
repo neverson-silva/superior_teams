@@ -1,0 +1,73 @@
+{
+  "schema": "superiorteams.native-media-engine.camera-modes-fps-recovery.v1",
+  "captured_at_utc": "2026-12-02T23:36:20Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4"
+  },
+  "camera_inventory": {
+    "count": 1,
+    "device_name": "Câmera do MacBook Pro",
+    "unique_id": "6C707041-05AC-0010-0001-000000000001",
+    "external": false,
+    "authorization": "authorized",
+    "modes": 7,
+    "all_modes_fourcc": "420v",
+    "advertised_fps_range": [15, 30]
+  },
+  "mode_fps_sweep": {
+    "test": "tests/macos/camera_modes_fps_and_recovery.rs::advertised_camera_modes_and_fps_deliver_exact_frames_and_restore_device_state",
+    "result": "passed",
+    "mode_fps_pairs": 14,
+    "measured_warmup_frames_per_pair": 6,
+    "measured_frames_per_pair": 18,
+    "pairs": [
+      { "width": 640, "height": 480, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 640, "height": 480, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1280, "height": 720, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1280, "height": 720, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1760, "height": 1328, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1760, "height": 1328, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1328, "height": 1760, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1328, "height": 1760, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1552, "height": 1552, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1552, "height": 1552, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1920, "height": 1080, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1920, "height": 1080, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true },
+      { "width": 1080, "height": 1920, "fourcc": "420v", "requested_fps": 15, "observed_fps": 15.0, "restored": true },
+      { "width": 1080, "height": 1920, "fourcc": "420v", "requested_fps": 30, "observed_fps": 30.0, "restored": true }
+    ],
+    "native_surface_preserved": true,
+    "device_identity_preserved": true,
+    "active_format_restored_after_each_capture": true,
+    "active_fps_restored_after_each_capture": true
+  },
+  "negative_requests": {
+    "unsupported_fps_rejected_before_configuration": true,
+    "unsupported_format_rejected_before_configuration": true,
+    "previous_mode_and_fps_preserved": true,
+    "valid_captures_after_negative_requests": true
+  },
+  "absent_camera": {
+    "test": "tests/macos/camera_capture_lifecycle.rs::stale_camera_unique_id_fails_without_selecting_a_different_device",
+    "result": "passed",
+    "behavior": "DeviceIdNotFound; no fallback camera selected"
+  },
+  "concurrent_use": {
+    "other_application": "Photo Booth",
+    "live_preview_visible": true,
+    "avfoundation_in_use_by_another_application": false,
+    "second_capture_delivered_native_frame": true,
+    "result": "passed; built-in camera allowed concurrent capture",
+    "exclusive_device_busy_error_branch_exercised": false
+  },
+  "not_exercised_on_this_host": [
+    "physical disconnect and reconnect of a removable camera",
+    "switching between two distinct camera devices",
+    "AVFoundation DeviceBusy branch on an exclusive camera",
+    "failure after format lease mutation but before stream start"
+  ]
+}

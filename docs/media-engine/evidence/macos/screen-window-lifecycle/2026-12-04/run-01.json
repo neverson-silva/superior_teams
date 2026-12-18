@@ -1,0 +1,30 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4",
+    "connected_external_displays": ["DELL U3425WE 3440x1440", "DELL P2219H 1920x1080"]
+  },
+  "test": {
+    "file": "native-media-engine/tests/macos/screen_window_lifecycle.rs",
+    "runner": "native-media-engine/tests/macos/screen_window_lifecycle_runner.rs",
+    "name": "screen_capture_tracks_cursor_rate_and_rejects_a_closed_window_target",
+    "status": "passed",
+    "frames_complete": 172,
+    "delivered_frames": 172,
+    "measured_fps": 22.53,
+    "cursor_visible": true,
+    "window_removed_from_inventory": true,
+    "stale_window_id_rejected": true,
+    "complete_frames_after_close": 3,
+    "last_final_frame_delay_ms": 90,
+    "final_frame_drain_limit": {
+      "max_frames": 8,
+      "max_delay_ms": 500
+    },
+    "stream_failures": 0,
+    "stop": "clean"
+  },
+  "interpretation": "ScreenCaptureKit delivered three final callbacks within 90 ms after the window closed, then no further frames during the 1.5-second drain interval. This is bounded final-frame delivery, not continued window capture."
+}

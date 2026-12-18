@@ -1,0 +1,69 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T14:49:12-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12",
+    "capture_target": 59
+  },
+  "command": "SUPERIORTEAMS_PIPEWIRE_AUDIO_TARGET=59 SUPERIORTEAMS_PIPEWIRE_AUDIO_SOAK_SECONDS=900 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_pipewire_audio_capture pipewire_microphone_soak_has_no_queue_overruns_or_leaked_native_buffers -- --ignored --exact --nocapture",
+  "duration_seconds": 900,
+  "result": "passed",
+  "capture": {
+    "kind": "microphone",
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "blocks_consumed": 42186,
+    "frames_per_channel": 43198464,
+    "peak_absolute_sample": 1.0,
+    "timestamp_source": "PipeWire graph clock",
+    "timestamp_fallbacks": 0,
+    "queue_overflows": 0,
+    "buffer_pool_starvations": 0,
+    "release_queue_overflows": 0,
+    "malformed_buffers": 0,
+    "recovery_attempts": 0,
+    "native_buffers_held": 42186,
+    "native_buffers_released_after_stop": 42186
+  },
+  "process_footprint_samples": [
+    {
+      "elapsed_seconds": 0,
+      "rss_kib": 8564,
+      "threads": 2,
+      "open_file_descriptors": 4
+    },
+    {
+      "elapsed_seconds": 300,
+      "rss_kib": 13308,
+      "threads": 4,
+      "open_file_descriptors": 23
+    },
+    {
+      "elapsed_seconds": 601,
+      "rss_kib": 13312,
+      "threads": 4,
+      "open_file_descriptors": 23
+    },
+    {
+      "elapsed_seconds": 900,
+      "rss_kib": 13316,
+      "threads": 4,
+      "open_file_descriptors": 23
+    },
+    {
+      "elapsed_seconds": 900,
+      "rss_kib": 10872,
+      "threads": 2,
+      "open_file_descriptors": 4
+    }
+  ],
+  "limits": [
+    "The sink monitor, Portal audio, camera, and longer-term RSS behavior were not covered by this microphone capture soak.",
+    "RSS rose by 4752 KiB after stream startup, grew by 8 KiB between the last two active samples, and ended 2308 KiB above baseline; threads and descriptors returned to baseline after stop.",
+    "This is a stability run, not an audio quality or performance baseline."
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T08:08:47-03:00",
+  "test": "verify Portal Session.Close against the live KDE ScreenCast portal and rerun workspace validation",
+  "result": "passed",
+  "live_portal_session_cleanup": {
+    "command": "cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_session_lifecycle live_portal_session_closed_signal_subscription_is_installed -- --ignored --exact --nocapture",
+    "passed": 1,
+    "failed": 0,
+    "picker_opened": false,
+    "content_captured": false
+  },
+  "portal_lifecycle_contracts": {
+    "passed": 6,
+    "failed": 0,
+    "ignored": 1
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "passed": true,
+    "targets": 107,
+    "passed_count": 251,
+    "failed": 0,
+    "ignored": 28,
+    "aggregate_count_recorded": true
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "live_picker_selection_retested": false,
+  "profile_status": "partial",
+  "media_saved": false
+}

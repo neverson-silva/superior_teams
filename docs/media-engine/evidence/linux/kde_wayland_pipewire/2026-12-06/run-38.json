@@ -1,0 +1,33 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T05:44:00-03:00",
+  "test": "extend bounded V4L2 disconnect recovery backoff and validate the locked workspace",
+  "result": "passed",
+  "v4l2_recovery_policy": {
+    "retry_limit": 15,
+    "backoff_delays_milliseconds": [250, 500, 1000, 2000],
+    "maximum_backoff_window_milliseconds": 25750,
+    "identity_guard": "reopen only when stable device identity matches",
+    "physical_hotplug_exercised": false
+  },
+  "v4l2_tests": {
+    "passed": 14,
+    "failed": 0,
+    "ignored": 5
+  },
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-targets --locked --offline --quiet",
+    "test_targets_with_result_summaries": 107,
+    "passed": 243,
+    "failed": 0,
+    "ignored": 28
+  },
+  "commands": {
+    "format": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+    "release_build": "cargo build --workspace --all-targets --release --locked --offline",
+    "diff_check": "git diff --check"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

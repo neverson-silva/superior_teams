@@ -1,0 +1,51 @@
+{
+  "recorded_on": "2026-12-04",
+  "host": {
+    "operating_system": "macOS 27.2.1",
+    "architecture": "arm64",
+    "chip": "Apple M4"
+  },
+  "app": {
+    "name": "SuperiorTeams Screen TCC Test",
+    "bundle_identifier": "com.superiorteams.native-media-engine.screen-tcc-test",
+    "bundle_path": "/Users/neverson/Desktop/SuperiorTeams Screen TCC Test.app",
+    "designated_requirement": "identifier com.superiorteams.native-media-engine.screen-tcc-test"
+  },
+  "display": {
+    "display_id": 3,
+    "resolution": "3440x1440"
+  },
+  "active_revocation": {
+    "user_confirmed_permission_off_at_utc": "2026-12-04 13:57:11 UTC",
+    "confirmed_off_duration_seconds": 12,
+    "measurement_start_elapsed_ms": 30602,
+    "measurement_end_elapsed_ms": 42846,
+    "measurement_duration_ms": 12244,
+    "complete_frames_at_start": 762,
+    "complete_frames_at_end": 989,
+    "complete_frames_while_tcc_was_off": 227,
+    "received_samples_at_start": 897,
+    "received_samples_at_end": 1254,
+    "received_samples_while_tcc_was_off": 357,
+    "stream_failures": 0,
+    "in_process_preflight": true,
+    "is_capturing": true,
+    "controlled_stop": "Ok(())",
+    "interpretation": "The already-running process continued producing complete screen frames during the user-confirmed TCC-off window. Preflight remained true and ScreenCaptureKit reported no stream failure."
+  },
+  "fresh_process_denial": {
+    "permission_was_still_disabled": true,
+    "preflight_granted": false,
+    "start_display_result": "PermissionNotGranted",
+    "status": "passed"
+  },
+  "reconsent_recovery": {
+    "user_reenabled_test_app": true,
+    "preflight_granted": true,
+    "complete_frames_received": 1,
+    "stream_failures": 0,
+    "stop": "Ok(())",
+    "status": "passed"
+  },
+  "data_handling": "Only frame counters and stream states were retained. No screen pixels or images were saved."
+}

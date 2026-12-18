@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "platform": "linux",
+  "architecture": "x86_64",
+  "os_version": "7.3.6-300.fc45.x86_64",
+  "capabilities": [
+    {
+      "resource": "session",
+      "backend": "linux-session-probe",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "desktop_hint": "Kde",
+        "env_DISPLAY": ":0",
+        "env_WAYLAND_DISPLAY": "wayland-1",
+        "env_XDG_CURRENT_DESKTOP": "KDE",
+        "env_XDG_SESSION_TYPE": "wayland",
+        "env_status_DISPLAY": "matches_live_probe",
+        "env_status_WAYLAND_DISPLAY_OR_SOCKET": "matches_live_probe",
+        "env_status_XDG_CURRENT_DESKTOP": "matches_live_probe",
+        "env_status_XDG_SESSION_TYPE": "matches_live_probe",
+        "environment_consistency": "consistent",
+        "media_profile": "kde_pipewire",
+        "media_profile_selection": "selected",
+        "session": "XWayland",
+        "wayland_protocols": "wl_compositor,zwp_tablet_manager_v2,zwp_keyboard_shortcuts_inhibit_manager_v1,xdg_session_manager_v1,zxdg_decoration_manager_v1,wp_viewporter,wp_security_context_manager_v1,wp_fractional_scale_manager_v1,wl_shm,wl_seat,zwp_pointer_gestures_v1,zwp_pointer_constraints_v1,zwp_relative_pointer_manager_v1,wl_data_device_manager,ext_data_control_manager_v1,wp_cursor_shape_manager_v1,zwp_primary_selection_device_manager_v1,org_kde_kwin_idle,zwp_idle_inhibit_manager_v1,ext_idle_notifier_v1,org_kde_plasma_shell,org_kde_kwin_appmenu_manager,org_kde_kwin_server_decoration_palette_manager,org_kde_plasma_window_management,org_kde_plasma_virtual_desktop_management,org_kde_plasma_activation_feedback,org_kde_kwin_shadow_manager,org_kde_kwin_dpms_manager,org_kde_kwin_server_decoration_manager,kde_output_management_v2,kde_output_device_registry_v2,zxdg_output_manager_v1,wl_subcompositor,zxdg_exporter_v2,zxdg_importer_v2,xdg_activation_v1,kde_lockscreen_overlay_v1,wp_content_type_manager_v1,wp_tearing_control_manager_v1,xdg_toplevel_drag_manager_v1,xdg_toplevel_icon_manager_v1,kde_screen_edge_manager_v1,wp_presentation,wp_color_manager_v1,xdg_wm_dialog_v1,kde_external_brightness_v1,wp_alpha_modifier_v1,wl_fixes,wp_fifo_manager_v1,wp_single_pixel_buffer_manager_v1,xdg_toplevel_tag_manager_v1,wp_color_representation_manager_v1,wp_pointer_warp_v1,ext_background_effect_manager_v1,org_kde_kwin_fake_input,zwp_linux_dmabuf_v1,xdg_wm_base,zwlr_layer_shell_v1,org_kde_kwin_keystate,kde_output_order_v1,wp_linux_drm_syncobj_manager_v1,zwp_text_input_manager_v2,zwp_text_input_manager_v3,zkde_screencast_unstable_v1,org_kde_kwin_slide_manager,xdg_system_bell_v1,wp_drm_lease_device_v1,wl_output",
+        "x11_extension_Composite": "present",
+        "x11_extension_DAMAGE": "present",
+        "x11_extension_MIT-SHM": "present",
+        "x11_extension_RANDR": "present",
+        "x11_extension_XFIXES": "present",
+        "xwayland_extension": "present"
+      }
+    },
+    {
+      "resource": "compositor",
+      "backend": "linux-runtime-identification",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "desktop_hint": "Kde",
+        "family": "Kde"
+      }
+    },
+    {
+      "resource": "screen_capture",
+      "backend": "xdg-desktop-portal/pipewire",
+      "evidence": "advertised",
+      "reason": null,
+      "facts": {
+        "capture_outcome": "not_attempted",
+        "configured_screencast_backend": "kde",
+        "screencast_backend_service": "org.freedesktop.impl.portal.desktop.kde",
+        "screencast_backend_service_state": "present",
+        "screencast_interface_version": "6"
+      }
+    },
+    {
+      "resource": "screen_capture",
+      "backend": "linux-capture-route",
+      "evidence": "advertised",
+      "reason": "Portal Screencast is available; user consent and a stream probe are required",
+      "facts": {
+        "cpu_readback": "unknown",
+        "cursor_tracking": "false",
+        "damage_tracking": "false",
+        "requires_user_consent": "true",
+        "route_is_active": "false",
+        "selected_backend": "xdg-desktop-portal/pipewire",
+        "session": "XWayland"
+      }
+    },
+    {
+      "resource": "media_server",
+      "backend": "pipewire",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "node_118": "Stream/Output/Audio:Firefox:false",
+        "node_30": "unknown:Dummy-Driver:false",
+        "node_31": "unknown:Freewheel-Driver:false",
+        "node_45": "Midi/Bridge:Midi-Bridge:false",
+        "node_51": "Video/Source:v4l2_input.pci-0000_00_14.0-usb-0_6_1.0:false",
+        "node_55": "Audio/Source:alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Headset__source:false",
+        "node_67": "Audio/Source:alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source:false",
+        "node_68": "Audio/Sink:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink:false",
+        "node_69": "Audio/Sink:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI1__sink:false",
+        "node_70": "Audio/Sink:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI2__sink:false",
+        "node_71": "Audio/Sink:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI3__sink:false",
+        "node_75": "Midi/Bridge:bluez_midi.server:false",
+        "server_name": "pipewire-0",
+        "server_version": "1.6.12"
+      }
+    },
+    {
+      "resource": "microphone",
+      "backend": "pipewirenative",
+      "evidence": "advertised",
+      "reason": null,
+      "facts": {
+        "alsa_hardware_cards": "hw:0:sof-hda-dsp",
+        "default_device": "alsa_input.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Mic1__source",
+        "jack_server": "present",
+        "pulse_server_name": "PulseAudio (on PipeWire 1.6.12)",
+        "pulse_server_version": "15.0.0"
+      }
+    },
+    {
+      "resource": "audio_playback",
+      "backend": "pipewirenative",
+      "evidence": "advertised",
+      "reason": null,
+      "facts": {
+        "alsa_hardware_cards": "hw:0:sof-hda-dsp",
+        "default_device": "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink",
+        "jack_server": "present",
+        "pulse_server_name": "PulseAudio (on PipeWire 1.6.12)",
+        "pulse_server_version": "15.0.0"
+      }
+    },
+    {
+      "resource": "system_audio",
+      "backend": "pipewire-sink-monitor",
+      "evidence": "advertised",
+      "reason": "PipeWire sink-monitor capture has not been started",
+      "facts": {
+        "explicit_sink_target_required": "true",
+        "monitor_capture": "stream.capture.sink=true",
+        "pipewire_server": "present",
+        "sink_count": "4",
+        "sinks": "71:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI3__sink,70:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI2__sink,69:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__HDMI1__sink,68:alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic.HiFi__Speaker__sink",
+        "stream_probe": "not_attempted"
+      }
+    },
+    {
+      "resource": "camera",
+      "backend": "v4l2/pipewire",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "formats": "Motion-JPEG (MJPG),YUYV 4:2:2 (YUYV)",
+        "label": "Integrated_Webcam_HD: Integrate",
+        "multi_planar_capture": "false",
+        "path": "/dev/video0",
+        "single_planar_capture": "true",
+        "streaming_io": "true"
+      }
+    },
+    {
+      "resource": "camera",
+      "backend": "pipewire-video-source",
+      "evidence": "advertised",
+      "reason": "PipeWire video source is enumerated; capture has not been started",
+      "facts": {
+        "node_id": "51",
+        "node_name": "v4l2_input.pci-0000_00_14.0-usb-0_6_1.0",
+        "stream_active": "false"
+      }
+    },
+    {
+      "resource": "gpu",
+      "backend": "vulkan",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "api_version": "1.4.357",
+        "device": "NVIDIA GeForce MX450",
+        "device_extension_count": "252",
+        "device_extensions_probe": "present",
+        "device_type": "discrete",
+        "dmabuf_image_import_extensions_advertised": "true",
+        "driver_version_raw": "0x9b124100",
+        "external_fence_fd_advertised": "true",
+        "external_semaphore_fd_advertised": "true",
+        "logical_device_probe": "present",
+        "vendor": "NVIDIA",
+        "vulkan_video_decode_queue_advertised": "false",
+        "vulkan_video_encode_queue_advertised": "false",
+        "vulkan_video_h264_decode_advertised": "false",
+        "vulkan_video_h264_encode_advertised": "false",
+        "vulkan_video_queue_advertised": "false"
+      }
+    },
+    {
+      "resource": "gpu",
+      "backend": "vulkan",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "api_version": "1.4.354",
+        "device": "Intel(R) Iris(R) Xe Graphics (TGL GT2)",
+        "device_extension_count": "196",
+        "device_extensions_probe": "present",
+        "device_type": "integrated",
+        "dmabuf_image_import_extensions_advertised": "true",
+        "driver_version_raw": "0x06802008",
+        "external_fence_fd_advertised": "true",
+        "external_semaphore_fd_advertised": "true",
+        "logical_device_probe": "present",
+        "vendor": "Intel",
+        "vulkan_video_decode_queue_advertised": "false",
+        "vulkan_video_encode_queue_advertised": "false",
+        "vulkan_video_h264_decode_advertised": "false",
+        "vulkan_video_h264_encode_advertised": "false",
+        "vulkan_video_queue_advertised": "false"
+      }
+    },
+    {
+      "resource": "gpu",
+      "backend": "vulkan",
+      "evidence": "probed",
+      "reason": null,
+      "facts": {
+        "api_version": "1.4.354",
+        "device": "llvmpipe (LLVM 23.1.5, 256 bits)",
+        "device_extension_count": "185",
+        "device_extensions_probe": "present",
+        "device_type": "cpu",
+        "dmabuf_image_import_extensions_advertised": "true",
+        "driver_version_raw": "0x06802008",
+        "external_fence_fd_advertised": "true",
+        "external_semaphore_fd_advertised": "true",
+        "logical_device_probe": "present",
+        "vendor": "Mesa",
+        "vulkan_video_decode_queue_advertised": "false",
+        "vulkan_video_encode_queue_advertised": "false",
+        "vulkan_video_h264_decode_advertised": "false",
+        "vulkan_video_h264_encode_advertised": "false",
+        "vulkan_video_queue_advertised": "false"
+      }
+    },
+    {
+      "resource": "shared_frame",
+      "backend": "dma-buf",
+      "evidence": "unknown",
+      "reason": "no DMA-BUF import probe was supplied",
+      "facts": {}
+    },
+    {
+      "resource": "gpu",
+      "backend": "vulkan-egl",
+      "evidence": "unknown",
+      "reason": "EGL interop probes are not implemented",
+      "facts": {}
+    },
+    {
+      "resource": "video_decoder",
+      "backend": "ffmpeg-h264-hardware-decoder",
+      "evidence": "failed",
+      "reason": "no usable Linux H.264 hardware decoder was found: FFmpeg has no native H.264 or h264_cuvid decoder for hardware acceleration; available H.264 decoders: libopenh264",
+      "facts": {
+        "active_in_pipeline": "false",
+        "engine_adapter_integrated": "true",
+        "session_created": "false",
+        "software_fallback_backend": "OpenH264Software",
+        "software_fallback_implemented": "true"
+      }
+    },
+    {
+      "resource": "video_encoder",
+      "backend": "ffmpeg-h264-hardware-encoder",
+      "evidence": "failed",
+      "reason": "FFmpeg hardware H.264 encoder probe failed: no usable Linux H.264 hardware encoder was found: NVENC cuda:0: [h264_nvenc @ 0x56254b0a0e40] OpenEncodeSessionEx failed: unsupported device (2): (no details); VA-API /dev/dri/renderD128 has no advertised H.264 encode profile; VA-API /dev/dri/renderD129 did not initialize: Trying display: drm\n\nlibva info: VA-API version 1.24.0\nlibva info: Trying to open /usr/lib64/dri-nonfree/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri-freeworld/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri/nvidia_drv_video.so\nlibva info: va_openDriver() returns -1\nvaInitialize failed with error code -1 (unknown libva error),exit; Vulkan Video device 0: [h264_vulkan @ 0x5598d12df100] Device does not support the VK_KHR_video_encode_queue extension!; Vulkan Video device 1: [h264_vulkan @ 0x5572bff18040] Device does not support the VK_KHR_video_encode_queue extension!",
+      "facts": {
+        "active_in_pipeline": "false",
+        "engine_adapter_integrated": "true",
+        "session_created": "false",
+        "software_fallback_backend": "OpenH264Software",
+        "software_fallback_implemented": "true"
+      }
+    },
+    {
+      "resource": "video_encoder",
+      "backend": "vaapi:h264:renderD128",
+      "evidence": "failed",
+      "reason": "VA-API did not advertise an H.264 VAEntrypointEncSlice profile on renderD128",
+      "facts": {
+        "active_in_pipeline": "false",
+        "device_path": "/dev/dri/renderD128",
+        "engine_adapter_integrated": "true",
+        "entrypoint": "VAEntrypointEncSlice",
+        "session_created": "false"
+      }
+    },
+    {
+      "resource": "video_decoder",
+      "backend": "vaapi:h264:renderD128",
+      "evidence": "failed",
+      "reason": "VA-API did not advertise an H.264 VAEntrypointVLD profile on renderD128",
+      "facts": {
+        "active_in_pipeline": "false",
+        "device_path": "/dev/dri/renderD128",
+        "engine_adapter_integrated": "true",
+        "entrypoint": "VAEntrypointVLD",
+        "session_created": "false"
+      }
+    },
+    {
+      "resource": "video_encoder",
+      "backend": "vaapi:h264:renderD129",
+      "evidence": "failed",
+      "reason": "vainfo could not initialize this DRM node: Trying display: drm\n\nlibva info: VA-API version 1.24.0\nlibva info: Trying to open /usr/lib64/dri-nonfree/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri-freeworld/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri/nvidia_drv_video.so\nlibva info: va_openDriver() returns -1\nvaInitialize failed with error code -1 (unknown libva error),exit",
+      "facts": {
+        "device_path": "/dev/dri/renderD129"
+      }
+    },
+    {
+      "resource": "video_decoder",
+      "backend": "vaapi:h264:renderD129",
+      "evidence": "failed",
+      "reason": "vainfo could not initialize this DRM node: Trying display: drm\n\nlibva info: VA-API version 1.24.0\nlibva info: Trying to open /usr/lib64/dri-nonfree/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri-freeworld/nvidia_drv_video.so\nlibva info: Trying to open /usr/lib64/dri/nvidia_drv_video.so\nlibva info: va_openDriver() returns -1\nvaInitialize failed with error code -1 (unknown libva error),exit",
+      "facts": {
+        "device_path": "/dev/dri/renderD129"
+      }
+    },
+    {
+      "resource": "video_encoder",
+      "backend": "nvenc:h264:cuda0",
+      "evidence": "failed",
+      "reason": "NVENC synthetic-frame probe failed: [h264_nvenc @ 0x564ff665e980] OpenEncodeSessionEx failed: unsupported device (2): (no details)\n[vost#0:0/h264_nvenc @ 0x564ff665e2c0] [enc:h264_nvenc @ 0x564ff665e900] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.\n[vf#0:0 @ 0x564ff6679d80] Error sending frames to consumers: Function not implemented\n[vf#0:0 @ 0x564ff6679d80] Task finished with error code: -38 (Function not implemented)\n[vf#0:0 @ 0x564ff6679d80] Terminating thread with return code -38 (Funct",
+      "facts": {
+        "active_in_pipeline": "false",
+        "cuda_device": "cuda0",
+        "engine_adapter_integrated": "true",
+        "session_created": "false"
+      }
+    },
+    {
+      "resource": "video_decoder",
+      "backend": "nvdec:h264",
+      "evidence": "failed",
+      "reason": "NVDEC H.264 session probe failed: no usable Linux H.264 hardware decoder was found: FFmpeg has no native H.264 or h264_cuvid decoder for hardware acceleration; available H.264 decoders: libopenh264",
+      "facts": {
+        "active_in_pipeline": "false",
+        "driver_library_path": "/usr/lib64/libnvcuvid.so.1",
+        "engine_adapter_integrated": "true",
+        "nvidia_device_count": "1",
+        "session_created": "false"
+      }
+    }
+  ],
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "test": "live Linux hardware capability probe after direct Intel VA-API H.264 session test",
+  "command": "cargo run --locked --offline -p superiorteams-media-engine-lab -- capabilities --json",
+  "recorded_at": "2026-12-06T11:08:12-03:00",
+  "result": "vulkan_compute_devices_available_h264_hardware_sessions_unavailable",
+  "direct_vaapi_encode_diagnostic": {
+    "command": "ffmpeg -hide_banner -loglevel verbose -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -f lavfi -i testsrc2=size=1280x720:rate=1 -vf format=nv12,hwupload -frames:v 3 -c:v h264_vaapi -f null -",
+    "driver": "Intel iHD 26.3.5 initialized successfully",
+    "encoder_session": "failed: no usable H.264 encoding profile; H.264 High, Main and Constrained Baseline profiles are unsupported by the driver"
+  },
+  "active_pipeline_evidence": "run-64.json",
+  "profile_status": "partial"
+}

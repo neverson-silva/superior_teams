@@ -1,0 +1,68 @@
+{
+  "schema": "superiorteams.native-media-engine.preview-window-lifecycle.v1",
+  "captured_at_utc": "2026-12-03T01:32:55Z",
+  "host": {
+    "platform": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "gpu": "Apple M4",
+    "display_count": 1,
+    "display_mode": "Retina, 2.00x backing scale"
+  },
+  "camera": {
+    "device_name": "Câmera do MacBook Pro",
+    "unique_id": "6C707041-05AC-0010-0001-000000000001",
+    "pixel_format": "420v",
+    "dimensions": "1920x1080"
+  },
+  "automated_window_lifecycle": {
+    "test": "tests/macos/preview_window_lifecycle.rs::camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore",
+    "command": "cargo test -p superiorteams-media-engine-tests --test macos_preview_window_lifecycle -- --ignored --exact camera_preview_survives_resize_hidpi_fullscreen_occlusion_and_restore --nocapture",
+    "result": "passed",
+    "duration_seconds": 47.51,
+    "camera_frames_received": 893,
+    "frames_rejected": 0,
+    "queue_replacements": 123,
+    "metal_presentations_submitted": 756,
+    "metal_presentations_completed": 756,
+    "frames_skipped_at_metal_inflight_limit": 0,
+    "window_resize_events": 8,
+    "backing_scale_changes": 1,
+    "occlusion_transitions": 6,
+    "frames_captured_while_occluded": 124,
+    "final_drawable_geometry_physical_pixels": [1100, 650],
+    "final_backing_scale": 2.0,
+    "automated_actions": [
+      "resize to 960x540 physical pixels",
+      "enter borderless fullscreen",
+      "restore windowed mode at 1100x650 physical pixels",
+      "minimize",
+      "restore"
+    ]
+  },
+  "preview_soak": {
+    "command": "media-engine-lab camera-preview --device-id 6C707041-05AC-0010-0001-000000000001 --seconds 900",
+    "result": "passed",
+    "duration_seconds": 900,
+    "camera_frames_received": 20219,
+    "frames_rejected": 0,
+    "queue_replacements": 3,
+    "metal_presentations_submitted": 20210,
+    "metal_presentations_completed": 20210,
+    "frames_skipped_at_metal_inflight_limit": 0,
+    "last_camera_frame": "1920x1080",
+    "final_drawable_geometry_physical_pixels": [3024, 1898],
+    "final_backing_scale": 2.0,
+    "window_resize_events": 4,
+    "backing_scale_changes": 1,
+    "occlusion_transitions": 2,
+    "frames_captured_while_occluded": 6,
+    "last_yuv_conversion": "BT.709 limited; no metadata fallback"
+  },
+  "not_exercised_on_this_host": [
+    "moving the window between physical displays with different backing scales",
+    "external-monitor hotplug",
+    "HDR camera or capture source carrying PQ/HLG metadata"
+  ]
+}

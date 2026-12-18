@@ -1,0 +1,49 @@
+{
+  "captured_at_utc": "2026-12-02T17:48:32Z",
+  "git": {
+    "commit": "a2928d8",
+    "dirty": true
+  },
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "cpu": "Apple M4",
+    "camera": "HD Pro Webcam C920"
+  },
+  "test": {
+    "name": "selected_native_camera_format_reaches_frames_and_restores_previous_mode",
+    "path": "native-media-engine/tests/macos/camera_format_capture.rs",
+    "status": "passed",
+    "duration_seconds": 1.02,
+    "ignored_by_default": true,
+    "permission": "used existing authorized AVFoundation camera permission",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_camera_format_capture -- --ignored --nocapture"
+  },
+  "format_selection": {
+    "matching_fields": [
+      "width",
+      "height",
+      "media_subtype_fourcc"
+    ],
+    "requested": {
+      "width": 640,
+      "height": 480,
+      "media_subtype_fourcc": "420v"
+    },
+    "delivered_cv_pixel_buffer": {
+      "width": 640,
+      "height": 480,
+      "pixel_format_fourcc": "420v",
+      "engine_pixel_format": "Nv12",
+      "storage": "CoreVideoPixelBuffer"
+    },
+    "previous_active_format": {
+      "width": 1920,
+      "height": 1080,
+      "media_subtype_fourcc": "420v"
+    },
+    "restored_after_stop": true,
+    "device_configuration_lock_held_during_capture": true
+  },
+  "scope": "One alternate C920 format was selected, delivered, and restored on this Mac. This does not validate every advertised format, other camera models, frame-rate selection, hotplug, or long-duration capture."
+}

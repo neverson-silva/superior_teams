@@ -1,0 +1,80 @@
+{
+  "schema": "superiorteams.native-media-engine.screen-share-system-audio.v1",
+  "captured_at": "2026-12-03",
+  "host": {
+    "operating_system": "macOS",
+    "version": "27.2.1",
+    "build": "26B131",
+    "architecture": "arm64",
+    "reported_cpu": "Apple M4"
+  },
+  "execution": {
+    "scenario": "Open the engine's managed screen-share-with-system-audio flow alongside AudioService playback; capture a 440 Hz output tone, validate host-clock timestamps, convert captured audio to the active output format, stop and reopen both streams",
+    "command": "SUPERIORTEAMS_SHOW_HARDWARE_TEST_OUTPUT=1 cargo test -p superiorteams-media-engine-tests --test macos_screen_share_system_audio -- --ignored --nocapture",
+    "result": "passed",
+    "cycles": [
+      {
+        "cycle": 0,
+        "display_id": 3,
+        "display_width_pixels": 3440,
+        "display_height_pixels": 1440,
+        "capture_format": "48000 Hz, 2 channels, interleaved f32",
+        "playback_format": "44100 Hz, 2 channels, interleaved f32",
+        "format_conversion": "48 kHz stereo to 44.1 kHz stereo; 68 captured blocks converted into caller-owned bounded storage",
+        "screen_frames": 27,
+        "screen_complete_frames": 27,
+        "system_audio_blocks": 68,
+        "captured_tone_peak": 0.031852,
+        "nearest_stream_timestamp_skew_median_ms": 8.688,
+        "nearest_stream_timestamp_skew_p95_ms": 16.171,
+        "screen_clock": "Core Media host clock normalized to nanoseconds",
+        "system_audio_clock": "Core Audio host ticks converted to nanoseconds",
+        "screen_timestamp_fallbacks": 0,
+        "system_audio_timestamp_fallbacks": 0,
+        "screen_dropped_oldest_frames": 0,
+        "screen_rejected_frames": 0,
+        "system_audio_queue_overflows": 0,
+        "system_audio_buffer_starvations": 0,
+        "playback_frames_from_queue": 14994,
+        "playback_silent_underflow_callbacks": 2,
+        "playback_queue_overflows": 0,
+        "playback_buffer_starvations": 0,
+        "cleanup": "screen stream, process tap, aggregate device and playback stopped cleanly"
+      },
+      {
+        "cycle": 1,
+        "display_id": 3,
+        "display_width_pixels": 3440,
+        "display_height_pixels": 1440,
+        "capture_format": "48000 Hz, 2 channels, interleaved f32",
+        "playback_format": "44100 Hz, 2 channels, interleaved f32",
+        "format_conversion": "48 kHz stereo to 44.1 kHz stereo; 68 captured blocks converted into caller-owned bounded storage",
+        "screen_frames": 27,
+        "screen_complete_frames": 27,
+        "system_audio_blocks": 69,
+        "captured_tone_peak": 0.030539,
+        "nearest_stream_timestamp_skew_median_ms": 8.540,
+        "nearest_stream_timestamp_skew_p95_ms": 16.176,
+        "screen_clock": "Core Media host clock normalized to nanoseconds",
+        "system_audio_clock": "Core Audio host ticks converted to nanoseconds",
+        "screen_timestamp_fallbacks": 0,
+        "system_audio_timestamp_fallbacks": 0,
+        "screen_dropped_oldest_frames": 0,
+        "screen_rejected_frames": 0,
+        "system_audio_queue_overflows": 0,
+        "system_audio_buffer_starvations": 0,
+        "playback_frames_from_queue": 14994,
+        "playback_silent_underflow_callbacks": 2,
+        "playback_queue_overflows": 0,
+        "playback_buffer_starvations": 0,
+        "cleanup": "screen stream, process tap, aggregate device and playback stopped cleanly"
+      }
+    ]
+  },
+  "scope_and_limits": [
+    "The test uses one shareable display and exercises local capture, conversion, playback and lifecycle only; it does not encode or send audio over a network or implement RTC.",
+    "Nearest stream timestamp skew compares each captured audio timestamp to its nearest screen timestamp. It is not end-to-end audio/video latency or a synchronization drift measurement.",
+    "Two playback callbacks emitted silence before tone data was queued; queue overflows and producer-buffer starvation remained zero. This startup metric is retained rather than hidden.",
+    "Screen pixels are not persisted or inspected by this test. The evidence contains stream metrics and timestamps only."
+  ]
+}

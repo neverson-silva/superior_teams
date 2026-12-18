@@ -1,0 +1,42 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T05:31:53-03:00",
+  "test": "reprobe active Vulkan drivers and H.264 hardware codec sessions after driver installation",
+  "result": "probed_compute_available_hardware_h264_unavailable",
+  "commands": {
+    "engine_probe": "target/release/media-engine-lab capabilities --json",
+    "vulkan_summary": "vulkaninfo --summary",
+    "vaapi_probe": "vainfo",
+    "ffmpeg_encoder_inventory": "ffmpeg -hide_banner -encoders"
+  },
+  "gpus": [
+    {
+      "device": "NVIDIA GeForce MX450",
+      "driver": "NVIDIA 620.73.04",
+      "api_version": "1.4.357",
+      "logical_device_probe": "passed",
+      "vulkan_video_encode_queue": false,
+      "vulkan_video_decode_queue": false,
+      "vulkan_compute_runtime_evidence": "run-21 and run-28"
+    },
+    {
+      "device": "Intel Iris Xe Graphics (TGL GT2)",
+      "driver": "Intel open-source Mesa 26.2.8",
+      "api_version": "1.4.354",
+      "logical_device_probe": "passed",
+      "vulkan_video_encode_queue": false,
+      "vulkan_video_decode_queue": false
+    }
+  ],
+  "h264_hardware_codec_probes": {
+    "nvenc": "session failed with unsupported device",
+    "intel_vaapi_encode": "no advertised H.264 encode profile",
+    "intel_vaapi_decode": "no advertised H.264 decode profile",
+    "vulkan_video_h264_encode": "not advertised on NVIDIA or Intel",
+    "vulkan_video_h264_decode": "not advertised on NVIDIA or Intel",
+    "ffmpeg_hardware_decoder": "no native H.264 or h264_cuvid decoder available",
+    "software_fallback": "OpenH264 encoder and decoder remain available and integrated"
+  },
+  "profile_status": "partial",
+  "media_saved": false
+}

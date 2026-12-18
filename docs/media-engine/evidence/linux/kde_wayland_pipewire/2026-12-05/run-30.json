@@ -1,0 +1,62 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-05T15:42:33-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "pipewire": "1.6.12"
+  },
+  "checks": [
+    {
+      "command": "cargo fmt --all -- --check",
+      "result": "passed"
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "result": "passed"
+    },
+    {
+      "command": "cargo test --workspace --all-targets --locked -- --quiet",
+      "result": "passed",
+      "tests_passed": 196,
+      "tests_failed": 0,
+      "tests_ignored": 17
+    },
+    {
+      "command": "cargo build --workspace --release --locked",
+      "result": "passed",
+      "duration_seconds": 15.01
+    },
+    {
+      "command": "cargo build --release --locked -p superiorteams-media-platform",
+      "result": "passed",
+      "duration_seconds": 11.16,
+      "scope": "Builds the Linux platform crate without enabling the test-fault-injection feature used by the integration test dependency."
+    },
+    {
+      "command": "cargo test --locked --offline -p superiorteams-media-platform --lib",
+      "result": "passed",
+      "tests_passed": 3,
+      "tests_failed": 0,
+      "duration_seconds": 1.67
+    },
+    {
+      "command": "SUPERIORTEAMS_V4L2_TEST_DEVICE=/dev/video0 SUPERIORTEAMS_V4L2_TEST_DISCONNECT_AFTER_FRAMES=1 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_v4l2_capture v4l2_camera_recovers_after_one_injected_disconnect_on_the_same_device -- --ignored --exact --nocapture",
+      "result": "passed",
+      "recovery_attempts": 1,
+      "successful_recoveries": 1,
+      "recovery_failures": 0
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed"
+    }
+  ],
+  "result": "linux_v4l2_bounded_recovery_build_and_workspace_validation_passed",
+  "limits": [
+    "The V4L2 recovery test uses a test-only injected disconnect after a real frame; physical device removal remains untested.",
+    "The 17 ignored tests include opt-in device, permission, and interactive-session cases; hosted CI is still awaiting a runner."
+  ]
+}

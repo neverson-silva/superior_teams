@@ -1,0 +1,45 @@
+{
+  "profile": "Linux KDE + PipeWire",
+  "recorded_at": "2026-12-05T14:18:00-03:00",
+  "host": {
+    "os": "Fedora Linux 45 KDE Plasma Desktop Edition",
+    "architecture": "x86_64",
+    "desktop": "KDE Plasma / KWin",
+    "session": "Wayland with XWayland",
+    "gpu": "Intel Iris Xe (TigerLake-LP GT2) and NVIDIA GeForce MX450",
+    "gpu_driver": "Intel iHD 26.3.5 and NVIDIA 620.73.04"
+  },
+  "result": "capability_checked",
+  "checks": [
+    {
+      "command": "NVIDIA Video Encode and Decode Support Matrix: https://developer.nvidia.com/video-encode-decode-support-matrix",
+      "result": "MX450_has_no_NVENC",
+      "scope": "The official matrix lists GeForce MX450 with zero NVENC engines and H.264 encode unavailable."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel verbose -f lavfi -i color=size=64x64:rate=1 -frames:v 1 -c:v h264_nvenc -f null -",
+      "result": "expected_hardware_unavailable",
+      "scope": "The installed NVIDIA library loaded NVENC API 13.1 and detected the GeForce MX450 (SM 7.5), but OpenEncodeSessionEx returned unsupported device; FFmpeg reported No capable devices found. This is the GPU SKU capability, not a missing NVIDIA driver."
+    },
+    {
+      "command": "vainfo --display drm --device /dev/dri/renderD128",
+      "result": "intel_vaapi_loaded_without_h264_profile",
+      "scope": "The Intel iHD driver initialized on the Iris Xe render node, but its advertised profiles contained no H.264 encode entrypoint."
+    },
+    {
+      "command": "ffmpeg -hide_banner -loglevel verbose -vaapi_device /dev/dri/renderD128 -f lavfi -i color=size=64x64:rate=1 -frames:v 1 -vf format=nv12,hwupload -c:v h264_vaapi -f null -",
+      "result": "expected_hardware_unavailable",
+      "scope": "The Intel VA-API driver rejected H.264 Baseline/Main/High as unsupported and found no usable encoding profile."
+    },
+    {
+      "command": "vulkaninfo device-extension probe and previously recorded Vulkan compute runs",
+      "result": "compute_available_video_extension_unavailable",
+      "scope": "The NVIDIA driver is functional for Vulkan compute, but this host advertises no VK_KHR_video_queue, VK_KHR_video_encode_queue, or VK_KHR_video_decode_queue device extensions."
+    }
+  ],
+  "limits": [
+    "This host has no usable hardware H.264 encode route through the tested NVIDIA NVENC or Intel VA-API paths.",
+    "Linux hardware codec adapters are not integrated in the engine; PreferHardware currently uses the explicit OpenH264 fallback even on hosts that may offer a usable hardware codec.",
+    "The GPU driver being functional for Vulkan compute does not imply that the GPU SKU contains a video encoder or advertises Vulkan Video."
+  ]
+}

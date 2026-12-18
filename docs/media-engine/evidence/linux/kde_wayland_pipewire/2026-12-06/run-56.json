@@ -1,0 +1,28 @@
+{
+  "profile": "Linux KDE + Wayland + PipeWire",
+  "recorded_at": "2026-12-06T10:22:43-03:00",
+  "test": "first 15-minute active Firefox window + sink-monitor soak after runtime fix",
+  "command": "SUPERIORTEAMS_PIPEWIRE_SYSTEM_AUDIO_SINK=57 cargo test --locked --offline -p superiorteams-media-engine-tests --test linux_portal_screen_capture portal_window_and_sink_monitor_soak_stays_bounded_and_reports_common_clock_sync -- --ignored --exact --nocapture",
+  "elapsed_seconds": 979.13,
+  "result": "failed_cleanup_thread_assertion_after_media_gates_passed",
+  "media": {
+    "frames_consumed": 30423,
+    "audio_blocks_consumed": 21094,
+    "peak_absolute_sample_f32": 0.4757737,
+    "max_absolute_skew_ns": 218123704,
+    "max_jitter_ns": 250987402,
+    "queue_drops": 0,
+    "audio_queue_overflows": 0,
+    "malformed_audio_buffers": 0,
+    "clock_domain_mismatches": 0,
+    "timestamp_regressions": 0,
+    "native_buffers_balanced_after_stop": true
+  },
+  "cleanup": {
+    "baseline_thread_names": ["linux_portal_sc", "portal_window_a"],
+    "thread_names_after_stop": ["linux_portal_sc", "portal_window_a", "superiorteams-p"],
+    "failure": "one extra thread remained; old Linux task names truncated the screen and audio worker names identically"
+  },
+  "follow_up": "worker names shortened and made distinct; 30-second diagnostic and a later 15-minute soak both passed cleanup",
+  "profile_status": "partial"
+}
