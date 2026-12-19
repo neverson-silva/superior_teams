@@ -1,8 +1,9 @@
 mod absence;
+mod devices;
 use crate::application::notifications::NotificationPreferences;
 use gpui::{
     Context, FocusHandle, KeyDownEvent, MouseButton, ObjectFit, Render, RenderImage, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px, rgb,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
 use std::rc::Rc;
 
@@ -546,6 +547,7 @@ pub enum SettingsIntent {
     DeviceCameraPreview(bool),
     DeviceTestCallRequested,
     DeviceLocalAudioTestRequested,
+    OpenCallReportsFolderRequested,
     #[cfg(target_os = "linux")]
     NativeTitlebarSelected(bool),
 }
@@ -560,10 +562,12 @@ pub struct SettingsPageView {
     speaker_devices: Vec<DeviceOption>,
     camera_devices: Vec<DeviceOption>,
     open_device_menu: Option<DeviceSelector>,
-    camera_preview_running: bool,
+    camera_preview_status: crate::ui::shared::CameraPreviewStatus,
+    camera_preview_issue: String,
     camera_preview_image: Option<std::sync::Arc<RenderImage>>,
     device_test_call_busy: bool,
     device_test_call_feedback: String,
+    device_call_report_available: bool,
     device_local_test_busy: bool,
     selected_section: SettingsSection,
     absence: absence::AbsenceEditor,
@@ -590,6 +594,7 @@ pub struct SettingsPageView {
     theme_focus: Option<FocusHandle>,
     skin_tone_option_focuses: [Option<FocusHandle>; 6],
     meeting_dark_focus: Option<FocusHandle>,
+    incoming_glass_focus: Option<FocusHandle>,
     rail_labels_focus: Option<FocusHandle>,
     rail_auto_collapse_focus: Option<FocusHandle>,
     preview_focus: Option<FocusHandle>,
@@ -798,10 +803,12 @@ impl SettingsPageView {
             speaker_devices: Vec::new(),
             camera_devices: Vec::new(),
             open_device_menu: None,
-            camera_preview_running: false,
+            camera_preview_status: crate::ui::shared::CameraPreviewStatus::Inactive,
+            camera_preview_issue: String::new(),
             camera_preview_image: None,
             device_test_call_busy: false,
             device_test_call_feedback: String::new(),
+            device_call_report_available: false,
             device_local_test_busy: false,
             selected_section: SettingsSection::General,
             absence: absence::AbsenceEditor::default(),
@@ -830,6 +837,7 @@ impl SettingsPageView {
             theme_focus: None,
             skin_tone_option_focuses: std::array::from_fn(|_| None),
             meeting_dark_focus: None,
+            incoming_glass_focus: None,
             rail_labels_focus: None,
             rail_auto_collapse_focus: None,
             preview_focus: None,
@@ -871,17 +879,6 @@ impl SettingsPageView {
         cx.notify();
     }
 
-    pub fn set_device_camera_preview(
-        &mut self,
-        running: bool,
-        image: Option<std::sync::Arc<RenderImage>>,
-        cx: &mut Context<Self>,
-    ) {
-        self.camera_preview_running = running;
-        self.camera_preview_image = image;
-        cx.notify();
-    }
-
     pub fn set_device_test_call_feedback(
         &mut self,
         busy: bool,
@@ -890,6 +887,11 @@ impl SettingsPageView {
     ) {
         self.device_test_call_busy = busy;
         self.device_test_call_feedback = feedback.into();
+        cx.notify();
+    }
+
+    pub fn set_device_call_report_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        self.device_call_report_available = available;
         cx.notify();
     }
 
@@ -1608,6 +1610,9 @@ impl SettingsPageView {
         cx: &mut Context<Self>,
     ) {
         match change {
+            AppearanceSettingsChange::IncomingCallGlass(value) => {
+                self.appearance_settings.incoming_call_glass = value
+            }
             AppearanceSettingsChange::Theme(theme) => self.appearance_settings.theme = theme,
             AppearanceSettingsChange::AlwaysDarkMeetings(value) => {
                 self.appearance_settings.always_dark_meetings = value;
@@ -1797,13 +1802,9 @@ impl SettingsPageView {
         let row = div()
             .id(id)
             .w_full()
-            .role(if enabled {
-                gpui::Role::Switch
-            } else {
-                gpui::Role::GenericContainer
-            })
             .when(enabled, |row| {
-                row.tab_index(0)
+                row.role(gpui::Role::Switch)
+                    .tab_index(0)
                     .focusable()
                     .track_focus(&focus)
                     .aria_label(title.clone())
@@ -2751,205 +2752,6 @@ impl SettingsPageView {
         cx.notify();
     }
 
-    fn device_selector_row(
-        &mut self,
-        selector: DeviceSelector,
-        title: SharedString,
-        description: SharedString,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let (devices, selected_id) = match selector {
-            DeviceSelector::Microphone => (
-                self.microphone_devices.clone(),
-                self.device_settings.microphone_id.clone(),
-            ),
-            DeviceSelector::Speaker => (
-                self.speaker_devices.clone(),
-                self.device_settings.speaker_id.clone(),
-            ),
-            DeviceSelector::Camera => (
-                self.camera_devices.clone(),
-                self.device_settings.camera_id.clone(),
-            ),
-        };
-        let selected = selected_id
-            .as_deref()
-            .and_then(|id| devices.iter().find(|device| device.id == id))
-            .map(|device| device.name.clone())
-            .unwrap_or_else(|| {
-                self.text("settings.devices.systemDefault", "Padrão do sistema")
-                    .to_string()
-            });
-        let open = self.open_device_menu == Some(selector);
-        let button_id = match selector {
-            DeviceSelector::Microphone => "settings-device-microphone-select",
-            DeviceSelector::Speaker => "settings-device-speaker-select",
-            DeviceSelector::Camera => "settings-device-camera-select",
-        };
-        let button = div()
-            .id(button_id)
-            .w(px(284.))
-            .min_w(px(196.))
-            .h(px(34.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(rgb(SettingsPalette::from_theme(self.theme).border))
-            .bg(rgb(SettingsPalette::from_theme(self.theme).input))
-            .px(px(12.))
-            .text_size(px(13.))
-            .text_color(rgb(SettingsPalette::from_theme(self.theme).text))
-            .cursor_pointer()
-            .role(gpui::Role::ComboBox)
-            .aria_expanded(open)
-            .aria_label(title.clone())
-            .tab_index(0)
-            .focusable()
-            .focus_visible(|style| {
-                style
-                    .border_2()
-                    .border_color(rgb(SettingsPalette::from_theme(self.theme).accent))
-            })
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_device_menu =
-                        (this.open_device_menu != Some(selector)).then_some(selector);
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_device_menu =
-                    (this.open_device_menu != Some(selector)).then_some(selector);
-                cx.notify();
-            }))
-            .child(selected)
-            .child(tinted_fluent_icon(
-                "ChevronDownRegular",
-                SettingsPalette::from_theme(self.theme).secondary,
-                15.,
-            ));
-        let mut row = self.settings_row(title.clone(), description, button);
-        if open {
-            let palette = SettingsPalette::from_theme(self.theme);
-            let mut options = div()
-                .id(format!("settings-device-{selector:?}-options"))
-                .max_h(px(220.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(2.));
-            let default_label = self.text("settings.devices.systemDefault", "Padrão do sistema");
-            let is_default_selected = selected_id.is_none();
-            options = options.child(
-                SettingsSelect::option(
-                    palette,
-                    format!("settings-device-{selector:?}-default"),
-                    default_label,
-                    is_default_selected,
-                    false,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.choose_device(selector, None, cx);
-                })),
-            );
-            for device in devices {
-                let id = device.id.clone();
-                let label = if device.is_default {
-                    format!(
-                        "{} · {}",
-                        device.name,
-                        self.text("settings.devices.defaultTag", "padrão")
-                    )
-                } else {
-                    device.name.clone()
-                };
-                let selected = selected_id.as_deref() == Some(device.id.as_str());
-                options = options.child(
-                    SettingsSelect::option(
-                        palette,
-                        format!("settings-device-{selector:?}-{}", device.id),
-                        label.into(),
-                        selected,
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose_device(selector, Some(id.clone()), cx);
-                    })),
-                );
-            }
-            row = row.child(SettingsSelect::menu(
-                palette,
-                match selector {
-                    DeviceSelector::Microphone => "settings-device-microphone-menu",
-                    DeviceSelector::Speaker => "settings-device-speaker-menu",
-                    DeviceSelector::Camera => "settings-device-camera-menu",
-                },
-                title,
-                284.,
-                options,
-            ));
-        }
-        row
-    }
-
-    fn device_switch_row(
-        &mut self,
-        id: &'static str,
-        title: SharedString,
-        description: SharedString,
-        enabled: bool,
-        change: DeviceSettingToggle,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let palette = SettingsPalette::from_theme(self.theme);
-        let status_label = match (self.locale, enabled) {
-            (Locale::Es, true) => "Activada",
-            (Locale::Es, false) => "Desactivada",
-            (Locale::EnUs, true) => "On",
-            (Locale::EnUs, false) => "Off",
-            (Locale::Fr, true) => "Activé",
-            (Locale::Fr, false) => "Désactivé",
-            (_, true) => "Ligada",
-            (_, false) => "Desligada",
-        };
-        let control = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(10.))
-            .text_size(px(12.5))
-            .text_color(rgb(palette.secondary))
-            .child(status_label)
-            .child(SettingsSwitch::track(self.theme, palette, enabled, true));
-        let title_for_accessibility = title.clone();
-        self.settings_row(title, description, control)
-            .id(id)
-            .role(gpui::Role::Switch)
-            .tab_index(0)
-            .focusable()
-            .aria_label(title_for_accessibility)
-            .aria_toggled(if enabled {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(palette.hover)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_device_setting(change, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_device_setting(change, cx);
-            }))
-    }
-
     fn toggle_device_setting(&mut self, change: DeviceSettingToggle, cx: &mut Context<Self>) {
         match change {
             DeviceSettingToggle::AutomaticGain => {
@@ -2967,337 +2769,15 @@ impl SettingsPageView {
             DeviceSettingToggle::SoftFocus => {
                 self.device_settings.soft_focus = !self.device_settings.soft_focus
             }
+            DeviceSettingToggle::SaveCallReports => {
+                self.device_settings.save_call_reports = !self.device_settings.save_call_reports
+            }
         }
         self.device_test_call_feedback.clear();
         self.emit_intent(SettingsIntent::DeviceSettingsChanged(
             self.device_settings.clone(),
         ));
         cx.notify();
-    }
-
-    fn device_unavailable_row(&self, title: &str, description: &str) -> gpui::Div {
-        let state = SettingsSectionState::Disabled;
-        self.settings_info_row(title, description, state)
-            .child(self.unavailable_control(
-                self.text("settings.devices.unavailable", "Indisponível nesta engine"),
-            ))
-    }
-
-    fn render_device_settings(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let theme = self.theme;
-        let palette = SettingsPalette::from_theme(theme);
-        let audio_controls = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(self.device_selector_row(
-                DeviceSelector::Speaker,
-                self.text("settings.devices.speaker", "Alto-falante"),
-                self.text("settings.devices.nextCall", "Usado pela próxima chamada; a alteração não troca o dispositivo de uma chamada já ativa."),
-                cx,
-            ))
-            .child(self.device_selector_row(
-                DeviceSelector::Microphone,
-                self.text("settings.devices.microphone", "Microfone"),
-                self.text("settings.devices.nextCall", "Usado pela próxima chamada; a alteração não troca o dispositivo de uma chamada já ativa."),
-                cx,
-            ))
-            .child(self.device_switch_row(
-                "settings-device-agc",
-                self.text("settings.devices.automaticGain", "Ajustar automaticamente a sensibilidade do microfone"),
-                self.text("settings.devices.agcHelp", "Aplica controle automático de ganho no processamento de captura nativo."),
-                self.device_settings.automatic_gain,
-                DeviceSettingToggle::AutomaticGain,
-                cx,
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.hid",
-                "settings.devices.hidHelp",
-            ));
-        let test_call = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("settings-device-test-call")
-                            .h(px(36.))
-                            .px(px(14.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(palette.border))
-                            .bg(rgb(palette.input))
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text))
-                            .cursor_pointer()
-                            .when(self.device_test_call_busy, |button| {
-                                button.opacity(0.55).cursor(gpui::CursorStyle::Arrow)
-                            })
-                            .when(!self.device_test_call_busy, |button| {
-                                button.hover(|style| style.bg(rgb(palette.hover))).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.device_test_call_feedback.clear();
-                                        this.device_test_call_busy = true;
-                                        this.emit_intent(SettingsIntent::DeviceTestCallRequested);
-                                        cx.notify();
-                                    }),
-                                )
-                            })
-                            .child(self.text("settings.devices.testCall", "Fazer chamada de teste")),
-                    )
-                    .child(
-                        div()
-                            .id("settings-device-local-test-call")
-                            .h(px(36.))
-                            .px(px(14.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(palette.border))
-                            .bg(rgb(palette.section))
-                            .text_size(px(12.5))
-                            .text_color(rgb(palette.secondary))
-                            .cursor_pointer()
-                            .when(self.device_local_test_busy, |button| {
-                                button.opacity(0.55).cursor(gpui::CursorStyle::Arrow)
-                            })
-                            .when(!self.device_local_test_busy, |button| {
-                                button.hover(|style| style.bg(rgb(palette.hover))).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.emit_intent(SettingsIntent::DeviceLocalAudioTestRequested);
-                                        cx.notify();
-                                    }),
-                                )
-                            })
-                            .child(self.text("settings.devices.localTest", "Teste local de áudio (sem chamada)")),
-                    ),
-            )
-            .child(div().text_size(px(12.5)).text_color(rgb(palette.secondary)).child(self.text(
-                "settings.devices.testCallHelp",
-                "A chamada pelo Test Call Bot grava uma amostra de voz e reproduz a gravação. O resumo informa os dispositivos usados; a audição da reprodução é conferida por você.",
-            )))
-            .when(!self.device_test_call_feedback.is_empty(), |area| {
-                area.child(
-                    div()
-                        .w_full()
-                        .rounded(px(6.))
-                        .bg(rgb(palette.input))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.text))
-                        .child(self.device_test_call_feedback.clone()),
-                )
-            });
-        let audio_card_content = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(audio_controls)
-            .child(test_call)
-            .child(elevated_divider(
-                theme,
-                SurfaceEdge::Bottom,
-                SurfaceElevation::Subtle,
-                palette.border,
-                px(1.),
-                px(0.),
-            ))
-            .child(self.device_switch_row(
-                "settings-device-noise-suppression",
-                self.text("settings.devices.noiseSuppression", "Supressão de ruído"),
-                self.text(
-                    "settings.devices.noiseHelp",
-                    "Remove ruído de fundo do sinal do microfone.",
-                ),
-                self.device_settings.noise_suppression,
-                DeviceSettingToggle::NoiseSuppression,
-                cx,
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.voiceIsolation",
-                "settings.devices.voiceIsolationHelp",
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.spatialAudio",
-                "settings.devices.spatialAudioHelp",
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.secondaryRinger",
-                "settings.devices.secondaryRingerHelp",
-            ));
-        let audio_card = self.settings_card(
-            "SpeakerSettingsRegular",
-            self.text("settings.devices.audio", "Áudio"),
-            self.text(
-                "settings.devices.audioHelp",
-                "Selecione os dispositivos usados pela captura e reprodução de chamadas.",
-            ),
-            audio_card_content,
-        );
-
-        let preview_image = self.camera_preview_image.clone();
-        let camera_preview_button = if self.camera_preview_running {
-            self.text("settings.devices.stopPreview", "Parar visualização")
-        } else {
-            self.text("settings.devices.startPreview", "Visualizar")
-        };
-        let preview = div()
-            .w_full()
-            .h(px(260.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.))
-            .overflow_hidden()
-            .bg(rgb(palette.input))
-            .when_some(preview_image, |container, frame| {
-                container.child(img(frame).size_full().object_fit(ObjectFit::Cover))
-            })
-            .when(self.camera_preview_image.is_none(), |container| {
-                container.child(self.text(
-                    "settings.devices.previewPlaceholder",
-                    "A prévia da câmera aparecerá aqui.",
-                ))
-            });
-        let preview_action = div()
-            .id("settings-device-preview-action")
-            .w_full()
-            .h(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(palette.hover))
-            .text_size(px(13.))
-            .text_color(rgb(palette.text))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                let start = !this.camera_preview_running;
-                this.emit_intent(SettingsIntent::DeviceCameraPreview(start));
-                cx.notify();
-            }))
-            .child(camera_preview_button);
-        let video_card_content = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(preview.child(preview_action))
-            .child(self.device_selector_row(
-                DeviceSelector::Camera,
-                self.text("settings.devices.camera", "Câmera"),
-                self.text(
-                    "settings.devices.nextCall",
-                    "Usada pela próxima chamada e pela prévia quando iniciada.",
-                ),
-                cx,
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.greenScreen",
-                "settings.devices.greenScreenHelp",
-            ))
-            .child(self.device_switch_row(
-                "settings-device-mirror",
-                self.text("settings.devices.mirror", "Espelhar meu vídeo"),
-                self.text(
-                    "settings.devices.mirrorHelp",
-                    "Transforma a imagem local no pipeline de efeitos de vídeo.",
-                ),
-                self.device_settings.mirror_local_video,
-                DeviceSettingToggle::Mirror,
-                cx,
-            ))
-            .child(self.device_switch_row(
-                "settings-device-brightness",
-                self.text("settings.devices.brightness", "Ajustar brilho"),
-                self.text(
-                    "settings.devices.brightnessHelp",
-                    "Aplica correção de cor e gamma ao vídeo em pouca luz.",
-                ),
-                self.device_settings.adjust_brightness,
-                DeviceSettingToggle::Brightness,
-                cx,
-            ))
-            .child(self.device_switch_row(
-                "settings-device-soft-focus",
-                self.text("settings.devices.softFocus", "Foco suave"),
-                self.text(
-                    "settings.devices.softFocusHelp",
-                    "Aplica suavização de pele ao vídeo em tempo real.",
-                ),
-                self.device_settings.soft_focus,
-                DeviceSettingToggle::SoftFocus,
-                cx,
-            ))
-            .child(self.device_unavailable_row(
-                "settings.devices.superResolution",
-                "settings.devices.superResolutionHelp",
-            ));
-        let video_card = self.settings_card(
-            "VideoSettingsRegular",
-            self.text("settings.devices.video", "Vídeo"),
-            self.text(
-                "settings.devices.videoHelp",
-                "A prévia e os efeitos usam o pipeline de vídeo nativo.",
-            ),
-            video_card_content,
-        );
-        let devices_card = self.settings_card(
-            "DeviceEqRegular",
-            self.text("settings.devices.connectedDevices", "Dispositivos"),
-            self.text("settings.devices.connectedDevicesHelp", "O modo de sala requer gerenciamento de displays e dispositivos de sala, ainda não conectado ao host."),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(self.device_unavailable_row(
-                    "settings.devices.meetingRoomMode",
-                    "settings.devices.meetingRoomHelp",
-                ))
-                .child(
-                    div()
-                        .id("settings-device-refresh")
-                        .h(px(32.))
-                        .w(px(150.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(palette.border))
-                        .text_size(px(12.5))
-                        .text_color(rgb(palette.text))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(palette.hover)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.emit_intent(SettingsIntent::DevicesSelected);
-                            cx.notify();
-                        }))
-                        .child(self.text("settings.devices.refresh", "Atualizar lista")),
-                ),
-        );
-        div()
-            .id("settings-devices-content")
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .max_w(px(1160.))
-            .mx_auto()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .px(px(24.))
-            .py(px(18.))
-            .overflow_y_scroll()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::close_menus_outside))
-            .child(audio_card)
-            .child(video_card)
-            .child(devices_card)
     }
 }
 
@@ -3308,6 +2788,7 @@ enum DeviceSettingToggle {
     Mirror,
     Brightness,
     SoftFocus,
+    SaveCallReports,
 }
 
 impl Render for SettingsPageView {
@@ -3533,46 +3014,31 @@ impl Render for SettingsPageView {
                 "settings.meeting.description",
                 "Preferências aplicadas à experiência de reunião.",
             ),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(self.settings_row(
-                    self.text(
-                        "settings.meeting.alternateControls",
-                        "Novos controles de reunião",
-                    ),
-                    self.text(
-                        "settings.meeting.alternateControlsUnavailable",
-                        "Indisponível no momento.",
-                    ),
-                    self.unavailable_control(self.text("settings.future", "Indisponível")),
-                ))
-                .child(
-                    div()
-                        .id("settings-confirm-leave-meeting")
-                        .w_full()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let enabled = !this.general_settings.confirm_leave_meeting;
-                            this.general_settings.confirm_leave_meeting = enabled;
-                            this.emit_intent(SettingsIntent::GeneralSettingsChanged(
-                                GeneralSettingsChange::ConfirmLeaveMeeting(enabled),
-                            ));
-                            cx.notify();
-                        }))
-                        .child(self.settings_row(
-                            self.text(
-                                "settings.meeting.confirmLeave",
-                                "Pedir confirmação ao sair de uma reunião",
-                            ),
-                            self.text(
-                                "settings.meeting.confirmLeaveHelp",
-                                "Mostra uma confirmação antes de encerrar sua participação.",
-                            ),
-                            self.toggle_control(confirm_leave),
-                        )),
-                ),
+            div().flex().flex_col().gap(px(16.)).child(
+                div()
+                    .id("settings-confirm-leave-meeting")
+                    .w_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let enabled = !this.general_settings.confirm_leave_meeting;
+                        this.general_settings.confirm_leave_meeting = enabled;
+                        this.emit_intent(SettingsIntent::GeneralSettingsChanged(
+                            GeneralSettingsChange::ConfirmLeaveMeeting(enabled),
+                        ));
+                        cx.notify();
+                    }))
+                    .child(self.settings_row(
+                        self.text(
+                            "settings.meeting.confirmLeave",
+                            "Pedir confirmação ao sair de uma reunião",
+                        ),
+                        self.text(
+                            "settings.meeting.confirmLeaveHelp",
+                            "Mostra uma confirmação antes de encerrar sua participação.",
+                        ),
+                        self.toggle_control(confirm_leave),
+                    )),
+            ),
         );
 
         let locale_menu_open = self.locale_menu_open;
@@ -4142,22 +3608,40 @@ impl Render for SettingsPageView {
         );
 
         let always_dark_meetings = self.appearance_settings.always_dark_meetings;
-        let meeting_dark_row = self.appearance_checkbox_row(
-            "settings-always-dark-meetings",
-            self.text(
-                "settings.meeting.alwaysDark",
-                "Sempre usar o tema escuro para chamadas e reuniões",
-            ),
-            self.text(
-                "settings.meeting.alwaysDarkHelp",
-                "Aplica-se às janelas de pré-ingresso e reunião.",
-            ),
-            always_dark_meetings,
-            AppearanceSettingsChange::AlwaysDarkMeetings(!always_dark_meetings),
-            meeting_dark_focus.clone(),
-            self.highlighted_setting == Some(AppearanceSearchTarget::MeetingDark),
-            cx,
-        );
+        let meeting_dark_row = self
+            .appearance_checkbox_row(
+                "settings-always-dark-meetings",
+                self.text(
+                    "settings.meeting.alwaysDark",
+                    "Sempre usar o tema escuro para chamadas e reuniões",
+                ),
+                self.text(
+                    "settings.meeting.alwaysDarkHelp",
+                    "Aplica-se às janelas de pré-ingresso e reunião.",
+                ),
+                always_dark_meetings,
+                AppearanceSettingsChange::AlwaysDarkMeetings(!always_dark_meetings),
+                meeting_dark_focus.clone(),
+                self.highlighted_setting == Some(AppearanceSearchTarget::MeetingDark),
+                cx,
+            )
+            .into_any_element();
+        let incoming_glass_focus = self
+            .incoming_glass_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let glass = self.appearance_settings.incoming_call_glass;
+        let incoming_glass_row=self.appearance_checkbox_row(
+            "settings-incoming-call-glass",self.text("incoming.glassSetting","Efeito de vidro nas chamadas recebidas"),
+            self.text("incoming.glassSettingHelp","Usa Liquid Glass no macOS 27 ou superior. Respeita as preferências de acessibilidade do sistema."),
+            glass,AppearanceSettingsChange::IncomingCallGlass(!glass),incoming_glass_focus,false,cx,
+        ).into_any_element();
+        let meeting_dark_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(meeting_dark_row)
+            .child(incoming_glass_row);
         let theme_card = self.settings_card_with_header_control(
             "WeatherMoonRegular",
             self.text("settings.appearance.themeTitle", "Tema"),
@@ -4242,7 +3726,7 @@ impl Render for SettingsPageView {
 
         let show_labels = self.appearance_settings.app_rail_show_labels;
         let auto_collapse = self.appearance_settings.app_rail_auto_collapse;
-        let app_rail_state = SettingsSectionState::Enabled;
+        let app_rail_state = SettingsSectionState::Disabled;
         let app_rail_card = self.settings_card_with_state(
             "Apps24Regular",
             self.text("settings.appRail.title", "Barra de aplicativos"),
@@ -4378,6 +3862,11 @@ impl Render for SettingsPageView {
         )
         .mx(px(10.))
         .on_click(cx.listener(|this, _, _, cx| {
+            if this.selected_section == SettingsSection::Devices
+                && this.is_device_camera_preview_running()
+            {
+                this.emit_intent(SettingsIntent::DeviceCameraPreview(false));
+            }
             this.selected_section = SettingsSection::General;
             this.locale_menu_open = false;
             this.theme_menu_open = false;
@@ -4394,6 +3883,11 @@ impl Render for SettingsPageView {
         .mx(px(10.))
         .mt(px(5.))
         .on_click(cx.listener(|this, _, _, cx| {
+            if this.selected_section == SettingsSection::Devices
+                && this.is_device_camera_preview_running()
+            {
+                this.emit_intent(SettingsIntent::DeviceCameraPreview(false));
+            }
             this.selected_section = SettingsSection::Appearance;
             this.locale_menu_open = false;
             this.theme_menu_open = false;
@@ -4404,7 +3898,7 @@ impl Render for SettingsPageView {
             palette,
             "settings-nav-devices",
             self.text("settings.devices.title", "Dispositivos"),
-            "HeadsetRegular",
+            "Speaker2Regular",
             selected_section == SettingsSection::Devices,
         )
         .mx(px(10.))
@@ -4592,12 +4086,14 @@ impl Render for SettingsPageView {
             .relative()
             .flex()
             .items_center()
+            .justify_between()
             .px(px(26.))
             .bg(rgb(palette.header))
             .text_size(px(18.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(palette.text))
             .child(self.text("settings.devices.title", "Dispositivos"))
+            .child(self.render_devices_header_action(palette, cx))
             .child(elevated_divider(
                 theme,
                 SurfaceEdge::Bottom,
@@ -4606,7 +4102,8 @@ impl Render for SettingsPageView {
                 px(1.),
                 px(0.),
             ));
-        let devices_page_content = self.render_device_settings(cx);
+        let devices_available_width = (window_width - sidebar_width).min(1160.).max(320.);
+        let devices_page_content = self.render_device_settings(devices_available_width, cx);
 
         let (page_header, page_content): (gpui::AnyElement, gpui::AnyElement) =
             if selected_section == SettingsSection::Devices {

@@ -30,9 +30,8 @@ pub mod host {
 
 pub use superiorteams_media_application::ports::audio::AudioCheckError;
 pub use superiorteams_media_application::ports::call_audio::{
-    CallAudioError, CallAudioPort, MAX_OPUS_CALL_BYTES, NoiseSuppression, OPUS_CALL_FRAME_SAMPLES,
-    OPUS_CLOCK_HZ, VoiceCallRouteLease, VoiceCapture, VoicePacket, VoicePlayback,
-    VoiceProcessingSettings,
+    CallAudioError, CallAudioPort, MAX_OPUS_CALL_BYTES, OPUS_CALL_FRAME_SAMPLES, OPUS_CLOCK_HZ,
+    VoiceCallRouteLease, VoiceCapture, VoicePacket, VoicePlayback,
 };
 pub use superiorteams_media_application::ports::foundation::{
     AudioEndpoints, CameraAccess, MicrophoneAccess,

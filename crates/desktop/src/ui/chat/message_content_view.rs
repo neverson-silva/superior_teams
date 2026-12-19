@@ -810,6 +810,7 @@ impl MessageContentView {
                                             .child(domain),
                                     ),
                             )
+                            .cursor_pointer()
                             .on_click(
                                 cx.listener(move |this, _, _, cx| open(this, url.clone(), cx)),
                             )

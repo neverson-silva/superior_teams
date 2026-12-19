@@ -26,6 +26,10 @@ const PRESENCE_STALE_AFTER_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const PRESENCE_PRUNE_BATCH: usize = 1000;
 const CHAT_SECTIONS_METADATA_KEY: &str = "chat_sections_snapshot";
 const CURRENT_USER_METADATA_KEY: &str = "current_user_id";
+const RICH_MEDIA_RECENT_EMOJI_KEY: &str = "rich_media_recent_emojis_v1";
+const RICH_MEDIA_RECENT_EMOJI_LIMIT: usize = 48;
+const RICH_MEDIA_RECENT_STICKER_KEY: &str = "rich_media_recent_stickers_v1";
+const RICH_MEDIA_RECENT_STICKER_LIMIT: usize = 24;
 const ACCOUNT_CLEAR_PROGRESS_KEY: &[u8] = b"account_clear_progress_v1";
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -235,6 +239,137 @@ impl RocksDatabase {
                 store.put(txn, "metadata", key.as_bytes(), &encoded)?;
             }
             Ok(((), changed))
+        })
+        .await
+    }
+
+    /// Recent emoji history lives in the account-bound RocksDB store and is
+    /// removed by the existing account-data clear operation.
+    pub(crate) async fn recent_rich_media_emojis(
+        &self,
+        account_id: String,
+    ) -> Result<Vec<String>, AppError> {
+        self.read_named(move |txn: &ReadTransaction<'_>, store: &LocalStore| {
+            if account_id.trim().is_empty()
+                || metadata_in_read(txn, store, CURRENT_USER_METADATA_KEY)?.as_deref()
+                    != Some(account_id.as_str())
+            {
+                return Ok(Vec::new());
+            }
+            let Some(encoded) =
+                store.get(txn, "metadata", RICH_MEDIA_RECENT_EMOJI_KEY.as_bytes())?
+            else {
+                return Ok(Vec::new());
+            };
+            decode_record::<Vec<String>>(encoded).map(normalize_recent_emojis)
+        })
+        .await
+    }
+
+    pub(crate) async fn remember_rich_media_emoji(
+        &self,
+        account_id: String,
+        glyph: String,
+    ) -> Result<Vec<String>, AppError> {
+        if account_id.trim().is_empty() || glyph.len() > 64 || emojis::get(&glyph).is_none() {
+            return Err(AppError::new(
+                "rich_media_emoji_invalid",
+                "O emoji escolhido não é válido.",
+            ));
+        }
+        self.write_named(move |txn: &mut WriteTransaction<'_>, store: &LocalStore| {
+            if metadata_in_write(txn, store, CURRENT_USER_METADATA_KEY)?.as_deref()
+                != Some(account_id.as_str())
+            {
+                return Err(StoreError::Rejected {
+                    code: "local_store_account_unverified".to_owned(),
+                    message: "O histórico de emojis exige uma conta autenticada.".to_owned(),
+                });
+            }
+            let key = RICH_MEDIA_RECENT_EMOJI_KEY.as_bytes();
+            let mut recent = store
+                .get_for_update(txn, "metadata", key)?
+                .map(decode_record::<Vec<String>>)
+                .transpose()?
+                .unwrap_or_default();
+            recent = normalize_recent_emojis(recent);
+            recent.retain(|item| item != &glyph);
+            recent.insert(0, glyph.clone());
+            recent.truncate(RICH_MEDIA_RECENT_EMOJI_LIMIT);
+            let encoded = encode_record(&recent)?;
+            let changed = store
+                .get_for_update(txn, "metadata", key)?
+                .is_none_or(|previous| previous != encoded.as_slice());
+            if changed {
+                store.put(txn, "metadata", key, &encoded)?;
+            }
+            Ok((recent, changed))
+        })
+        .await
+    }
+
+    pub(crate) async fn recent_rich_media_stickers(
+        &self,
+        account_id: String,
+    ) -> Result<Vec<String>, AppError> {
+        self.read_named(move |txn: &ReadTransaction<'_>, store: &LocalStore| {
+            if account_id.trim().is_empty()
+                || metadata_in_read(txn, store, CURRENT_USER_METADATA_KEY)?.as_deref()
+                    != Some(account_id.as_str())
+            {
+                return Ok(Vec::new());
+            }
+            let Some(encoded) =
+                store.get(txn, "metadata", RICH_MEDIA_RECENT_STICKER_KEY.as_bytes())?
+            else {
+                return Ok(Vec::new());
+            };
+            decode_record::<Vec<String>>(encoded).map(normalize_recent_sticker_ids)
+        })
+        .await
+    }
+
+    pub(crate) async fn remember_rich_media_sticker(
+        &self,
+        account_id: String,
+        sticker_id: String,
+    ) -> Result<Vec<String>, AppError> {
+        if account_id.trim().is_empty()
+            || sticker_id.len() > 128
+            || crate::domain::sticker_catalog::find(&sticker_id).is_none()
+        {
+            return Err(AppError::new(
+                "rich_media_sticker_invalid",
+                "A figurinha escolhida não é válida.",
+            ));
+        }
+        self.write_named(move |txn: &mut WriteTransaction<'_>, store: &LocalStore| {
+            if metadata_in_write(txn, store, CURRENT_USER_METADATA_KEY)?.as_deref()
+                != Some(account_id.as_str())
+            {
+                return Err(StoreError::Rejected {
+                    code: "local_store_account_unverified".to_owned(),
+                    message: "O histórico de figurinhas exige uma conta autenticada.".to_owned(),
+                });
+            }
+            let key = RICH_MEDIA_RECENT_STICKER_KEY.as_bytes();
+            let mut recent = store
+                .get_for_update(txn, "metadata", key)?
+                .map(decode_record::<Vec<String>>)
+                .transpose()?
+                .unwrap_or_default();
+            recent = normalize_recent_sticker_ids(recent);
+            recent.retain(|item| item != &sticker_id);
+            recent.insert(0, sticker_id.clone());
+            recent.truncate(RICH_MEDIA_RECENT_STICKER_LIMIT);
+            let encoded = encode_record(&recent)?;
+            let changed = store
+                .get_for_update(txn, "metadata", key)?
+                .is_none_or(|previous| previous != encoded.as_slice());
+            if changed {
+                store.put(txn, "metadata", key, &encoded)?;
+            }
+            Ok((recent, changed))
         })
         .await
     }
@@ -522,6 +657,39 @@ impl RocksDatabase {
     ) -> Result<(), AppError> {
         self.save_presence(snapshots).await
     }
+}
+
+fn normalize_recent_emojis(recent: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> =
+        Vec::with_capacity(recent.len().min(RICH_MEDIA_RECENT_EMOJI_LIMIT));
+    for glyph in recent {
+        if glyph.len() <= 64
+            && emojis::get(&glyph).is_some()
+            && !normalized.iter().any(|item| item == &glyph)
+        {
+            normalized.push(glyph);
+        }
+        if normalized.len() == RICH_MEDIA_RECENT_EMOJI_LIMIT {
+            break;
+        }
+    }
+    normalized
+}
+
+fn normalize_recent_sticker_ids(recent: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(recent.len().min(RICH_MEDIA_RECENT_STICKER_LIMIT));
+    for sticker_id in recent {
+        if sticker_id.len() <= 128
+            && crate::domain::sticker_catalog::find(&sticker_id).is_some()
+            && !normalized.iter().any(|item| item == &sticker_id)
+        {
+            normalized.push(sticker_id);
+        }
+        if normalized.len() == RICH_MEDIA_RECENT_STICKER_LIMIT {
+            break;
+        }
+    }
+    normalized
 }
 
 fn publish_revision(revision: &tokio::sync::watch::Sender<u64>) {
@@ -1055,6 +1223,76 @@ mod tests {
         assert_eq!(remaining_profiles, 0);
         assert!(!progress);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(path);
+    }
+    #[tokio::test]
+    async fn rich_media_recent_emojis_are_bound_to_the_current_account() {
+        let path = std::env::temp_dir().join(format!(
+            "superior-rocks-rich-media-recents-{}.rocksdb",
+            uuid::Uuid::new_v4()
+        ));
+        let database = RocksDatabase::open(&path).await.expect("open test store");
+        let account_id = "rich-media-account-a".to_owned();
+        database
+            .prepare_startup_account(account_id.clone(), None)
+            .await
+            .expect("bind test account");
+        let recent = database
+            .remember_rich_media_emoji(account_id.clone(), "👍".to_owned())
+            .await
+            .expect("save selected emoji");
+        assert_eq!(recent, vec!["👍"]);
+        let wrong_account = database
+            .recent_rich_media_emojis("rich-media-account-b".to_owned())
+            .await
+            .expect("read must return no other account data");
+        assert!(wrong_account.is_empty());
+        let expected = database
+            .recent_rich_media_emojis(account_id.clone())
+            .await
+            .expect("read current account history");
+        assert_eq!(expected, vec!["👍"]);
+        assert!(
+            database
+                .remember_rich_media_emoji("rich-media-account-b".to_owned(), "❤️".to_owned())
+                .await
+                .is_err()
+        );
+        drop(database);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn rich_media_recent_stickers_are_bound_to_the_current_account() {
+        let path = std::env::temp_dir().join(format!(
+            "superior-rocks-rich-media-stickers-{}.rocksdb",
+            uuid::Uuid::new_v4()
+        ));
+        let database = RocksDatabase::open(&path).await.expect("open test store");
+        let account_id = "rich-media-sticker-account-a".to_owned();
+        database
+            .prepare_startup_account(account_id.clone(), None)
+            .await
+            .expect("bind test account");
+        let recent = database
+            .remember_rich_media_sticker(account_id.clone(), "Clippy_HelloThere".to_owned())
+            .await
+            .expect("save selected sticker");
+        assert_eq!(recent, vec!["Clippy_HelloThere"]);
+        assert!(
+            database
+                .recent_rich_media_stickers("rich-media-sticker-account-b".to_owned())
+                .await
+                .expect("read other account history")
+                .is_empty()
+        );
+        assert!(
+            database
+                .remember_rich_media_sticker(account_id, "unknown-sticker".to_owned())
+                .await
+                .is_err()
+        );
+        drop(database);
         let _ = std::fs::remove_dir_all(path);
     }
 }

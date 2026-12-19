@@ -142,9 +142,24 @@ https://github.com/webrtc-rs/webrtc
 
 Na versão selecionada, ela oferece a interface assíncrona `PeerConnection`, um driver de rede em background, ICE/TURN e tracks locais/remotas sobre o core Sans-I/O.
 
-#### Referência para o primeiro porte
+#### Transporte ativo
 
-GPUI fixa `webrtc` 0.21.3 com runtime Tokio. O adaptador de reunião conserva os contratos específicos do Teams: credenciais TURN temporárias, coleta ICE antes do envio da oferta, transformação SDP, callbacks e ciclos de vida de tracks. O `webrtc` dirige sockets, timers, RTP/RTCP, canais de dados e TURN; o GPUI não implementa esse transporte manualmente. A dependência direta de `rtc` permanece apenas para tipos de amostra e configuração de codec que a API pública do `webrtc` ainda não reexporta. [Manifesto GPUI](../Cargo.toml) · [rtc](https://docs.rs/rtc/) · [webrtc](https://docs.rs/webrtc/)
+O desktop usa `webrtc` 0.21.4 com o runtime Tokio. Cada perna da reunião
+possui um `PeerConnection` que controla sockets de mídia, timers, ICE,
+TURN, DTLS, SRTP, RTP/RTCP e canais de dados. A aplicação conserva o
+contrato do Teams para descoberta de relay, tradução SDP, callbacks,
+seleção de fontes e controle de mídia. O Native Media Engine captura,
+codifica, decodifica e reproduz mídia.
+
+A saída de mídia codificada usa `TrackLocalStaticSample`. Na recepção, a
+cadeia do driver inclui o interceptor de vídeo com prazos pelo relógio
+local. O desktop continua montando unidades de acesso H.264 para o decoder
+nativo. O desktop não depende nem importa `rtc`; o patch local mínimo em
+`patches/webrtc` reexporta pela API assíncrona os tipos de configuração
+necessários que o WebRTC.rs 0.21.4 não expõe. O núcleo continua sendo
+dependência interna do WebRTC.rs.
+
+[Auditoria da migração](../../../docs/diagnostics/webrtc-migration.md)
 
 ### 3.3. Qual utilizar?
 
@@ -467,7 +482,7 @@ flowchart TD
         VIDEO_PROCESSING --> VIDEO_CODEC["H.264 nativo ou OpenH264"]
         AUDIO_PROCESSING --> AUDIO_CODEC["libopus via opus"]
 
-        VIDEO_CODEC <--> RTC["rtc / webrtc-rs"]
+        VIDEO_CODEC <--> RTC["WebRTC.rs"]
         AUDIO_CODEC <--> RTC
     end
 
@@ -650,7 +665,7 @@ flowchart LR
     VIDEO_SINK --> VIDEO_PIPELINE["Video Pipeline"]
     AUDIO_SOURCE --> AUDIO_PIPELINE["Audio Pipeline"]
 
-    VIDEO_PIPELINE --> RTC["rtc"]
+    VIDEO_PIPELINE --> RTC["WebRTC.rs"]
     AUDIO_PIPELINE --> RTC
 ```
 
@@ -832,7 +847,7 @@ flowchart TD
 
     PROCESSED --> ENCODER["Encoder Opus (libopus via opus)"]
 
-    ENCODER --> RTC["rtc"]
+    ENCODER --> RTC["WebRTC.rs"]
 
     RTC --> SERVER["Remote Server / SFU"]
 ```
@@ -860,7 +875,7 @@ acordo com o codec e o protocolo.
 flowchart TD
     SERVER["Remote Server / SFU"]
 
-    SERVER --> RTC["rtc"]
+    SERVER --> RTC["WebRTC.rs"]
 
     RTC --> RTP["RTP Audio Packets"]
 
@@ -1164,10 +1179,17 @@ flowchart TD
     DECODER3 --> SINK3["Entrega de frames por handle C"]
     DECODER4 --> SINK4["Entrega de frames por handle Screen"]
 
-    SINK1 --> GRID["Grid de participantes GPUI"]
-    SINK2 --> GRID
-    SINK3 --> GRID
-    SINK4 --> GRID
+    SINK1 --> VIDEO["Superfícies de vídeo GPUI"]
+    SINK2 --> VIDEO
+    SINK3 --> VIDEO
+    SINK4 --> VIDEO
+
+    STATE["Estado da reunião + viewport lógico"] --> SOLVER["Meeting Layout Engine puro"]
+    SOLVER --> GALLERY["Gallery Layout"]
+    SOLVER --> PRESENTATION["Presentation Layout"]
+    GALLERY --> STAGE["Meeting Stage GPUI"]
+    PRESENTATION --> STAGE
+    VIDEO --> STAGE
 ```
 
 ### 20.1. Gerenciamento de tracks
@@ -1198,6 +1220,32 @@ Tipos de tracks:
 - Tracks adicionais suportadas pelo protocolo remoto.
 
 ### 20.2. Otimização do grid de participantes
+
+O `MeetingLayoutEngine` em `ui/meeting/meeting_layout_engine.rs` calcula
+bounds em pontos lógicos sem depender de GPUI, WebRTC ou do pipeline de mídia.
+`MeetingLive` fornece o espaço do stage depois da title bar, toolbar, painel de
+participantes e painel flutuante atualmente aberto. A resolução física do
+monitor e a resolução da câmera não são entradas do solver.
+
+No modo Gallery, o solver avalia candidatos de colunas e linhas, desconta
+padding e gaps e escolhe a maior área uniforme que respeita proporções entre
+4:3 e 16:9 e tiles mínimos de 160 × 90 pontos. A proporção preferencial é
+16:9. Cada linha incompleta e o grupo inteiro são centralizados. Em viewports
+pequenos, os participantes que não cabem são contabilizados no controle `+N`,
+que abre o painel de participantes. O estágio de dois participantes mantém a
+composição PiP já existente.
+
+No Presentation Layout, o conteúdo compartilhado usa `Contain`. A faixa
+horizontal usa proporção adaptativa próxima de 1,55 e scroll horizontal; em
+viewports estreitos ou retrato, ela substitui a rail lateral. Na rail, o
+conteúdo compartilhado conserva a área principal e thumbnails podem rolar
+verticalmente. Ambos os modos recebem bounds do mesmo solver.
+
+O resultado é memorizado pela geometria do viewport, modo e quantidade
+visível. Atualizações de frames, fala e mute não mudam essa chave. Tiles usam o
+ID do participante; alternar a câmera troca somente vídeo/avatar no tile. A
+preferência “vídeos primeiro” captura a prioridade ao ser ativada e não move
+participantes a cada atualização de câmera.
 
 A aplicação deve evitar processar todos os vídeos com a mesma
 resolução e prioridade indiscriminadamente.
@@ -1381,7 +1429,7 @@ flowchart TD
 
     SIGNALING <--> TEAMS["Microsoft Teams Services"]
 
-    TRACKS <--> RTC["rtc / webrtc-rs"]
+    TRACKS <--> RTC["WebRTC.rs"]
 
     RTC <--> MEDIA_SERVER["Remote Media Infrastructure"]
 
@@ -2492,7 +2540,7 @@ flowchart TD
     MIC --> AUDIO
 
     subgraph RTC["WebRTC Protocol Stack"]
-        WEBRTC["rtc / webrtc-rs"]
+        WEBRTC["WebRTC.rs"]
         ICE["ICE / STUN / TURN"]
         SECURE["DTLS / SRTP"]
         RTP["RTP / RTCP"]
@@ -2983,7 +3031,7 @@ flowchart TD
     VIDEO <--> CODECS["H.264 nativo ou OpenH264"]
     AUDIO <--> OPUS["libopus via opus"]
 
-    CODECS <--> RTC["rtc / webrtc-rs"]
+    CODECS <--> RTC["WebRTC.rs"]
     OPUS <--> RTC
 
     RTC <--> SERVER["Remote Media Infrastructure"]

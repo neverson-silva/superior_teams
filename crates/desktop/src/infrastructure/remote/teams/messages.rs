@@ -1,21 +1,17 @@
 use super::*;
+use crate::domain::rich_media::{
+    AnimatedGif, MediaDimensions, RichMediaKind, RichMediaProvider, RichMediaSearchResults, Sticker,
+};
 use crate::startup_trace::TraceHttpRequest as _;
 use serde_json::json;
 
-#[derive(Clone, Debug)]
-pub(crate) struct ComposerGif {
-    pub(crate) title: String,
-    pub(crate) url: String,
-    pub(crate) preview_url: String,
-}
-
 impl StartupData {
-    pub(crate) async fn search_composer_gifs(
+    pub(crate) async fn search_composer_media(
         &self,
         query: &str,
         language: &str,
-        stickers: bool,
-    ) -> Result<Vec<ComposerGif>, AppError> {
+        kind: RichMediaKind,
+    ) -> Result<RichMediaSearchResults, AppError> {
         let query = query.trim();
         let language = language.trim().to_ascii_lowercase();
         if query.len() > 128
@@ -55,11 +51,7 @@ impl StartupData {
         let url = format!(
             "https://teams.cloud.microsoft/api/mt/{region}/beta/commands/com.microsoft.teamspace.inputextension.giphy/execute?version=1.0"
         );
-        let service_query = if stickers {
-            format!("sticker {query}").trim().to_owned()
-        } else {
-            query.to_owned()
-        };
+        let service_query = teams_giphy_query(query, kind);
         let payload = json!([
             {"name": "query", "value": service_query},
             {"name": "rating", "value": "g"},
@@ -67,60 +59,7 @@ impl StartupData {
             {"name": "lang", "value": language},
         ]);
         let result = self.post_composer_gif_search(&url, payload).await?;
-        let rows = result
-            .pointer("/result/0/result")
-            .and_then(Value::as_array)
-            .or_else(|| result.pointer("/result/result").and_then(Value::as_array))
-            .or_else(|| result.get("result").and_then(Value::as_array));
-        let Some(rows) = rows else {
-            return Ok(Vec::new());
-        };
-        let gifs = rows
-            .iter()
-            .filter_map(|row| {
-                let compose_value = row.get("composeValue").and_then(Value::as_str);
-                let empty_field_values = Value::Null;
-                let field_values = row.get("fieldValues").unwrap_or(&empty_field_values);
-                let url = compose_value.and_then(first_giphy_url).or_else(|| {
-                    first_named_giphy_url(
-                        field_values,
-                        &[
-                            "gifUrl",
-                            "contentUrl",
-                            "imageUrl",
-                            "url",
-                            "imageFW",
-                            "previewImageFW",
-                        ],
-                    )
-                })?;
-                let preview_url = first_named_giphy_url(
-                    field_values,
-                    &[
-                        "previewImageFW",
-                        "previewImageUrl",
-                        "thumbnailUrl",
-                        "imageFW",
-                    ],
-                )
-                .unwrap_or_else(|| url.clone());
-                Some(ComposerGif {
-                    title: row
-                        .get("title")
-                        .or_else(|| field_values.get("title"))
-                        .and_then(Value::as_str)
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or("GIF")
-                        .chars()
-                        .take(120)
-                        .collect(),
-                    url,
-                    preview_url,
-                })
-            })
-            .take(27)
-            .collect();
-        Ok(gifs)
+        parse_composer_media(&result, kind)
     }
 
     async fn post_composer_gif_search(&self, url: &str, payload: Value) -> Result<Value, AppError> {
@@ -157,7 +96,6 @@ impl StartupData {
                 .map_err(|_| AppError::new("connection_lost", "Não foi possível buscar GIFs."))?;
         }
         let status = response.status();
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
         if status == reqwest::StatusCode::FORBIDDEN {
             self.auth.note_unrecovered_auth_status(status);
             return Err(AppError::new(
@@ -176,10 +114,16 @@ impl StartupData {
                 format!("Não foi possível buscar GIFs: HTTP {}.", status.as_u16()),
             ));
         }
+        let body = response.json::<Value>().await.map_err(|_| {
+            AppError::new(
+                "composer_media_response_invalid",
+                "O serviço de mídia retornou uma resposta inválida.",
+            )
+        })?;
         if body.get("error").is_some_and(|error| !error.is_null()) {
             return Err(AppError::new(
-                "composer_gif_search_failed",
-                "O serviço não retornou resultados de GIF.",
+                "composer_media_search_failed",
+                "O serviço de mídia não concluiu a pesquisa.",
             ));
         }
         Ok(body)
@@ -386,11 +330,22 @@ impl StartupData {
         let mut total_bytes = 0usize;
         for block in blocks {
             match block {
-                OutgoingBlock::Text { text, mentions } => {
+                OutgoingBlock::Text {
+                    text,
+                    mentions,
+                    custom_emojis,
+                    format_markdown,
+                } => {
                     if !mentions.is_empty() {
                         return Err(AppError::new(
                             "message_mention_file_unsupported",
                             "Envie menções e arquivos em mensagens separadas.",
+                        ));
+                    }
+                    if !custom_emojis.is_empty() {
+                        return Err(AppError::new(
+                            "message_custom_emoji_file_unsupported",
+                            "Envie emojis personalizados e arquivos em mensagens separadas.",
                         ));
                     }
                     if text.trim().is_empty() {
@@ -398,7 +353,11 @@ impl StartupData {
                     }
                     total_bytes = total_bytes.saturating_add(text.len());
                     body_parts.push(text.clone());
-                    let parsed = crate::domain::message_content::compose_markdown_blocks(&text);
+                    let parsed = if format_markdown {
+                        crate::domain::message_content::compose_markdown_blocks(&text)
+                    } else {
+                        crate::domain::message_content::compose_plain_blocks(&text)
+                    };
                     html.push_str(&render_compose_blocks_html(&parsed));
                     domain_blocks.extend(parsed);
                 }
@@ -737,7 +696,12 @@ impl StartupData {
         let mut total_bytes = 0usize;
         for block in blocks {
             match block {
-                OutgoingBlock::Text { text, mentions } => {
+                OutgoingBlock::Text {
+                    text,
+                    mentions,
+                    custom_emojis,
+                    format_markdown,
+                } => {
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -746,21 +710,33 @@ impl StartupData {
                         plain.push('\n');
                     }
                     plain.push_str(&text);
+                    let custom_emoji_map = prepare_outgoing_custom_emojis(
+                        &text,
+                        custom_emojis,
+                        &mut hosted_contents,
+                        &mut total_bytes,
+                    )?;
+                    let parsed = if format_markdown {
+                        crate::domain::message_content::compose_markdown_blocks(&text)
+                    } else {
+                        crate::domain::message_content::compose_plain_blocks(&text)
+                    };
+                    let parsed = replace_custom_emoji_blocks(parsed, &custom_emoji_map);
                     if mentions.is_empty() {
-                        let parsed = crate::domain::message_content::compose_markdown_blocks(&text);
                         html.push_str(&render_compose_blocks_html(&parsed));
                         domain_blocks.extend(parsed);
                     } else {
-                        html.push_str("<p>");
                         let rendered = render_outgoing_mentions(
                             &text,
                             mentions,
                             &mention_members,
                             &mut graph_mentions,
                         )?;
-                        html.push_str(&rendered.replace('\n', "<br>"));
-                        html.push_str("</p>");
-                        domain_blocks.push(MessageBlock::Text { text });
+                        html.push_str(&render_custom_emoji_tokens_in_html(
+                            &rendered.replace('\n', "<br>"),
+                            &custom_emoji_map,
+                        ));
+                        domain_blocks.extend(parsed);
                     }
                 }
                 OutgoingBlock::Code { language, code } => {
@@ -834,6 +810,7 @@ impl StartupData {
                         width: None,
                         height: None,
                         inline_emoji: false,
+                        custom_emoji: None,
                     });
                 }
                 OutgoingBlock::File { .. } => {
@@ -978,13 +955,202 @@ impl StartupData {
     }
 }
 
-fn first_named_giphy_url(value: &Value, names: &[&str]) -> Option<String> {
-    names.iter().find_map(|name| {
-        value
-            .get(*name)
-            .and_then(Value::as_str)
+fn teams_giphy_query(query: &str, kind: RichMediaKind) -> String {
+    let query = query.trim();
+    match kind {
+        RichMediaKind::Gif => query.to_owned(),
+        RichMediaKind::Sticker if query.is_empty() => "sticker".to_owned(),
+        RichMediaKind::Sticker
+            if query.eq_ignore_ascii_case("sticker")
+                || query
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sticker ")) =>
+        {
+            query.to_owned()
+        }
+        RichMediaKind::Sticker => format!("sticker {query}"),
+    }
+}
+
+fn parse_composer_media(
+    body: &Value,
+    kind: RichMediaKind,
+) -> Result<RichMediaSearchResults, AppError> {
+    let rows = body
+        .pointer("/result/0/result")
+        .and_then(Value::as_array)
+        .or_else(|| body.pointer("/result/result").and_then(Value::as_array))
+        .or_else(|| body.get("result").and_then(Value::as_array))
+        .ok_or_else(|| {
+            AppError::new(
+                "composer_media_response_invalid",
+                "O serviço de mídia retornou um formato inesperado.",
+            )
+        })?;
+    if rows.is_empty() {
+        return Ok(match kind {
+            RichMediaKind::Gif => RichMediaSearchResults::Gifs(Vec::new()),
+            RichMediaKind::Sticker => RichMediaSearchResults::Stickers(Vec::new()),
+        });
+    }
+
+    match kind {
+        RichMediaKind::Gif => {
+            let gifs = rows
+                .iter()
+                .filter_map(|row| parse_teams_giphy_item(row, kind))
+                .map(ParsedTeamsGiphyItem::into_gif)
+                .take(12)
+                .collect::<Vec<_>>();
+            if gifs.is_empty() {
+                return Err(media_result_parse_error());
+            }
+            Ok(RichMediaSearchResults::Gifs(gifs))
+        }
+        RichMediaKind::Sticker => {
+            let stickers = rows
+                .iter()
+                .filter_map(|row| parse_teams_giphy_item(row, kind))
+                .map(ParsedTeamsGiphyItem::into_sticker)
+                .take(12)
+                .collect::<Vec<_>>();
+            if stickers.is_empty() {
+                return Err(media_result_parse_error());
+            }
+            Ok(RichMediaSearchResults::Stickers(stickers))
+        }
+    }
+}
+
+fn parse_teams_giphy_item(row: &Value, kind: RichMediaKind) -> Option<ParsedTeamsGiphyItem> {
+    let media_url = row
+        .get("composeValue")
+        .and_then(Value::as_str)
+        .and_then(first_giphy_url)
+        .or_else(|| {
+            [
+                "composeValue",
+                "gifUrl",
+                "contentUrl",
+                "imageUrl",
+                "url",
+                "imageFW",
+            ]
+            .iter()
+            .find_map(|name| giphy_field(row, name).and_then(Value::as_str))
             .and_then(first_giphy_url)
+        })?;
+    let preview_url = [
+        "previewImageFW",
+        "previewImageUrl",
+        "thumbnailUrl",
+        "imageFW",
+    ]
+    .iter()
+    .find_map(|name| giphy_field(row, name).and_then(Value::as_str))
+    .and_then(first_giphy_url)
+    .unwrap_or_else(|| media_url.clone());
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| giphy_field(row, "title").and_then(Value::as_str))
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(match kind {
+            RichMediaKind::Gif => "GIF",
+            RichMediaKind::Sticker => "Figurinha",
+        })
+        .chars()
+        .take(120)
+        .collect();
+    let provider_id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| giphy_field(row, "id").and_then(Value::as_str))
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| id.chars().take(128).collect());
+    let dimensions = giphy_dimensions(row);
+    Some(ParsedTeamsGiphyItem {
+        provider: RichMediaProvider::TeamsGiphyExtension,
+        provider_id,
+        title,
+        media_url,
+        preview_url,
+        dimensions,
     })
+}
+
+struct ParsedTeamsGiphyItem {
+    provider: RichMediaProvider,
+    provider_id: Option<String>,
+    title: String,
+    media_url: String,
+    preview_url: String,
+    dimensions: Option<MediaDimensions>,
+}
+
+impl ParsedTeamsGiphyItem {
+    fn into_gif(self) -> AnimatedGif {
+        AnimatedGif {
+            provider: self.provider,
+            provider_id: self.provider_id,
+            title: self.title,
+            media_url: self.media_url,
+            preview_url: self.preview_url,
+            dimensions: self.dimensions,
+        }
+    }
+
+    fn into_sticker(self) -> Sticker {
+        Sticker {
+            provider: self.provider,
+            provider_id: self.provider_id,
+            title: self.title,
+            media_url: self.media_url,
+            preview_url: self.preview_url,
+            dimensions: self.dimensions,
+        }
+    }
+}
+
+fn giphy_field<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
+    let fields = row.get("fieldValues")?;
+    if let Some(object) = fields.as_object() {
+        return object
+            .iter()
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value));
+    }
+    fields.as_array()?.iter().find_map(|field| {
+        let field_name = field.get("fieldName").and_then(Value::as_str)?;
+        field_name
+            .eq_ignore_ascii_case(name)
+            .then(|| field.get("fieldValue"))
+            .flatten()
+    })
+}
+
+fn giphy_dimensions(row: &Value) -> Option<MediaDimensions> {
+    let dimension = |name: &str| {
+        row.get(name)
+            .or_else(|| giphy_field(row, name))
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.parse::<u64>().ok())
+            })
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+    };
+    Some(MediaDimensions {
+        width: dimension("width")?,
+        height: dimension("height")?,
+    })
+}
+
+fn media_result_parse_error() -> AppError {
+    AppError::new(
+        "composer_media_response_invalid",
+        "O serviço de mídia retornou resultados sem uma mídia válida.",
+    )
 }
 
 fn first_giphy_url(value: &str) -> Option<String> {
@@ -1003,6 +1169,7 @@ fn first_giphy_url(value: &str) -> Option<String> {
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.port().is_some()
         || !parsed.host_str().is_some_and(|host| {
             host.eq_ignore_ascii_case("giphy.com")
                 || host.to_ascii_lowercase().ends_with(".giphy.com")
@@ -1027,6 +1194,190 @@ pub(super) fn escape_graph_html(text: &str) -> String {
     })
 }
 
+#[derive(Clone)]
+struct PreparedCustomEmoji {
+    reference: crate::domain::message_content::CustomEmojiReference,
+    hosted_content_id: String,
+    token: String,
+}
+
+fn prepare_outgoing_custom_emojis(
+    text: &str,
+    emojis: Vec<crate::domain::message_content::OutgoingCustomEmoji>,
+    hosted_contents: &mut Vec<Value>,
+    total_bytes: &mut usize,
+) -> Result<HashMap<String, PreparedCustomEmoji>, AppError> {
+    use base64::Engine as _;
+
+    let mut prepared = HashMap::new();
+    let mut seen_ids = HashSet::new();
+    for emoji in emojis.into_iter().take(32) {
+        let id = emoji.id.trim();
+        let display_name = emoji.display_name.trim();
+        let token = format!(":{display_name}:");
+        if !crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_id(id)
+            || !crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_name(display_name)
+            || !text.contains(&token)
+            || !seen_ids.insert(id.to_owned())
+        {
+            continue;
+        }
+        let content_type = emoji.content_type.trim().to_ascii_lowercase();
+        if !matches!(content_type.as_str(), "image/png" | "image/gif") {
+            return Err(AppError::new(
+                "organization_custom_emoji_response_invalid",
+                "O Graph retornou um emoji personalizado inválido.",
+            ));
+        }
+        let bytes = BASE64
+            .decode(emoji.content_base64.as_bytes())
+            .map_err(|_| {
+                AppError::new(
+                    "organization_custom_emoji_response_invalid",
+                    "O emoji personalizado não pôde ser decodificado.",
+                )
+            })?;
+        if bytes.is_empty()
+            || bytes.len() > 1024 * 1024
+            || !crate::infrastructure::remote::teams::organization_custom_emojis::matches_custom_emoji_signature(
+                &content_type,
+                &bytes,
+            )
+        {
+            return Err(AppError::new(
+                "organization_custom_emoji_response_invalid",
+                "O emoji personalizado possui um formato inválido.",
+            ));
+        }
+        *total_bytes = total_bytes.saturating_add(bytes.len());
+        if *total_bytes > 8 * 1024 * 1024 {
+            return Err(AppError::new(
+                "message_content_invalid",
+                "A mensagem está vazia ou excede o limite de 8 MB.",
+            ));
+        }
+        let hosted_content_id = (hosted_contents.len() + 1).to_string();
+        hosted_contents.push(json!({
+            "@microsoft.graph.temporaryId": hosted_content_id,
+            "contentBytes": BASE64.encode(&bytes),
+            "contentType": content_type,
+        }));
+        prepared.insert(
+            token.clone(),
+            PreparedCustomEmoji {
+                reference: crate::domain::message_content::CustomEmojiReference {
+                    id: id.to_owned(),
+                    display_name: display_name.to_owned(),
+                },
+                hosted_content_id,
+                token,
+            },
+        );
+    }
+    Ok(prepared)
+}
+
+fn custom_emoji_tag(emoji: &PreparedCustomEmoji) -> String {
+    format!(
+        "<customemoji id=\"{}\" alt=\"{}\" source=\"../hostedContents/{}/$value\"></customemoji>",
+        escape_graph_html(&emoji.reference.id),
+        escape_graph_html(&emoji.reference.display_name),
+        escape_graph_html(&emoji.hosted_content_id),
+    )
+}
+
+fn render_custom_emoji_tokens_in_html(
+    html: &str,
+    emojis: &HashMap<String, PreparedCustomEmoji>,
+) -> String {
+    emojis.iter().fold(html.to_owned(), |html, (token, emoji)| {
+        html.replace(token, &custom_emoji_tag(emoji))
+    })
+}
+
+fn replace_custom_emoji_blocks(
+    blocks: Vec<MessageBlock>,
+    emojis: &HashMap<String, PreparedCustomEmoji>,
+) -> Vec<MessageBlock> {
+    let mut replaced = Vec::new();
+    for block in blocks {
+        match block {
+            MessageBlock::Text { text } => {
+                replaced.extend(replace_custom_emoji_in_text(&text, None, emojis));
+            }
+            MessageBlock::StyledText { text, style } => {
+                replaced.extend(replace_custom_emoji_in_text(&text, Some(style), emojis));
+            }
+            MessageBlock::BlockQuote { blocks } => {
+                replaced.push(MessageBlock::BlockQuote {
+                    blocks: replace_custom_emoji_blocks(blocks, emojis),
+                });
+            }
+            block => replaced.push(block),
+        }
+    }
+    replaced
+}
+
+fn replace_custom_emoji_in_text(
+    text: &str,
+    style: Option<crate::domain::message_content::MessageTextStyle>,
+    emojis: &HashMap<String, PreparedCustomEmoji>,
+) -> Vec<MessageBlock> {
+    let mut output = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let next = emojis
+            .values()
+            .filter_map(|emoji| {
+                text[cursor..]
+                    .find(&emoji.token)
+                    .map(|offset| (cursor + offset, emoji))
+            })
+            .min_by_key(|(position, _)| *position);
+        let Some((start, emoji)) = next else {
+            push_compose_text_block(&mut output, &text[cursor..], style.as_ref());
+            break;
+        };
+        push_compose_text_block(&mut output, &text[cursor..start], style.as_ref());
+        output.push(MessageBlock::Image {
+            source: ImageSource::Hosted {
+                id: emoji.hosted_content_id.clone(),
+            },
+            alt: emoji.token.clone(),
+            width: None,
+            height: None,
+            inline_emoji: true,
+            custom_emoji: Some(emoji.reference.clone()),
+        });
+        cursor = start + emoji.token.len();
+    }
+    if text.is_empty() {
+        push_compose_text_block(&mut output, text, style.as_ref());
+    }
+    output
+}
+
+fn push_compose_text_block(
+    output: &mut Vec<MessageBlock>,
+    text: &str,
+    style: Option<&crate::domain::message_content::MessageTextStyle>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(style) = style {
+        output.push(MessageBlock::StyledText {
+            text: text.to_owned(),
+            style: style.clone(),
+        });
+    } else {
+        output.push(MessageBlock::Text {
+            text: text.to_owned(),
+        });
+    }
+}
+
 fn render_compose_blocks_html(blocks: &[MessageBlock]) -> String {
     let mut output = String::new();
     let mut inline = String::new();
@@ -1044,7 +1395,15 @@ fn render_compose_blocks_html(blocks: &[MessageBlock]) -> String {
                 inline.push_str(&escape_graph_html(text).replace('\n', "<br>"));
             }
             MessageBlock::StyledText { text, style } => {
-                inline.push_str(&render_compose_styled_text(text, style));
+                if let Some(level) = style.heading_level {
+                    flush_inline(&mut output, &mut inline);
+                    let level = level.clamp(1, 6);
+                    output.push_str(&format!("<h{level}>"));
+                    output.push_str(&escape_graph_html(text));
+                    output.push_str(&format!("</h{level}>"));
+                } else {
+                    inline.push_str(&render_compose_styled_text(text, style));
+                }
             }
             MessageBlock::InlineCode { code } => {
                 inline.push_str("<code>");
@@ -1136,22 +1495,62 @@ fn render_compose_blocks_html(blocks: &[MessageBlock]) -> String {
                 output.push_str("</p></blockquote>");
             }
             MessageBlock::Image {
-                source: ImageSource::Public { url },
+                source,
                 alt,
+                width,
+                height,
+                custom_emoji,
                 ..
-            } if safe_composer_gif_url(url) => {
-                flush_inline(&mut output, &mut inline);
-                output.push_str("<p><img src=\"");
-                output.push_str(&escape_graph_html(url));
-                output.push_str("\" alt=\"");
-                output.push_str(&escape_graph_html(alt));
-                output.push_str("\"></p>");
+            } => {
+                if let (Some(custom_emoji), ImageSource::Hosted { id }) =
+                    (custom_emoji.as_ref(), source)
+                {
+                    let prepared = PreparedCustomEmoji {
+                        reference: custom_emoji.clone(),
+                        hosted_content_id: id.clone(),
+                        token: alt.clone(),
+                    };
+                    inline.push_str(&custom_emoji_tag(&prepared));
+                    continue;
+                }
+                let media = match source {
+                    ImageSource::Public { url } if safe_composer_gif_url(url) => Some((
+                        url.as_str(),
+                        "http://schema.skype.com/Giphy",
+                        *width,
+                        *height,
+                    )),
+                    ImageSource::Teams { url } if safe_composer_sticker_url(url) => Some((
+                        url.as_str(),
+                        "http://schema.skype.com/Sticker",
+                        Some(250),
+                        Some(250),
+                    )),
+                    _ => None,
+                };
+                if let Some((url, itemtype, width, height)) = media {
+                    flush_inline(&mut output, &mut inline);
+                    output.push_str("<p><img src=\"");
+                    output.push_str(&escape_graph_html(url));
+                    output.push_str("\" alt=\"");
+                    output.push_str(&escape_graph_html(alt));
+                    if let Some(width) = width.filter(|value| *value > 0) {
+                        output.push_str("\" width=\"");
+                        output.push_str(&width.to_string());
+                    }
+                    if let Some(height) = height.filter(|value| *value > 0) {
+                        output.push_str("\" height=\"");
+                        output.push_str(&height.to_string());
+                    }
+                    output.push_str("\" itemtype=\"");
+                    output.push_str(itemtype);
+                    output.push_str("\"></p>");
+                }
             }
             MessageBlock::Table { .. }
             | MessageBlock::Carousel { .. }
             | MessageBlock::Card { .. }
-            | MessageBlock::Chart { .. }
-            | MessageBlock::Image { .. } => {}
+            | MessageBlock::Chart { .. } => {}
         }
     }
     flush_inline(&mut output, &mut inline);
@@ -1165,10 +1564,44 @@ fn safe_composer_gif_url(value: &str) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
+        && url.port().is_none()
         && url.host_str().is_some_and(|host| {
             let host = host.to_ascii_lowercase();
             host == "giphy.com" || host.ends_with(".giphy.com")
         })
+}
+
+fn safe_composer_sticker_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some_and(|query| query != "v=5")
+        || !url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("statics.teams.cdn.office.net"))
+    {
+        return false;
+    }
+    let Some(segments) = url.path_segments().map(Iterator::collect::<Vec<_>>) else {
+        return false;
+    };
+    let ["evergreen-assets", "stickerassets", category, file] = segments.as_slice() else {
+        return false;
+    };
+    let category_valid = category.ends_with("-250x250")
+        && category
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    let file_valid = (file.ends_with(".gif") || file.ends_with(".png"))
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    category_valid && file_valid
 }
 
 fn render_compose_styled_text(
@@ -1406,4 +1839,130 @@ pub(super) fn plain_text(value: &str) -> String {
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+#[cfg(test)]
+mod composer_media_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_teams_field_value_arrays_without_losing_media_metadata() {
+        let body = json!({
+            "result": [{
+                "result": [{
+                    "id": "giphy-42",
+                    "fieldValues": [
+                        {"fieldName": "composeValue", "fieldValue": "https://media.giphy.com/media/abc/giphy.gif"},
+                        {"fieldName": "previewImageFW", "fieldValue": "https://media1.giphy.com/media/abc/200w.gif"},
+                        {"fieldName": "title", "fieldValue": "Celebration"},
+                        {"fieldName": "width", "fieldValue": "480"},
+                        {"fieldName": "height", "fieldValue": "270"}
+                    ]
+                }]
+            }]
+        });
+        let RichMediaSearchResults::Gifs(items) =
+            parse_composer_media(&body, RichMediaKind::Gif).expect("valid media response")
+        else {
+            panic!("expected GIF results");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].provider_id.as_deref(), Some("giphy-42"));
+        assert_eq!(items[0].title, "Celebration");
+        assert_eq!(
+            items[0].media_url,
+            "https://media.giphy.com/media/abc/giphy.gif"
+        );
+        assert_eq!(
+            items[0].preview_url,
+            "https://media1.giphy.com/media/abc/200w.gif"
+        );
+        assert_eq!(
+            items[0].dimensions,
+            Some(MediaDimensions {
+                width: 480,
+                height: 270,
+            })
+        );
+    }
+
+    #[test]
+    fn distinguishes_a_valid_empty_response_from_an_invalid_envelope() {
+        let empty = json!({"result": [{"result": []}]});
+        assert!(matches!(
+            parse_composer_media(&empty, RichMediaKind::Gif),
+            Ok(RichMediaSearchResults::Gifs(items)) if items.is_empty()
+        ));
+        let invalid = json!({"result": [{"items": []}]});
+        assert_eq!(
+            parse_composer_media(&invalid, RichMediaKind::Gif)
+                .expect_err("invalid response must not look empty")
+                .code,
+            "composer_media_response_invalid"
+        );
+    }
+
+    #[test]
+    fn rejects_media_urls_outside_giphy_https_domains() {
+        let body = json!({
+            "result": [{
+                "result": [{
+                    "id": "unsafe",
+                    "composeValue": "https://example.com/pixel.gif"
+                }]
+            }]
+        });
+        assert_eq!(
+            parse_composer_media(&body, RichMediaKind::Gif)
+                .expect_err("untrusted URL must not become sendable media")
+                .code,
+            "composer_media_response_invalid"
+        );
+    }
+
+    #[test]
+    fn sticker_search_is_marked_as_a_separate_teams_extension_query() {
+        assert_eq!(teams_giphy_query("", RichMediaKind::Sticker), "sticker");
+        assert_eq!(
+            teams_giphy_query("cat", RichMediaKind::Sticker),
+            "sticker cat"
+        );
+        assert_eq!(
+            teams_giphy_query("sticker cat", RichMediaKind::Sticker),
+            "sticker cat"
+        );
+    }
+
+    #[test]
+    fn serializes_giphy_and_teams_sticker_with_their_real_itemtypes() {
+        let gif = crate::domain::message_content::compose_markdown_blocks(
+            "![Celebration](https://media.giphy.com/media/abc/giphy.gif)",
+        );
+        let sticker = crate::domain::message_content::compose_markdown_blocks(
+            "![Clippy](https://statics.teams.cdn.office.net/evergreen-assets/stickerassets/clippy-250x250/Clippy_HelloThere.gif?v=5)",
+        );
+
+        let gif_html = render_compose_blocks_html(&gif);
+        assert!(gif_html.contains("itemtype=\"http://schema.skype.com/Giphy\""));
+        assert!(gif_html.contains("src=\"https://media.giphy.com/media/abc/giphy.gif\""));
+
+        let sticker_html = render_compose_blocks_html(&sticker);
+        assert!(sticker_html.contains("itemtype=\"http://schema.skype.com/Sticker\""));
+        assert!(sticker_html.contains("width=\"250\" height=\"250\""));
+        assert!(sticker_html.contains("Clippy_HelloThere.gif?v=5"));
+    }
+
+    #[test]
+    fn refuses_untrusted_images_as_outgoing_rich_media() {
+        let evil = crate::domain::message_content::compose_markdown_blocks(
+            "![x](https://statics.teams.cdn.office.net.evil.invalid/evergreen-assets/stickerassets/clippy-250x250/Clippy.gif)",
+        );
+        assert!(render_compose_blocks_html(&evil).is_empty());
+
+        let sticker = crate::domain::message_content::compose_markdown_blocks(
+            "![x](https://statics.teams.cdn.office.net/evergreen-assets/stickerassets/clippy-250x250/Clippy.gif:443)",
+        );
+        assert!(render_compose_blocks_html(&sticker).is_empty());
+    }
 }

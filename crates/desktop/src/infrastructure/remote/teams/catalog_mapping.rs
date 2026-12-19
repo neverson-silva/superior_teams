@@ -525,6 +525,17 @@ pub(super) fn map_chat_service_conversation(
     }
     let last_message = &value["lastMessage"];
     let last_sender = last_message.get("from").and_then(chat_service_sender_id);
+    // The device call-test flow creates a real one-to-one thread with
+    // Microsoft's Echo bot. Keep that thread addressable by the call flow,
+    // but out of the user's ordinary chat catalog.
+    let is_echo_test_chat = member_values
+        .iter()
+        .filter_map(chat_service_member_id)
+        .any(is_echo_test_bot_id)
+        || direct_chat_peer(&id, current_user_id)
+            .as_deref()
+            .is_some_and(is_echo_test_bot_id)
+        || last_sender.as_deref().is_some_and(is_echo_test_bot_id);
     let automated_sender = chat_service_sender_is_automated(last_message);
     if direct {
         participants.retain(|member| !same_user(&member.user_id, current_user_id));
@@ -645,7 +656,11 @@ pub(super) fn map_chat_service_conversation(
     } else {
         None
     };
-    let provider_hidden = chat_service_hidden(value, last_arrival);
+    let provider_hidden = if is_echo_test_chat {
+        Some(true)
+    } else {
+        chat_service_hidden(value, last_arrival)
+    };
     let format_timestamp = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Millis, true);
     let last_message_at = last_arrival.or(meeting_activity).map(format_timestamp);
     let effective_activity_at = last_arrival
@@ -740,6 +755,16 @@ pub(super) fn map_chat_service_conversation(
         activity_moves_chat: None,
         suppress_latest_activity_preview,
     })
+}
+
+pub(super) fn is_echo_test_bot_id(id: &str) -> bool {
+    let Some(normalized) = super::chat_service::normalized_bot_profile_mri(id) else {
+        return false;
+    };
+    same_user(
+        &normalized,
+        crate::infrastructure::remote::meeting_protocol::ECHO_TEST_BOT_MRI,
+    )
 }
 
 fn chat_service_muted(value: &Value) -> Option<bool> {

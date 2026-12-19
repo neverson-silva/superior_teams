@@ -20,6 +20,7 @@ impl MessageDeliveryStatus {
             &self.delivery_state,
             &self.read_receipt_state,
             outgoing,
+            true,
         )
     }
 }
@@ -30,6 +31,7 @@ pub(super) fn render(
     delivery_state: &str,
     read_receipt_state: &str,
     outgoing: bool,
+    show_sent_checkmark: bool,
 ) -> gpui::AnyElement {
     let _profile =
         crate::dev_profiling::profile_scope("ui.chat.message_delivery_status.render_fn_2");
@@ -89,11 +91,16 @@ pub(super) fn render(
                 },
                 tr(locale, "chat-screen.sending", "Enviando…"),
             ),
-            "sent" => (
+            "sent" if show_sent_checkmark => (
                 "CheckmarkCircleRegular",
                 "brand",
                 tr(locale, "chat-screen.sent", "Enviada"),
             ),
+            "sent" => {
+                return div()
+                    .when(outgoing, |el| el.size(px(14.)))
+                    .into_any_element();
+            }
             _ => return div().into_any_element(),
         }
     };

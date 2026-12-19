@@ -39,6 +39,47 @@ impl MessageImageTile {
         self.render_with_dimensions(0, 0)
     }
 
+    pub(super) fn render_cached_preview(
+        &self,
+        image_cache: gpui::Entity<super::lru_image_cache::BoundedLruImageCache>,
+        animate: bool,
+        width: f32,
+        height: f32,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let fallback_text = if self.alt_text.trim().is_empty() {
+            tr(
+                self.locale,
+                "message-content.imageUnavailable",
+                "Imagem indisponível",
+            )
+        } else {
+            self.alt_text.clone().into()
+        };
+        let fallback: Rc<dyn Fn() -> AnyElement> =
+            Rc::new(move || image_unavailable_fallback(theme, fallback_text.clone()));
+        CachedMessageImageTile {
+            tile: MessageImageTile {
+                theme: self.theme,
+                locale: self.locale,
+                source_url: self.source_url.clone(),
+                alt_text: self.alt_text.clone(),
+                gallery: self.gallery.clone(),
+                is_gallery: self.is_gallery,
+                gallery_index: self.gallery_index,
+            },
+            empty_state: EmptyTileState::Blank,
+            natural_width: 0,
+            natural_height: 0,
+            target_size: Some((width, height)),
+            image_cache: Some(image_cache),
+            animate,
+            show_playback_control: false,
+            fallback,
+        }
+        .into_any_element()
+    }
+
     /// Render the QML tile size rules using the dimensions stored in the
     /// message block, falling back to the dimensions decoded by `gpui::img`.
     pub fn render_with_dimensions(&self, natural_width: u32, natural_height: u32) -> AnyElement {
@@ -58,6 +99,7 @@ impl MessageImageTile {
             natural_height,
             EmptyTileState::Blank,
             None,
+            None,
             move || image_unavailable_fallback(theme, unavailable_text.clone()),
         )
     }
@@ -68,16 +110,19 @@ impl MessageImageTile {
         natural_height: u32,
         empty_state: EmptyTileState,
         animated: Option<(AnyElement, AnyElement)>,
+        target_size: Option<(f32, f32)>,
         fallback: impl Fn() -> AnyElement + 'static,
     ) -> AnyElement {
         let locale = self.locale;
         let theme = self.theme;
         let gallery = self.is_gallery || self.gallery.len() > 1;
-        let (tile_width, tile_height) = if gallery {
-            tile_size(natural_width, natural_height, 128., 112., 112., 84.)
-        } else {
-            tile_size(natural_width, natural_height, 320., 240., 224., 126.)
-        };
+        let (tile_width, tile_height) = target_size.unwrap_or_else(|| {
+            if gallery {
+                tile_size(natural_width, natural_height, 128., 112., 112., 84.)
+            } else {
+                tile_size(natural_width, natural_height, 320., 240., 224., 126.)
+            }
+        });
         let source_url = self.source_url.clone();
         let uses_builtin_image = animated.is_none() && !source_url.is_empty();
         div()
@@ -270,7 +315,10 @@ impl MessageImageTile {
             },
             natural_width,
             natural_height,
+            target_size: None,
             image_cache: image_cache.clone(),
+            animate: true,
+            show_playback_control: true,
             fallback,
         }
         .into_any_element();
@@ -360,7 +408,10 @@ struct CachedMessageImageTile {
     empty_state: EmptyTileState,
     natural_width: u32,
     natural_height: u32,
+    target_size: Option<(f32, f32)>,
     image_cache: Option<gpui::Entity<super::lru_image_cache::BoundedLruImageCache>>,
+    animate: bool,
+    show_playback_control: bool,
     fallback: Rc<dyn Fn() -> AnyElement>,
 }
 
@@ -389,15 +440,24 @@ impl RenderOnce for CachedMessageImageTile {
                 natural_height = size.height.0.max(0) as u32;
             }
         }
-        let animated = image
-            .filter(|image| image.frame_count() > 1)
-            .map(|image| render_gif_tile(image, self.tile.theme, self.tile.locale, window, cx));
+        let animated = image.filter(|image| image.frame_count() > 1).map(|image| {
+            render_gif_tile(
+                image,
+                self.tile.theme,
+                self.tile.locale,
+                self.animate,
+                self.show_playback_control,
+                window,
+                cx,
+            )
+        });
         let fallback = self.fallback;
         self.tile.render_with_dimensions_and_fallback(
             natural_width,
             natural_height,
             self.empty_state,
             animated,
+            self.target_size,
             move || fallback(),
         )
     }
@@ -413,6 +473,8 @@ fn render_gif_tile(
     image: Arc<gpui::RenderImage>,
     theme: Theme,
     locale: Locale,
+    animate: bool,
+    show_playback_control: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> (AnyElement, AnyElement) {
@@ -420,12 +482,19 @@ fn render_gif_tile(
     // the same cached RenderImage and atlas, choosing the visible frame here.
     let playback = window.use_keyed_state("gif-thumbnail-playback", cx, |_, _| GifPlayback {
         frame: 0,
-        playing: true,
+        playing: animate,
         last_frame: None,
     });
     let reduce_motion = cx.reduce_motion();
     let (frame, playing) = playback.update(cx, |state, _| {
         state.frame = state.frame.min(image.frame_count() - 1);
+        if state.playing != animate {
+            state.playing = animate;
+            state.last_frame = None;
+            if !animate {
+                state.frame = 0;
+            }
+        }
         if state.playing && !reduce_motion {
             let now = Instant::now();
             let began = state.last_frame.get_or_insert(now);
@@ -507,6 +576,11 @@ fn render_gif_tile(
             cx.stop_propagation();
         })
         .into_any_element();
+    let button = if show_playback_control {
+        button
+    } else {
+        div().into_any_element()
+    };
     (picture, button)
 }
 

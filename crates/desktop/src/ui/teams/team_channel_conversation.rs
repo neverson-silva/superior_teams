@@ -204,7 +204,9 @@ pub(super) fn post_card(
         } else {
             gpui::SharedString::from(post.reactions.clone())
         })
-        .when(!read_only, |button| button.on_click(on_react));
+        .when(!read_only, |button| {
+            button.cursor_pointer().on_click(on_react)
+        });
     let reply_label = post.replies.clone();
     let inline_reply_row = inline_reply.map(|input| {
         div()
@@ -344,6 +346,7 @@ pub(super) fn post_card(
                         .text_color(rgb(theme.muted))
                         .hover(|s| s.bg(rgb(theme.surface2)))
                         .child(reply_label)
+                        .cursor_pointer()
                         .on_click(on_thread),
                 )
                 .child(div().flex_1())
@@ -479,7 +482,7 @@ impl Render for TeamChannelConversation {
                             .text_color(rgb(t.color_rgb("textOnAccent")))
                             .text_size(px(14.))
                             .child("➤")
-                            .cursor_pointer()
+                            .when(can_send, |button| button.cursor_pointer())
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
                                     StyledToolTip::new(

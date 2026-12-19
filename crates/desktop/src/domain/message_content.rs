@@ -105,7 +105,16 @@ pub enum MessageBlock {
             skip_serializing_if = "std::ops::Not::not"
         )]
         inline_emoji: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_emoji: Option<CustomEmojiReference>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEmojiReference {
+    pub id: String,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +211,10 @@ pub enum OutgoingBlock {
         text: String,
         #[serde(default)]
         mentions: Vec<OutgoingMention>,
+        #[serde(default)]
+        custom_emojis: Vec<OutgoingCustomEmoji>,
+        #[serde(default)]
+        format_markdown: bool,
     },
     Code {
         language: String,
@@ -224,6 +237,15 @@ pub enum OutgoingBlock {
     },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingCustomEmoji {
+    pub id: String,
+    pub display_name: String,
+    pub content_type: String,
+    pub content_base64: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingMention {
@@ -236,6 +258,129 @@ pub struct OutgoingMention {
 
 pub const MAX_MESSAGE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_MESSAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Converts plain typed text into literal text blocks without interpreting Markdown.
+pub fn compose_plain_blocks(source: &str) -> Vec<MessageBlock> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    vec![MessageBlock::Text {
+        text: source.to_owned(),
+    }]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPasteAction {
+    JsonCode { pretty: String },
+    Markdown { text: String },
+    PlainText(String),
+}
+
+/// Classifies pasted clipboard text:
+/// - Valid JSON objects/arrays are pretty-printed into a JSON code block.
+/// - Text with clear Markdown structure is marked for rich Markdown conversion.
+/// - Plain text and non-JSON code (SQL, PHP, Rust, etc.) remain plain text.
+pub fn parse_clipboard_content(text: &str) -> ClipboardPasteAction {
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed)
+            && let Ok(pretty) = serde_json::to_string_pretty(&value)
+        {
+            return ClipboardPasteAction::JsonCode { pretty };
+        }
+    }
+    if looks_like_markdown(text) {
+        return ClipboardPasteAction::Markdown {
+            text: text.to_owned(),
+        };
+    }
+    ClipboardPasteAction::PlainText(text.to_owned())
+}
+
+fn looks_like_markdown(text: &str) -> bool {
+    let lines = text.lines().collect::<Vec<_>>();
+    let mut fence_count = 0usize;
+    for line in &lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            fence_count += 1;
+            continue;
+        }
+        if compose_heading_line(line).is_some()
+            || compose_quote_line(line).is_some()
+            || compose_list_line(line).is_some()
+        {
+            return true;
+        }
+    }
+    if fence_count >= 2 {
+        return true;
+    }
+    has_markdown_inline_pair(text, "**")
+        || has_markdown_inline_pair(text, "__")
+        || has_markdown_inline_pair(text, "~~")
+        || has_markdown_inline_pair(text, "`")
+        || has_markdown_link(text)
+}
+
+fn has_markdown_inline_pair(text: &str, delimiter: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel_start) = text[search_from..].find(delimiter) {
+        let start = search_from + rel_start;
+        let content_start = start + delimiter.len();
+        let Some(rel_end) = text[content_start..].find(delimiter) else {
+            return false;
+        };
+        let content = &text[content_start..content_start + rel_end];
+        if !content.is_empty()
+            && !content.starts_with(' ')
+            && !content.ends_with(' ')
+            && !content.contains('\n')
+        {
+            return true;
+        }
+        search_from = content_start;
+    }
+    false
+}
+
+fn has_markdown_link(text: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel_start) = text[search_from..].find('[') {
+        let start = search_from + rel_start;
+        let rest = &text[start + 1..];
+        if let Some(mid) = rest.find("](") {
+            let label = &rest[..mid];
+            let after_mid = &rest[mid + 2..];
+            if !label.is_empty()
+                && !label.contains('\n')
+                && let Some(end) = after_mid.find(')')
+            {
+                let url = &after_mid[..end];
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    return true;
+                }
+            }
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+fn compose_heading_line(line: &str) -> Option<(u8, &str)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some((hashes as u8, rest.trim()))
+}
 
 /// Converts the small Markdown and inline HTML subset used by the composer
 /// into the same structured blocks used by received messages.
@@ -260,6 +405,18 @@ pub fn compose_markdown_blocks(source: &str) -> Vec<MessageBlock> {
             blocks.push(MessageBlock::Code {
                 language: language.trim().to_owned(),
                 code: code.join("\n"),
+            });
+            continue;
+        }
+        if let Some((level, heading_text)) = compose_heading_line(line) {
+            index += 1;
+            blocks.push(MessageBlock::StyledText {
+                text: heading_text.to_owned(),
+                style: MessageTextStyle {
+                    bold: true,
+                    heading_level: Some(level),
+                    ..Default::default()
+                },
             });
             continue;
         }
@@ -311,6 +468,7 @@ pub fn compose_markdown_blocks(source: &str) -> Vec<MessageBlock> {
         while index < lines.len()
             && !lines[index].trim().is_empty()
             && !lines[index].trim().starts_with("```")
+            && compose_heading_line(lines[index]).is_none()
             && compose_quote_line(lines[index]).is_none()
             && compose_list_line(lines[index]).is_none()
         {
@@ -445,15 +603,16 @@ fn compose_inline_blocks(source: &str) -> Vec<MessageBlock> {
         } else if kind == "image" {
             let alt = &source[start + 2..content_start];
             let url = &source[content_start + 2..end - 1];
-            if safe_compose_image_url(url) && alt.len() <= 512 {
+            if let Some(source) = composer_image_source(url)
+                && alt.len() <= 512
+            {
                 blocks.push(MessageBlock::Image {
-                    source: ImageSource::Public {
-                        url: url.to_owned(),
-                    },
+                    source,
                     alt: alt.to_owned(),
                     width: None,
                     height: None,
                     inline_emoji: false,
+                    custom_emoji: None,
                 });
             } else {
                 push_compose_text(&mut blocks, source[start..end].to_owned());
@@ -547,16 +706,44 @@ fn safe_compose_url(value: &str) -> bool {
         && url.password().is_none()
 }
 
-fn safe_compose_image_url(value: &str) -> bool {
+fn composer_image_source(value: &str) -> Option<ImageSource> {
     let Ok(url) = url::Url::parse(value) else {
-        return false;
+        return None;
     };
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return false;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
     }
-    url.host_str().is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        host == "giphy.com" || host.ends_with(".giphy.com")
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "giphy.com" || host.ends_with(".giphy.com") {
+        return Some(ImageSource::Public {
+            url: value.to_owned(),
+        });
+    }
+    if host != "statics.teams.cdn.office.net" {
+        return None;
+    }
+    if url.query().is_some_and(|query| query != "v=5") {
+        return None;
+    }
+    let segments = url.path_segments()?.collect::<Vec<_>>();
+    let ["evergreen-assets", "stickerassets", category, file] = segments.as_slice() else {
+        return None;
+    };
+    let valid_category = category.ends_with("-250x250")
+        && category
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-'));
+    let valid_file = file
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && (file.ends_with(".gif") || file.ends_with(".png"));
+    (valid_category && valid_file).then(|| ImageSource::Teams {
+        url: value.to_owned(),
     })
 }
 
@@ -990,6 +1177,52 @@ mod preview_tests {
     }
 }
 
+#[cfg(test)]
+mod composer_media_source_tests {
+    use super::*;
+
+    #[test]
+    fn composer_accepts_only_supported_giphy_and_teams_sticker_sources() {
+        assert!(matches!(
+            composer_image_source("https://media.giphy.com/media/abc/giphy.gif"),
+            Some(ImageSource::Public { .. })
+        ));
+        assert!(matches!(
+            composer_image_source(
+                "https://statics.teams.cdn.office.net/evergreen-assets/stickerassets/clippy-250x250/Clippy_HelloThere.gif?v=5"
+            ),
+            Some(ImageSource::Teams { .. })
+        ));
+        assert!(composer_image_source(
+            "https://statics.teams.cdn.office.net.evil.invalid/evergreen-assets/stickerassets/clippy-250x250/Clippy.gif"
+        )
+        .is_none());
+        assert!(composer_image_source(
+            "https://statics.teams.cdn.office.net:443/evergreen-assets/stickerassets/clippy-250x250/Clippy.gif"
+        )
+        .is_none());
+        assert!(composer_image_source(
+            "https://statics.teams.cdn.office.net/evergreen-assets/avatars/clippy-250x250/Clippy.gif"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn compose_markdown_preserves_valid_sticker_urls_as_teams_media() {
+        let blocks = compose_markdown_blocks(
+            "![Clippy](https://statics.teams.cdn.office.net/evergreen-assets/stickerassets/clippy-250x250/Clippy_HelloThere.gif?v=5)",
+        );
+        assert!(matches!(
+            blocks.as_slice(),
+            [MessageBlock::Image {
+                source: ImageSource::Teams { url },
+                alt,
+                ..
+            }] if url.ends_with("Clippy_HelloThere.gif?v=5") && alt == "Clippy"
+        ));
+    }
+}
+
 fn collect_message_images<'a>(blocks: &'a [MessageBlock], output: &mut Vec<&'a MessageBlock>) {
     for block in blocks {
         match block {
@@ -1114,4 +1347,65 @@ fn is_standalone_http_url(value: &str) -> bool {
             && parsed.username().is_empty()
             && parsed.password().is_none()
     })
+}
+
+#[cfg(test)]
+mod composer_paste_tests {
+    use super::{
+        ClipboardPasteAction, MessageBlock, compose_markdown_blocks, compose_plain_blocks,
+        parse_clipboard_content,
+    };
+
+    #[test]
+    fn valid_json_paste_is_detected_and_pretty_printed() {
+        let action = parse_clipboard_content(r#"{"name":"teams","items":[1,2]}"#);
+        assert_eq!(
+            action,
+            ClipboardPasteAction::JsonCode {
+                pretty: "{\n  \"name\": \"teams\",\n  \"items\": [\n    1,\n    2\n  ]\n}"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn sql_php_and_rust_pastes_remain_plain_text() {
+        for sample in [
+            "SELECT * FROM users WHERE active = 1;",
+            "<?php echo $user->name; ?>",
+            "fn main() { let x = 2 * 3; println!(\"{x}\"); }",
+        ] {
+            assert_eq!(
+                parse_clipboard_content(sample),
+                ClipboardPasteAction::PlainText(sample.to_owned()),
+                "expected plain text for sample: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_paste_is_detected_and_headings_are_parsed() {
+        let md = "# Titulo\n\nTexto **negrito** e [link](https://example.com)";
+        assert!(matches!(
+            parse_clipboard_content(md),
+            ClipboardPasteAction::Markdown { .. }
+        ));
+        let blocks = compose_markdown_blocks(md);
+        assert!(matches!(
+            blocks.first(),
+            Some(MessageBlock::StyledText { text, style })
+                if text == "Titulo" && style.heading_level == Some(1)
+        ));
+    }
+
+    #[test]
+    fn plain_blocks_do_not_interpret_markdown_characters() {
+        let blocks = compose_plain_blocks("*nao negrito* _nao italico_ > nao citacao");
+        assert_eq!(
+            blocks,
+            vec![MessageBlock::Text {
+                text: "*nao negrito* _nao italico_ > nao citacao".to_owned(),
+            }]
+        );
+    }
 }

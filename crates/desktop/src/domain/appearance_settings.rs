@@ -175,6 +175,7 @@ pub struct AppearanceSettings {
     pub schema_version: u16,
     pub theme: ThemePreference,
     pub always_dark_meetings: bool,
+    pub incoming_call_glass: bool,
     pub emoji_skin_tone: EmojiSkinTone,
     pub app_rail_show_labels: bool,
     pub app_rail_auto_collapse: bool,
@@ -186,6 +187,7 @@ impl Default for AppearanceSettings {
             schema_version: APPEARANCE_SETTINGS_SCHEMA_VERSION,
             theme: ThemePreference::System,
             always_dark_meetings: false,
+            incoming_call_glass: true,
             emoji_skin_tone: EmojiSkinTone::Default,
             app_rail_show_labels: false,
             app_rail_auto_collapse: false,
@@ -204,6 +206,7 @@ impl AppearanceSettings {
 pub enum AppearanceSettingsChange {
     Theme(ThemePreference),
     AlwaysDarkMeetings(bool),
+    IncomingCallGlass(bool),
     EmojiSkinTone(EmojiSkinTone),
     AppRailShowLabels(bool),
     AppRailAutoCollapse(bool),

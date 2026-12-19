@@ -297,3 +297,92 @@ fn localize_plural(value: &str, count: i64) -> String {
     result.replace_range(start..other_end + 2, &selected);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Locale, tr};
+
+    #[test]
+    fn devices_settings_keys_are_translated_across_all_locales() {
+        let keys = [
+            "settings.devices.title",
+            "settings.devices.refresh",
+            "settings.devices.audio",
+            "settings.devices.audioHelp",
+            "settings.devices.speaker",
+            "settings.devices.microphone",
+            "settings.devices.systemDefault",
+            "settings.devices.defaultTag",
+            "settings.devices.nextCall",
+            "settings.devices.cameraNextCall",
+            "settings.devices.automaticGain",
+            "settings.devices.agcHelp",
+            "settings.devices.noiseSuppression",
+            "settings.devices.noiseHelp",
+            "settings.devices.hid",
+            "settings.devices.hidHelp",
+            "settings.devices.voiceIsolation",
+            "settings.devices.voiceIsolationHelp",
+            "settings.devices.spatialAudio",
+            "settings.devices.spatialAudioHelp",
+            "settings.devices.secondaryRinger",
+            "settings.devices.secondaryRingerHelp",
+            "settings.devices.testAudioTitle",
+            "settings.devices.testAudioHelp",
+            "settings.devices.testCall",
+            "settings.devices.localTest",
+            "settings.devices.testCallHelp",
+            "settings.devices.diagnosticsTitle",
+            "settings.devices.diagnosticsHelp",
+            "settings.devices.saveCallReports",
+            "settings.devices.saveCallReportsHelp",
+            "settings.devices.openCallReports",
+            "settings.devices.video",
+            "settings.devices.videoHelp",
+            "settings.devices.camera",
+            "settings.devices.previewPlaceholder",
+            "settings.devices.startPreview",
+            "settings.devices.stopPreview",
+            "settings.devices.previewStarting",
+            "settings.devices.previewPermissionDenied",
+            "settings.devices.previewUnavailable",
+            "settings.devices.previewBusy",
+            "settings.devices.previewFailed",
+            "settings.devices.previewRetry",
+            "settings.devices.mirror",
+            "settings.devices.mirrorHelp",
+            "settings.devices.brightness",
+            "settings.devices.brightnessHelp",
+            "settings.devices.softFocus",
+            "settings.devices.softFocusHelp",
+            "settings.devices.greenScreen",
+            "settings.devices.greenScreenHelp",
+            "settings.devices.superResolution",
+            "settings.devices.superResolutionHelp",
+            "settings.devices.connectedDevices",
+            "settings.devices.connectedDevicesHelp",
+            "settings.devices.meetingRoomMode",
+            "settings.devices.meetingRoomHelp",
+        ];
+
+        for locale in [Locale::PtBr, Locale::EnUs, Locale::Es, Locale::Fr] {
+            for key in keys {
+                let translated = tr(locale, key, "__MISSING__");
+                assert_ne!(
+                    translated.as_ref(),
+                    "__MISSING__",
+                    "missing translation for {key} in {locale:?}"
+                );
+                assert_ne!(
+                    translated.as_ref(),
+                    key,
+                    "raw key exposed for {key} in {locale:?}"
+                );
+                assert!(
+                    !translated.trim().is_empty(),
+                    "empty translation for {key} in {locale:?}"
+                );
+            }
+        }
+    }
+}

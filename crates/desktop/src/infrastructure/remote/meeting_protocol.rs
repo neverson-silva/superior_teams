@@ -167,6 +167,61 @@ pub fn reactions_disabled(body: &Value) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+pub fn raise_hand_body(
+    from: &MeetingParticipant,
+    sequence_number: u32,
+    skin_tone: Option<u8>,
+) -> Value {
+    let mut content = json!({});
+    if let Some(tone) = skin_tone.filter(|tone| (1..=5).contains(tone)) {
+        content["skinTone"] = json!(tone);
+    }
+    json!({
+        "from": from.wire(),
+        "publishedState": {
+            "stateType": "raiseHands",
+            "level": "user",
+            "content": content,
+            "sequenceNumber": sequence_number,
+        },
+    })
+}
+
+pub fn remove_raised_hand_body(
+    from: &MeetingParticipant,
+    sequence_number: u32,
+    state_id: &str,
+) -> Value {
+    json!({
+        "from": from.wire(),
+        "sequenceNumber": sequence_number,
+        "scope": "specified",
+        "stateIds": [state_id],
+    })
+}
+
+/// Clears raised hands across the current meeting using its live signaling link.
+pub fn remove_all_raised_hands_body(from: &MeetingParticipant, sequence_number: u32) -> Value {
+    json!({
+        "from": from.wire(),
+        "sequenceNumber": sequence_number,
+        "scope": "all",
+        "stateType": "raiseHands",
+    })
+}
+
+/// Builds a server-scoped mute request for the selected meeting participants.
+/// The caller must resolve targets from the current roster and use the
+/// conversation's server-provided `mute` link.
+pub fn mute_participants_body(from: &MeetingParticipant, participant_ids: &[String]) -> Value {
+    json!({
+        "from": from.wire(),
+        "scope": "specified",
+        "muteParticipants": participant_ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+        "mediaTypes": ["audio"],
+    })
+}
+
 /// Builds the NGC conversation message used to publish a meeting reaction to
 /// every call participant. The existing conversation link is the transport.
 pub fn send_reaction_body(
@@ -512,8 +567,73 @@ fn endpoint_explicit_microphone_muted(endpoint: &Value) -> Option<bool> {
     }
 }
 
+/// Read the participant's hand rank from the roster row or its endpoints.
+/// The outer option distinguishes an update carrying a state collection from
+/// one that does not touch state; `Some(None)` explicitly lowers the hand.
+/// Match the roster parser used by Teams clients: a row-level raised hand wins,
+/// otherwise inspect endpoint state collections when present.
+pub fn participant_raised_hand_rank_update(participant: &Value) -> Option<Option<u64>> {
+    fn rank(states: &Value) -> Option<u64> {
+        let is_raised_hand = |state: &&Value| {
+            state
+                .get("stateType")
+                .or_else(|| state.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|state_type| state_type.eq_ignore_ascii_case("raiseHands"))
+        };
+        let state = match states {
+            Value::Array(states) => states.iter().take(64).find(is_raised_hand),
+            Value::Object(states) => states.values().take(64).find(is_raised_hand),
+            _ => None,
+        }?;
+        Some(
+            state
+                .get("typeRank")
+                .or_else(|| state.get("rank"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1),
+        )
+    }
+
+    let participant_states = participant
+        .get("publishedStates")
+        .or_else(|| participant.get("states"));
+    let participant_rank = participant_states.and_then(rank);
+    if participant_rank.is_some() {
+        return Some(participant_rank);
+    }
+
+    let endpoints = match participant.get("endpoints") {
+        Some(Value::Object(endpoints)) => endpoints.values().collect::<Vec<_>>(),
+        Some(Value::Array(endpoints)) => endpoints.iter().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let state_updates = endpoints
+        .iter()
+        .filter_map(|endpoint| {
+            endpoint
+                .get("publishedStates")
+                .or_else(|| endpoint.get("states"))
+        })
+        .collect::<Vec<_>>();
+    if !state_updates.is_empty() {
+        return Some(state_updates.iter().find_map(|states| rank(states)));
+    }
+
+    participant_states.map(|_| None)
+}
+
 pub fn participant_has_left(participant: &Value) -> bool {
     if participant.is_null() {
+        return true;
+    }
+    // Microsoft Graph's meeting roster delta marks removed participants with
+    // `removedState` (an empty object is still a removal tombstone). The
+    // in-call Teams roster callback can carry the same participant shape.
+    if participant
+        .get("removedState")
+        .is_some_and(|removed_state| !removed_state.is_null())
+    {
         return true;
     }
     ["state", "status"]
@@ -544,21 +664,29 @@ pub struct ParsedRosterUpdate<'a> {
 /// Parse the object and array roster forms Teams uses for conversation state.
 /// Invitation `participants.from/to` objects are not roster updates.
 pub fn parse_roster_update(body: &Value) -> Option<ParsedRosterUpdate<'_>> {
+    fn participants(root: &Value) -> Option<&Value> {
+        root.get("participants")
+            .or_else(|| root.get("participants@delta"))
+    }
+
     let (root, wrapper_key) = ["roster", "rosterUpdate"]
         .into_iter()
         .find_map(|key| {
             body.get(key)
-                .filter(|root| root.get("participants").is_some())
+                .filter(|root| participants(root).is_some())
                 .map(|root| (root, Some(key)))
         })
         .or_else(|| {
-            let participants = body.get("participants")?;
-            let invitation = participants.get("from").is_some() || participants.get("to").is_some();
-            (matches!(participants, Value::Object(_) | Value::Array(_)) && !invitation)
+            let roster_participants = participants(body)?;
+            let is_delta = body.get("participants@delta").is_some();
+            let invitation = !is_delta
+                && (roster_participants.get("from").is_some()
+                    || roster_participants.get("to").is_some());
+            (matches!(roster_participants, Value::Object(_) | Value::Array(_)) && !invitation)
                 .then_some((body, None))
         })?;
 
-    let participants_value = root.get("participants")?;
+    let participants_value = participants(root)?;
     let (shape, participants) = match participants_value {
         Value::Object(map) => (
             "object",
@@ -858,11 +986,13 @@ pub fn target_from_join_url(join_url: &str) -> Option<MeetingTarget> {
         return None;
     }
     let parsed = Url::parse(join_url.trim()).ok()?;
+    let public_code_link = parsed.path().starts_with("/meet/");
+    let trusted_host = matches!(
+        parsed.host_str(),
+        Some("teams.microsoft.com" | "teams.cloud.microsoft")
+    ) || (public_code_link && parsed.host_str() == Some("teams.live.com"));
     if parsed.scheme() != "https"
-        || !matches!(
-            parsed.host_str(),
-            Some("teams.microsoft.com" | "teams.cloud.microsoft")
-        )
+        || !trusted_host
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.port().is_some()
@@ -888,7 +1018,15 @@ pub fn target_from_join_url(join_url: &str) -> Option<MeetingTarget> {
         {
             return None;
         }
-        target.meeting_data = Some(json!({"meetingCode": "", "meetingUrl": parsed.as_str()}));
+        let passcode = parsed
+            .query_pairs()
+            .find(|(name, _)| name == "p")
+            .map(|(_, value)| value.into_owned());
+        target.meeting_data = Some(json!({
+            "meetingCode": code,
+            "passcode": passcode,
+            "meetingUrl": parsed.as_str(),
+        }));
         return Some(target);
     }
     let mut segments = parsed.path().strip_prefix(MEETUP_PATH)?.split('/');
@@ -1066,6 +1204,25 @@ pub fn join_body(
     body
 }
 
+/// Accept an attached incoming invitation with a real SDP answer and the
+/// callback links owned by its existing realtime endpoint.
+pub(crate) fn incoming_acceptance_body(
+    from: &MeetingParticipant,
+    callbacks: &CallbackLinks,
+    sdp: &str,
+    media_leg: &str,
+    modalities: &[&str],
+) -> Value {
+    json!({"callAcceptance":{
+        "acceptedBy":from.wire(),"acceptedCallModalities":modalities,
+        "endpointCapabilities":ENDPOINT_CAPABILITIES,"clientEndpointCapabilities":CLIENT_ENDPOINT_CAPABILITIES,
+        "links":link_map(&["end","mediaRenegotiation","transfer","replacement","balanceUpdate","retargetCompletion","updateMediaDescriptions"],|name|callbacks.call(name)),
+        "clientContentForMediaController":{"controlVideoStreaming":callbacks.call("controlVideoStreaming"),"csrcInfo":callbacks.call("csrcInfo")},
+        "mediaContent":{"contentType":SDP_CONTENT_TYPE,"blob":sdp,"clientLocation":"DE","mediaLegId":media_leg,"mediaDescriptions":{"descriptions":[],"requestId":1}},
+        "pstnContent":{"emergencyCallCountry":"","platformName":PLATFORM_NAME,"publicApiCall":false},"callKeepAliveInterval":null
+    }})
+}
+
 /// Build the direct outgoing invitation used to ring the official Teams Echo
 /// Test Bot after the native media call has been created.
 pub fn echo_test_bot_invitation_body(
@@ -1159,6 +1316,106 @@ pub fn deny_lobby_participant_body(
             "removeParticipantSuccess": callbacks.conversation("removeParticipantSuccess"),
             "removeParticipantFailure": callbacks.conversation("removeParticipantFailure"),
         },
+    })
+}
+
+pub fn remove_participant_body(
+    from: &MeetingParticipant,
+    participant_id: &str,
+    display_name: &str,
+    callbacks: &CallbackLinks,
+) -> Value {
+    json!({
+        "participants": {
+            "from": from.wire(),
+            "to": [{"id": participant_id, "displayName": display_name}],
+        },
+        "links": {
+            "removeParticipantSuccess": callbacks.conversation("removeParticipantSuccess"),
+            "removeParticipantFailure": callbacks.conversation("removeParticipantFailure"),
+        },
+    })
+}
+
+pub fn participant_role_body(
+    from: &MeetingParticipant,
+    participant_id: &str,
+    role: crate::domain::meeting::MeetingParticipantRole,
+) -> Result<Value> {
+    let role = role
+        .wire()
+        .filter(|role| matches!(*role, "presenter" | "attendee"))
+        .ok_or_else(|| MeetingProtocolError::new("invalid participant role"))?;
+    Ok(json!({
+        "from": from.wire(),
+        "scope": "specified",
+        "to": [{"id": participant_id, "meetingRole": role}],
+    }))
+}
+
+pub fn spotlight_participant_body(
+    from: &MeetingParticipant,
+    participant_id: &str,
+    sequence_number: u32,
+) -> Value {
+    json!({
+        "from": from.wire(),
+        "publishedState": {
+            "stateType": "spotlight",
+            "level": "user",
+            "content": {},
+            "sequenceNumber": sequence_number,
+        },
+        "scope": "specified",
+        "to": [{"id": participant_id}],
+    })
+}
+
+pub fn remove_spotlight_body(
+    from: &MeetingParticipant,
+    sequence_number: u32,
+    state_ids: &[String],
+) -> Value {
+    remove_states_body(from, sequence_number, state_ids)
+}
+
+pub fn remove_states_body(
+    from: &MeetingParticipant,
+    sequence_number: u32,
+    state_ids: &[String],
+) -> Value {
+    json!({
+        "from": from.wire(),
+        "sequenceNumber": sequence_number,
+        "scope": "specified",
+        "stateIds": state_ids,
+    })
+}
+
+pub fn meeting_lock_body(from: &MeetingParticipant, locked: bool, sequence_number: u32) -> Value {
+    json!({
+        "from": from.wire(),
+        "meetingSettings": {"lockMeeting": locked},
+        "sequenceNumber": sequence_number,
+    })
+}
+
+pub fn attendee_state_body(
+    from: &MeetingParticipant,
+    state_type: &str,
+    sequence_number: u32,
+    participant_id: &str,
+) -> Value {
+    json!({
+        "from": from.wire(),
+        "publishedState": {
+            "stateType": state_type,
+            "level": "user",
+            "content": {},
+            "sequenceNumber": sequence_number,
+        },
+        "scope": "specified",
+        "to": [{"id": participant_id}],
     })
 }
 

@@ -42,6 +42,23 @@ pub mod syntax_highlighting;
 pub mod ui;
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|arg| arg == "--meeting-feedback-preview")
+        || std::env::var_os("SUPERIOR_MEETING_FEEDBACK_PREVIEW").is_some()
+    {
+        ui::app::run_meeting_feedback_preview();
+        return;
+    }
+
+    #[cfg(debug_assertions)]
+    if let Some(scenario) = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--incoming-call-preview=")
+            .map(str::to_owned)
+    }) {
+        ui::meeting::incoming_call_preview::run(scenario);
+        return;
+    }
+
     let profile = std::env::args_os().skip(1).collect::<Vec<_>>();
     let profile = profile.windows(2).find_map(|arguments| {
         (arguments[0] == "--profile").then(|| arguments[1].to_string_lossy().into_owned())

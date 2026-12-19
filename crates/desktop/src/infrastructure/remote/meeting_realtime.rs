@@ -106,7 +106,7 @@ impl MeetingRealtime {
         Self::open_dedicated(auth, authz_cache).await
     }
 
-    fn from_multiplexed_hub(
+    pub(crate) fn from_multiplexed_hub(
         hub: RealtimeHubHandle,
         endpoint_id: String,
         surl: String,

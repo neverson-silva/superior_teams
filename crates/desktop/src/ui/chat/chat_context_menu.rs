@@ -105,6 +105,7 @@ impl Render for ChatContextMenu {
                             },
                             fallback,
                         ))
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_action = Some(action_copy);
                             cx.notify();

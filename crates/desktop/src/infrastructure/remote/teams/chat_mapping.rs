@@ -30,6 +30,22 @@ impl GraphChat {
     }
 
     pub(super) fn into_domain(self, current_user_id: &str, catalog_order: usize) -> Conversation {
+        let is_echo_test_chat =
+            self.members.iter().any(|member| {
+                member
+                    .user_id
+                    .as_deref()
+                    .or(member.id.as_deref())
+                    .is_some_and(super::catalog_mapping::is_echo_test_bot_id)
+            }) || super::catalog_mapping::direct_chat_peer(&self.id, current_user_id)
+                .as_deref()
+                .is_some_and(super::catalog_mapping::is_echo_test_bot_id)
+                || self
+                    .last_message_preview
+                    .as_ref()
+                    .and_then(|preview| preview.from.as_ref())
+                    .and_then(GraphFrom::identity_id)
+                    .is_some_and(super::catalog_mapping::is_echo_test_bot_id);
         let is_unread = self.unread_state(current_user_id);
         let is_mentioned = is_unread == Some(true)
             && self
@@ -212,10 +228,13 @@ impl GraphChat {
         // preserves a picture and flag already learned from ChatSvc.
         Conversation {
             id: self.id,
-            provider_hidden: self
-                .viewpoint
-                .as_ref()
-                .and_then(|viewpoint| viewpoint.is_hidden),
+            provider_hidden: if is_echo_test_chat {
+                Some(true)
+            } else {
+                self.viewpoint
+                    .as_ref()
+                    .and_then(|viewpoint| viewpoint.is_hidden)
+            },
             title,
             preview,
             last_read_at: self

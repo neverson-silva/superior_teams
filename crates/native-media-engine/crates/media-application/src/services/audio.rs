@@ -15,7 +15,6 @@ use crate::{
         },
         call_audio::{
             CallAudioError, CallAudioPort, VoiceCallRouteLease, VoiceCapture, VoicePlayback,
-            VoiceProcessingSettings,
         },
         session::ManagedMediaSessionPort,
     },
@@ -138,12 +137,11 @@ impl<M, S, P> AudioService<M, S, P> {
     pub fn open_voice_capture(
         &self,
         device_id: Option<&str>,
-        processing: VoiceProcessingSettings,
     ) -> Result<Box<dyn VoiceCapture>, CallAudioError>
     where
         M: CallAudioPort,
     {
-        self.microphone.open_voice_capture(device_id, processing)
+        self.microphone.open_voice_capture(device_id)
     }
 
     /// Opens platform system-output capture as bounded Opus voice packets.

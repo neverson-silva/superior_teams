@@ -8,32 +8,6 @@ pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const OPUS_CALL_FRAME_SAMPLES: u32 = OPUS_CLOCK_HZ / 50;
 pub const MAX_OPUS_CALL_BYTES: usize = 1200;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum NoiseSuppression {
-    #[default]
-    Auto,
-    Low,
-    Off,
-}
-
-impl NoiseSuppression {
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "auto" => Some(Self::Auto),
-            "low" => Some(Self::Low),
-            "off" | "none" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct VoiceProcessingSettings {
-    pub noise_suppression: NoiseSuppression,
-    /// Preserves music dynamics by bypassing speech noise suppression.
-    pub music_mode: bool,
-}
-
 #[derive(Debug)]
 pub enum CallAudioError {
     Unavailable,
@@ -73,9 +47,6 @@ pub struct VoicePacket {
 pub trait VoiceCapture {
     /// Returns an owned Opus access unit if one is ready.
     fn next_opus(&mut self) -> Result<Option<VoicePacket>, CallAudioError>;
-
-    /// Updates speech processing without reopening the native input device.
-    fn set_processing(&mut self, settings: VoiceProcessingSettings) -> Result<(), CallAudioError>;
 
     /// Mixes system output into the encoded voice stream when the adapter
     /// supports a native synchronized input. The default is unsupported.
@@ -130,10 +101,12 @@ pub trait CallAudioPort {
     }
 
     fn request_voice_capture_access(&self) -> Result<Receiver<bool>, CallAudioError>;
+    /// Opens microphone capture and encodes it for a call. Attach an
+    /// [`AudioProcessor`] through [`VoiceCapture::set_audio_processor`] when
+    /// the consumer needs effects such as noise suppression or echo control.
     fn open_voice_capture(
         &self,
         device_id: Option<&str>,
-        processing: VoiceProcessingSettings,
     ) -> Result<Box<dyn VoiceCapture>, CallAudioError>;
     /// Opens system-output capture and returns the same bounded Opus voice
     /// packets as microphone capture. Platforms may request their native

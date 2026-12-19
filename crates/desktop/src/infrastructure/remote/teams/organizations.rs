@@ -36,10 +36,10 @@ impl StartupData {
             .access_token(TEAMS_SPACES_RESOURCE, TEAMS_SPACES_SCOPE)
             .await
             .map_err(auth_app_error)?;
-        let response = self
+        let mut response = self
             .http
-            .get(url)
-            .bearer_auth(token)
+            .get(&url)
+            .bearer_auth(&token)
             .header("Accept", "application/json")
             .send_traced()
             .await
@@ -49,6 +49,24 @@ impl StartupData {
                     "Não foi possível carregar as organizações da conta.",
                 )
             })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            && !region.eq_ignore_ascii_case("emea")
+        {
+            let fallback_url = "https://teams.cloud.microsoft/api/mt/emea/beta/users/tenants";
+            response = self
+                .http
+                .get(fallback_url)
+                .bearer_auth(&token)
+                .header("Accept", "application/json")
+                .send_traced()
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "teams_organizations_unavailable",
+                        "Não foi possível carregar as organizações da conta.",
+                    )
+                })?;
+        }
         if !response.status().is_success() {
             return Err(AppError::new(
                 if response.status().as_u16() == 403 {
@@ -57,7 +75,7 @@ impl StartupData {
                     "teams_organizations_unavailable"
                 },
                 format!(
-                    "O Teams respondeu HTTP {} ao carregar as organizações.",
+                    "O Teams respondeu HTTP {} ao carregar as organizações (region={region}).",
                     response.status().as_u16()
                 ),
             ));

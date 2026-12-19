@@ -71,7 +71,7 @@ pub(crate) fn clip_client_window_corners(
 }
 
 /// Logical point height shared by the prejoin and live-meeting titlebars.
-pub const MEETING_TITLEBAR_HEIGHT_POINTS: f32 = 32.;
+pub const MEETING_TITLEBAR_HEIGHT_POINTS: f32 = 30.;
 /// Backing-pixel measurements shared by both meeting titlebars.
 pub const MEETING_TITLEBAR_CONTENT_GAP_PHYSICAL: f32 = 8.;
 pub const MEETING_TITLEBAR_PROFILE_SIZE_PHYSICAL: f32 = 30.;
@@ -91,7 +91,15 @@ fn traffic_light_vertical_inset(titlebar_height_points: f32) -> f32 {
 
 #[cfg(target_os = "macos")]
 pub fn position_meeting_titlebar_traffic_lights(window: &gpui::Window) {
-    let vertical_inset = traffic_light_vertical_inset(MEETING_TITLEBAR_HEIGHT_POINTS);
+    position_titlebar_traffic_lights_for_height(window, MEETING_TITLEBAR_HEIGHT_POINTS);
+}
+
+#[cfg(target_os = "macos")]
+pub fn position_titlebar_traffic_lights_for_height(
+    window: &gpui::Window,
+    titlebar_height_points: f32,
+) {
+    let vertical_inset = traffic_light_vertical_inset(titlebar_height_points);
 
     // GPUI forwards this point to AppKit and sizes the native titlebar container
     // around the controls. Center them inside the measured custom titlebar row.
@@ -253,7 +261,7 @@ mod tests {
     fn traffic_lights_are_centered_in_the_meeting_titlebar() {
         assert_eq!(
             traffic_light_vertical_inset(MEETING_TITLEBAR_HEIGHT_POINTS),
-            9.
+            8.
         );
     }
 

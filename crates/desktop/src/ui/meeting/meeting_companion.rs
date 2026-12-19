@@ -213,19 +213,9 @@ impl MeetingCompanionSelection {
             .when(!self.joining, |el| {
                 el.cursor_pointer()
                     .hover(|style| style.bg(rgb(hover_bg)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.selected_index = index;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.activate_option(index, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activate_option(index, cx);
+                    }))
             })
             .child(
                 div()

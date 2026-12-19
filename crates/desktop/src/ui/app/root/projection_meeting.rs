@@ -72,6 +72,35 @@ pub(super) fn project_meeting_participants(
                 },
             );
             let is_organizer = participant_is_organizer(row, details, id, &user_id, organizer_id);
+            let role = if is_organizer {
+                crate::domain::meeting::MeetingParticipantRole::Organizer
+            } else {
+                ["meetingRole", "role", "participantRole"]
+                    .into_iter()
+                    .filter_map(|key| details.get(key).or_else(|| row.get(key)))
+                    .filter_map(Value::as_str)
+                    .map(crate::domain::meeting::MeetingParticipantRole::from_wire)
+                    .find(|role| *role != crate::domain::meeting::MeetingParticipantRole::Unknown)
+                    .unwrap_or(crate::domain::meeting::MeetingParticipantRole::Unknown)
+            };
+            let published_states = row
+                .get("publishedStates")
+                .or_else(|| row.get("states"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let hand_rank = participant_hand_rank(row);
+            let spotlighted = published_states
+                .iter()
+                .any(|state| state.get("stateType").and_then(Value::as_str) == Some("spotlight"));
+            let microphone_restricted = published_states.iter().any(|state| {
+                state.get("stateType").and_then(Value::as_str)
+                    == Some("attendeeAudioRestricted")
+            });
+            let camera_restricted = published_states.iter().any(|state| {
+                state.get("stateType").and_then(Value::as_str)
+                    == Some("attendeeVideoRestricted")
+            });
             let microphone = if is_local {
                 if local_microphone_enabled
                     && !crate::infrastructure::remote::meeting_protocol::participant_server_microphone_muted(row)
@@ -100,6 +129,12 @@ pub(super) fn project_meeting_participants(
                 color,
                 avatar_text_color,
                 is_organizer,
+                role,
+                spotlighted,
+                microphone_restricted,
+                camera_restricted,
+                is_self: is_local,
+                hand_rank,
                 microphone,
                 speaking: row
                     .pointer("/audioActivity/speaking")
@@ -134,6 +169,33 @@ pub(super) fn project_meeting_participants(
             })
         })
         .collect()
+}
+
+/// Teams publishes participant states either on the roster row or on an
+/// endpoint, and the collection can be an array or an object keyed by state
+/// ID. Updates are reduced through meeting_protocol first so an explicit
+/// endpoint-level hand-lowered update can override a stale row-level hand.
+fn participant_hand_rank(row: &Value) -> Option<u64> {
+    if let Some(rank) = row.get("__superiorTeamsHandRank") {
+        return rank.as_u64();
+    }
+    crate::infrastructure::remote::meeting_protocol::participant_raised_hand_rank_update(row)
+        .flatten()
+}
+
+pub(super) fn project_meeting_locked(json: &str) -> Option<bool> {
+    let roster: Value = serde_json::from_str(json).ok()?;
+    [
+        roster
+            .get("meetingSettings")
+            .and_then(|value| value.get("lockMeeting")),
+        roster.pointer("/meeting/meetingSettings/lockMeeting"),
+        roster.pointer("/meeting/lockMeeting"),
+        roster.get("lockMeeting"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_bool)
 }
 
 fn participant_is_organizer(
@@ -429,11 +491,75 @@ mod participant_projection_tests {
     use super::{
         ParticipantCameraState, ParticipantIdentityTrust, avatar_dominant_color,
         normalized_meeting_identity, participant_avatar_fallback_palette, participant_avatar_photo,
-        participant_camera_state, participant_identity_trust, participant_is_external,
-        participant_is_organizer, participant_tile_color,
+        participant_camera_state, participant_hand_rank, participant_identity_trust,
+        participant_is_external, participant_is_organizer, participant_tile_color,
     };
     use base64::Engine as _;
     use std::io::Cursor;
+
+    #[test]
+    fn raised_hand_projection_accepts_array_object_and_endpoint_state_shapes() {
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "publishedStates": [{"stateType":"raiseHands", "typeRank":2}]
+            })),
+            Some(2)
+        );
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "publishedStates": {
+                    "hand-1": {"type":"RAISEHANDS", "rank":3}
+                }
+            })),
+            Some(3)
+        );
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "endpoints": {
+                    "endpoint-1": {
+                        "publishedStates": [{"stateType":"raiseHands"}]
+                    }
+                }
+            })),
+            Some(1)
+        );
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "endpoints": [
+                    {"states": {"hand-1": {"stateType":"raiseHands", "typeRank":4}}}
+                ]
+            })),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn explicit_empty_published_states_clear_the_raised_hand() {
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "publishedStates": []
+            })),
+            None
+        );
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "publishedStates": [],
+                "endpoints": {
+                    "endpoint-1": {
+                        "publishedStates": [{"stateType":"raiseHands", "typeRank":1}]
+                    }
+                }
+            })),
+            Some(1)
+        );
+        assert_eq!(
+            participant_hand_rank(&serde_json::json!({
+                "__superiorTeamsHandRank": null,
+                "publishedStates": [{"stateType":"raiseHands", "typeRank":1}]
+            })),
+            None
+        );
+    }
 
     #[test]
     fn fallback_avatar_colors_are_stable_paired_and_not_a_single_purple() {

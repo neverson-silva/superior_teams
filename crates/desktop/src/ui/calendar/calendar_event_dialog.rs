@@ -1323,8 +1323,9 @@ impl CalendarEventDialog {
     }
 }
 
-fn keyboard_button<E: gpui::InteractiveElement>(element: E, theme: Theme) -> E {
+fn keyboard_button<E: gpui::InteractiveElement + gpui::Styled>(element: E, theme: Theme) -> E {
     element
+        .cursor_pointer()
         .tab_index(0)
         .focus_visible(|style| style.border_2().border_color(rgb(theme.brand_bright)))
 }
@@ -2281,6 +2282,7 @@ impl Render for CalendarEventDialog {
                                                     .hover(|style| {
                                                         style.bg(rgb(t.color_rgb("surface3")))
                                                     })
+                                                    .cursor_pointer()
                                                     .tooltip(move |_, cx| {
                                                         cx.new(|_| {
                                                             crate::ui::shared::StyledToolTip::new(

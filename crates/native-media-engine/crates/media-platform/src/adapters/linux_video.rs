@@ -898,6 +898,16 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
         self.encoder.stream_config()
     }
 
+    fn request_keyframe(&mut self) -> Result<(), VideoIoError> {
+        if self.encoder.request_keyframe() {
+            Ok(())
+        } else {
+            Err(VideoIoError::Unavailable(
+                "keyframe requests for FFmpeg hardware encoders",
+            ))
+        }
+    }
+
     fn latest_processed_frame(&self) -> Option<VideoFrame> {
         self.latest_processed_frame.clone()
     }

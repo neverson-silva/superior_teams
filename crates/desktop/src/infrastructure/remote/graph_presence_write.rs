@@ -106,6 +106,66 @@ pub async fn set_presence(
     Ok(optimistic())
 }
 
+/// Publishes the temporary presence session used while a Teams call is active.
+/// The app presence session is separate from the user's preferred status, so
+/// clearing it after the call restores that preference without overwriting it.
+pub async fn set_call_presence(auth: &AuthService, user_id: &str) -> Result<(), String> {
+    let id = uuid::Uuid::parse_str(user_id.trim())
+        .map_err(|_| "current user ID unavailable".to_owned())?
+        .to_string();
+    let token = auth
+        .access_token(GRAPH, "Presence.ReadWrite")
+        .await
+        .map_err(|error| error.code.to_owned())?;
+    let response = client()
+        .post(format!("{GRAPH}/v1.0/users/{id}/presence/setPresence"))
+        .bearer_auth(token)
+        .json(&json!({
+            "sessionId": crate::auth::CLIENT_ID,
+            "availability": "Busy",
+            "activity": "InACall",
+            "expirationDuration": "PT4H",
+        }))
+        .send()
+        .await
+        .map_err(|_| "Microsoft Graph did not confirm the call presence".to_owned())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Graph call presence returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes this app's temporary call status. Returns whether a session existed.
+pub async fn clear_call_presence(auth: &AuthService, user_id: &str) -> Result<bool, String> {
+    let id = uuid::Uuid::parse_str(user_id.trim())
+        .map_err(|_| "current user ID unavailable".to_owned())?
+        .to_string();
+    let token = auth
+        .access_token(GRAPH, "Presence.ReadWrite")
+        .await
+        .map_err(|error| error.code.to_owned())?;
+    let response = client()
+        .post(format!("{GRAPH}/v1.0/users/{id}/presence/clearPresence"))
+        .bearer_auth(token)
+        .json(&json!({ "sessionId": crate::auth::CLIENT_ID }))
+        .send()
+        .await
+        .map_err(|_| "Microsoft Graph did not confirm the call presence reset".to_owned())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "Graph call presence reset returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(true)
+}
+
 /// Returns false when Graph cannot authorize this write and Teams can be tried.
 async fn write_graph_presence(
     auth: &AuthService,

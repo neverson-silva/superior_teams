@@ -212,6 +212,7 @@ impl MacVideoDecoder {
             });
         }
         let sample_buffer = create_sample_buffer(&self.format_description, packet)?;
+        let callback_errors_before = self.callbacks.callback_errors.load(Ordering::Relaxed);
         let mut info_flags = VTDecodeInfoFlags::empty();
         // Preserve the integer sequence value as an opaque token. The callback
         // reads only its address bits and never dereferences it.
@@ -234,6 +235,13 @@ impl MacVideoDecoder {
                 .last_callback_status
                 .store(status as u64, Ordering::Relaxed);
             return Err(MacVideoDecoderError::Decode(status));
+        }
+        // decode_frame is synchronous: a successful submission can still have
+        // failed in its output callback. Do not hide that failure from recovery.
+        if self.callbacks.callback_errors.load(Ordering::Relaxed) != callback_errors_before {
+            return Err(MacVideoDecoderError::OutputCallback(
+                self.callbacks.last_callback_status.load(Ordering::Relaxed) as i32,
+            ));
         }
         self.callbacks.input_packet_bytes_wrapped.fetch_add(
             u64::try_from(packet.payload_len()).unwrap_or(u64::MAX),
@@ -598,6 +606,7 @@ pub enum MacVideoDecoderError {
     SampleBufferCreate(i32),
     SampleBufferCreateReturnedNull,
     Decode(i32),
+    OutputCallback(i32),
     TimestampOutOfRange,
     SequenceOutOfRange,
     SequenceNotMonotonic,

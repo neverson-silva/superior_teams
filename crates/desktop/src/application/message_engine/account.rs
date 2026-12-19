@@ -117,12 +117,19 @@ impl<R: MessageRemote> MessageEngine<R> {
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub async fn has_local_account_identity(&self) -> Result<bool, AppError> {
-        Ok(self.database.current_user_id().await?.is_some())
+        Ok(self.local_account_id().await?.is_some())
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub async fn local_account_id(&self) -> Result<Option<String>, AppError> {
-        self.database.current_user_id().await
+        if let Some(id) = self.display_user_id.read().await.clone() {
+            return Ok(Some(id));
+        }
+        let id = self.database.current_user_id().await?;
+        if let Some(found) = id.as_ref().filter(|value| !value.is_empty()) {
+            *self.display_user_id.write().await = Some(found.clone());
+        }
+        Ok(id)
     }
 
     /// Confirms and persists the signed-in account ID before account-scoped
@@ -176,7 +183,11 @@ impl<R: MessageRemote> MessageEngine<R> {
         if let Some(id) = self.display_user_id.read().await.clone() {
             return Ok(id);
         }
-        Ok(self.database.current_user_id().await?.unwrap_or_default())
+        let id = self.database.current_user_id().await?.unwrap_or_default();
+        if !id.is_empty() {
+            *self.display_user_id.write().await = Some(id.clone());
+        }
+        Ok(id)
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]

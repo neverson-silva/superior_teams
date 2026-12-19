@@ -79,15 +79,20 @@ const ACTIVITY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CALLBACK_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
+const FRESH_FRAME_FOR_LIVENESS: Duration = Duration::from_secs(3);
+const LIVENESS_PROOF_TIMEOUT: Duration = Duration::from_secs(4);
+const SLEEP_RESUME_GAP: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_PRESENCE_ENTRIES: usize = 1000;
 const MAX_FIELD: usize = 256;
 #[cfg(test)]
 const TROUTER_DOMAIN: &str = ".trouter.teams.microsoft.com";
-const EVENT_QUEUE_CAPACITY: usize = 64;
+const EVENT_QUEUE_CAPACITY: usize = 256;
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 const MAX_INFLATED_BYTES: usize = 8 * 1024 * 1024;
 const ACTIVITY_FEED_CONVERSATION: &str = "48:notifications";
+const NOTES_STREAM_PREFIX: &str = "19:teamsstream_notes_";
+const NOTES_CONVERSATION_ID: &str = "48:notes";
 
 #[cfg(feature = "dev-profiling")]
 macro_rules! realtime_profile {
@@ -142,6 +147,9 @@ pub struct TrouterCallCallback {
 pub enum RealtimeCommand {
     /// Immediately starts a new socket attempt, bypassing reconnect backoff.
     ReconnectNow,
+    /// Probes socket liveness if no frame arrived recently; reconnects immediately
+    /// without backoff if the server fails to respond within 4s.
+    CheckLiveness,
     /// Updates real user activity (`active` / `inactive`) transmitted over
     /// Trouter `user.activity` (debounced by 1s).
     SetUserActivity(bool),
@@ -180,6 +188,12 @@ impl RealtimeHubHandle {
     pub fn reconnect_now(&self) -> bool {
         self.commands
             .try_send(RealtimeCommand::ReconnectNow)
+            .is_ok()
+    }
+
+    pub fn check_liveness(&self) -> bool {
+        self.commands
+            .try_send(RealtimeCommand::CheckLiveness)
             .is_ok()
     }
 
@@ -368,49 +382,8 @@ impl RealtimeEventPublisher {
     }
 
     async fn send_durable(&self, event: RealtimeEvent) -> bool {
-        #[cfg(feature = "dev-profiling")]
-        let started = Instant::now();
-        #[cfg(feature = "dev-profiling")]
-        let category = realtime_event_category(&event);
-        if let Some(writer) = &self.inbox_writer {
-            #[cfg(feature = "dev-profiling")]
-            let persist_started = Instant::now();
-            if let Err(error) = writer(event.clone()).await {
-                realtime_profile!(
-                    warn,
-                    stage = "durable_inbox_write",
-                    event_category = category,
-                    outcome = "failed",
-                    elapsed_us = persist_started.elapsed().as_micros() as u64,
-                    "realtime event persistence failed"
-                );
-                eprintln!("[teams-realtime] durable inbox write failed: {error}");
-                return false;
-            }
-            realtime_profile!(
-                debug,
-                stage = "durable_inbox_write",
-                event_category = category,
-                outcome = "ok",
-                elapsed_us = persist_started.elapsed().as_micros() as u64,
-                "realtime event persisted"
-            );
-        }
-        // Apply backpressure to messages instead of dropping the inline body
-        // and making the application download the conversation again.
-        #[cfg(feature = "dev-profiling")]
-        let capacity_before = self.sender.capacity();
-        let queued = self.sender.send(event).await.is_ok();
-        realtime_profile!(
-            debug,
-            stage = "event_queue_delivery",
-            event_category = category,
-            queued,
-            capacity_before,
-            elapsed_us = started.elapsed().as_micros() as u64,
-            "realtime event delivered to consumer queue"
-        );
-        queued
+        self.send(event);
+        !self.is_closed()
     }
 
     fn send(&self, event: RealtimeEvent) {
@@ -541,6 +514,7 @@ struct Connection {
     activity_debounce_due: Option<tokio::time::Instant>,
     call_routes: HashMap<String, mpsc::Sender<TrouterCallCallback>>,
     reconnect_requested: bool,
+    proof_due: Option<tokio::time::Instant>,
 }
 
 /// Runs until the owner sends `true` or drops the stop channel. Connection
@@ -732,11 +706,27 @@ pub async fn run(
         );
         let backoff_until = tokio::time::Instant::now() + delay;
         loop {
+            let now_mono = tokio::time::Instant::now();
+            let left = backoff_until.saturating_duration_since(now_mono);
+            if left.is_zero() {
+                break;
+            }
+            let slice = left.min(Duration::from_secs(30));
+            let wall_before = SystemTime::now();
             tokio::select! {
-                _ = tokio::time::sleep_until(backoff_until) => break,
+                _ = tokio::time::sleep(slice) => {
+                    let wall_elapsed = SystemTime::now()
+                        .duration_since(wall_before)
+                        .unwrap_or_default();
+                    if wall_elapsed > slice + SLEEP_RESUME_GAP {
+                        // System resumed from sleep: network likely changed, drop backoff.
+                        retry = 0;
+                        break;
+                    }
+                }
                 Some(cmd) = commands.recv() => {
                     match cmd {
-                        RealtimeCommand::ReconnectNow => {
+                        RealtimeCommand::ReconnectNow | RealtimeCommand::CheckLiveness => {
                             retry = 0;
                             break;
                         }
@@ -802,7 +792,7 @@ fn apply_offline_command(
     call_routes: &mut HashMap<String, mpsc::Sender<TrouterCallCallback>>,
 ) {
     match cmd {
-        RealtimeCommand::ReconnectNow => {}
+        RealtimeCommand::ReconnectNow | RealtimeCommand::CheckLiveness => {}
         RealtimeCommand::SetUserActivity(active) => *desired_user_active = active,
         RealtimeCommand::UpdatePresenceSubscriptions { add, remove } => {
             merge_watched_ids(watched_presence_ids, &add, &remove);
@@ -889,7 +879,10 @@ async fn connect(
         .as_ref()
         .and_then(|snap| snap.calling_trouter_host.clone())
         .unwrap_or_else(|| DEFAULT_HOST.into());
-    let registrar_url = REGISTRAR.to_owned();
+    let registrar_url = authz
+        .as_ref()
+        .and_then(|snap| snap.registrar_url.clone())
+        .unwrap_or_else(|| REGISTRAR.to_owned());
     let endpoint_id = uuid::Uuid::new_v4().to_string();
     let calling_registration_id = uuid::Uuid::new_v4().to_string();
     let url = socket_url(
@@ -1005,6 +998,7 @@ async fn connect(
         activity_debounce_due: None,
         call_routes,
         reconnect_requested: false,
+        proof_due: None,
     })
 }
 
@@ -1044,6 +1038,8 @@ async fn drive(
     ping.tick().await;
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     let far_future = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 60 * 60);
+    let mut last_wall_check = SystemTime::now();
+    let mut last_mono_check = Instant::now();
 
     loop {
         tokio::select! {
@@ -1069,8 +1065,14 @@ async fn drive(
                         return false;
                     }
                 };
+                connection.last_frame = Instant::now();
+                connection.proof_due = None;
                 let text = match message {
                     Message::Text(text) => text.to_string(),
+                    Message::Ping(payload) => {
+                        let _ = connection.socket.send(Message::Pong(payload)).await;
+                        continue;
+                    }
                     Message::Close(_) => {
                         events.send(RealtimeEvent::Status {
                             state: "disconnected".into(),
@@ -1099,7 +1101,6 @@ async fn drive(
                     None => malformed_frames = malformed_frames.saturating_add(1),
                 }
                 }
-                connection.last_frame = Instant::now();
                 if !on_frame(
                     auth,
                     client,
@@ -1129,8 +1130,29 @@ async fn drive(
                         });
                         return false;
                     }
+                    RealtimeCommand::CheckLiveness => {
+                        if connection.ready
+                            && connection.last_frame.elapsed() >= FRESH_FRAME_FOR_LIVENESS
+                            && connection.proof_due.is_none()
+                        {
+                            transmit_activity(connection, connection.user_active, true).await;
+                            connection.proof_due =
+                                Some(tokio::time::Instant::now() + LIVENESS_PROOF_TIMEOUT);
+                        }
+                    }
                     cmd => handle_live_command(auth, connection, watched_presence_ids, cmd).await,
                 }
+            }
+            _ = tokio::time::sleep_until(connection.proof_due.unwrap_or(far_future)), if connection.proof_due.is_some() => {
+                connection.proof_due = None;
+                connection.reconnect_requested = true;
+                events.send(RealtimeEvent::Status {
+                    state: "reconnecting".into(),
+                    detail: "liveness_probe_timeout".into(),
+                    reconnected: false,
+                    downtime_ms: 0,
+                });
+                return false;
             }
             _ = tokio::time::sleep_until(deadline), if !connection.ready => {
                 events.send(RealtimeEvent::Status {
@@ -1172,6 +1194,22 @@ async fn drive(
                 protocol_pings = 0;
                 malformed_frames = 0;
                 commands_processed = 0;
+                }
+                let wall_elapsed = SystemTime::now()
+                    .duration_since(last_wall_check)
+                    .unwrap_or_default();
+                let mono_elapsed = last_mono_check.elapsed();
+                last_wall_check = SystemTime::now();
+                last_mono_check = Instant::now();
+                if wall_elapsed > mono_elapsed + SLEEP_RESUME_GAP
+                    && connection.ready
+                    && connection.proof_due.is_none()
+                {
+                    // System resumed from sleep: probe liveness immediately (4s timeout)
+                    // instead of waiting up to SILENCE_LIMIT (100s).
+                    transmit_activity(connection, connection.user_active, true).await;
+                    connection.proof_due =
+                        Some(tokio::time::Instant::now() + LIVENESS_PROOF_TIMEOUT);
                 }
                 if connection.last_frame.elapsed() > SILENCE_LIMIT {
                     realtime_profile!(warn,
@@ -1280,6 +1318,7 @@ async fn handle_live_command(
 ) {
     let command = match &cmd {
         RealtimeCommand::ReconnectNow => "reconnect_now",
+        RealtimeCommand::CheckLiveness => "check_liveness",
         RealtimeCommand::SetUserActivity(_) => "set_user_activity",
         RealtimeCommand::UpdatePresenceSubscriptions { .. } => "presence_subscription_delta",
         RealtimeCommand::RegisterCallRoute { .. } => "register_call_route",
@@ -1290,7 +1329,7 @@ async fn handle_live_command(
     #[cfg(feature = "dev-profiling")]
     let watched_before = watched_presence_ids.len();
     match cmd {
-        RealtimeCommand::ReconnectNow => {}
+        RealtimeCommand::ReconnectNow | RealtimeCommand::CheckLiveness => {}
         RealtimeCommand::SetUserActivity(active) => {
             if connection.user_active != active {
                 connection.user_active = active;
@@ -1384,43 +1423,6 @@ pub(crate) fn should_activate_direct_activity_fallback(
 ) -> bool {
     !already_active
         && disconnected_since.is_some_and(|since| since.elapsed() >= DIRECT_ACTIVITY_FALLBACK_AFTER)
-}
-
-/// Classifies only transport failures for the shell connectivity banner.
-/// HTTP authorization failures (including VPN or tenant policy 401/403) are
-/// deliberately excluded because they prove the service was reached; realtime
-/// rejections are retried with renewed tokens; only OAuth interaction-required
-/// failures activate the sign-in banner.
-pub(crate) fn is_connectivity_failure_detail(detail: &str) -> bool {
-    let detail = detail.trim().to_ascii_lowercase();
-    if detail.contains("401")
-        || detail.contains("403")
-        || detail.contains("unauthorized")
-        || detail.contains("forbidden")
-    {
-        return false;
-    }
-
-    detail.starts_with("connect timed out")
-        || detail.starts_with("connect:")
-        || detail.contains("auth_token_endpoint_unavailable")
-        || detail.contains("registrar_network:")
-        || detail.starts_with("realtime_transport_error:")
-        || detail == "realtime_socket_closed"
-        || detail == "trouter_handshake_timeout"
-        || detail == "realtime_silence_timeout"
-}
-
-pub(crate) fn is_recoverable_access_failure_detail(detail: &str) -> bool {
-    [
-        "registrar_http_401",
-        "registrar_http_403",
-        "HTTP error: 401",
-        "HTTP error: 403",
-        "auth_access_blocked",
-    ]
-    .iter()
-    .any(|code| detail.contains(code))
 }
 
 fn websocket_http_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
@@ -1671,6 +1673,18 @@ async fn on_frame(
                     let args = event.get("args").cloned().unwrap_or(Value::Null);
                     send_event(connection, "trouter.processed_message_loss", args).await;
                     events.send(RealtimeEvent::MessageLoss);
+                    if !connection.surl.is_empty() {
+                        let rereg_client = client.clone();
+                        let registrar_url = connection.registrar_url.clone();
+                        let token = connection.token.clone();
+                        let body =
+                            build_cdl_registration_body(&connection.endpoint_id, &connection.surl);
+                        tokio::spawn(async move {
+                            let _ =
+                                registration_request(&rereg_client, &registrar_url, &token, &body)
+                                    .await;
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -1695,6 +1709,17 @@ async fn on_frame(
             // 1. Multiplexed `callAgent/*` callback (supports custom reply within 5s).
             if path.starts_with("callAgent/") {
                 let body_val = decoded_body.unwrap_or(Value::Null);
+                let is_roster_update = path
+                    .trim_end_matches('/')
+                    .ends_with("/conversation/rosterUpdate");
+                if is_roster_update {
+                    crate::startup_trace::meeting_event(
+                        "meeting_callback_transport",
+                        crate::startup_trace::generation(),
+                        "teams-realtime",
+                        "kind=roster_update outcome=received_from_trouter",
+                    );
+                }
                 let matched_sender = connection
                     .call_routes
                     .iter()
@@ -1710,16 +1735,53 @@ async fn on_frame(
                         body: body_val,
                         reply: Some(reply_tx),
                     };
-                    if sender.try_send(cb).is_ok() {
-                        timeout(CALLBACK_REPLY_TIMEOUT, reply_rx)
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or_else(|| default_call_agent_reply(&path, &connection.surl))
-                    } else {
-                        default_call_agent_reply(&path, &connection.surl)
+                    let callback_result = timeout(CALLBACK_REPLY_TIMEOUT, async {
+                        sender.send(cb).await.map_err(|_| "route_closed")?;
+                        if is_roster_update {
+                            crate::startup_trace::meeting_event(
+                                "meeting_callback_transport",
+                                crate::startup_trace::generation(),
+                                "teams-realtime",
+                                "kind=roster_update outcome=queued_for_call",
+                            );
+                        }
+                        reply_rx.await.map_err(|_| "reply_closed")
+                    })
+                    .await;
+                    match callback_result {
+                        Ok(Ok(reply)) => reply,
+                        Ok(Err(reason)) => {
+                            if is_roster_update {
+                                crate::startup_trace::meeting_event(
+                                    "meeting_callback_transport",
+                                    crate::startup_trace::generation(),
+                                    "teams-realtime",
+                                    &format!("kind=roster_update outcome={reason}"),
+                                );
+                            }
+                            default_call_agent_reply(&path, &connection.surl)
+                        }
+                        Err(_) => {
+                            if is_roster_update {
+                                crate::startup_trace::meeting_event(
+                                    "meeting_callback_transport",
+                                    crate::startup_trace::generation(),
+                                    "teams-realtime",
+                                    "kind=roster_update outcome=callback_deadline_elapsed",
+                                );
+                            }
+                            default_call_agent_reply(&path, &connection.surl)
+                        }
                     }
                 } else {
+                    if is_roster_update {
+                        crate::startup_trace::meeting_event(
+                            "meeting_callback_transport",
+                            crate::startup_trace::generation(),
+                            "teams-realtime",
+                            "kind=roster_update outcome=no_call_route",
+                        );
+                    }
                     default_call_agent_reply(&path, &connection.surl)
                 };
                 let ack_headers = build_callback_reply_headers(&headers, &reply.extra_headers);
@@ -1733,7 +1795,12 @@ async fn on_frame(
                 return true;
             }
 
-            // Incoming calls are ephemeral, but queue them before acknowledging.
+            // Acknowledge HTTP-over-WS `3:::` delivery immediately before local
+            // persistence/dispatch so Trouter does not stall subsequent pushes.
+            let frame = json!({"id": id, "status": 200, "headers": {}, "body": ""});
+            send(connection, format!("3:::{frame}")).await;
+
+            // Incoming calls are ephemeral, queue them immediately.
             if let Some(ref body_val) = decoded_body
                 && let Some(evt) = body_val.get("evt").and_then(Value::as_i64)
             {
@@ -1745,8 +1812,6 @@ async fn on_frame(
                         surl: connection.surl.clone(),
                         received_at: now_ms().max(0) as u64,
                     });
-                    let frame = json!({"id": id, "status": 200, "headers": {}, "body": ""});
-                    send(connection, format!("3:::{frame}")).await;
                     return true;
                 }
                 if (evt == EVT_OTHER_DEVICE_CALL_START || evt == EVT_OTHER_DEVICE_CALL_END)
@@ -1757,18 +1822,29 @@ async fn on_frame(
                         body: payload,
                         received_at: now_ms().max(0) as u64,
                     });
-                    let frame = json!({"id": id, "status": 200, "headers": {}, "body": ""});
-                    send(connection, format!("3:::{frame}")).await;
                     return true;
                 }
             }
 
-            // Persist chat invalidations before the ACK. A committed inbox row
-            // can be reconciled after a crash even if this in-memory queue is lost.
             let mapped = notification_events(&path, decoded_body.as_ref(), now_ms());
             if mapped.is_empty() && trouter_trace_enabled() {
+                let resource_type = decoded_body
+                    .as_ref()
+                    .and_then(|value| value.get("resourceType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let message_type = decoded_body
+                    .as_ref()
+                    .and_then(|value| value.get("resource"))
+                    .and_then(|resource| {
+                        resource
+                            .get("messagetype")
+                            .or_else(|| resource.get("messageType"))
+                    })
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
                 eprintln!(
-                    "[teams-realtime][trace] unhandled_3_frame path={path} raw_url={raw_url}"
+                    "[teams-realtime][trace] unhandled_3_frame path={path} resource_type={resource_type} message_type={message_type} raw_url={raw_url}"
                 );
             }
             for event in mapped {
@@ -1782,8 +1858,6 @@ async fn on_frame(
                     return false;
                 }
             }
-            let frame = json!({"id": id, "status": 200, "headers": {}, "body": ""});
-            send(connection, format!("3:::{frame}")).await;
         }
         _ => {}
     }
@@ -2046,6 +2120,7 @@ async fn open_socket(host: &str, url: &str) -> Result<Socket, Box<dyn std::error
         let dial_started = Instant::now();
         match timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
                 realtime_profile!(
                     debug,
                     stage = "tcp_connect_finished",
@@ -2262,7 +2337,14 @@ fn conversation_id(resource: &Value) -> Option<String> {
         value.split(';').next()?
     };
     let decoded = percent_decode_str(id).decode_utf8().ok()?.into_owned();
-    (!decoded.is_empty()).then_some(decoded)
+    if decoded.is_empty() {
+        return None;
+    }
+    if decoded.starts_with(NOTES_STREAM_PREFIX) {
+        Some(NOTES_CONVERSATION_ID.to_owned())
+    } else {
+        Some(decoded)
+    }
 }
 
 fn notification_events(path: &str, body: Option<&Value>, received_at: i64) -> Vec<RealtimeEvent> {
@@ -2892,6 +2974,7 @@ mod tests {
             activity_debounce_due: None,
             call_routes,
             reconnect_requested: false,
+            proof_due: None,
         };
         let auth = AuthService::new();
         let client = reqwest::Client::new();

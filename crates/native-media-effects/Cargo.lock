@@ -718,21 +718,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "deep_filter"
-version = "0.5.7-pre"
+name = "deep-filter-rt"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e6e09b15506d4b565635ed138d5b252c9008811daa4ebbbc2c8f9ff1ffbd4a4"
 dependencies = [
  "anyhow",
- "flate2",
- "itertools 0.12.1",
+ "itertools 0.15.0",
  "log",
  "ndarray",
  "num-complex",
  "realfft",
  "rust-ini",
- "rustfft",
- "tar",
  "tract-core",
- "tract-hir",
  "tract-onnx",
  "tract-pulse",
 ]
@@ -1344,15 +1342,6 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itertools"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
@@ -1832,8 +1821,10 @@ name = "native-media-effects"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "deep-filter-rt",
  "fast_image_resize",
  "image",
+ "ndarray",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-video",
@@ -3169,7 +3160,6 @@ dependencies = [
  "core-graphics-types",
  "coreaudio-rs",
  "crossbeam-queue",
- "deep_filter",
  "dispatch2",
  "futures-util",
  "getrandom",
@@ -3177,7 +3167,6 @@ dependencies = [
  "libc",
  "metal",
  "naga 31.0.1",
- "ndarray",
  "objc2",
  "objc2-audio-toolbox",
  "objc2-av-foundation",

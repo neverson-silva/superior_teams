@@ -53,6 +53,7 @@ struct BackendChatCatalogSync {
     chat_feature_updates: Vec<String>,
     presence_updates: Vec<String>,
     custom_avatar_updates: Vec<String>,
+    detached_message_updates: Vec<(String, String)>,
     avatar_rosters: Vec<Value>,
     chat_avatar_members_changed: bool,
     refreshed_read_states: HashSet<String>,
@@ -167,6 +168,41 @@ impl AppRoot {
         self.open_detached_chat(chat_id, title, cx);
     }
 
+    fn sync_calls_sidebar_state(&mut self, state: &BackendSnapshot, cx: &mut Context<Self>) {
+        let history_changed = !Arc::ptr_eq(&state.call_history_json, &self.last_call_history_json)
+            && state.call_history_json.as_ref() != self.last_call_history_json.as_ref();
+        let issue_changed = !Arc::ptr_eq(&state.call_history_issue, &self.last_call_history_issue)
+            && state.call_history_issue.as_ref() != self.last_call_history_issue.as_ref();
+        let agenda_changed =
+            !Arc::ptr_eq(&state.calendar_events_json, &self.last_calls_agenda_json)
+                && state.calendar_events_json.as_ref() != self.last_calls_agenda_json.as_ref();
+        let busy_changed = state.call_history_busy != self.last_call_history_busy;
+        if history_changed || issue_changed || agenda_changed || busy_changed {
+            let entries_json = state.call_history_json.to_string();
+            let history_issue = state.call_history_issue.to_string();
+            let history_busy = state.call_history_busy;
+            let agenda_json = state.calendar_events_json.to_string();
+            self.chat.update(cx, |view, cx| {
+                if history_changed || issue_changed || busy_changed {
+                    view.set_call_history_state(entries_json, history_busy, history_issue, cx);
+                }
+                if agenda_changed {
+                    view.set_calls_agenda_json(agenda_json, cx);
+                }
+            });
+        }
+        if !Arc::ptr_eq(&self.last_call_history_json, &state.call_history_json) {
+            self.last_call_history_json = Arc::clone(&state.call_history_json);
+        }
+        if !Arc::ptr_eq(&self.last_call_history_issue, &state.call_history_issue) {
+            self.last_call_history_issue = Arc::clone(&state.call_history_issue);
+        }
+        if !Arc::ptr_eq(&self.last_calls_agenda_json, &state.calendar_events_json) {
+            self.last_calls_agenda_json = Arc::clone(&state.calendar_events_json);
+        }
+        self.last_call_history_busy = state.call_history_busy;
+    }
+
     pub(super) fn backend_snapshot(&self) -> BackendSnapshot {
         let _profile =
             crate::dev_profiling::profile_scope("ui.app.root.backend_sync.backend_snapshot");
@@ -200,6 +236,12 @@ impl AppRoot {
             channel_files_request_id: Arc::clone(&rust.channel_files_request_id),
             channel_files_busy: rust.channel_files_busy,
             channel_files_issue: Arc::clone(&rust.channel_files_issue),
+            channel_tabs_json: Arc::clone(&rust.channel_tabs_json),
+            channel_tabs_request_id: Arc::clone(&rust.channel_tabs_request_id),
+            channel_tabs_team_id: Arc::clone(&rust.channel_tabs_team_id),
+            channel_tabs_channel_id: Arc::clone(&rust.channel_tabs_channel_id),
+            channel_tabs_busy: rust.channel_tabs_busy,
+            channel_tabs_issue: Arc::clone(&rust.channel_tabs_issue),
             hidden_chat_ids: Arc::clone(&rust.hidden_chat_ids),
             next_conversations_json: Arc::clone(&rust.next_conversations_json),
             chat_sync_updates_json: Arc::clone(&rust.chat_sync_updates_json),
@@ -237,6 +279,9 @@ impl AppRoot {
             profile_hover_details_json: Arc::clone(&rust.profile_hover_details_json),
             chat_members_json: Arc::clone(&rust.chat_members_json),
             calendar_events_json: Arc::clone(&rust.calendar_events_json),
+            call_history_json: Arc::clone(&rust.call_history_json),
+            call_history_issue: Arc::clone(&rust.call_history_issue),
+            call_history_busy: rust.call_history_busy,
             calendar_attendees_json: Arc::clone(&rust.calendar_attendees_json),
             meeting_prejoin_roster_json: Arc::clone(&rust.meeting_prejoin_roster_json),
             calendar_activity_json: Arc::clone(&rust.calendar_activity_json),
@@ -255,6 +300,7 @@ impl AppRoot {
             meeting_call_roster_json: Arc::clone(&rust.meeting_call_roster_json),
             meeting_call_reactions_json: Arc::clone(&rust.meeting_call_reactions_json),
             meeting_call_network_json: Arc::clone(&rust.meeting_call_network_json),
+            meeting_call_media_status_json: Arc::clone(&rust.meeting_call_media_status_json),
             meeting_call_busy: rust.meeting_call_busy,
             meeting_screen_share_active: rust.meeting_call_screen_share_active,
             meeting_microphone_enabled: rust.meeting_call_microphone_enabled,
@@ -383,10 +429,21 @@ impl AppRoot {
     }
 
     pub(super) fn sync_backend(&mut self, cx: &mut Context<Self>) {
+        let _ = self.sync_backend_and_report_root_dirty(cx);
+    }
+
+    pub(super) fn sync_backend_and_report_root_dirty(&mut self, cx: &mut Context<Self>) -> bool {
         let _profile = crate::dev_profiling::profile_scope("ui.app.root.backend_sync.sync_backend");
         let sync_started = std::time::Instant::now();
         let trace_enabled = crate::startup_trace::enabled();
         let chrome_changed = self.last_chrome_synced != Some((self.theme, self.locale, self.page));
+        let prev_service_notice = self.service_notice.is_some();
+        let prev_incoming_call = self.active_incoming_call.is_some();
+        let prev_rail_counts = self.last_rail_unread_counts;
+        let prev_calendar_rev = self.last_calendar_invalidation_revision;
+        let prev_other_device_json = Arc::clone(&self.last_other_device_call_json);
+        let prev_live_meetings_json = Arc::clone(&self.last_live_meetings_json);
+        let prev_reminder_json = Arc::clone(&self.last_calendar_reminder_json);
         let state = self.backend_snapshot();
         let session = self.sync_backend_session(&state, cx);
         let same_session = session.same_session;
@@ -404,6 +461,7 @@ impl AppRoot {
             same_session,
         );
         self.sync_backend_meeting_state(&state, &chat_sync.current_user_id, cx);
+        self.sync_calls_sidebar_state(&state, cx);
         let tail_b_us = self.sync_backend_calendar_state(
             &state,
             cx,
@@ -432,6 +490,32 @@ impl AppRoot {
             &chat_sync,
         );
         let tail_c_us = tail_c_started.elapsed().as_micros() as u64;
+        let any_chat_changed = chat_sync.catalog_changed
+            || chat_sync.next_page_changed
+            || chat_sync.sync_updates_changed
+            || chat_sync.unread_updates_changed
+            || chat_sync.sections_changed
+            || chat_sync.messages_changed
+            || chat_sync.older_messages_changed
+            || chat_sync.newer_messages_changed
+            || chat_sync.send_result_changed
+            || chat_sync.chat_profiles_changed
+            || chat_sync.chat_presence_updates_changed
+            || chat_sync.typing_changed
+            || chat_sync.current_user_photo_changed
+            || chat_sync.media_changed;
+        let root_dirty = chrome_changed
+            || auth_state_changed
+            || team_catalog_request_started
+            || auth_feedback_visible
+            || any_chat_changed
+            || prev_service_notice != self.service_notice.is_some()
+            || prev_incoming_call != self.active_incoming_call.is_some()
+            || prev_rail_counts != self.last_rail_unread_counts
+            || prev_calendar_rev != self.last_calendar_invalidation_revision
+            || !Arc::ptr_eq(&prev_other_device_json, &self.last_other_device_call_json)
+            || !Arc::ptr_eq(&prev_live_meetings_json, &self.last_live_meetings_json)
+            || !Arc::ptr_eq(&prev_reminder_json, &self.last_calendar_reminder_json);
         if trace_enabled {
             let (profiles, known_presence, photo_bytes) = self.chat_profile_cache.metrics();
             let why: String = [
@@ -458,7 +542,7 @@ impl AppRoot {
                 state.startup_generation,
                 &crate::startup_trace::next_operation("sync-backend"),
                 &format!(
-                    "duration_us={} messages_us={} avatar_us={} catalog_us={} chat_update_us={} head_us={} tail_a_us={} tail_b_us={tail_b_us} tail_c_us={tail_c_us} why={why} conversations={} messages={} cached_profiles={profiles} known_presence={known_presence} photo_bytes={photo_bytes} avatar_rows={}",
+                    "duration_us={} messages_us={} avatar_us={} catalog_us={} chat_update_us={} head_us={} tail_a_us={} tail_b_us={tail_b_us} tail_c_us={tail_c_us} why={why} conversations={} messages={} cached_profiles={profiles} known_presence={known_presence} photo_bytes={photo_bytes} avatar_rows={} root_dirty={root_dirty}",
                     sync_started.elapsed().as_micros(),
                     chat_sync.messages_us,
                     chat_sync.avatar_us,
@@ -472,6 +556,7 @@ impl AppRoot {
                 ),
             );
         }
+        root_dirty
     }
 
     fn sync_backend_chat_catalog(
@@ -535,6 +620,7 @@ impl AppRoot {
         let chat_feature_updates = std::mem::take(&mut backend.chat_feature_updates);
         let presence_updates = std::mem::take(&mut backend.chat_presence_updates);
         let custom_avatar_updates = std::mem::take(&mut backend.chat_custom_avatar_updates);
+        let detached_message_updates = std::mem::take(&mut backend.detached_chat_message_updates);
         let avatar_rosters = std::mem::take(&mut backend.chat_avatar_roster_updates)
             .into_iter()
             .filter_map(|value| serde_json::from_str::<Value>(&value).ok())
@@ -678,6 +764,7 @@ impl AppRoot {
             chat_feature_updates,
             presence_updates,
             custom_avatar_updates,
+            detached_message_updates,
             avatar_rosters,
             chat_avatar_members_changed,
             refreshed_read_states,
@@ -716,6 +803,7 @@ impl AppRoot {
             chat_feature_updates,
             presence_updates,
             custom_avatar_updates,
+            detached_message_updates,
             avatar_rosters,
             chat_avatar_members_changed,
             refreshed_read_states,
@@ -785,6 +873,12 @@ impl AppRoot {
             &self.last_message_send_result_json,
         );
         let message_issue = non_empty(format_backend_issue(self.locale, &state.message_issue));
+        let message_issue_notice =
+            if backend_issue_has_key(&state.message_issue, "errors.connection_lost") {
+                None
+            } else {
+                message_issue.clone()
+            };
         if trace_enabled && messages_changed {
             crate::startup_trace::event(
                 "message_timeline_hydrated",
@@ -973,7 +1067,7 @@ impl AppRoot {
                         cx,
                     );
                     if message_issue_changed {
-                        view.set_message_issue(message_issue.clone(), cx);
+                        view.set_message_issue(message_issue_notice.clone(), cx);
                     }
                     for result_json in &message_send_updates {
                         if let Ok(result) = serde_json::from_str::<Value>(result_json) {
@@ -1180,6 +1274,16 @@ impl AppRoot {
             &mut self.last_message_send_result_json,
             &state.message_send_result_json,
         );
+        for (chat_id, messages_json) in detached_message_updates {
+            if let Some(entry) = self.detached_chat_windows.get(&chat_id) {
+                let messages = project_messages(&messages_json);
+                if !messages.is_empty() {
+                    let _ = entry.handle.update(cx, |view, _, cx| {
+                        view.append_messages(messages, cx);
+                    });
+                }
+            }
+        }
         if chrome_changed || media_changed || typing_changed {
             for (chat_id, entry) in &self.detached_chat_windows {
                 let update_media = media_changed && chat_id == &state.selected_chat_id;
@@ -1750,7 +1854,7 @@ impl AppRoot {
                 })
                 .collect::<Vec<_>>();
             self.teams.update(cx, |view, cx| {
-                view.set_teams(team_view_models);
+                view.set_teams(team_view_models, cx);
                 view.set_loading(state.team_catalog_busy);
                 view.set_issue(non_empty_str(&state.team_catalog_issue));
                 cx.notify();
@@ -1770,9 +1874,14 @@ impl AppRoot {
                     view.set_selected_team_channel_ids(Some(&team_id), Some(&channel_id), cx);
                 });
                 Pin::new(&mut self.backend).load_channel_post_threads(
+                    team_id.clone(),
+                    channel_id.clone(),
+                    channel_name,
+                    uuid::Uuid::new_v4().to_string(),
+                );
+                Pin::new(&mut self.backend).load_channel_tabs(
                     team_id,
                     channel_id,
-                    channel_name,
                     uuid::Uuid::new_v4().to_string(),
                 );
             }
@@ -1879,6 +1988,64 @@ impl AppRoot {
             );
             self.last_channel_files_busy = state.channel_files_busy;
         }
+        let channel_tabs_json_changed =
+            arc_str_changed(&state.channel_tabs_json, &self.last_channel_tabs_json);
+        let channel_tabs_status_changed = state.channel_tabs_busy != self.last_channel_tabs_busy
+            || state.channel_tabs_request_id != self.last_channel_tabs_request_id
+            || arc_str_changed(&state.channel_tabs_issue, &self.last_channel_tabs_issue);
+        if channel_tabs_json_changed || channel_tabs_status_changed {
+            let selected_context = self.teams.read_with(cx, |view, _| {
+                Some((
+                    view.selected_team_id()?.to_owned(),
+                    view.selected_channel_id()?.to_owned(),
+                    view.selected_team_name()?.to_owned(),
+                    view.selected_channel_name()?.to_owned(),
+                ))
+            });
+            let selected_context_matches = state.auth_state == AUTHENTICATED
+                && selected_context
+                    .as_ref()
+                    .is_some_and(|(team_id, channel_id, _, _)| {
+                        team_id.as_str() == state.channel_tabs_team_id.as_ref()
+                            && channel_id.as_str() == state.channel_tabs_channel_id.as_ref()
+                    });
+            if selected_context_matches {
+                let tabs = selected_context
+                    .as_ref()
+                    .and_then(|(team_id, channel_id, team_name, channel_name)| {
+                        serde_json::from_str::<Vec<crate::domain::teams::TeamChannelTab>>(
+                            &state.channel_tabs_json,
+                        )
+                        .ok()
+                        .map(|tabs| {
+                            tabs.into_iter()
+                                .map(|tab| crate::ui::teams::TeamTabViewModel {
+                                    team_id: team_id.clone(),
+                                    channel_id: channel_id.clone(),
+                                    team_name: team_name.clone(),
+                                    channel_name: channel_name.clone(),
+                                    name: tab.display_name,
+                                    app_name: tab.app_name.unwrap_or_default(),
+                                    url: tab.web_url.unwrap_or_default(),
+                                })
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+                let busy = state.channel_tabs_busy;
+                let issue = non_empty_str(&state.channel_tabs_issue);
+                self.teams.update(cx, |view, cx| {
+                    view.set_channel_tabs(tabs, busy, issue, cx);
+                });
+            }
+            sync_arc_str(&mut self.last_channel_tabs_json, &state.channel_tabs_json);
+            sync_arc_str(
+                &mut self.last_channel_tabs_request_id,
+                &state.channel_tabs_request_id,
+            );
+            sync_arc_str(&mut self.last_channel_tabs_issue, &state.channel_tabs_issue);
+            self.last_channel_tabs_busy = state.channel_tabs_busy;
+        }
         let next_rail_counts = if state.auth_state == AUTHENTICATED {
             (
                 self.compute_effective_chat_unread(
@@ -1936,6 +2103,38 @@ impl AppRoot {
             self.settings.update(cx, |view, cx| view.reset_absence(cx));
             let previous_account_id =
                 std::mem::replace(&mut self.authenticated_account_id, next_account_id.clone());
+            self.composer_media_search_tasks.clear();
+            self.chat
+                .update(cx, |view, cx| view.reset_account_rich_media(cx));
+            if !next_account_id.is_empty() {
+                let database = self.backend.rust().database.clone();
+                let account_id = next_account_id.clone();
+                cx.spawn(async move |root, cx| {
+                    let database = database.lock().await.clone();
+                    let Some(database) = database else { return };
+                    let recent_emojis = database
+                        .recent_rich_media_emojis(account_id.clone())
+                        .await
+                        .ok();
+                    let recent_stickers = database
+                        .recent_rich_media_stickers(account_id.clone())
+                        .await
+                        .ok();
+                    let _ = root.update(cx, |root, cx| {
+                        if root.authenticated_account_id == account_id {
+                            root.chat.update(cx, |view, cx| {
+                                if let Some(recent) = recent_emojis {
+                                    view.set_recent_reactions(recent, cx);
+                                }
+                                if let Some(recent) = recent_stickers {
+                                    view.set_recent_sticker_ids(recent, cx);
+                                }
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
             let current_tone = self.appearance_settings.emoji_skin_tone;
             let next_tone = resolve_account_emoji_skin_tone(
                 &next_account_id,
@@ -2506,6 +2705,15 @@ impl AppRoot {
                 self.load_chat_list_settings_for_session(state.startup_generation, cx);
             }
         } else {
+            if self.team_catalog_session.is_some() {
+                let invalidated_request = uuid::Uuid::new_v4().to_string();
+                Pin::new(&mut self.backend).set_channel_tabs_request_id(invalidated_request);
+                Pin::new(&mut self.backend).set_channel_tabs_team_id(String::new());
+                Pin::new(&mut self.backend).set_channel_tabs_channel_id(String::new());
+                Pin::new(&mut self.backend).set_channel_tabs_json("[]".into());
+                Pin::new(&mut self.backend).set_channel_tabs_issue(String::new());
+                Pin::new(&mut self.backend).set_channel_tabs_busy(false);
+            }
             self.team_catalog_session = None;
         }
         if auth_state_changed {
@@ -2687,30 +2895,7 @@ impl AppRoot {
         }
         if arc_str_changed(&state.incoming_call_json, &self.last_incoming_call_json) {
             sync_arc_str(&mut self.last_incoming_call_json, &state.incoming_call_json);
-            self.active_incoming_call = if state.incoming_call_json.trim().is_empty() {
-                None
-            } else {
-                serde_json::from_str::<Value>(&state.incoming_call_json)
-                    .ok()
-                    .map(|value| crate::ui::meeting::IncomingCallToastData {
-                        call_id: string(&value, "callId"),
-                        caller_name: string(&value, "callerName"),
-                        subject: string(&value, "subject"),
-                        is_group_or_meeting: value
-                            .get("isGroupOrMeeting")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        has_video_offer: value
-                            .get("hasVideoOffer")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        thread_id: value
-                            .get("threadId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_owned),
-                    })
-            };
+            self.active_incoming_call = serde_json::from_str(&state.incoming_call_json).ok();
         }
         if arc_str_changed(
             &state.other_device_call_json,
@@ -2970,17 +3155,139 @@ impl AppRoot {
         self.sync_backend_live_call_state(state, current_user_id, cx);
     }
 
+    fn observe_call_report_state(&mut self, state: &BackendSnapshot, cx: &mut Context<Self>) {
+        let call_state = state.meeting_call_state.as_ref();
+        if self.call_report_started_at.is_none() && matches!(call_state, "starting" | "connecting")
+        {
+            self.call_report_started_at = Some(Utc::now());
+            self.call_report_started_clock = Some(std::time::Instant::now());
+            self.call_report_timeline.clear();
+            self.call_report_network_samples.clear();
+            self.call_report_last_state = None;
+            self.call_report_last_network = None;
+            self.call_report_offer_created = false;
+            self.call_report_answer_received = false;
+            self.call_report_audio_negotiated = false;
+            self.call_report_video_negotiated = false;
+            self.call_report_camera_used = false;
+            self.call_report_screen_sharing_used = false;
+            self.call_report_microphone_capture_observed = false;
+            self.call_report_remote_audio_received = false;
+            if !self.settings_test_call_active {
+                let (microphone, speaker) = self
+                    .settings
+                    .read_with(cx, |view, _| view.selected_device_route_names());
+                self.settings_test_call_microphone = microphone;
+                self.settings_test_call_speaker = speaker;
+            }
+        }
+        let Some(started) = self.call_report_started_clock else {
+            return;
+        };
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if self.call_report_last_state.as_deref() != Some(call_state) {
+            let result = match call_state {
+                "starting" => "starting",
+                "connecting" => "connecting",
+                "connected" => "connected",
+                "reconnecting" => "reconnecting",
+                "ended" => "ended",
+                "failed" => "failed",
+                "idle" => "idle",
+                _ => "unknown",
+            };
+            self.call_report_timeline
+                .push(crate::application::call_report::CallReportEvent {
+                    at_ms: elapsed_ms,
+                    phase: "connection".into(),
+                    result: result.into(),
+                });
+            self.call_report_last_state = Some(call_state.to_owned());
+        }
+        let network_json = state.meeting_call_network_json.as_ref();
+        if self.call_report_last_network.as_deref() != Some(network_json) {
+            if let Ok(network) = serde_json::from_str::<Value>(network_json) {
+                let connection_state = network
+                    .get("connectionState")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let connection_state = match connection_state {
+                    "connected" | "connecting" | "reconnecting" | "failed" | "unknown" => {
+                        connection_state
+                    }
+                    _ => "unknown",
+                };
+                let sample = crate::application::call_report::CallReportNetworkSample {
+                    at_ms: elapsed_ms,
+                    connection_state: connection_state.to_owned(),
+                    round_trip_ms: network
+                        .get("rttMs")
+                        .and_then(Value::as_f64)
+                        .map(|value| value as f32)
+                        .filter(|value| value.is_finite()),
+                    packet_loss_percent: network
+                        .get("packetLoss")
+                        .and_then(Value::as_f64)
+                        .map(|value| value as f32)
+                        .filter(|value| value.is_finite()),
+                    jitter_ms: network
+                        .get("jitterMs")
+                        .and_then(Value::as_f64)
+                        .map(|value| value as f32)
+                        .filter(|value| value.is_finite()),
+                    bitrate_kbps: network
+                        .get("sendBitrateKbps")
+                        .or_else(|| network.get("bitrateKbps"))
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok()),
+                };
+                if self.call_report_network_samples.len() < 2_000 {
+                    self.call_report_network_samples.push(sample);
+                }
+                self.call_report_microphone_capture_observed |= network
+                    .get("microphoneCaptureObserved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_report_offer_created |= network
+                    .get("offerCreated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_report_answer_received |= network
+                    .get("answerReceived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_report_audio_negotiated |= network
+                    .get("audioMediaNegotiated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_report_video_negotiated |= network
+                    .get("videoMediaNegotiated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.call_report_remote_audio_received |= network
+                    .get("remoteAudioReceived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            self.call_report_last_network = Some(network_json.to_owned());
+        }
+        self.call_report_camera_used |= state.meeting_camera_enabled;
+        self.call_report_screen_sharing_used |= state.meeting_screen_share_active;
+    }
+
     fn sync_backend_live_call_state(
         &mut self,
         state: &BackendSnapshot,
         current_user_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.observe_call_report_state(state, cx);
         let meeting_live_key = (
             Arc::clone(&state.meeting_call_state),
             Arc::clone(&state.meeting_call_issue),
             Arc::clone(&state.meeting_call_roster_json),
             Arc::clone(&state.meeting_call_network_json),
+            Arc::clone(&state.meeting_call_media_status_json),
             state.meeting_microphone_enabled,
             state.meeting_camera_enabled,
             state.meeting_screen_share_active,
@@ -3014,7 +3321,15 @@ impl AppRoot {
                 join_outcome == Some(crate::application::meeting_join::JoinOutcome::Failed);
             if enter_live {
                 self.meeting_call_was_connected = true;
+                self.meeting_end_sound_played = false;
+                self.meeting_leave_window_closed_optimistically = false;
                 self.pending_meeting_join = None;
+                if self.notifications.preferences.sound {
+                    crate::infrastructure::local::sound_cues::play(
+                        crate::infrastructure::local::sound_cues::SoundCue::CallJoining,
+                        self.device_settings.speaker_id.clone(),
+                    );
+                }
                 if self.settings_test_call_active {
                     self.settings_test_call_bot_connected = true;
                 }
@@ -3035,6 +3350,7 @@ impl AppRoot {
                 )
             };
             let network = project_meeting_network(&state.meeting_call_network_json);
+            let meeting_locked = project_meeting_locked(&state.meeting_call_roster_json);
             self.meeting.update(cx, |view, cx| {
                 view.set_live_state(
                     cx,
@@ -3046,6 +3362,10 @@ impl AppRoot {
                     state.meeting_screen_share_active,
                 );
                 view.set_live_network_stats(cx, network);
+                if let Some(locked) = meeting_locked {
+                    view.set_live_meeting_locked(cx, locked);
+                }
+                view.set_live_media_status_json(cx, state.meeting_call_media_status_json.as_ref());
                 if pending_join_matches {
                     let issue = if join_failed && state.meeting_call_issue.is_empty() {
                         crate::errors::ui_issue_json("meeting_request")
@@ -3092,7 +3412,30 @@ impl AppRoot {
             state.meeting_call_state.as_ref(),
             "failed" | "ended" | "idle"
         ) && !call_worker_active;
+        if self.meeting_leave_window_closed_optimistically
+            && state.meeting_call_state.as_ref() == "failed"
+            && call_worker_active
+        {
+            // Local media was stopped, but remote leave could not be
+            // confirmed. Restore the live window so the user can see the
+            // issue and retry instead of leaving the call hidden.
+            self.meeting_leave_window_closed_optimistically = false;
+            self.meeting_end_sound_played = false;
+            self.open_live_meeting_window(cx);
+        }
         if self.meeting_call_was_connected && terminal_after_teardown {
+            if self.notifications.preferences.sound && !self.meeting_end_sound_played {
+                self.meeting_end_sound_played = true;
+                let cue = if state.meeting_call_state.as_ref() == "failed" {
+                    crate::infrastructure::local::sound_cues::SoundCue::CallDropped
+                } else {
+                    crate::infrastructure::local::sound_cues::SoundCue::CallLeft
+                };
+                crate::infrastructure::local::sound_cues::play(
+                    cue,
+                    self.device_settings.speaker_id.clone(),
+                );
+            }
             self.complete_meeting_with_feedback(cx);
         }
         if arc_str_changed(
@@ -3176,13 +3519,19 @@ impl AppRoot {
                     });
                 }
             });
-            let preview_running = matches!(
+            let preview_status = crate::ui::shared::CameraPreviewStatus::from_backend(
                 camera_preview_state,
-                CameraPreviewState::Requesting | CameraPreviewState::Ready
+                state.meeting_camera_preview_issue.as_ref(),
             );
+            let preview_issue = state.meeting_camera_preview_issue.clone();
             let preview_image = state.meeting_camera_preview_image.clone();
             self.settings.update(cx, |view, cx| {
-                view.set_device_camera_preview(preview_running, preview_image, cx);
+                view.set_device_camera_preview(
+                    preview_status,
+                    preview_issue.to_string(),
+                    preview_image,
+                    cx,
+                );
             });
             if camera_preview_state == CameraPreviewState::Error
                 && previous_camera_state != CameraPreviewState::Error

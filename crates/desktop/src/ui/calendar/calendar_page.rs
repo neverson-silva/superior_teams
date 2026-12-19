@@ -3673,6 +3673,7 @@ impl CalendarPage {
                             } else {
                                 t.color("surface1")
                             })
+                            .cursor_pointer()
                             .id(format!("calendar-month-cell-{}", day.format("%Y%m%d")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_day(day, cx);
@@ -4967,8 +4968,9 @@ fn lighten_rgb(color: u32, factor: f32) -> u32 {
     (lighten(16) << 16) | (lighten(8) << 8) | lighten(0)
 }
 
-fn keyboard_button<E: gpui::InteractiveElement>(element: E, theme: Theme) -> E {
+fn keyboard_button<E: gpui::InteractiveElement + gpui::Styled>(element: E, theme: Theme) -> E {
     element
+        .cursor_pointer()
         .tab_index(0)
         .focus_visible(|style| style.border_2().border_color(rgb(theme.brand_bright)))
 }

@@ -31,7 +31,7 @@ use crate::{
     startup_data::{StartupData, conversations_json, messages_json},
 };
 
-static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
+pub(crate) static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
 static CHAT_AVATAR_ROSTER_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 static CHAT_AVATAR_DETAIL_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 static CALENDAR_TIME_ZONES: OnceLock<
@@ -186,6 +186,16 @@ where
         }
 
         retries += 1;
+        tracing::warn!(
+            target: "superior_teams::chat_catalog",
+            event = "startup_request_retry",
+            retry = retries,
+            code = %error.code,
+            detail = %error.message,
+            "[chat-catalog] startup request retry={} code={}",
+            retries,
+            error.code,
+        );
         eprintln!(
             "[chat-catalog] startup request retry={} code={}",
             retries, error.code
@@ -277,12 +287,19 @@ pub struct AppBackendRust {
     pub(crate) channel_files_request_id: Arc<str>,
     pub(crate) channel_files_busy: bool,
     pub(crate) channel_files_issue: Arc<str>,
+    pub(crate) channel_tabs_json: Arc<str>,
+    pub(crate) channel_tabs_request_id: Arc<str>,
+    pub(crate) channel_tabs_team_id: Arc<str>,
+    pub(crate) channel_tabs_channel_id: Arc<str>,
+    pub(crate) channel_tabs_busy: bool,
+    pub(crate) channel_tabs_issue: Arc<str>,
     pub(crate) hidden_chat_ids: Arc<HashSet<String>>,
     pub(crate) chat_sections_json: Arc<str>,
     pub(crate) chat_sections_saving: bool,
     pub(crate) chat_sections_issue: Arc<str>,
     pub(crate) chat_custom_avatar_updates: Vec<String>,
     pub(crate) chat_avatar_roster_updates: Vec<String>,
+    pub(crate) detached_chat_message_updates: Vec<(String, String)>,
     pub(crate) chat_sync_updates_json: Arc<str>,
     pub(crate) chat_profile_updates: Vec<String>,
     pub(crate) message_reaction_updates: Vec<String>,
@@ -316,6 +333,9 @@ pub struct AppBackendRust {
     pub(crate) chat_unread_issue: String,
     pub(crate) profile_json: Arc<str>,
     pub(crate) calendar_events_json: Arc<str>,
+    pub(crate) call_history_json: Arc<str>,
+    pub(crate) call_history_issue: Arc<str>,
+    pub(crate) call_history_busy: bool,
     pub(crate) calendar_today_key: Arc<str>,
     pub(crate) calendar_now: Arc<str>,
     pub(crate) calendar_attendees_json: Arc<str>,
@@ -338,6 +358,7 @@ pub struct AppBackendRust {
     pub(crate) meeting_prejoin_roster_json: Arc<str>,
     pub(crate) meeting_call_reactions_json: Arc<str>,
     pub(crate) meeting_call_network_json: Arc<str>,
+    pub(crate) meeting_call_media_status_json: Arc<str>,
     pub(crate) meeting_call_busy: bool,
     pub(crate) meeting_call_screen_share_active: bool,
     pub(crate) meeting_call_microphone_enabled: bool,
@@ -393,20 +414,15 @@ pub struct AppBackendRust {
     pub(crate) calendar_reminder_notify: Arc<tokio::sync::Notify>,
     pub(crate) activity_feed_snapshot:
         Arc<tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>>,
-    pub(crate) active_incoming_ring: Arc<
-        tokio::sync::Mutex<
-            Option<(
-                crate::infrastructure::remote::teams::IncomingCallNotification,
-                Option<crate::infrastructure::remote::teams::AttachedCallLinks>,
-            )>,
-        >,
-    >,
+    pub(crate) active_incoming_ring:
+        Arc<tokio::sync::Mutex<crate::application::incoming_calls::IncomingCallRegistry>>,
     pub(crate) startup_generation: Arc<AtomicU64>,
     pub(crate) startup_ui_readiness: Arc<crate::application::bootstrap::StartupUiReadinessBarrier>,
     pub(crate) members_generation: Arc<AtomicU64>,
     pub(crate) chat_user_profile_generation: Arc<AtomicU64>,
     pub(crate) profile_hover_details_generation: Arc<AtomicU64>,
     pub(crate) calendar_generation: Arc<AtomicU64>,
+    pub(crate) call_history_generation: Arc<AtomicU64>,
     pub(crate) calendar_sync_coordinator: CalendarSyncCoordinator,
     pub(crate) meeting_generation: Arc<AtomicU64>,
     pub(crate) meeting_call_generation: Arc<AtomicU64>,
@@ -456,12 +472,19 @@ impl Default for AppBackendRust {
             channel_files_request_id: shared_empty_str(),
             channel_files_busy: false,
             channel_files_issue: shared_empty_str(),
+            channel_tabs_json: shared_empty_array_json(),
+            channel_tabs_request_id: shared_empty_str(),
+            channel_tabs_team_id: shared_empty_str(),
+            channel_tabs_channel_id: shared_empty_str(),
+            channel_tabs_busy: false,
+            channel_tabs_issue: shared_empty_str(),
             hidden_chat_ids: Arc::default(),
             chat_sections_json: shared_empty_array_json(),
             chat_sections_saving: false,
             chat_sections_issue: shared_empty_str(),
             chat_custom_avatar_updates: Vec::new(),
             chat_avatar_roster_updates: Vec::new(),
+            detached_chat_message_updates: Vec::new(),
             chat_sync_updates_json: shared_empty_array_json(),
             chat_profile_updates: Vec::new(),
             message_reaction_updates: Vec::new(),
@@ -494,6 +517,9 @@ impl Default for AppBackendRust {
             chat_unread_issue: String::from(""),
             profile_json: shared_empty_object_json(),
             calendar_events_json: shared_empty_array_json(),
+            call_history_json: shared_empty_array_json(),
+            call_history_issue: shared_empty_str(),
+            call_history_busy: false,
             calendar_today_key: shared_empty_str(),
             calendar_now: shared_empty_str(),
             calendar_attendees_json: shared_empty_array_json(),
@@ -517,6 +543,9 @@ impl Default for AppBackendRust {
             meeting_call_reactions_json: Arc::from("[]"),
             meeting_call_network_json: Arc::from(
                 "{\"connectionState\":\"unknown\",\"rttMs\":null,\"packetLoss\":null,\"bitrateKbps\":null}",
+            ),
+            meeting_call_media_status_json: Arc::from(
+                "{\"recording\":false,\"transcribing\":false,\"recordingAudioOnly\":false,\"recordingPending\":false,\"recordingError\":null,\"consentRequired\":false,\"captionsEnabled\":false,\"captionsStarting\":false,\"captionsError\":null,\"captions\":[]}",
             ),
             meeting_call_busy: false,
             meeting_call_screen_share_active: false,
@@ -573,7 +602,7 @@ impl Default for AppBackendRust {
             activity_feed_snapshot: Arc::new(tokio::sync::Mutex::new(
                 crate::application::activity_badge::ActivityFeedSnapshot::default(),
             )),
-            active_incoming_ring: Arc::new(tokio::sync::Mutex::new(None)),
+            active_incoming_ring: Arc::new(tokio::sync::Mutex::new(Default::default())),
             startup_generation: Arc::new(AtomicU64::new(0)),
             startup_ui_readiness: Arc::new(
                 crate::application::bootstrap::StartupUiReadinessBarrier::default(),
@@ -582,6 +611,7 @@ impl Default for AppBackendRust {
             chat_user_profile_generation: Arc::new(AtomicU64::new(0)),
             profile_hover_details_generation: Arc::new(AtomicU64::new(0)),
             calendar_generation: Arc::new(AtomicU64::new(0)),
+            call_history_generation: Arc::new(AtomicU64::new(0)),
             calendar_sync_coordinator: CalendarSyncCoordinator::default(),
             meeting_generation: Arc::new(AtomicU64::new(0)),
             meeting_call_generation: Arc::new(AtomicU64::new(0)),
@@ -612,7 +642,10 @@ impl Default for AppBackendRust {
 }
 
 pub mod backend_model {
-    use std::{pin::Pin, sync::Arc};
+    use std::{
+        pin::Pin,
+        sync::{Arc, atomic::Ordering},
+    };
     use tokio::sync::mpsc::UnboundedSender;
 
     use super::{AppBackendRust, set_shared_str_field, set_string_field};
@@ -677,6 +710,10 @@ pub mod backend_model {
                 rust.chat_feature_updates.clear();
                 rust.chat_custom_avatar_updates.clear();
                 rust.chat_avatar_roster_updates.clear();
+                set_shared_str_field(&mut rust.call_history_json, String::from("[]"));
+                set_shared_str_field(&mut rust.call_history_issue, String::new());
+                rust.call_history_busy = false;
+                rust.call_history_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
 
@@ -876,6 +913,46 @@ pub mod backend_model {
             set_shared_str_field(&mut self.get_mut().rust.channel_files_issue, value);
         }
 
+        pub fn channel_tabs_json(&self) -> &str {
+            &self.rust.channel_tabs_json
+        }
+
+        pub fn set_channel_tabs_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.channel_tabs_json, value);
+        }
+
+        pub fn channel_tabs_request_id(&self) -> &str {
+            &self.rust.channel_tabs_request_id
+        }
+
+        pub fn set_channel_tabs_request_id(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.channel_tabs_request_id, value);
+        }
+
+        pub fn set_channel_tabs_team_id(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.channel_tabs_team_id, value);
+        }
+
+        pub fn set_channel_tabs_channel_id(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.channel_tabs_channel_id, value);
+        }
+
+        pub fn channel_tabs_busy(&self) -> &bool {
+            &self.rust.channel_tabs_busy
+        }
+
+        pub fn set_channel_tabs_busy(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.channel_tabs_busy = value;
+        }
+
+        pub fn channel_tabs_issue(&self) -> &str {
+            &self.rust.channel_tabs_issue
+        }
+
+        pub fn set_channel_tabs_issue(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.channel_tabs_issue, value);
+        }
+
         pub fn set_hidden_chat_ids(self: Pin<&mut Self>, ids: super::HashSet<String>) {
             let rust = &mut self.get_mut().rust;
             if *rust.hidden_chat_ids != ids {
@@ -917,6 +994,17 @@ pub mod backend_model {
 
         pub fn queue_chat_avatar_roster_updates(self: Pin<&mut Self>, value: String) {
             self.get_mut().rust.chat_avatar_roster_updates.push(value);
+        }
+
+        pub fn queue_detached_chat_message(
+            self: Pin<&mut Self>,
+            chat_id: String,
+            messages_json: String,
+        ) {
+            self.get_mut()
+                .rust
+                .detached_chat_message_updates
+                .push((chat_id, messages_json));
         }
 
         pub fn chat_sync_updates_json(&self) -> &str {
@@ -1128,7 +1216,18 @@ pub mod backend_model {
         }
 
         pub fn set_newer_messages_json(self: Pin<&mut Self>, value: String) {
-            set_shared_str_field(&mut self.get_mut().rust.newer_messages_json, value);
+            let pending = &mut self.get_mut().rust.newer_messages_json;
+            let value = match (pending.strip_suffix(']'), value.strip_prefix('[')) {
+                (Some(existing), Some(incoming)) if existing != "[" && incoming != "]" => {
+                    let mut batch = String::with_capacity(existing.len() + 1 + incoming.len());
+                    batch.push_str(existing);
+                    batch.push(',');
+                    batch.push_str(incoming);
+                    batch
+                }
+                _ => value,
+            };
+            set_shared_str_field(pending, value);
         }
 
         pub fn chat_members_json(&self) -> &str {
@@ -1169,6 +1268,18 @@ pub mod backend_model {
 
         pub fn set_calendar_events_json(self: Pin<&mut Self>, value: String) {
             set_shared_str_field(&mut self.get_mut().rust.calendar_events_json, value);
+        }
+
+        pub fn set_call_history_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.call_history_json, value);
+        }
+
+        pub fn set_call_history_issue(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(&mut self.get_mut().rust.call_history_issue, value);
+        }
+
+        pub fn set_call_history_busy(self: Pin<&mut Self>, value: bool) {
+            self.get_mut().rust.call_history_busy = value;
         }
 
         pub fn calendar_today_key(&self) -> &str {
@@ -1345,6 +1456,17 @@ pub mod backend_model {
 
         pub fn set_meeting_call_network_json(self: Pin<&mut Self>, value: String) {
             set_shared_str_field(&mut self.get_mut().rust.meeting_call_network_json, value);
+        }
+
+        pub fn meeting_call_media_status_json(&self) -> &str {
+            &self.rust.meeting_call_media_status_json
+        }
+
+        pub fn set_meeting_call_media_status_json(self: Pin<&mut Self>, value: String) {
+            set_shared_str_field(
+                &mut self.get_mut().rust.meeting_call_media_status_json,
+                value,
+            );
         }
 
         pub fn meeting_call_busy(&self) -> &bool {
@@ -1586,6 +1708,7 @@ const AUTH_ERROR: i32 = 3;
 #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
 async fn prepare_local_startup(
     auth: &AuthService,
+    bound_account_id: Option<String>,
     startup_data: &StartupData,
     database_slot: &Arc<tokio::sync::Mutex<Option<Database>>>,
     engine_slot: &Arc<tokio::sync::Mutex<Option<MessageEngine<StartupData>>>>,
@@ -1594,7 +1717,6 @@ async fn prepare_local_startup(
 ) -> Result<PreparedLocalStartup, AuthError> {
     let prepare_started = std::time::Instant::now();
     let prepare_operation = crate::startup_trace::next_operation("prepare-local-startup");
-    let bound_account_id = auth.cached_account_id().await?;
     crate::startup_trace::event(
         "local_startup_prepare_started",
         startup_generation,
@@ -1614,10 +1736,7 @@ async fn prepare_local_startup(
     // database before reading its snapshot, so the engine's duplicate account
     // synchronization would only add another database round trip here.
     let engine = MessageEngine::new(bootstrap.database.clone(), startup_data.clone());
-    engine.seed_local_chat_offset(
-        bootstrap.local_catalog_count,
-        bootstrap.has_more_conversations,
-    );
+    engine.seed_local_chat_offset(bootstrap.local_catalog_count, false);
     *engine_slot.lock().await = Some(engine);
     crate::startup_trace::event(
         "local_engine_ready",
@@ -1637,6 +1756,10 @@ async fn prepare_local_startup(
             avatar_sources_started.elapsed().as_micros()
         ),
     );
+    let conversation_rows = conversations_json(&bootstrap.conversations);
+    let section_rows =
+        serde_json::to_string(&bootstrap.chat_sections).unwrap_or_else(|_| "[]".into());
+    let message_rows = messages_json(&bootstrap.initial_messages);
     crate::startup_trace::sample(
         "local_startup_prepare_completed",
         startup_generation,
@@ -1646,12 +1769,18 @@ async fn prepare_local_startup(
     Ok(PreparedLocalStartup {
         bootstrap,
         startup_avatar_sources,
+        conversation_rows,
+        section_rows,
+        message_rows,
     })
 }
 
 pub(crate) struct PreparedLocalStartup {
     pub(crate) bootstrap: crate::startup_data::StartupBootstrap,
     pub(crate) startup_avatar_sources: Vec<String>,
+    conversation_rows: String,
+    section_rows: String,
+    message_rows: String,
 }
 
 #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
@@ -2029,14 +2158,8 @@ pub(crate) struct RealtimeRuntimeContext {
     >,
     pub(crate) presence_manager:
         Arc<std::sync::Mutex<crate::application::presence_manager::PresenceManager>>,
-    pub(crate) active_incoming_ring: Arc<
-        tokio::sync::Mutex<
-            Option<(
-                crate::infrastructure::remote::teams::IncomingCallNotification,
-                Option<crate::infrastructure::remote::teams::AttachedCallLinks>,
-            )>,
-        >,
-    >,
+    pub(crate) active_incoming_ring:
+        Arc<tokio::sync::Mutex<crate::application::incoming_calls::IncomingCallRegistry>>,
     pub(crate) startup_data: StartupData,
     pub(crate) database: Option<Database>,
     pub(crate) reminder_notify: Arc<tokio::sync::Notify>,
@@ -2045,6 +2168,8 @@ pub(crate) struct RealtimeRuntimeContext {
         Arc<tokio::sync::Mutex<crate::application::activity_badge::ActivityFeedSnapshot>>,
     pub(crate) other_device_call_tracker:
         Arc<tokio::sync::Mutex<crate::application::other_device_call::OtherDeviceCallTracker>>,
+    pub(crate) live_meeting_monitor:
+        Arc<tokio::sync::Mutex<crate::application::live_meeting_monitor::LiveMeetingMonitor>>,
 }
 
 /// Coordinates calendar cursor syncs at the application boundary. The gate
@@ -2115,6 +2240,43 @@ async fn refresh_catalog_in_background(
     if startup_generation.load(Ordering::Acquire) != expected_generation {
         return;
     }
+    // Start detecting active calls on other devices immediately at startup; it
+    // does not depend on the initial UI projection barrier.
+    {
+        let us_auth = auth.clone();
+        let us_http = crate::infrastructure::remote::shared_http_client();
+        let us_engine = engine.clone();
+        let us_user_id = startup_user_id.clone();
+        let us_tracker = realtime_ctx.other_device_call_tracker.clone();
+        let us_dispatcher = ui_dispatcher.clone();
+        let us_generation = startup_generation.clone();
+        tokio::spawn(async move {
+            reconcile_other_device_calls(
+                us_auth,
+                us_http,
+                us_engine,
+                Some(us_user_id),
+                us_tracker,
+                us_dispatcher,
+                us_generation,
+                expected_generation,
+            )
+            .await;
+        });
+    }
+    if let Some(barrier) = ui_snapshot_applied {
+        let waiting_started = std::time::Instant::now();
+        barrier.wait_for(expected_generation).await;
+        if startup_generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        crate::startup_trace::event(
+            "startup_projection_barrier_released",
+            expected_generation,
+            &startup_operation,
+            &format!("wait_us={}", waiting_started.elapsed().as_micros()),
+        );
+    }
     // Register realtime before starting catalog reconciliation. A subsequent
     // local read catches events that arrive during registration, and the
     // durable inbox preserves frames received before an interruption.
@@ -2144,19 +2306,6 @@ async fn refresh_catalog_in_background(
         )
         .await
     });
-    if let Some(barrier) = ui_snapshot_applied {
-        let waiting_started = std::time::Instant::now();
-        barrier.wait_for(expected_generation).await;
-        if startup_generation.load(Ordering::Acquire) != expected_generation {
-            return;
-        }
-        crate::startup_trace::event(
-            "startup_projection_barrier_released",
-            expected_generation,
-            &startup_operation,
-            &format!("wait_us={}", waiting_started.elapsed().as_micros()),
-        );
-    }
     let handoff_started = std::time::Instant::now();
     let handoff_result =
         tokio::time::timeout(STARTUP_REALTIME_HANDOFF_BUDGET, realtime_connection).await;
@@ -2266,6 +2415,9 @@ async fn refresh_catalog_in_background(
     // the local snapshot immediately, then revalidates it against Graph.
     if let Some(database) = calendar_database {
         let data = startup_data.clone();
+        let calendar_auth = auth.clone();
+        let calendar_authz_cache = realtime_ctx.authz_cache.clone();
+        let live_meeting_monitor = realtime_ctx.live_meeting_monitor.clone();
         let qt = ui_dispatcher.clone();
         let generation = startup_generation.clone();
         let calendar_generation = calendar_generation.clone();
@@ -2273,6 +2425,7 @@ async fn refresh_catalog_in_background(
         let reminder_notify = realtime_ctx.reminder_notify.clone();
         drop(tokio::spawn(async move {
             preload_startup_calendar(
+                &calendar_auth,
                 &data,
                 &database,
                 &qt,
@@ -2281,6 +2434,8 @@ async fn refresh_catalog_in_background(
                 &calendar_generation,
                 &calendar_sync_coordinator,
                 &reminder_notify,
+                &calendar_authz_cache,
+                &live_meeting_monitor,
             )
             .await;
         }));
@@ -2634,7 +2789,19 @@ async fn refresh_catalog_in_background(
                 );
             }
             Err(error) => {
-                eprintln!("[chat-catalog] startup refresh stopped code={}", error.code);
+                tracing::warn!(
+                    target: "superior_teams::chat_catalog",
+                    event = "startup_refresh_stopped",
+                    code = %error.code,
+                    detail = %error.message,
+                    "[chat-catalog] startup refresh stopped code={} detail={}",
+                    error.code,
+                    error.message,
+                );
+                eprintln!(
+                    "[chat-catalog] startup refresh stopped code={} detail={}",
+                    error.code, error.message
+                );
                 let issue = error.ui_issue_json();
                 catalog_issue = Some(issue.clone());
                 catalog_has_more = false;
@@ -3656,6 +3823,7 @@ async fn refresh_catalog_in_background(
 }
 
 async fn preload_startup_calendar(
+    auth: &AuthService,
     startup_data: &StartupData,
     database: &Database,
     ui_dispatcher: &backend_model::UiDispatcher,
@@ -3664,6 +3832,10 @@ async fn preload_startup_calendar(
     calendar_generation: &Arc<AtomicU64>,
     calendar_sync_coordinator: &CalendarSyncCoordinator,
     reminder_notify: &Arc<tokio::sync::Notify>,
+    authz_cache: &crate::infrastructure::remote::teams::AuthzRegionCache,
+    live_meeting_monitor: &Arc<
+        tokio::sync::Mutex<crate::application::live_meeting_monitor::LiveMeetingMonitor>,
+    >,
 ) {
     use chrono::Datelike;
 
@@ -3714,7 +3886,7 @@ async fn preload_startup_calendar(
 
     // Keep the initial cache decision, any recovery reset, and cursor sync on
     // the same application-level sequence as realtime invalidations.
-    let _calendar_sync_guard = calendar_sync_coordinator.lock().await;
+    let mut calendar_sync_guard = Some(calendar_sync_coordinator.lock().await);
     if startup_generation.load(Ordering::Acquire) != expected_generation {
         return;
     }
@@ -3749,6 +3921,24 @@ async fn preload_startup_calendar(
                 )
         });
         cached_snapshot_json = Some(json.clone());
+        let live_calendar = snapshot.range.clone();
+        let live_auth = auth.clone();
+        let live_authz_cache = authz_cache.clone();
+        let live_monitor = live_meeting_monitor.clone();
+        let live_dispatcher = ui_dispatcher.clone();
+        let live_generation = startup_generation.clone();
+        tokio::spawn(async move {
+            publish_live_meeting_snapshot_from_calendar(
+                &live_auth,
+                &live_authz_cache,
+                &live_calendar,
+                &live_monitor,
+                &live_dispatcher,
+                &live_generation,
+                expected_generation,
+            )
+            .await;
+        });
         let cache_generation = startup_generation.clone();
         let cache_calendar_generation = calendar_generation.clone();
         let cache_calendar_sync = calendar_sync_coordinator.clone();
@@ -3858,13 +4048,25 @@ async fn preload_startup_calendar(
                     (range, "delta")
                 }
                 Err(error) => {
-                    eprintln!("[calendar-delta] startup merge failed code={}", error.code);
+                    tracing::warn!(
+                        target: "superior_teams::calendar",
+                        event = "calendar_delta_startup_merge_failed",
+                        code = %error.code,
+                        detail = %error.message,
+                        "[calendar-delta] startup merge failed code={} detail={}",
+                        error.code,
+                        error.message,
+                    );
+                    eprintln!(
+                        "[calendar-delta] startup merge failed code={} detail={}",
+                        error.code, error.message
+                    );
                     return;
                 }
             }
         }
         _ => {
-            drop(_calendar_sync_guard);
+            drop(calendar_sync_guard.take());
             let observed_revision = calendar_sync_coordinator.revision();
             let refreshed = tokio::time::timeout(
                 std::time::Duration::from_secs(135),
@@ -3939,6 +4141,17 @@ async fn preload_startup_calendar(
         &crate::startup_trace::next_operation("calendar-ui"),
         &format!("source={source} event_count={event_count}"),
     );
+    drop(calendar_sync_guard.take());
+    publish_live_meeting_snapshot_from_calendar(
+        auth,
+        authz_cache,
+        &range,
+        live_meeting_monitor,
+        ui_dispatcher,
+        startup_generation,
+        expected_generation,
+    )
+    .await;
 }
 
 /// Zero-polling local calendar reminder scheduler powered by
@@ -4011,6 +4224,11 @@ fn spawn_calendar_reminder_worker(
 
 #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
 async fn run_calendar_delta_sync(
+    auth: &AuthService,
+    authz_cache: &crate::infrastructure::remote::teams::AuthzRegionCache,
+    live_meeting_monitor: &Arc<
+        tokio::sync::Mutex<crate::application::live_meeting_monitor::LiveMeetingMonitor>,
+    >,
     startup_data: &StartupData,
     database: &Database,
     ui_dispatcher: &backend_model::UiDispatcher,
@@ -4093,11 +4311,80 @@ async fn run_calendar_delta_sync(
                     object.as_mut().bump_calendar_invalidation_revision();
                 }
             });
+            drop(_calendar_sync_guard);
+            publish_live_meeting_snapshot_from_calendar(
+                auth,
+                authz_cache,
+                &range,
+                live_meeting_monitor,
+                ui_dispatcher,
+                startup_generation,
+                expected_generation,
+            )
+            .await;
         }
         Err(error) => {
             eprintln!("[calendar-delta] local merge failed code={}", error.code);
         }
     }
+}
+
+async fn publish_live_meeting_snapshot_from_calendar(
+    auth: &AuthService,
+    authz_cache: &crate::infrastructure::remote::teams::AuthzRegionCache,
+    calendar: &CalendarRange,
+    monitor: &Arc<tokio::sync::Mutex<crate::application::live_meeting_monitor::LiveMeetingMonitor>>,
+    ui_dispatcher: &backend_model::UiDispatcher,
+    startup_generation: &Arc<AtomicU64>,
+    expected_generation: u64,
+) {
+    if startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let mt_region = authz_cache
+        .get(auth)
+        .await
+        .ok()
+        .map(|snapshot| snapshot.mt_region)
+        .filter(|region| !region.is_empty())
+        .unwrap_or_else(|| "amer".to_owned());
+    let http = crate::infrastructure::remote::shared_http_client();
+    let snapshot = crate::application::live_meeting_monitor::reconcile_calendar_snapshot(
+        auth,
+        &http,
+        &mt_region,
+        calendar,
+        monitor,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await;
+    tracing::info!(
+        target: "superior_teams::live_meeting",
+        event = "calendar_live_meetings_reconciled",
+        calendar_events = calendar.events.len(),
+        lookups_attempted = snapshot.lookups_attempted,
+        lookups_failed = snapshot.lookups_failed,
+        active_meetings = snapshot.meetings.len(),
+        complete = snapshot.complete,
+    );
+    if snapshot.lookups_failed > 0 {
+        eprintln!(
+            "[live-meeting] calendar reconciliation incomplete attempted={} failed={}",
+            snapshot.lookups_attempted, snapshot.lookups_failed
+        );
+    }
+    // A concurrent Trouter lookup owns the next publication; publishing this
+    // partial snapshot could hide its meeting before its response is applied.
+    if !snapshot.complete || startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let payload = serde_json::to_string(&snapshot.meetings).unwrap_or_else(|_| "[]".into());
+    let generation = startup_generation.clone();
+    let _ = ui_dispatcher.queue(move |mut object| {
+        if generation.load(Ordering::Acquire) == expected_generation {
+            object.as_mut().set_live_meetings_json(payload);
+        }
+    });
 }
 
 #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
@@ -4219,19 +4506,32 @@ async fn start_realtime_listener(
         let reconnect_chat_sync_running = Arc::new(AtomicBool::new(false));
         let reconnect_chat_sync_requested = Arc::new(AtomicBool::new(false));
         let http = crate::infrastructure::remote::shared_http_client();
-        let live_meeting_monitor = Arc::new(tokio::sync::Mutex::new(
-            crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
-        ));
-        let live_meeting_in_flight = Arc::new(tokio::sync::Mutex::new(
-            std::collections::HashSet::<String>::new(),
-        ));
-        let ring_state = Arc::new(tokio::sync::Mutex::new(
-            crate::infrastructure::remote::teams::incoming_call::RingStateMachine::new(),
-        ));
+        let live_meeting_monitor = realtime_ctx.live_meeting_monitor.clone();
         let typing_manager = Arc::new(std::sync::Mutex::new(
             crate::application::typing_manager::TypingManager::new(),
         ));
         let own_user_id_for_userstore = engine.current_display_user_id().await.ok();
+        let mut seen_realtime_notifications =
+            std::collections::VecDeque::<String>::with_capacity(256);
+        let mut seen_realtime_notification_set =
+            std::collections::HashSet::<String>::with_capacity(256);
+        let chat_meta_cache = Arc::new(std::sync::RwLock::new(std::collections::HashMap::<
+            String,
+            (String, bool),
+        >::new()));
+        {
+            let seed_engine = engine.clone();
+            let seed_cache = Arc::clone(&chat_meta_cache);
+            tokio::spawn(async move {
+                if let Ok(chats) = seed_engine.list_all_cached_chats().await
+                    && let Ok(mut guard) = seed_cache.write()
+                {
+                    for chat in chats {
+                        guard.insert(chat.id, (chat.title, chat.muted));
+                    }
+                }
+            });
+        }
         if let Some(own_user_id) = own_user_id_for_userstore.as_deref() {
             let mut mgr = typing_manager
                 .lock()
@@ -4300,15 +4600,24 @@ async fn start_realtime_listener(
                 }
             });
         }
-        replay_received_chat_events(
-            &engine,
-            &selected_chat_id_state,
-            &selection_generation,
-            &startup_generation,
-            expected_generation,
-            &ui_dispatcher,
-        )
-        .await;
+        {
+            let replay_engine = engine.clone();
+            let replay_selected = selected_chat_id_state.clone();
+            let replay_sel_gen = selection_generation.clone();
+            let replay_gen = startup_generation.clone();
+            let replay_dispatcher = ui_dispatcher.clone();
+            tokio::spawn(async move {
+                replay_received_chat_events(
+                    &replay_engine,
+                    &replay_selected,
+                    &replay_sel_gen,
+                    &replay_gen,
+                    expected_generation,
+                    &replay_dispatcher,
+                )
+                .await;
+            });
+        }
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
@@ -4316,14 +4625,22 @@ async fn start_realtime_listener(
                 }
                 _ = overflow_notify.notified() => {
                     if event_overflowed.swap(false, Ordering::AcqRel) {
-                        replay_received_chat_events(
-                            &engine,
-                            &selected_chat_id_state,
-                            &selection_generation,
-                            &startup_generation,
-                            expected_generation,
-                            &ui_dispatcher,
-                        ).await;
+                        let replay_engine = engine.clone();
+                        let replay_selected = selected_chat_id_state.clone();
+                        let replay_sel_gen = selection_generation.clone();
+                        let replay_gen = startup_generation.clone();
+                        let replay_dispatcher = ui_dispatcher.clone();
+                        tokio::spawn(async move {
+                            replay_received_chat_events(
+                                &replay_engine,
+                                &replay_selected,
+                                &replay_sel_gen,
+                                &replay_gen,
+                                expected_generation,
+                                &replay_dispatcher,
+                            )
+                            .await;
+                        });
                         spawn_reconnect_chat_reconciliation(
                             engine.clone(),
                             selected_chat_id_state.clone(),
@@ -4336,6 +4653,9 @@ async fn start_realtime_listener(
                         );
                         if let Some(database) = realtime_ctx.database.clone() {
                             let data = realtime_ctx.startup_data.clone();
+                            let sync_auth = auth.clone();
+                            let sync_authz_cache = realtime_ctx.authz_cache.clone();
+                            let live_monitor = realtime_ctx.live_meeting_monitor.clone();
                             let dispatcher = ui_dispatcher.clone();
                             let generation = startup_generation.clone();
                             let calendar_sync_coordinator =
@@ -4343,6 +4663,9 @@ async fn start_realtime_listener(
                             let reminder_notify = realtime_ctx.reminder_notify.clone();
                             tokio::spawn(async move {
                                 run_calendar_delta_sync(
+                                    &sync_auth,
+                                    &sync_authz_cache,
+                                    &live_monitor,
                                     &data,
                                     &database,
                                     &dispatcher,
@@ -4371,12 +4694,10 @@ async fn start_realtime_listener(
                             );
                             let connectivity_banner_visible = match state.as_str() {
                                 "connected" | "stopped" => Some(false),
-                                "disconnected" | "degraded" => Some(
-                                    !auth.reauth_required() && (
-                                        crate::infrastructure::remote::teams_realtime::is_connectivity_failure_detail(&detail)
-                                        || crate::infrastructure::remote::teams_realtime::is_recoverable_access_failure_detail(&detail)
-                                    ),
-                                ),
+                                // Transport details vary between VPN, proxy, TLS,
+                                // and service failures. The realtime state itself
+                                // is sufficient to show the recovery banner.
+                                "disconnected" | "degraded" => Some(!auth.reauth_required()),
                                 _ => None,
                             };
                             let update_banner = connectivity_banner_visible
@@ -4440,52 +4761,45 @@ async fn start_realtime_listener(
                                 );
                                 let _ = ready.send(());
                             }
-                            if state == "connected"
-                                && let Some(user_id) = own_user_id_for_userstore.clone()
-                            {
+                            if state == "connected" {
                                 let us_auth = auth.clone();
                                 let us_http = http.clone();
+                                let us_engine = engine.clone();
+                                let us_user_id = own_user_id_for_userstore.clone();
                                 let us_tracker = realtime_ctx.other_device_call_tracker.clone();
                                 let us_dispatcher = ui_dispatcher.clone();
                                 let us_generation = startup_generation.clone();
                                 tokio::spawn(async move {
-                                    match crate::application::other_device_call::fetch_active_calls_from_userstore(
-                                        &us_auth,
-                                        &us_http,
-                                        &user_id,
+                                    reconcile_other_device_calls(
+                                        us_auth,
+                                        us_http,
+                                        us_engine,
+                                        us_user_id,
+                                        us_tracker,
+                                        us_dispatcher,
+                                        us_generation,
+                                        expected_generation,
                                     )
-                                    .await
-                                    {
-                                        Ok(items) => {
-                                            let mut guard = us_tracker.lock().await;
-                                            let changed = guard.replace_from_call_store(&items);
-                                            let next = guard.current_banner_call();
-                                            drop(guard);
-                                            if changed || next.is_some() {
-                                                publish_other_device_banner_snapshot(
-                                                    next,
-                                                    &us_dispatcher,
-                                                    &us_generation,
-                                                    expected_generation,
-                                                );
-                                            }
-                                        }
-                                        Err(err) => {
-                                            eprintln!("[other-device-call] userstore query warning: {err}");
-                                        }
-                                    }
+                                    .await;
                                 });
                             }
                             if reconnected {
-                                replay_received_chat_events(
-                                    &engine,
-                                    &selected_chat_id_state,
-                                    &selection_generation,
-                                    &startup_generation,
-                                    expected_generation,
-                                    &ui_dispatcher,
-                                )
-                                .await;
+                                let replay_engine = engine.clone();
+                                let replay_selected = selected_chat_id_state.clone();
+                                let replay_sel_gen = selection_generation.clone();
+                                let replay_gen = startup_generation.clone();
+                                let replay_dispatcher = ui_dispatcher.clone();
+                                tokio::spawn(async move {
+                                    replay_received_chat_events(
+                                        &replay_engine,
+                                        &replay_selected,
+                                        &replay_sel_gen,
+                                        &replay_gen,
+                                        expected_generation,
+                                        &replay_dispatcher,
+                                    )
+                                    .await;
+                                });
                                 spawn_reconnect_chat_reconciliation(
                                     engine.clone(),
                                     selected_chat_id_state.clone(),
@@ -4518,6 +4832,9 @@ async fn start_realtime_listener(
                                 });
                                 if let Some(database) = realtime_ctx.database.clone() {
                                     let data = realtime_ctx.startup_data.clone();
+                                    let sync_auth = auth.clone();
+                                    let sync_authz_cache = realtime_ctx.authz_cache.clone();
+                                    let live_monitor = realtime_ctx.live_meeting_monitor.clone();
                                     let dispatcher = ui_dispatcher.clone();
                                     let generation = startup_generation.clone();
                                     let calendar_sync_coordinator =
@@ -4525,6 +4842,9 @@ async fn start_realtime_listener(
                                     let reminder_notify = realtime_ctx.reminder_notify.clone();
                                     tokio::spawn(async move {
                                         run_calendar_delta_sync(
+                                            &sync_auth,
+                                            &sync_authz_cache,
+                                            &live_monitor,
                                             &data,
                                             &database,
                                             &dispatcher,
@@ -4671,17 +4991,23 @@ async fn start_realtime_listener(
                                 }
                             }
                             if !is_chat_message_event(&kind) {
-                                if let Some(database) = realtime_ctx.database.as_ref()
-                                    && let Err(error) = database
-                                        .complete_realtime_message_invalidation(
-                                            conversation_id.clone(),
-                                            message_id.clone(),
-                                            kind.clone(),
-                                            received_at,
-                                        )
-                                        .await
-                                {
-                                    eprintln!("[teams-realtime] inbox completion failed code={}", error.code);
+                                if let Some(database) = realtime_ctx.database.clone() {
+                                    tokio::spawn(async move {
+                                        if let Err(error) = database
+                                            .complete_realtime_message_invalidation(
+                                                conversation_id,
+                                                message_id,
+                                                kind,
+                                                received_at,
+                                            )
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "[teams-realtime] inbox completion failed code={}",
+                                                error.code
+                                            );
+                                        }
+                                    });
                                 }
                                 continue;
                             }
@@ -4693,8 +5019,10 @@ async fn start_realtime_listener(
                                     ));
                             if is_meeting_signal {
                                 let should_fetch = {
-                                    let mut in_flight = live_meeting_in_flight.lock().await;
-                                    in_flight.insert(conversation_id.clone())
+                                    live_meeting_monitor
+                                        .lock()
+                                        .await
+                                        .begin_lookup(&conversation_id)
                                 };
                                 if !should_fetch {
                                     // Coalesce burst call/member events for the same meeting thread.
@@ -4703,7 +5031,6 @@ async fn start_realtime_listener(
                                     let live_http = http.clone();
                                     let live_authz = realtime_ctx.authz_cache.clone();
                                     let live_monitor = live_meeting_monitor.clone();
-                                    let live_in_flight = live_meeting_in_flight.clone();
                                     let live_thread_id = conversation_id.clone();
                                     let live_dispatcher = ui_dispatcher.clone();
                                     let live_generation = startup_generation.clone();
@@ -4722,14 +5049,26 @@ async fn start_realtime_listener(
                                             &live_thread_id,
                                         )
                                         .await;
-                                        live_in_flight.lock().await.remove(&live_thread_id);
-                                        if let Ok(state) = fetched {
-                                            let now_ms = chrono::Utc::now().timestamp_millis();
-                                            let active_list = {
-                                                let mut monitor = live_monitor.lock().await;
-                                                let _ = monitor.update(&live_thread_id, state, now_ms);
-                                                monitor.active_meetings(now_ms)
-                                            };
+                                        let now_ms = chrono::Utc::now().timestamp_millis();
+                                        let active_list = {
+                                            let mut monitor = live_monitor.lock().await;
+                                            match fetched {
+                                                Ok(state) => {
+                                                    monitor.complete_lookup(
+                                                        &live_thread_id,
+                                                        state,
+                                                        now_ms,
+                                                    );
+                                                    Some(monitor.active_meetings(now_ms))
+                                                }
+                                                Err(error) => {
+                                                    monitor.cancel_lookup(&live_thread_id);
+                                                    eprintln!("[live-meeting] realtime lookup failed: {error}");
+                                                    None
+                                                }
+                                            }
+                                        };
+                                        if let Some(active_list) = active_list {
                                             let payload = serde_json::to_string(&active_list)
                                                 .unwrap_or_else(|_| "[]".into());
                                             let _ = live_dispatcher.queue(move |mut object| {
@@ -4752,217 +5091,459 @@ async fn start_realtime_listener(
                                 selected_chat_at_event == conversation_id,
                             );
                             let selection_at_event = selection_generation.load(Ordering::Acquire);
-                            let result = apply_realtime_event_inline_with_message_id(
-                                &engine,
-                                conversation_id.clone(),
-                                &kind,
-                                message_id.as_deref(),
-                                inline_resource.as_ref(),
-                            )
-                            .await;
-                            match result {
-                                Ok(mut sync_result) => {
-                                    if kind == "pins_changed" {
-                                        if let Ok(ids) = engine.cached_pinned_chat_message_ids(conversation_id.clone()).await {
-                                            let update = serde_json::json!({"kind":"pins", "chatId":conversation_id, "ids":ids}).to_string();
-                                            let generation = startup_generation.clone();
-                                            let _ = ui_dispatcher.queue(move |mut object| {
-                                                if generation.load(Ordering::Acquire) == expected_generation {
-                                                    object.as_mut().queue_chat_feature_update(update);
-                                                }
-                                            });
-                                        }
-                                    }
+                            let fast_parsed = inline_resource.as_ref().and_then(|resource| {
+                                let uid = own_user_id_for_userstore.as_deref().unwrap_or("");
+                                crate::application::realtime_chat_sync::try_decode_inline_realtime_message(
+                                    &conversation_id,
+                                    uid,
+                                    &kind,
+                                    resource,
+                                )
+                            });
+                            let mut fast_notification_handled = false;
+                            if let Some(parsed) = fast_parsed.as_ref() {
+                                let selected = selected_chat_at_event == conversation_id;
+                                let is_incoming = !parsed.is_mine
+                                    && !matches!(
+                                        parsed.delivery_state.as_str(),
+                                        "deleted" | "system"
+                                    );
+                                let fast_preview = parsed.sidebar_preview_for_conversation(
+                                    conversation_id.ends_with("@thread.v2")
+                                        || conversation_id.ends_with("@thread.tacv2"),
+                                );
+                                let mut row_patch = serde_json::json!({
+                                    "chatId": conversation_id,
+                                    "preview": fast_preview,
+                                    "time": parsed.created_at,
+                                });
+                                if kind == "new_message" && !selected && is_incoming {
+                                    row_patch["unread"] = serde_json::Value::String("1".into());
+                                    row_patch["unreadKnown"] = serde_json::Value::Bool(true);
+                                }
+                                let row_patch_json =
+                                    serde_json::Value::Array(vec![row_patch]).to_string();
+                                let fast_messages_json =
+                                    messages_json(std::slice::from_ref(parsed));
 
-                                    if let Some(database) = realtime_ctx.database.as_ref()
-                                        && let Err(error) = database
-                                            .complete_realtime_message_invalidation(
-                                                conversation_id.clone(),
-                                                message_id.clone(),
-                                                kind.clone(),
-                                                received_at,
-                                            )
-                                            .await
-                                    {
-                                        eprintln!("[teams-realtime] inbox completion failed code={}", error.code);
-                                    }
-                                    let selected = selected_chat_at_event == conversation_id;
-                                    let confirmed_incoming = sync_result.messages.as_ref().is_some_and(|page| {
-                                        is_confirmed_incoming_message(&page.items, message_id.as_deref())
-                                    });
-                                    let currently_selected = selected_chat_id_state
-                                        .read()
-                                        .map(|value| value.as_str() == conversation_id)
-                                        .unwrap_or(false);
-                                    if kind == "new_message" && !currently_selected && confirmed_incoming
-                                        && engine.mark_chat_unread_local(conversation_id.clone()).await.is_ok()
-                                        && let Some(chat) = sync_result.conversation.as_mut()
-                                    {
-                                        chat.is_unread = Some(true);
-                                    }
-                                    let provider_hidden = sync_result
-                                        .conversation
-                                        .as_ref()
-                                        .and_then(|chat| chat.provider_hidden);
-                                    let update_json = match sync_result.conversation.as_ref() {
-                                        Some(chat)
-                                            if !engine.chat_is_hidden(chat.id.clone()).await.unwrap_or(true) =>
+                                let (cached_title, cached_muted) = chat_meta_cache
+                                    .read()
+                                    .ok()
+                                    .and_then(|guard| guard.get(&conversation_id).cloned())
+                                    .unwrap_or_else(|| (String::new(), false));
+                                let fast_notice = if kind == "new_message"
+                                    && is_incoming
+                                    && !cached_muted
+                                {
+                                    // The fast path owns this notification even when the
+                                    // in-memory dedupe set says it was already handled.
+                                    // Otherwise the slower reconciliation path can emit a
+                                    // second notification for a duplicate realtime event.
+                                    fast_notification_handled = true;
+                                    let dedup_key =
+                                        format!("desktop:{}:{}", conversation_id, parsed.id);
+                                    if seen_realtime_notification_set.insert(dedup_key.clone()) {
+                                        if seen_realtime_notifications.len() >= 256
+                                            && let Some(evicted) =
+                                                seen_realtime_notifications.pop_front()
                                         {
-                                            Some(conversations_json(std::slice::from_ref(chat)))
+                                            seen_realtime_notification_set.remove(&evicted);
                                         }
-                                        _ => None,
-                                    };
-                                    let notice = if kind == "new_message" && update_json.is_some()
-                                        && chrono::Utc::now().timestamp_millis().cast_unsigned().saturating_sub(received_at) <= 30_000
-                                    {
-                                        match (sync_result.conversation.as_ref(), sync_result.messages.as_ref(), message_id.as_deref()) {
-                                            (Some(chat), Some(page), Some(id)) if confirmed_incoming => {
-                                                page.items.iter().find(|message| message.id == id).map(|message| {
-                                                    let mentioned = own_user_id_for_userstore.as_deref().is_some_and(|user_id| {
-                                                        crate::infrastructure::remote::teams::message_mentions_person(&message.content.mentions, user_id)
-                                                    });
-                                                    crate::application::notifications::IncomingMessage {
-                                                        generation: expected_generation,
-                                                        chat_id: chat.id.clone(),
-                                                        message_id: message.id.clone(),
-                                                        title: if chat.title.is_empty() { message.sender_name.clone() } else { chat.title.clone() },
-                                                        preview: message.sidebar_preview_for_conversation(chat.chat_type != "oneOnOne"),
-                                                        mentioned,
-                                                        muted: chat.muted,
-                                                    }
-                                                })
-                                            }
-                                            _ => None,
-                                        }
-                                    } else { None };
-                                    let notice = match notice {
-                                        Some(notice) if engine.claim_notification_event(
-                                            format!("desktop:{}:{}", notice.chat_id, notice.message_id),
-                                        ).await.unwrap_or(false) => Some(notice),
-                                        _ => None,
-                                    };
-                                    let notification_read = kind == "read_receipt" && sync_result.conversation.as_ref()
-                                        .is_some_and(|chat| chat.is_unread == Some(false));
-                                    let hidden_chat_ids = if kind == "thread_update" {
-                                        engine.hidden_chat_ids().await.ok()
+                                        seen_realtime_notifications.push_back(dedup_key);
+                                        let mentioned = own_user_id_for_userstore
+                                            .as_deref()
+                                            .is_some_and(|user_id| {
+                                                crate::infrastructure::remote::teams::message_mentions_person(
+                                                    &parsed.content.mentions,
+                                                    user_id,
+                                                )
+                                            });
+                                        Some(crate::application::notifications::IncomingMessage {
+                                            generation: expected_generation,
+                                            chat_id: conversation_id.clone(),
+                                            message_id: parsed.id.clone(),
+                                            title: if cached_title.is_empty() {
+                                                parsed.sender_name.clone()
+                                            } else {
+                                                cached_title
+                                            },
+                                            sender_name: parsed.sender_name.clone(),
+                                            sender_id: parsed.sender_id.clone(),
+                                            preview: fast_preview,
+                                            mentioned,
+                                            muted: cached_muted,
+                                        })
                                     } else {
                                         None
-                                    };
-                                    let chat_unread_count =
-                                        engine.unread_non_muted_chat_count().await.ok();
-                                    let event_message_in_page = sync_result
-                                        .messages
-                                        .as_ref()
-                                        .is_some_and(|page| {
-                                            page.items.iter().any(|message| {
-                                                message_id
-                                                    .as_deref()
-                                                    .is_some_and(|id| message.id == id)
-                                            })
-                                        })
-                                        || sync_result.updated_message.as_ref().is_some_and(
-                                            |message| {
-                                                message_id
-                                                    .as_deref()
-                                                    .is_some_and(|id| message.id == id)
-                                            },
-                                        );
-                                    eprintln!(
-                                        "[teams-realtime] reconciled kind={kind} chat={conversation_id} inline={} provider_hidden={provider_hidden:?} event_in_page={event_message_in_page} page_messages={}",
-                                        sync_result.applied_inline,
-                                        sync_result.messages.as_ref().map(|page| page.items.len()).unwrap_or(0),
-                                    );
-                                    let messages = sync_result
-                                        .updated_message
-                                        .as_ref()
-                                        .map(|message| {
-                                            (
-                                                messages_json(std::slice::from_ref(message)),
-                                                None,
-                                            )
-                                        })
-                                        .or_else(|| {
-                                            sync_result.messages.as_ref().map(|page| {
-                                                (
-                                                    messages_json(&page.items),
-                                                    Some(page.has_more_older),
-                                                )
-                                            })
-                                        });
-                                    let generation = startup_generation.clone();
-                                    let selected_gen = selection_generation.clone();
-                                    let selected_chat_state = selected_chat_id_state.clone();
-                                    let event_chat_id = conversation_id.clone();
-                                    let selected_chat_at_event = selected_chat_at_event.clone();
-                                    let expected_selection = selection_at_event;
-                                    let published_message_count = if sync_result
-                                        .updated_message
-                                        .is_some()
-                                    {
-                                        1
-                                    } else {
-                                        sync_result
-                                            .messages
-                                            .as_ref()
-                                            .map(|page| page.items.len())
-                                            .unwrap_or(0)
-                                    };
-                                    let _ = ui_dispatcher.queue(move |mut object| {
-                                        if generation.load(Ordering::Acquire) != expected_generation { return; }
-                                        use crate::application::notifications::ChatNotificationUpdate;
-                                        if let Some(update) = notice.map(ChatNotificationUpdate::Incoming).or_else(|| {
-                                            notification_read.then(|| ChatNotificationUpdate::Read(event_chat_id.clone()))
-                                        }) {
-                                            let queue = &mut object.as_mut().rust_mut().notification_updates;
-                                            if queue.len() >= 64 {
-                                                queue.pop_front();
-                                            }
-                                            queue.push_back(update);
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                let generation = startup_generation.clone();
+                                let selected_gen = selection_generation.clone();
+                                let selected_chat_state = selected_chat_id_state.clone();
+                                let event_chat_id = conversation_id.clone();
+                                let selected_chat_at_event = selected_chat_at_event.clone();
+                                let expected_selection = selection_at_event;
+                                let _ = ui_dispatcher.queue(move |mut object| {
+                                    if generation.load(Ordering::Acquire) != expected_generation {
+                                        return;
+                                    }
+                                    use crate::application::notifications::ChatNotificationUpdate;
+                                    if let Some(notice) = fast_notice {
+                                        let queue =
+                                            &mut object.as_mut().rust_mut().notification_updates;
+                                        if queue.len() >= 64 {
+                                            queue.pop_front();
                                         }
-                                        if let Some(ids) = hidden_chat_ids {
-                                            object.as_mut().set_hidden_chat_ids(ids);
-                                        }
-                                        if let Some(count) = chat_unread_count {
-                                            object.as_mut().set_chat_unread_count(count);
-                                        }
-                                        if let Some(json) = update_json {
-                                            object.as_mut().set_chat_sync_updates_json(String::from(json));
-                                        }
-                                        let current_selected_chat_id = selected_chat_state
-                                            .read()
-                                            .map(|value| value.clone())
-                                            .unwrap_or_default();
-                                        if selected && realtime_event_still_targets_selected_chat(
+                                        queue.push_back(ChatNotificationUpdate::Incoming(notice));
+                                    }
+                                    object
+                                        .as_mut()
+                                        .set_chat_sync_updates_json(row_patch_json);
+                                    let current_selected_chat_id = selected_chat_state
+                                        .read()
+                                        .map(|value| value.clone())
+                                        .unwrap_or_default();
+                                    if selected
+                                        && realtime_event_still_targets_selected_chat(
                                             &event_chat_id,
                                             &selected_chat_at_event,
                                             &current_selected_chat_id,
                                             expected_selection,
                                             selected_gen.load(Ordering::Acquire),
                                         )
-                                            && let Some((json, has_more)) = messages
+                                    {
+                                        object
+                                            .as_mut()
+                                            .set_newer_messages_json(fast_messages_json.clone());
+                                    }
+                                    object.as_mut().queue_detached_chat_message(
+                                        event_chat_id,
+                                        fast_messages_json,
+                                    );
+                                });
+                            }
+
+                            let task_engine = engine.clone();
+                            let task_database = realtime_ctx.database.clone();
+                            let task_dispatcher = ui_dispatcher.clone();
+                            let task_generation = startup_generation.clone();
+                            let task_selected_state = selected_chat_id_state.clone();
+                            let task_selection_gen = selection_generation.clone();
+                            let task_own_user_id = own_user_id_for_userstore.clone();
+                            let task_chat_meta_cache = Arc::clone(&chat_meta_cache);
+                            let was_fast_published = fast_parsed.is_some();
+                            tokio::spawn(async move {
+                                if task_generation.load(Ordering::Acquire) != expected_generation {
+                                    return;
+                                }
+                                // Serialize persistence per chat_id so burst messages commit
+                                // in arrival order without blocking other conversations.
+                                let _chat_gate = task_engine.chat_sync_gate(&conversation_id).await;
+                                let result = apply_realtime_event_inline_with_message_id(
+                                    &task_engine,
+                                    conversation_id.clone(),
+                                    &kind,
+                                    message_id.as_deref(),
+                                    inline_resource.as_ref(),
+                                )
+                                .await;
+                                match result {
+                                    Ok(mut sync_result) => {
+                                        if let Some(chat) = sync_result.conversation.as_ref()
+                                            && let Ok(mut guard) = task_chat_meta_cache.write()
                                         {
-                                            object.as_mut().set_messages_json(String::from(json));
-                                            if let Some(has_more) = has_more {
-                                                object.as_mut().set_has_more_older_messages(has_more);
-                                            }
-                                            eprintln!(
-                                                "[teams-realtime] published chat={event_chat_id} messages={published_message_count} selection_generation={expected_selection}"
+                                            guard.insert(
+                                                chat.id.clone(),
+                                                (chat.title.clone(), chat.muted),
                                             );
                                         }
-                                    });
-                                }
-                                Err(error) => {
-                                    eprintln!("[teams-realtime] conversation sync failed code={}", error.code);
-                                    if let Some(database) = realtime_ctx.database.as_ref() {
-                                        let _ = database.defer_realtime_message_invalidation(
-                                            conversation_id,
-                                            message_id,
-                                            kind,
-                                            received_at,
-                                        ).await;
+                                        if kind == "pins_changed"
+                                            && let Ok(ids) = task_engine
+                                                .cached_pinned_chat_message_ids(
+                                                    conversation_id.clone(),
+                                                )
+                                                .await
+                                        {
+                                            let update = serde_json::json!({"kind":"pins", "chatId":conversation_id, "ids":ids}).to_string();
+                                            let generation = task_generation.clone();
+                                            let _ = task_dispatcher.queue(move |mut object| {
+                                                if generation.load(Ordering::Acquire)
+                                                    == expected_generation
+                                                {
+                                                    object.as_mut().queue_chat_feature_update(update);
+                                                }
+                                            });
+                                        }
+
+                                        if let Some(database) = task_database.as_ref()
+                                            && let Err(error) = database
+                                                .complete_realtime_message_invalidation(
+                                                    conversation_id.clone(),
+                                                    message_id.clone(),
+                                                    kind.clone(),
+                                                    received_at,
+                                                )
+                                                .await
+                                        {
+                                            eprintln!(
+                                                "[teams-realtime] inbox completion failed code={}",
+                                                error.code
+                                            );
+                                        }
+                                        let selected = selected_chat_at_event == conversation_id;
+                                        let confirmed_incoming =
+                                            sync_result.messages.as_ref().is_some_and(|page| {
+                                                is_confirmed_incoming_message(
+                                                    &page.items,
+                                                    message_id.as_deref(),
+                                                )
+                                            });
+                                        let currently_selected = task_selected_state
+                                            .read()
+                                            .map(|value| value.as_str() == conversation_id)
+                                            .unwrap_or(false);
+                                        if kind == "new_message"
+                                            && !currently_selected
+                                            && confirmed_incoming
+                                            && task_engine
+                                                .mark_chat_unread_local(conversation_id.clone())
+                                                .await
+                                                .is_ok()
+                                            && let Some(chat) = sync_result.conversation.as_mut()
+                                        {
+                                            chat.is_unread = Some(true);
+                                        }
+                                        let hidden_chat = match sync_result.conversation.as_ref() {
+                                            Some(chat) => match task_engine
+                                                .chat_is_hidden(chat.id.clone())
+                                                .await
+                                            {
+                                                Ok(hidden) => Some(hidden),
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "[teams-realtime] hidden-chat lookup failed code={}",
+                                                        error.code
+                                                    );
+                                                    None
+                                                }
+                                            },
+                                            None => None,
+                                        };
+                                        let update_json = match (
+                                            sync_result.conversation.as_ref(),
+                                            hidden_chat,
+                                        ) {
+                                            (Some(chat), Some(false)) => Some(
+                                                conversations_json(std::slice::from_ref(chat)),
+                                            ),
+                                            _ => None,
+                                        };
+                                        let notice = if !fast_notification_handled
+                                            && kind == "new_message"
+                                            && hidden_chat != Some(true)
+                                        {
+                                            match (
+                                                sync_result.conversation.as_ref(),
+                                                sync_result.messages.as_ref(),
+                                                message_id.as_deref(),
+                                            ) {
+                                                (Some(chat), Some(page), Some(id))
+                                                    if confirmed_incoming =>
+                                                {
+                                                    page.items
+                                                        .iter()
+                                                        .find(|message| message.id == id)
+                                                        .map(|message| {
+                                                            let mentioned = task_own_user_id
+                                                                .as_deref()
+                                                                .is_some_and(|user_id| {
+                                                                    crate::infrastructure::remote::teams::message_mentions_person(
+                                                                        &message.content.mentions,
+                                                                        user_id,
+                                                                    )
+                                                                });
+                                                            crate::application::notifications::IncomingMessage {
+                                                                generation: expected_generation,
+                                                                chat_id: chat.id.clone(),
+                                                                message_id: message.id.clone(),
+                                                                title: if chat.title.is_empty() {
+                                                                    message.sender_name.clone()
+                                                                } else {
+                                                                    chat.title.clone()
+                                                                },
+                                                                sender_name: message.sender_name.clone(),
+                                                                sender_id: message.sender_id.clone(),
+                                                                preview: message.sidebar_preview_for_conversation(chat.chat_type != "oneOnOne"),
+                                                                mentioned,
+                                                                muted: chat.muted,
+                                                            }
+                                                        })
+                                                }
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        let notice = match notice {
+                                            Some(notice) => match task_engine
+                                                .claim_notification_event(format!(
+                                                    "desktop:{}:{}",
+                                                    notice.chat_id, notice.message_id
+                                                ))
+                                                .await
+                                            {
+                                                Ok(true) => Some(notice),
+                                                Ok(false) => None,
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "[teams-realtime] notification dedupe lookup failed code={}",
+                                                        error.code
+                                                    );
+                                                    Some(notice)
+                                                }
+                                            },
+                                            None => None,
+                                        };
+                                        let notification_read = kind == "read_receipt"
+                                            && sync_result
+                                                .conversation
+                                                .as_ref()
+                                                .is_some_and(|chat| chat.is_unread == Some(false));
+                                        let hidden_chat_ids = if kind == "thread_update" {
+                                            task_engine.hidden_chat_ids().await.ok()
+                                        } else {
+                                            None
+                                        };
+                                        let chat_unread_count =
+                                            task_engine.unread_non_muted_chat_count().await.ok();
+                                        // Avoid re-replacing the whole timeline when the fast path
+                                        // already appended this inline message to the UI.
+                                        let messages = if was_fast_published
+                                            && sync_result.applied_inline
+                                            && kind != "message_update"
+                                        {
+                                            None
+                                        } else {
+                                            sync_result
+                                                .updated_message
+                                                .as_ref()
+                                                .map(|message| {
+                                                    (
+                                                        messages_json(std::slice::from_ref(
+                                                            message,
+                                                        )),
+                                                        None,
+                                                    )
+                                                })
+                                                .or_else(|| {
+                                                    sync_result.messages.as_ref().map(|page| {
+                                                        (
+                                                            messages_json(&page.items),
+                                                            Some(page.has_more_older),
+                                                        )
+                                                    })
+                                                })
+                                        };
+                                        let generation = task_generation.clone();
+                                        let selected_gen = task_selection_gen.clone();
+                                        let selected_chat_state = task_selected_state.clone();
+                                        let event_chat_id = conversation_id.clone();
+                                        let selected_chat_at_event = selected_chat_at_event.clone();
+                                        let expected_selection = selection_at_event;
+                                        let _ = task_dispatcher.queue(move |mut object| {
+                                            if generation.load(Ordering::Acquire)
+                                                != expected_generation
+                                            {
+                                                return;
+                                            }
+                                            use crate::application::notifications::ChatNotificationUpdate;
+                                            if let Some(update) = notice
+                                                .map(ChatNotificationUpdate::Incoming)
+                                                .or_else(|| {
+                                                    notification_read.then(|| {
+                                                        ChatNotificationUpdate::Read(
+                                                            event_chat_id.clone(),
+                                                        )
+                                                    })
+                                                })
+                                            {
+                                                let queue = &mut object
+                                                    .as_mut()
+                                                    .rust_mut()
+                                                    .notification_updates;
+                                                if queue.len() >= 64 {
+                                                    queue.pop_front();
+                                                }
+                                                queue.push_back(update);
+                                            }
+                                            if let Some(ids) = hidden_chat_ids {
+                                                object.as_mut().set_hidden_chat_ids(ids);
+                                            }
+                                            if let Some(count) = chat_unread_count {
+                                                object.as_mut().set_chat_unread_count(count);
+                                            }
+                                            if let Some(json) = update_json {
+                                                object
+                                                    .as_mut()
+                                                    .set_chat_sync_updates_json(String::from(json));
+                                            }
+                                            let current_selected_chat_id = selected_chat_state
+                                                .read()
+                                                .map(|value| value.clone())
+                                                .unwrap_or_default();
+                                            if selected
+                                                && realtime_event_still_targets_selected_chat(
+                                                    &event_chat_id,
+                                                    &selected_chat_at_event,
+                                                    &current_selected_chat_id,
+                                                    expected_selection,
+                                                    selected_gen.load(Ordering::Acquire),
+                                                )
+                                                && let Some((json, has_more)) = messages
+                                            {
+                                                object
+                                                    .as_mut()
+                                                    .set_messages_json(String::from(json));
+                                                if let Some(has_more) = has_more {
+                                                    object
+                                                        .as_mut()
+                                                        .set_has_more_older_messages(has_more);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    Err(error) => {
+                                        eprintln!(
+                                            "[teams-realtime] conversation sync failed code={}",
+                                            error.code
+                                        );
+                                        if let Some(database) = task_database.as_ref() {
+                                            let account = task_own_user_id.clone();
+                                            let _ = database
+                                                .persist_realtime_message_invalidation(
+                                                    account,
+                                                    conversation_id.clone(),
+                                                    message_id.clone(),
+                                                    kind.clone(),
+                                                    received_at,
+                                                    inline_resource,
+                                                )
+                                                .await;
+                                            let _ = database
+                                                .defer_realtime_message_invalidation(
+                                                    conversation_id,
+                                                    message_id,
+                                                    kind,
+                                                    received_at,
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
-                            }
+                            });
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::IncomingCallPush {
                             body,
@@ -4978,125 +5559,11 @@ async fn start_realtime_listener(
                             else {
                                 continue;
                             };
-                            let started = {
-                                let mut sm = ring_state.lock().await;
-                                sm.ingest_push(notif, std::time::Instant::now())
-                            };
-                            let Some(
-                                crate::infrastructure::remote::teams::incoming_call::ActiveRingEvent::Ringing(
-                                    notif,
-                                ),
-                            ) = started
-                            else {
-                                continue;
-                            };
-                            let toast_json = serde_json::json!({
-                                "callId": notif.call_id,
-                                "callerName": notif.caller_name,
-                                "subject": notif.subject,
-                                "isGroupOrMeeting": notif.is_group_or_meeting,
-                                "hasVideoOffer": notif.has_video_offer(),
-                                "threadId": notif.thread_id,
-                            })
-                            .to_string();
-                            *realtime_ctx.active_incoming_ring.lock().await =
-                                Some((notif.clone(), None));
-                            let toast_gen = startup_generation.clone();
-                            let _ = ui_dispatcher.queue(move |mut object| {
-                                if toast_gen.load(Ordering::Acquire) == expected_generation {
-                                    object.as_mut().set_incoming_call_json(toast_json);
-                                }
-                            });
-
-                            let route_prefix = format!("callAgent/{}/", notif.call_id);
-                            let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel(16);
-                            hub_handle.register_call_route(route_prefix.clone(), cb_tx);
-
-                            let ring_auth = auth.clone();
-                            let ring_http = http.clone();
-                            let ring_notif = notif.clone();
-                            let ring_slot = realtime_ctx.active_incoming_ring.clone();
-                            tokio::spawn(async move {
-                                match crate::infrastructure::remote::teams::incoming_call::attach_and_ring(
-                                    &ring_auth,
-                                    &ring_http,
-                                    &surl,
-                                    &ring_notif,
-                                )
-                                .await
-                                {
-                                    Ok(links) => {
-                                        let mut guard = ring_slot.lock().await;
-                                        if let Some((current, current_links)) = guard.as_mut()
-                                            && current.call_id == ring_notif.call_id
-                                        {
-                                            *current_links = Some(links);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        eprintln!("[incoming-call] attach_and_ring failed: {error}");
-                                    }
-                                }
-                            });
-
-                            let cb_ring_state = ring_state.clone();
-                            let cb_ring_slot = realtime_ctx.active_incoming_ring.clone();
-                            let cb_hub = hub_handle.clone();
-                            let cb_call_id = notif.call_id.clone();
-                            let cb_route_prefix = route_prefix.clone();
-                            let cb_dispatcher = ui_dispatcher.clone();
-                            let cb_generation = startup_generation.clone();
-                            tokio::spawn(async move {
-                                let timeout_sleep = tokio::time::sleep(
-                                    crate::infrastructure::remote::teams::incoming_call::RING_TIMEOUT,
-                                );
-                                tokio::pin!(timeout_sleep);
-                                loop {
-                                    tokio::select! {
-                                        _ = &mut timeout_sleep => {
-                                            let ended = {
-                                                let mut sm = cb_ring_state.lock().await;
-                                                sm.expire_if_timed_out(std::time::Instant::now())
-                                            };
-                                            if ended.is_some() {
-                                                let mut slot = cb_ring_slot.lock().await;
-                                                if slot.as_ref().is_some_and(|(n, _)| n.call_id == cb_call_id) {
-                                                    *slot = None;
-                                                }
-                                                let generation = cb_generation.clone();
-                                                let _ = cb_dispatcher.queue(move |mut object| {
-                                                    if generation.load(Ordering::Acquire) == expected_generation {
-                                                        object.as_mut().set_incoming_call_json(String::new());
-                                                    }
-                                                });
-                                            }
-                                            break;
-                                        }
-                                        maybe_cb = cb_rx.recv() => {
-                                            let Some(cb) = maybe_cb else { break; };
-                                            if let Some(reply) = cb.reply {
-                                                let _ = reply.send(Default::default());
-                                            }
-                                            if cb.path.contains("/call/end") {
-                                                let reason = crate::infrastructure::remote::teams::incoming_call::parse_call_end_reason(&cb.body);
-                                                let _ = cb_ring_state.lock().await.on_call_end(&cb_call_id, reason);
-                                                let mut slot = cb_ring_slot.lock().await;
-                                                if slot.as_ref().is_some_and(|(n, _)| n.call_id == cb_call_id) {
-                                                    *slot = None;
-                                                }
-                                                let generation = cb_generation.clone();
-                                                let _ = cb_dispatcher.queue(move |mut object| {
-                                                    if generation.load(Ordering::Acquire) == expected_generation {
-                                                        object.as_mut().set_incoming_call_json(String::new());
-                                                    }
-                                                });
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                cb_hub.unregister_call_route(cb_route_prefix);
-                            });
+                            backend_incoming::receive(
+                                notif, surl, hub_handle.clone(), auth.clone(),
+                                realtime_ctx.active_incoming_ring.clone(), ui_dispatcher.clone(),
+                                startup_generation.clone(), expected_generation,
+                            ).await;
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::OtherDeviceCallPush {
                             evt,
@@ -5133,6 +5600,9 @@ async fn start_realtime_listener(
                             eprintln!("[calendar-delta] triggered by push source={source}");
                             if let Some(database) = realtime_ctx.database.clone() {
                                 let data = realtime_ctx.startup_data.clone();
+                                let sync_auth = auth.clone();
+                                let sync_authz_cache = realtime_ctx.authz_cache.clone();
+                                let live_monitor = realtime_ctx.live_meeting_monitor.clone();
                                 let dispatcher = ui_dispatcher.clone();
                                 let generation = startup_generation.clone();
                                 let calendar_sync_coordinator =
@@ -5140,6 +5610,9 @@ async fn start_realtime_listener(
                                 let reminder_notify = realtime_ctx.reminder_notify.clone();
                                 tokio::spawn(async move {
                                     run_calendar_delta_sync(
+                                        &sync_auth,
+                                        &sync_authz_cache,
+                                        &live_monitor,
                                         &data,
                                         &database,
                                         &dispatcher,
@@ -5153,14 +5626,22 @@ async fn start_realtime_listener(
                             }
                         }
                         crate::infrastructure::remote::teams_realtime::RealtimeEvent::MessageLoss => {
-                            replay_received_chat_events(
-                                &engine,
-                                &selected_chat_id_state,
-                                &selection_generation,
-                                &startup_generation,
-                                expected_generation,
-                                &ui_dispatcher,
-                            ).await;
+                            let replay_engine = engine.clone();
+                            let replay_selected = selected_chat_id_state.clone();
+                            let replay_sel_gen = selection_generation.clone();
+                            let replay_gen = startup_generation.clone();
+                            let replay_dispatcher = ui_dispatcher.clone();
+                            tokio::spawn(async move {
+                                replay_received_chat_events(
+                                    &replay_engine,
+                                    &replay_selected,
+                                    &replay_sel_gen,
+                                    &replay_gen,
+                                    expected_generation,
+                                    &replay_dispatcher,
+                                )
+                                .await;
+                            });
                             spawn_reconnect_chat_reconciliation(
                                 engine.clone(),
                                 selected_chat_id_state.clone(),
@@ -5855,7 +6336,7 @@ fn start_chat_warmup_and_projection(
                                 ),
                             );
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                     }
                     Err(error) => {
                         eprintln!(
@@ -6274,6 +6755,15 @@ impl backend_model::AppBackend {
         backend_teams::load_channel_files(self, team_id, channel_id, folder_id, request_id);
     }
 
+    pub fn load_channel_tabs(
+        self: Pin<&mut Self>,
+        team_id: String,
+        channel_id: String,
+        request_id: String,
+    ) {
+        backend_teams::load_channel_tabs(self, team_id, channel_id, request_id);
+    }
+
     pub fn mutate_channel_files(
         self: Pin<&mut Self>,
         action: String,
@@ -6527,6 +7017,10 @@ impl backend_model::AppBackend {
         backend_calendar::load_calendar_range(self, starts_at, ends_at, force_refresh);
     }
 
+    pub fn load_call_history(self: Pin<&mut Self>) {
+        backend_call_history::load_call_history(self);
+    }
+
     pub fn mutate_calendar(
         self: Pin<&mut Self>,
         action: String,
@@ -6622,6 +7116,10 @@ impl backend_model::AppBackend {
         backend_calendar::leave_meeting(self);
     }
 
+    pub fn end_meeting_for_all(self: Pin<&mut Self>) {
+        backend_calendar::end_meeting_for_all(self);
+    }
+
     pub fn set_meeting_microphone_enabled(self: Pin<&mut Self>, enabled: bool) {
         backend_calendar::set_meeting_microphone_enabled(self, enabled);
     }
@@ -6669,13 +7167,24 @@ impl backend_model::AppBackend {
         backend_calendar::reset_meeting_video_effects(self);
     }
 
-    /// Reports live window focus/activity (`active` / `inactive`) over the
+    /// Reports live user activity (`active` / `inactive`) over the
     /// persistent Trouter WebSocket (`user.activity`). Zero polling.
     pub fn set_user_activity(self: Pin<&mut Self>, active: bool) {
         if let Ok(guard) = self.rust().realtime_hub.lock()
             && let Some(hub) = guard.as_ref()
         {
             hub.set_user_activity(active);
+        }
+    }
+
+    /// Probes the Trouter socket on window activation if no frame arrived
+    /// recently, recovering half-open sockets in <=4s without waiting for
+    /// the 100s silence limit.
+    pub fn check_realtime_liveness(self: Pin<&mut Self>) {
+        if let Ok(guard) = self.rust().realtime_hub.lock()
+            && let Some(hub) = guard.as_ref()
+        {
+            hub.check_liveness();
         }
     }
 
@@ -6698,103 +7207,10 @@ impl backend_model::AppBackend {
 
     /// Accepts the active ringing incoming call via FlightProxy (`POST {links.acceptance}`)
     /// for both 1:1 direct calls (even without `thread_id`) and group/meeting invitations.
-    pub fn accept_incoming_call(mut self: Pin<&mut Self>, with_video: bool) {
-        self.as_mut().set_incoming_call_json(String::new());
-        let auth = self.rust().auth.clone();
-        let active_ring = self.rust().active_incoming_ring.clone();
-        let hub_slot = self.rust().realtime_hub.clone();
-        let ui_dispatcher = self.ui_dispatcher();
-        if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
-            runtime.spawn(async move {
-                let taken = active_ring.lock().await.take();
-                let Some((notif, existing_links)) = taken else {
-                    return;
-                };
-                let http = crate::infrastructure::remote::shared_http_client();
-                let links = match existing_links {
-                    Some(links) => Some(links),
-                    None => {
-                        let surl = {
-                            let hub = hub_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            match hub {
-                                Some(hub) => hub.active_endpoint().await.map(|(_, surl)| surl),
-                                None => None,
-                            }
-                        };
-                        match surl {
-                            Some(surl) => {
-                                crate::infrastructure::remote::teams::incoming_call::attach_and_ring(
-                                    &auth, &http, &surl, &notif,
-                                )
-                                .await
-                                .ok()
-                            }
-                            None => None,
-                        }
-                    }
-                };
-                if let Some(links) = links {
-                    let modalities: &[&str] = if with_video {
-                        &["Audio", "Video"]
-                    } else {
-                        &["Audio"]
-                    };
-                    match crate::infrastructure::remote::teams::incoming_call::accept_call(
-                        &auth, &http, &links, modalities, None,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            let _ = ui_dispatcher.queue(move |mut object| {
-                                object.as_mut().set_meeting_call_state("connecting".into());
-                                object.as_mut().set_meeting_call_camera_enabled(with_video);
-                                object.as_mut().set_meeting_call_microphone_enabled(true);
-                            });
-                        }
-                        Err(error) => {
-                            eprintln!("[incoming-call] POST acceptance failed: {error}");
-                        }
-                    }
-                }
-            });
-        }
+    pub fn decline_incoming_call_id(self: Pin<&mut Self>, call_id: String) {
+        backend_incoming::decline(self, call_id);
     }
 
-    /// Declines the active ringing incoming call (SIP 603) and dismisses toast.
-    pub fn decline_incoming_call(mut self: Pin<&mut Self>) {
-        self.as_mut().set_incoming_call_json(String::new());
-        let auth = self.rust().auth.clone();
-        let active_ring = self.rust().active_incoming_ring.clone();
-        let hub_slot = self.rust().realtime_hub.clone();
-        if let Some(runtime) = TOKIO_HANDLE.get().cloned() {
-            runtime.spawn(async move {
-                let taken = active_ring.lock().await.take();
-                if let Some((notif, links)) = taken {
-                    if let Ok(guard) = hub_slot.lock()
-                        && let Some(hub) = guard.as_ref()
-                    {
-                        hub.unregister_call_route(format!("callAgent/{}/", notif.call_id));
-                    }
-                    if let Some(links) = links
-                        && let Ok(token) = auth
-                            .access_token("https://ic3.teams.office.com", "Teams.AccessAsUser.All")
-                            .await
-                    {
-                        let http = crate::infrastructure::remote::shared_http_client();
-                        let _ = crate::infrastructure::remote::teams::incoming_call::decline_call_with_token(
-                            &http, &token, &links,
-                        )
-                        .await;
-                    }
-                }
-            });
-        }
-    }
-
-    /// Clears the active incoming-call toast after the user accepts it.
     pub fn clear_incoming_call_toast(mut self: Pin<&mut Self>) {
         self.as_mut().set_incoming_call_json(String::new());
     }
@@ -6829,6 +7245,81 @@ impl backend_model::AppBackend {
                     publish_other_device_banner_snapshot(next, &dispatcher, &startup_gen, expected);
                 }
             });
+        }
+    }
+}
+
+pub(crate) async fn reconcile_other_device_calls(
+    auth: crate::auth::AuthService,
+    http: reqwest::Client,
+    engine: MessageEngine<StartupData>,
+    user_id_hint: Option<String>,
+    tracker: Arc<tokio::sync::Mutex<crate::application::other_device_call::OtherDeviceCallTracker>>,
+    dispatcher: backend_model::UiDispatcher,
+    startup_generation: Arc<AtomicU64>,
+    expected_generation: u64,
+) {
+    if startup_generation.load(Ordering::Acquire) != expected_generation {
+        return;
+    }
+    let resolved_user_id = match user_id_hint.filter(|id| !id.trim().is_empty()) {
+        Some(id) => Some(id),
+        None => engine
+            .current_display_user_id()
+            .await
+            .ok()
+            .filter(|id| !id.trim().is_empty()),
+    };
+    let resolved_user_id = match resolved_user_id {
+        Some(id) => Some(id),
+        None => auth
+            .cached_account_id()
+            .await
+            .ok()
+            .flatten()
+            .filter(|id| !id.trim().is_empty()),
+    };
+    let Some(user_id) = resolved_user_id else {
+        return;
+    };
+    match crate::application::other_device_call::fetch_active_calls_from_userstore(
+        &auth, &http, &user_id,
+    )
+    .await
+    {
+        Ok(items) => {
+            if startup_generation.load(Ordering::Acquire) != expected_generation {
+                return;
+            }
+            let mut guard = tracker.lock().await;
+            guard.replace_from_call_store(&items);
+            let next = guard.current_banner_call();
+            let banner_visible = next.is_some();
+            drop(guard);
+            tracing::info!(
+                target: "superior_teams::other_device_call",
+                event = "userstore_reconciled",
+                items = items.len(),
+                banner_visible,
+                "[other-device-call] userstore reconciled items={} banner_visible={}",
+                items.len(),
+                banner_visible,
+            );
+            publish_other_device_banner_snapshot(
+                next,
+                &dispatcher,
+                &startup_generation,
+                expected_generation,
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "superior_teams::other_device_call",
+                event = "userstore_query_failed",
+                detail = %err,
+                "[other-device-call] userstore query warning: {err}",
+            );
+            eprintln!("[other-device-call] userstore query warning: {err}");
         }
     }
 }
@@ -6945,8 +7436,12 @@ mod backend_account;
 mod backend_auth;
 #[path = "app_backend_parts/backend_calendar.rs"]
 mod backend_calendar;
+#[path = "app_backend_parts/backend_call_history.rs"]
+mod backend_call_history;
 #[path = "app_backend_parts/backend_chats.rs"]
 mod backend_chats;
+#[path = "app_backend_parts/backend_incoming.rs"]
+mod backend_incoming;
 #[path = "app_backend_parts/backend_messages.rs"]
 mod backend_messages;
 #[path = "app_backend_parts/backend_teams.rs"]

@@ -210,7 +210,14 @@ impl AppRoot {
                 if self.general_settings.confirm_leave_meeting {
                     self.confirm_leave_meeting(cx);
                 } else {
-                    Pin::new(&mut self.backend).leave_meeting();
+                    self.leave_meeting_optimistically(cx);
+                }
+            }
+            MeetingViewAction::Live(MeetingLiveAction::EndForAll) => {
+                if self.general_settings.confirm_leave_meeting {
+                    self.confirm_end_meeting_for_all(cx);
+                } else {
+                    self.end_meeting_for_all_optimistically(cx);
                 }
             }
             MeetingViewAction::Live(MeetingLiveAction::ToggleMicrophone(enabled)) => {
@@ -218,6 +225,22 @@ impl AppRoot {
             }
             MeetingViewAction::Live(MeetingLiveAction::ToggleCamera(enabled)) => {
                 Pin::new(&mut self.backend).set_meeting_camera_enabled(enabled)
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetVideoFocus(participant_id)) => {
+                if let Some(command) = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned())
+                {
+                    let _ = command.send(
+                        crate::application::meeting_call::MeetingCallCommand::SetVideoFocus(
+                            participant_id,
+                        ),
+                    );
+                }
             }
             MeetingViewAction::Live(MeetingLiveAction::SelectReaction(kind)) => {
                 let skin_tone = match self.appearance_settings.emoji_skin_tone.catalog_index() {
@@ -235,6 +258,26 @@ impl AppRoot {
                     let _ = command.send(
                         crate::application::meeting_call::MeetingCallCommand::SendReaction(
                             kind, skin_tone,
+                        ),
+                    );
+                }
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetHand(raised)) => {
+                let skin_tone = match self.appearance_settings.emoji_skin_tone.catalog_index() {
+                    1..=5 => Some(self.appearance_settings.emoji_skin_tone.catalog_index()),
+                    _ => None,
+                };
+                if let Some(command) = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned())
+                {
+                    let _ = command.send(
+                        crate::application::meeting_call::MeetingCallCommand::SetHand(
+                            raised, skin_tone,
                         ),
                     );
                 }
@@ -385,6 +428,59 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MeetingViewAction::Live(MeetingLiveAction::AdmitAll) => {
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.admitAllFailed",
+                            "Não foi possível admitir todos os participantes aguardando.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(crate::application::meeting_call::MeetingCallCommand::AdmitAll(reply))
+                    .is_err()
+                {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.admitAllFailed",
+                            "Não foi possível admitir todos os participantes aguardando.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                cx.spawn(
+                    async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if !response.await.is_ok_and(|result| result.is_ok()) {
+                            let _ = root.update(cx, |root, cx| {
+                                root.service_notice = Some(
+                                tr(
+                                    root.locale,
+                                    "meeting.admitAllFailed",
+                                    "Não foi possível admitir todos os participantes aguardando.",
+                                )
+                                .to_string(),
+                            );
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
             MeetingViewAction::Live(MeetingLiveAction::DenyParticipant(participant_id)) => {
                 let live = self
                     .meeting
@@ -434,6 +530,307 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MeetingViewAction::Live(MeetingLiveAction::MuteParticipant(participant_id)) => {
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(
+                        crate::application::meeting_call::MeetingCallCommand::MuteParticipant(
+                            participant_id,
+                            reply,
+                        ),
+                    )
+                    .is_err()
+                {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                cx.spawn(
+                    async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if !response.await.is_ok_and(|result| result.is_ok()) {
+                            let _ = root.update(cx, |root, cx| {
+                                root.service_notice = Some(
+                                    tr(
+                                        root.locale,
+                                        "meeting.organizerActionFailed",
+                                        "Não foi possível executar o controle de participantes.",
+                                    )
+                                    .to_string(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::MuteAll) => {
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(crate::application::meeting_call::MeetingCallCommand::MuteAll(reply))
+                    .is_err()
+                {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                cx.spawn(
+                    async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if !response.await.is_ok_and(|result| result.is_ok()) {
+                            let _ = root.update(cx, |root, cx| {
+                                root.service_notice = Some(
+                                    tr(
+                                        root.locale,
+                                        "meeting.organizerActionFailed",
+                                        "Não foi possível executar o controle de participantes.",
+                                    )
+                                    .to_string(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::LowerAllHands) => {
+                let command = self
+                    .backend
+                    .rust()
+                    .meeting_call_commands
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                let Some(command) = command else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                };
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if command
+                    .send(
+                        crate::application::meeting_call::MeetingCallCommand::LowerAllHands(reply),
+                    )
+                    .is_err()
+                {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                cx.spawn(
+                    async move |root: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                        if !response.await.is_ok_and(|result| result.is_ok()) {
+                            let _ = root.update(cx, |root, cx| {
+                                root.service_notice = Some(
+                                    tr(
+                                        root.locale,
+                                        "meeting.organizerActionFailed",
+                                        "Não foi possível executar o controle de participantes.",
+                                    )
+                                    .to_string(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .detach();
+            }
+            MeetingViewAction::Live(MeetingLiveAction::LowerParticipantHand(participant_id)) => {
+                self.submit_meeting_organizer_action(
+                    move |reply| {
+                        crate::application::meeting_call::MeetingCallCommand::LowerParticipantHand(
+                            participant_id,
+                            reply,
+                        )
+                    },
+                    None,
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SpotlightParticipant {
+                participant_id,
+                enabled,
+            }) => {
+                self.submit_meeting_organizer_action(
+                    move |reply| {
+                        crate::application::meeting_call::MeetingCallCommand::SpotlightParticipant {
+                            participant_id,
+                            enabled,
+                            reply,
+                        }
+                    },
+                    None,
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetParticipantRole {
+                participant_id,
+                role,
+            }) => {
+                self.submit_meeting_organizer_action(
+                    move |reply| {
+                        crate::application::meeting_call::MeetingCallCommand::SetParticipantRole {
+                            participant_id,
+                            role,
+                            reply,
+                        }
+                    },
+                    None,
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetParticipantRestriction {
+                participant_id,
+                media,
+                restricted,
+            }) => {
+                self.submit_meeting_organizer_action(
+                    move |reply| {
+                        crate::application::meeting_call::MeetingCallCommand::SetParticipantRestriction {
+                            participant_id,
+                            media,
+                            restricted,
+                            reply,
+                        }
+                    },
+                    None,
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetMeetingLock(locked)) => {
+                self.submit_meeting_organizer_action(
+                    move |reply| {
+                        crate::application::meeting_call::MeetingCallCommand::SetMeetingLock(
+                            locked, reply,
+                        )
+                    },
+                    Some(locked),
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::OpenMeetingOptions) => {
+                self.submit_meeting_options(None, cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SaveMeetingOptions(options)) => {
+                self.submit_meeting_options(Some(options), cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetCaptions(enabled)) => {
+                if enabled {
+                    self.send_meeting_media_command(
+                        crate::application::meeting_call::MeetingCallCommand::SetCaptionLanguage(
+                            self.device_settings.live_captions_language.clone(),
+                        ),
+                        cx,
+                    );
+                }
+                self.send_meeting_media_command(
+                    crate::application::meeting_call::MeetingCallCommand::SetCaptions(enabled),
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetCaptionLanguage(language)) => {
+                let mut settings = self.device_settings.clone();
+                settings.live_captions_language = language.clone();
+                self.device_settings = settings.clone();
+                self.persist_device_preferences(settings, cx);
+                self.send_meeting_media_command(
+                    crate::application::meeting_call::MeetingCallCommand::SetCaptionLanguage(
+                        language,
+                    ),
+                    cx,
+                );
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetCaptionSize(size)) => {
+                let mut settings = self.device_settings.clone();
+                settings.live_captions_size = match size {
+                    crate::ui::meeting::CaptionSize::Small => "small",
+                    crate::ui::meeting::CaptionSize::Medium => "medium",
+                    crate::ui::meeting::CaptionSize::Large => "large",
+                }
+                .to_owned();
+                self.device_settings = settings.clone();
+                self.persist_device_preferences(settings, cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetCaptionPosition(position)) => {
+                let mut settings = self.device_settings.clone();
+                settings.live_captions_position = match position {
+                    crate::ui::meeting::CaptionPosition::Top => "top",
+                    crate::ui::meeting::CaptionPosition::Bottom => "bottom",
+                }
+                .to_owned();
+                self.device_settings = settings.clone();
+                self.persist_device_preferences(settings, cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::SetRecording(command)) => {
+                self.submit_meeting_recording(command, cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::ConsentToRecording) => {
+                self.submit_recording_consent(cx);
+            }
+            MeetingViewAction::Live(MeetingLiveAction::RemoveParticipant(participant_id)) => {
+                self.confirm_remove_meeting_participant(participant_id, cx);
+            }
             MeetingViewAction::Live(MeetingLiveAction::SelectScreenShareSource { id, kind }) => {
                 Pin::new(&mut self.backend).start_meeting_screen_share(
                     crate::domain::media::ScreenShareSelection { id, kind },
@@ -450,15 +847,406 @@ impl AppRoot {
                 self.join_companion_meeting(true, cx);
             }
             MeetingViewAction::Companion(MeetingCompanionAction::Cancel) => {
+                if let Some(attempt) = self.meeting_join_controller.cancel() {
+                    crate::application::meeting_join::trace(
+                        "meeting_join_cancelled",
+                        attempt,
+                        "phase=cancelled source=companion_window_close",
+                    );
+                }
                 if self.pending_meeting_join.take().is_some() {
                     Pin::new(&mut self.backend).leave_meeting();
                 }
+                self.meeting_camera_lease = None;
                 self.meeting.update(cx, |view, cx| {
                     view.set_companion_join_status(cx, false, String::new());
                 });
                 self.close_meeting_prejoin_window(cx);
             }
         }
+    }
+
+    fn submit_meeting_organizer_action(
+        &mut self,
+        build: impl FnOnce(
+            tokio::sync::oneshot::Sender<Result<(), crate::errors::AppError>>,
+        ) -> crate::application::meeting_call::MeetingCallCommand,
+        locked_after: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self
+            .backend
+            .rust()
+            .meeting_call_commands
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        let Some(command) = command else {
+            self.service_notice = Some(
+                tr(
+                    self.locale,
+                    "meeting.organizerActionFailed",
+                    "Não foi possível executar o controle de participantes.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if command.send(build(reply)).is_err() {
+            self.service_notice = Some(
+                tr(
+                    self.locale,
+                    "meeting.organizerActionFailed",
+                    "Não foi possível executar o controle de participantes.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let succeeded = response.await.is_ok_and(|result| result.is_ok());
+            let _ = root.update(cx, |root, cx| {
+                if succeeded {
+                    if let Some(locked) = locked_after {
+                        root.meeting.update(cx, |view, cx| {
+                            view.set_live_meeting_locked(cx, locked);
+                        });
+                    }
+                } else {
+                    root.service_notice = Some(
+                        tr(
+                            root.locale,
+                            "meeting.organizerActionFailed",
+                            "Não foi possível executar o controle de participantes.",
+                        )
+                        .to_string(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_meeting_options(
+        &mut self,
+        options: Option<crate::domain::meeting::MeetingOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_save = options.is_some();
+        let live = self
+            .meeting
+            .read_with(cx, |view, _| view.live())
+            .downgrade();
+        let command = self
+            .backend
+            .rust()
+            .meeting_call_commands
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        let Some(command) = command else {
+            let error = "A chamada ativa não está disponível.".to_owned();
+            let _ = live.update(cx, |view, cx| {
+                if is_save {
+                    view.set_meeting_options_save_result(Err(error), cx);
+                } else {
+                    view.set_meeting_options_result(Err(error), cx);
+                }
+            });
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let request = match options {
+            Some(options) => {
+                crate::application::meeting_call::MeetingCallCommand::SaveMeetingOptions {
+                    options,
+                    reply,
+                }
+            }
+            None => crate::application::meeting_call::MeetingCallCommand::GetMeetingOptions(reply),
+        };
+        if command.send(request).is_err() {
+            let error = "A chamada foi encerrada antes de responder às opções.".to_owned();
+            let _ = live.update(cx, |view, cx| {
+                if is_save {
+                    view.set_meeting_options_save_result(Err(error), cx);
+                } else {
+                    view.set_meeting_options_result(Err(error), cx);
+                }
+            });
+            return;
+        }
+        cx.spawn(async move |_, cx| {
+            let result = response
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::errors::AppError::new(
+                        "meeting_options_response",
+                        "A chamada não respondeu às opções.",
+                    ))
+                })
+                .map_err(|error| error.message);
+            let _ = live.update(cx, |view, cx| {
+                if is_save {
+                    view.set_meeting_options_save_result(result, cx);
+                } else {
+                    view.set_meeting_options_result(result, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn send_meeting_media_command(
+        &mut self,
+        request: crate::application::meeting_call::MeetingCallCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self
+            .backend
+            .rust()
+            .meeting_call_commands
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        let Some(command) = command else {
+            self.service_notice = Some(
+                tr(
+                    self.locale,
+                    "meeting.mediaCommandUnavailable",
+                    "O controle de gravação e legendas não está disponível nesta chamada.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if command.send(request).is_err() {
+            self.service_notice = Some(
+                tr(
+                    self.locale,
+                    "meeting.mediaCommandUnavailable",
+                    "O controle de gravação e legendas não está disponível nesta chamada.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn submit_meeting_recording(
+        &mut self,
+        action: crate::domain::meeting::MeetingRecordingCommand,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            action,
+            crate::domain::meeting::MeetingRecordingCommand::Start(_)
+        ) {
+            self.send_meeting_media_command(
+                crate::application::meeting_call::MeetingCallCommand::SetRecording(action),
+                cx,
+            );
+            return;
+        }
+        let Some(handle) = self.live_meeting_window else {
+            return;
+        };
+        let locale = self.locale;
+        let scope = match action {
+            crate::domain::meeting::MeetingRecordingCommand::Stop(scope) => scope,
+            crate::domain::meeting::MeetingRecordingCommand::Start(_) => unreachable!(),
+        };
+        let description = match scope {
+            crate::domain::meeting::RecordingStopScope::RecordingOnly => tr(
+                locale,
+                "meeting.stopRecordingConfirmBody",
+                "A gravação será encerrada para todos na reunião.",
+            ),
+            crate::domain::meeting::RecordingStopScope::TranscriptionOnly => tr(
+                locale,
+                "meeting.stopTranscriptionConfirmBody",
+                "A transcrição ao vivo será encerrada para todos na reunião.",
+            ),
+            crate::domain::meeting::RecordingStopScope::Both => tr(
+                locale,
+                "meeting.stopBothConfirmBody",
+                "A gravação e a transcrição serão encerradas para todos na reunião.",
+            ),
+        };
+        let prompt = handle.update(cx, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &tr(
+                    locale,
+                    "meeting.stopRecordingConfirmTitle",
+                    "Parar gravação ou transcrição?",
+                ),
+                Some(&description),
+                &[
+                    gpui::PromptButton::cancel(tr(locale, "common.cancel", "Cancelar")),
+                    gpui::PromptButton::ok(tr(locale, "common.stop", "Parar")),
+                ],
+                cx,
+            )
+        });
+        let Ok(answer) = prompt else {
+            return;
+        };
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(1) {
+                let _ = root.update(cx, |root, cx| {
+                    root.send_meeting_media_command(
+                        crate::application::meeting_call::MeetingCallCommand::SetRecording(action),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn submit_recording_consent(&mut self, cx: &mut Context<Self>) {
+        let command = self
+            .backend
+            .rust()
+            .meeting_call_commands
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        let Some(command) = command else {
+            return;
+        };
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if command
+            .send(crate::application::meeting_call::MeetingCallCommand::ConsentToRecording(reply))
+            .is_err()
+        {
+            return;
+        }
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = response.await;
+            if !result.is_ok_and(|result| result.is_ok()) {
+                let _ = root.update(cx, |root, cx| {
+                    root.service_notice = Some(
+                        tr(
+                            root.locale,
+                            "meeting.recordingConsentFailed",
+                            "Não foi possível registrar seu consentimento para a gravação.",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn persist_device_preferences(
+        &mut self,
+        settings: crate::domain::device_settings::DeviceSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.locale;
+        self.settings.update(cx, |view, cx| {
+            view.set_device_settings(settings.clone(), cx);
+        });
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { super::preferences::save_device_settings(&settings, locale) })
+                .await;
+            if let Err(error) = result {
+                let _ = root.update(cx, |root, cx| {
+                    eprintln!("[meeting] could not persist caption preferences: {error}");
+                    root.service_notice = Some(
+                        tr(
+                            root.locale,
+                            "settings.errors.savePreferences",
+                            "Não foi possível salvar as preferências.",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_remove_meeting_participant(
+        &mut self,
+        participant_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.live_meeting_window else {
+            return;
+        };
+        let participant_name =
+            self.meeting
+                .read_with(cx, |view, _| view.live())
+                .read_with(cx, |live, _| {
+                    live.participants
+                        .iter()
+                        .find(|participant| participant.id == participant_id)
+                        .map(|participant| participant.name.clone())
+                        .unwrap_or_else(|| participant_id.clone())
+                });
+        let prompt = handle.update(cx, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &tr(
+                    self.locale,
+                    "meeting.removeParticipantConfirmTitle",
+                    "Remover participante da reunião?",
+                ),
+                Some(&tr_args(
+                    self.locale,
+                    "meeting.removeParticipantConfirmBody",
+                    "{name} será removido da reunião.",
+                    [("name", participant_name.as_str())],
+                )),
+                &[
+                    gpui::PromptButton::cancel(tr(self.locale, "common.cancel", "Cancelar")),
+                    gpui::PromptButton::ok(tr(
+                        self.locale,
+                        "meeting.removeParticipant",
+                        "Remover da reunião",
+                    )),
+                ],
+                cx,
+            )
+        });
+        let Ok(answer) = prompt else {
+            return;
+        };
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(1) {
+                let _ = root.update(cx, |root, cx| {
+                    root.submit_meeting_organizer_action(
+                        move |reply| {
+                            crate::application::meeting_call::MeetingCallCommand::RemoveParticipant(
+                                participant_id,
+                                reply,
+                            )
+                        },
+                        None,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     fn confirm_leave_meeting(&mut self, cx: &mut Context<Self>) {
@@ -496,15 +1284,223 @@ impl AppRoot {
         cx.spawn(async move |_, cx| {
             if answer.await == Ok(1) {
                 let _ = root.update(cx, |root, cx| {
-                    Pin::new(&mut root.backend).leave_meeting();
+                    root.leave_meeting_optimistically(cx);
                 });
             }
         })
         .detach();
     }
 
+    fn leave_meeting_optimistically(&mut self, cx: &mut Context<Self>) {
+        self.meeting_leave_window_closed_optimistically = true;
+        if self.notifications.preferences.sound && !self.meeting_end_sound_played {
+            self.meeting_end_sound_played = true;
+            crate::infrastructure::local::sound_cues::play(
+                crate::infrastructure::local::sound_cues::SoundCue::CallLeft,
+                self.device_settings.speaker_id.clone(),
+            );
+        }
+        Pin::new(&mut self.backend).leave_meeting();
+        self.close_live_meeting_window_for_leave(cx);
+    }
+
+    fn confirm_end_meeting_for_all(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.live_meeting_window else {
+            self.end_meeting_for_all_optimistically(cx);
+            return;
+        };
+        let prompt = handle.update(cx, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &tr(
+                    self.locale,
+                    "meeting.endMeetingConfirmTitle",
+                    "Encerrar a reunião para todos?",
+                ),
+                Some(&tr(
+                    self.locale,
+                    "meeting.endMeetingConfirmBody",
+                    "Isso desconectará todos os participantes da reunião.",
+                )),
+                &[
+                    gpui::PromptButton::cancel(tr(self.locale, "common.cancel", "Cancelar")),
+                    gpui::PromptButton::ok(tr(
+                        self.locale,
+                        "meeting.endMeeting",
+                        "Encerrar para todos",
+                    )),
+                ],
+                cx,
+            )
+        });
+        let Ok(answer) = prompt else {
+            return;
+        };
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(1) {
+                let _ = root.update(cx, |root, cx| {
+                    root.end_meeting_for_all_optimistically(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn end_meeting_for_all_optimistically(&mut self, _cx: &mut Context<Self>) {
+        Pin::new(&mut self.backend).end_meeting_for_all();
+    }
+
+    fn close_live_meeting_window_for_leave(&mut self, cx: &mut Context<Self>) {
+        self.cancel_window_open(WindowRole::LiveMeeting);
+        let window = self.live_meeting_window.take();
+        let main_window = self.main_window;
+        cx.defer(move |cx| {
+            if let Some(window) = window {
+                let _ = window.update(cx, |_, window, _| {
+                    WindowRole::release_native_window(window);
+                    window.remove_window();
+                });
+            }
+            if let Some(main_window) = main_window {
+                let _ = main_window.update(cx, |_, window, _| window.activate_window());
+            }
+        });
+    }
+
+    fn save_completed_call_report(&mut self, test_call: bool, cx: &mut Context<Self>) {
+        let Some(generated_at) = self.call_report_started_at.take() else {
+            return;
+        };
+        let duration_ms = self
+            .call_report_started_clock
+            .take()
+            .map(|started| started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or_default();
+        let connected = self.call_report_last_state.as_deref() == Some("connected")
+            || self.settings_test_call_bot_connected;
+        let terminal_state = self.call_report_last_state.as_deref();
+        let end_reason = match terminal_state {
+            Some("failed") => "transport_failed",
+            Some("ended") => "connection_closed",
+            Some("idle") => "session_reset",
+            _ => "terminal_reason_unavailable",
+        };
+        let report = crate::application::call_report::CallReport {
+            generated_at,
+            duration_ms,
+            outcome: match terminal_state {
+                Some("failed") => "call_failed",
+                Some("ended") if test_call && self.settings_test_call_bot_connected => {
+                    "echo_bot_call_completed"
+                }
+                Some("ended") | Some("idle") if connected => "call_completed",
+                _ if connected => "call_ended_without_terminal_state",
+                _ => "call_ended_before_connection",
+            }
+            .into(),
+            end_reason: end_reason.into(),
+            devices: crate::application::call_report::CallReportDevices {
+                microphone: self.settings_test_call_microphone.clone(),
+                speaker: self.settings_test_call_speaker.clone(),
+            },
+            sdp: crate::application::call_report::CallReportSdpSummary {
+                offer_created: self.call_report_offer_created,
+                answer_received: self.call_report_answer_received,
+                audio_media_negotiated: self.call_report_audio_negotiated,
+                video_media_negotiated: self.call_report_video_negotiated,
+            },
+            features: crate::application::call_report::CallReportFeatures {
+                echo_bot_connected: test_call && self.settings_test_call_bot_connected,
+                microphone_capture: if self.call_report_microphone_capture_observed {
+                    "audio_packets_captured"
+                } else {
+                    "audio_capture_not_observed"
+                },
+                playback: if self.call_report_remote_audio_received {
+                    "incoming_audio_received_hearing_unverified"
+                } else {
+                    "incoming_audio_not_observed"
+                },
+                camera_enabled: self.call_report_camera_used,
+                screen_sharing_used: self.call_report_screen_sharing_used,
+            },
+            timeline: std::mem::take(&mut self.call_report_timeline),
+            network_samples: std::mem::take(&mut self.call_report_network_samples),
+            network_summary: Default::default(),
+            notices: vec![
+                "Human confirmation of the replay cannot be inferred from device telemetry.".into(),
+                "RTT and bitrate are included only when the peer statistics report those values."
+                    .into(),
+            ],
+        }
+        .with_summary();
+        self.call_report_last_state = None;
+        self.call_report_last_network = None;
+        self.call_report_offer_created = false;
+        self.call_report_answer_received = false;
+        self.call_report_audio_negotiated = false;
+        self.call_report_video_negotiated = false;
+        self.call_report_camera_used = false;
+        self.call_report_screen_sharing_used = false;
+        self.call_report_microphone_capture_observed = false;
+        self.call_report_remote_audio_received = false;
+        if !self.device_settings.save_call_reports {
+            return;
+        }
+        let Some(directory) = crate::infrastructure::local::app_dirs()
+            .map(|dirs| dirs.data_dir().join("call-reports"))
+        else {
+            return;
+        };
+        let weak_root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::application::call_report::write_report(&directory, &report)
+                })
+                .await;
+            let _ = weak_root.update(cx, |root, cx| {
+                match result {
+                    Ok(_) => {
+                        root.settings.update(cx, |view, cx| {
+                            view.set_device_call_report_available(true, cx);
+                            if test_call {
+                                let feedback = tr(
+                                    view.locale,
+                                    "settings.devices.reportSaved",
+                                    "Relatório local da chamada salvo em call-reports.",
+                                )
+                                .to_string();
+                                view.set_device_test_call_feedback(false, feedback, cx);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("[call-report] could not save report: {error}");
+                        if test_call {
+                            root.settings.update(cx, |view, cx| {
+                                let feedback = tr(
+                                    view.locale,
+                                    "settings.devices.reportSaveFailed",
+                                    "A chamada terminou, mas não foi possível salvar o relatório local.",
+                                )
+                                .to_string();
+                                view.set_device_test_call_feedback(false, feedback, cx);
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn complete_meeting_with_feedback(&mut self, cx: &mut Context<Self>) {
+        self.meeting_leave_window_closed_optimistically = false;
         let test_call = self.settings_test_call_active;
+        self.save_completed_call_report(test_call, cx);
         self.meeting_call_was_connected = false;
         self.meeting_join_controller.finish();
         self.meeting_camera_lease = None;
@@ -562,60 +1558,79 @@ impl AppRoot {
         } else {
             self.open_meeting_feedback_window(cx);
         }
+        if self.backend.rust().auth_state == AUTHENTICATED {
+            Pin::new(&mut self.backend).load_call_history();
+        }
     }
 
     fn join_companion_meeting(&mut self, transfer_other_devices: bool, cx: &mut Context<Self>) {
         let _profile =
             crate::dev_profiling::profile_scope("ui.app.root.meeting.join_companion_meeting");
-        if self.pending_meeting_join.is_some() {
-            return;
-        }
-        let (mode, camera_enabled, microphone_enabled) = if transfer_other_devices {
-            (
-                "computer",
-                self.meeting_camera_enabled,
-                self.meeting_microphone_enabled,
-            )
-        } else {
-            ("none", false, false)
-        };
         let prejoin = self.meeting.read_with(cx, |view, _| view.prejoin());
-        let (camera_id, microphone_id, speaker_id) = if transfer_other_devices {
-            prejoin.read_with(cx, |view, _| {
-                let camera = view
-                    .camera_devices
-                    .get(view.selected_camera)
-                    .map(|device| device.id.clone());
-                let microphone = view
-                    .microphone_devices
-                    .get(view.selected_microphone)
-                    .map(|device| device.id.clone());
-                let speaker = view
-                    .speaker_devices
-                    .get(view.selected_speaker)
-                    .map(|device| device.id.clone());
-                (camera, microphone, speaker)
-            })
-        } else {
-            (None, None, None)
-        };
-        self.meeting.update(cx, |view, cx| {
-            view.set_companion_join_status(cx, true, String::new());
-        });
-        let request_id = uuid::Uuid::new_v4().to_string();
-        self.pending_meeting_join = Some(request_id.clone());
-        Pin::new(&mut self.backend).join_meeting(
-            self.meeting_join_url.clone(),
-            self.meeting_data_json.clone(),
-            mode.into(),
-            camera_enabled,
+        let (
+            meeting_title,
+            background_choice,
+            account_display_name,
             camera_id,
-            microphone_enabled,
             microphone_id,
             speaker_id,
-            transfer_other_devices,
-            request_id,
+        ) = prejoin.read_with(cx, |view, _| {
+            let selected = |devices: &[MediaDevice], index: usize| {
+                devices
+                    .get(index)
+                    .map(|device| device.id.clone())
+                    .and_then(|id| crate::application::meeting_join::normalize_device_id(Some(id)))
+            };
+            (
+                view.meeting_title.clone(),
+                view.background_choice.clone(),
+                view.authenticated_user_name.clone(),
+                selected(&view.camera_devices, view.selected_camera)
+                    .or_else(|| self.device_settings.camera_id.clone()),
+                selected(&view.microphone_devices, view.selected_microphone)
+                    .or_else(|| self.device_settings.microphone_id.clone()),
+                selected(&view.speaker_devices, view.selected_speaker)
+                    .or_else(|| self.device_settings.speaker_id.clone()),
+            )
+        });
+        let enabled_camera_id = crate::application::meeting_join::normalize_device_id(
+            transfer_other_devices.then_some(camera_id).flatten(),
         );
+        let enabled_microphone_id = crate::application::meeting_join::normalize_device_id(
+            transfer_other_devices.then_some(microphone_id).flatten(),
+        );
+        let enabled_speaker_id = transfer_other_devices.then_some(speaker_id).flatten();
+        let config = crate::application::meeting_join::JoinConfiguration {
+            target: crate::application::meeting_join::JoinTarget::Existing,
+            meeting_title,
+            join_url: self.meeting_join_url.clone(),
+            meeting_data_json: self.meeting_data_json.clone(),
+            camera_enabled: transfer_other_devices && self.meeting_camera_enabled,
+            camera_device_id: enabled_camera_id,
+            microphone_enabled: transfer_other_devices && self.meeting_microphone_enabled,
+            microphone_device_id: enabled_microphone_id,
+            speaker_device_id: enabled_speaker_id,
+            audio_mode: if transfer_other_devices {
+                crate::application::meeting_join::JoinAudioMode::Computer
+            } else {
+                crate::application::meeting_join::JoinAudioMode::None
+            },
+            transfer_other_devices,
+            background_choice,
+            invite_on_join: false,
+            account_display_name,
+        };
+        if !self.begin_meeting_join_with_config(config, false, cx) {
+            let issue = tr(
+                self.locale,
+                "meeting.callFailed",
+                "Não foi possível conectar à reunião.",
+            )
+            .to_string();
+            self.meeting.update(cx, |view, cx| {
+                view.set_companion_join_status(cx, false, issue);
+            });
+        }
     }
 
     fn begin_meeting_join(
@@ -673,6 +1688,7 @@ impl AppRoot {
                         AudioMode::None => crate::application::meeting_join::JoinAudioMode::None,
                         AudioMode::Phone => crate::application::meeting_join::JoinAudioMode::Phone,
                     },
+                    transfer_other_devices: false,
                     background_choice: prejoin.background_choice.clone(),
                     invite_on_join: invite_on_join
                         || target == crate::application::meeting_join::JoinTarget::CreateInstant,
@@ -689,9 +1705,9 @@ impl AppRoot {
         config: crate::application::meeting_join::JoinConfiguration,
         invite_on_join: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.pending_meeting_join.is_some() || self.pending_meeting_action.is_some() {
-            return;
+            return false;
         }
         let clicked_at = std::time::Instant::now();
         let attempt = crate::application::meeting_join::next_attempt_id();
@@ -705,7 +1721,7 @@ impl AppRoot {
             .begin(attempt, clicked_at, config)
             .is_err()
         {
-            return;
+            return false;
         }
         self.meeting_camera_lease = if camera_enabled {
             crate::infrastructure::local::camera_capture_hub::hold(camera_id.as_deref())
@@ -750,7 +1766,9 @@ impl AppRoot {
         });
         if !scheduled {
             self.fail_meeting_join(attempt, crate::errors::ui_issue_json("meeting_request"), cx);
+            return false;
         }
+        true
     }
 
     fn start_join_after_connecting_frame(
@@ -843,7 +1861,7 @@ impl AppRoot {
                     config.microphone_enabled,
                     config.microphone_device_id,
                     config.speaker_device_id,
-                    false,
+                    config.transfer_other_devices,
                     request_id,
                 );
             }
@@ -1021,7 +2039,9 @@ impl AppRoot {
         let mut options = WindowOptions {
             display_id,
             window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(820.), px(620.))),
+            window_min_size: Some(size(px(350.), px(420.))),
+            focus: true,
+            show: true,
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,
@@ -1034,12 +2054,11 @@ impl AppRoot {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
         let close_sender = self.intent_sender.clone();
-        let owner = self.main_window.map(Into::into);
         self.open_tracked_window(
             WindowOpenKey::Role(WindowRole::MeetingPrejoin),
             options,
             move |window, cx| {
-                WindowRole::MeetingPrejoin.configure_native(window, owner, cx);
+                WindowRole::MeetingPrejoin.configure_native(window, None, cx);
                 #[cfg(target_os = "macos")]
                 crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&title);
@@ -1047,8 +2066,7 @@ impl AppRoot {
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Prejoin(
                         MeetingPrejoinAction::Cancel,
                     )));
-                    // Root dispatch removes the dialog after its cancel intent,
-                    // then restores every native window blocked by modality.
+                    // Root dispatch ends the preview after its cancel intent.
                     false
                 });
                 view
@@ -1106,7 +2124,9 @@ impl AppRoot {
         let mut options = WindowOptions {
             display_id,
             window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(820.), px(620.))),
+            window_min_size: Some(size(px(350.), px(420.))),
+            focus: true,
+            show: true,
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,
@@ -1119,12 +2139,11 @@ impl AppRoot {
             titlebar.title = Some(SharedString::from(window_title.clone()));
         }
         let close_sender = self.intent_sender.clone();
-        let owner = self.main_window.map(Into::into);
         self.open_tracked_window(
             WindowOpenKey::Role(WindowRole::MeetingPrejoin),
             options,
             move |window, cx| {
-                WindowRole::MeetingPrejoin.configure_native(window, owner, cx);
+                WindowRole::MeetingPrejoin.configure_native(window, None, cx);
                 #[cfg(target_os = "macos")]
                 crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&window_title);
@@ -1163,18 +2182,13 @@ impl AppRoot {
         // `connected`.
         self.meeting_camera_lease = None;
         self.close_meeting_prejoin_window(cx);
-        if let Some(main_window) = self.main_window {
-            // Close the modal prejoin before opening live so the new window
-            // cannot inherit the disposed dialog as its parent on Linux.
-            cx.defer(move |cx| {
-                let _ = main_window.update(cx, |root, window, cx| {
-                    window.activate_window();
-                    root.open_live_meeting_window(cx);
-                });
-            });
-        } else {
-            self.open_live_meeting_window(cx);
-        }
+        // Open the call window after the prejoin surface has left the GPUI
+        // update cycle. It is a top-level window with no owner, so this
+        // transition must not activate, raise or minimize the main window.
+        let root = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = root.update(cx, |root, cx| root.open_live_meeting_window(cx));
+        });
     }
 
     pub(super) fn resume_prejoin_camera(&mut self, cx: &mut Context<Self>) {
@@ -1203,6 +2217,7 @@ impl AppRoot {
             if window
                 .update(cx, |_, window, _| {
                     window.set_window_title(&title);
+                    let _ = WindowRole::set_native_visible(window, true);
                     window.activate_window();
                 })
                 .is_ok()
@@ -1212,13 +2227,21 @@ impl AppRoot {
             self.live_meeting_window = None;
         }
 
-        let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(780.)), cx));
+        let display_id = self.main_window_display_id;
+        let bounds =
+            WindowBounds::Windowed(Bounds::centered(display_id, size(px(1180.), px(780.)), cx));
         let mut policy = WindowChromePolicy::current();
         // The visible title is set from the meeting title below.
         policy.window_title = "Superior Teams";
         let mut options = WindowOptions {
+            display_id,
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(860.), px(620.))),
+            window_min_size: Some(size(px(350.), px(320.))),
+            focus: true,
+            show: true,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
             ..Default::default()
         };
         WindowRole::LiveMeeting.configure_options(&mut options);
@@ -1227,27 +2250,37 @@ impl AppRoot {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
         let close_sender = self.intent_sender.clone();
-        let owner = self.main_window.map(Into::into);
         self.open_tracked_window(
             WindowOpenKey::Role(WindowRole::LiveMeeting),
             options,
             move |window, cx| {
-                WindowRole::LiveMeeting.configure_native(window, owner, cx);
+                WindowRole::LiveMeeting.configure_native(window, None, cx);
                 window.set_window_title(&title);
                 #[cfg(target_os = "macos")]
-                crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
+                crate::ui::windowing::position_titlebar_traffic_lights_for_height(
+                    window,
+                    crate::ui::theme::meeting_layout::TITLEBAR_HEIGHT_POINTS,
+                );
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = close_sender.send(AppIntent::Meeting(MeetingViewAction::Live(
                         MeetingLiveAction::Leave,
                     )));
-                    // Keep the call window and its native relationship alive
-                    // while the backend tears down the media and signaling
-                    // session. The terminal call state removes it afterward.
+                    // Let AppRoot apply the leave-confirmation preference;
+                    // an accepted leave removes the window immediately while
+                    // media and signaling teardown continue in the backend.
                     false
                 });
                 view
             },
-            |root, handle, _| root.live_meeting_window = handle,
+            |root, handle, _| {
+                root.live_meeting_window = handle;
+                crate::startup_trace::meeting_event(
+                    "live_meeting_window",
+                    crate::startup_trace::generation(),
+                    "meeting-ui",
+                    &format!("opened={}", handle.is_some()),
+                );
+            },
             cx,
         );
     }

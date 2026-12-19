@@ -39,6 +39,7 @@ pub struct AudioPipelineOrchestrator {
     dsp: Box<dyn AudioDspPort>,
     shared: Arc<SharedAudioState>,
     applied_config: AudioEffectsConfig,
+    degraded_status_reported: bool,
     /// Pre-allocated scratch buffer for 10 ms chunking when input blocks are
     /// not exact multiples of 10 ms.
     pending_capture: Vec<f32>,
@@ -48,16 +49,17 @@ pub struct AudioPipelineOrchestrator {
 impl AudioPipelineOrchestrator {
     pub fn new(mut dsp: Box<dyn AudioDspPort>, shared: Arc<SharedAudioState>) -> Self {
         let config = shared.config.lock().map(|g| g.clone()).unwrap_or_default();
-        let status = if config.is_bypass() {
-            EffectStatus::Disabled
+        let (status, degraded_status_reported) = if config.is_bypass() {
+            (EffectStatus::Disabled, false)
         } else if dsp.configure(&config).is_ok() {
-            EffectStatus::Active {
-                backend: dsp.backend(),
-            }
+            active_audio_status(dsp.as_ref())
         } else {
-            EffectStatus::Unavailable {
-                reason: "failed to configure initial audio DSP".to_owned(),
-            }
+            (
+                EffectStatus::Unavailable {
+                    reason: "failed to configure initial audio DSP".to_owned(),
+                },
+                false,
+            )
         };
         if let Ok(mut guard) = shared.status.lock() {
             *guard = status;
@@ -66,6 +68,7 @@ impl AudioPipelineOrchestrator {
             dsp,
             shared,
             applied_config: config,
+            degraded_status_reported,
             pending_capture: Vec::with_capacity(4096),
             pending_render: Vec::with_capacity(4096),
         }
@@ -112,6 +115,7 @@ impl AudioPipelineOrchestrator {
                 return Err(err);
             }
         };
+        self.update_degraded_status();
 
         if let Ok(mut m) = self.shared.metrics.lock() {
             m.blocks_processed += 1;
@@ -143,6 +147,23 @@ impl AudioPipelineOrchestrator {
         self.pending_capture.clear();
         self.pending_render.clear();
         self.dsp.reset();
+        self.degraded_status_reported = false;
+    }
+
+    fn update_degraded_status(&mut self) {
+        if self.degraded_status_reported {
+            return;
+        }
+        let Some(reason) = self.dsp.degraded_reason().map(str::to_owned) else {
+            return;
+        };
+        if let Ok(mut status) = self.shared.status.lock() {
+            *status = EffectStatus::Degraded {
+                backend: self.dsp.backend(),
+                reason,
+            };
+            self.degraded_status_reported = true;
+        }
     }
 
     fn sync_config_if_needed(&mut self) {
@@ -156,6 +177,7 @@ impl AudioPipelineOrchestrator {
         if desired.is_bypass() {
             self.applied_config = desired;
             self.dsp.reset();
+            self.degraded_status_reported = false;
             if let Ok(mut status) = self.shared.status.lock() {
                 *status = EffectStatus::Disabled;
             }
@@ -164,13 +186,14 @@ impl AudioPipelineOrchestrator {
         match self.dsp.configure(&desired) {
             Ok(()) => {
                 self.applied_config = desired;
+                let (new_status, degraded_status_reported) = active_audio_status(self.dsp.as_ref());
+                self.degraded_status_reported = degraded_status_reported;
                 if let Ok(mut status) = self.shared.status.lock() {
-                    *status = EffectStatus::Active {
-                        backend: self.dsp.backend(),
-                    };
+                    *status = new_status;
                 }
             }
             Err(err) => {
+                self.degraded_status_reported = true;
                 if let Ok(mut status) = self.shared.status.lock() {
                     *status = EffectStatus::Degraded {
                         backend: self.dsp.backend(),
@@ -179,6 +202,24 @@ impl AudioPipelineOrchestrator {
                 }
             }
         }
+    }
+}
+
+fn active_audio_status(dsp: &dyn AudioDspPort) -> (EffectStatus, bool) {
+    match dsp.degraded_reason() {
+        Some(reason) => (
+            EffectStatus::Degraded {
+                backend: dsp.backend(),
+                reason: reason.to_owned(),
+            },
+            true,
+        ),
+        None => (
+            EffectStatus::Active {
+                backend: dsp.backend(),
+            },
+            false,
+        ),
     }
 }
 

@@ -15,7 +15,9 @@ test-support = ["gpui/test-support"]
 # Explicit debug-only diagnostic build. No profiling dependencies are enabled by default.
 dev-profiling = [
     "dep:gpui_renderer_wgpu",
+    "dep:libc",
     "gpui_renderer_wgpu/dev-profiling",
+    "dep:log",
     "dep:sysinfo",
     "dep:tracing-subscriber",
 ]
@@ -37,6 +39,7 @@ raw-window-handle = "0.6.2"
 wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }
 hayro = "=0.10.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = { version = "0.2", optional = true }
 mp4 = "=0.14.0"
 base64 = "0.22"
 bytes = "1"
@@ -51,8 +54,17 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 flate2 = "1"
 percent-encoding = "2"
 async-trait = "0.1"
-# The connection driver is provided by `webrtc`; `rtc` names codec/sample types it does not reexport.
-rtc = "0.21.3"
+# WebRTC.rs is the sole transport implementation. Its local API patch only
+# reexports configuration types that 0.21.4 otherwise exposes through private
+# public-signature types.
+rtc-interceptor = "=0.21.4"
+rtc-media = "=0.21.4"
+rtc-rtcp = "=0.21.4"
+rtc-rtp = "=0.21.4"
+rtc-shared = { version = "=0.21.4", features = ["marshal"] }
+rtc-stun = { version = "=0.21.4", default-features = false }
+rtc-turn = { version = "=0.21.4", default-features = false }
+sansio = "1"
 superior-local-persistence = { path = "crates/local-persistence" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -67,10 +79,12 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"] }
-webrtc = "0.21.3"
+webrtc = { version = "=0.21.4", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
 superiorteams-media-engine = { path = "../native-media-engine/crates/media-engine" }
 native-media-effects = { path = "../native-media-effects" }
+fluent-ui = { path = "../fluent-ui" }
 gpui_renderer_wgpu = { version = "=0.3.0", optional = true }
+log = { version = "0.4.35", optional = true }
 sysinfo = { version = "=0.40.5", optional = true, default-features = false, features = ["system"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["registry", "fmt", "json"] }
@@ -126,6 +140,15 @@ opt-level = 1
 [profile.dev.package.native-media-effects]
 opt-level = 3
 
+[profile.dev.package."deep-filter-rt"]
+opt-level = 3
+
+[profile.dev.package.tract-pulse]
+opt-level = 3
+
+[profile.dev.package.tract-pulse-opl]
+opt-level = 3
+
 [profile.dev.package.tract-onnx]
 opt-level = 3
 
@@ -156,6 +179,15 @@ opt-level = 2
 [profile.dev.package.wgpu-core]
 opt-level = 2
 
+[profile.dev.package.librocksdb-sys]
+opt-level = 3
+
+[profile.dev.package.rocksdb]
+opt-level = 3
+
+[profile.dev.package.superior-local-persistence]
+opt-level = 3
+
 # Keep artifacts for dx hot patching separate from ordinary cargo run builds.
 [profile.hot-reload]
 inherits = "dev"
@@ -170,6 +202,7 @@ incremental = false
 
 [patch.crates-io]
 gpui_renderer_wgpu = { path = "gpui_patches/gpui_renderer_wgpu" }
+webrtc = { path = "patches/webrtc" }
 
 # Opt-in Linux UI iteration profile: optimize this crate's GPUI code while
 # leaving the default dev profile and dependency optimization unchanged.

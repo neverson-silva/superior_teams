@@ -24,8 +24,9 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
 };
+use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use std::{collections::HashMap, sync::Arc, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},

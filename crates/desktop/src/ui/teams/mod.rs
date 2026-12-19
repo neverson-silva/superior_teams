@@ -47,37 +47,6 @@ pub enum TeamAction {
         channel_name: String,
         request_id: String,
     },
-    CreateTeam {
-        name: String,
-        description: String,
-        first_channel: String,
-    },
-    CreateChannel {
-        name: String,
-        description: String,
-        membership_type: String,
-    },
-    UpdateTeam {
-        name: String,
-        description: String,
-    },
-    ArchiveTeam {
-        team_id: String,
-        archived: bool,
-    },
-    RenameChannel {
-        name: String,
-        description: String,
-    },
-    ArchiveChannel {
-        team_id: String,
-        channel_name: String,
-        archived: bool,
-    },
-    DeleteChannel {
-        team_id: String,
-        channel_name: String,
-    },
     OpenMembers,
     OpenChannelMembers,
     OpenSettings,
@@ -112,6 +81,14 @@ pub enum TeamAction {
         channel_id: String,
         folder_id: Option<String>,
         request_id: String,
+    },
+    LoadChannelTabs {
+        team_id: String,
+        channel_id: String,
+        request_id: String,
+    },
+    OpenChannelTab {
+        web_url: String,
     },
     CreateChannelFileFolder {
         team_id: String,
@@ -435,7 +412,7 @@ impl TeamsView {
     pub fn set_theme(&mut self, theme: Theme, locale: Locale, cx: &mut Context<Self>) {
         self.set_theme_locale(theme, locale, cx);
     }
-    pub fn set_teams(&mut self, teams: Vec<TeamViewModel>) {
+    pub fn set_teams(&mut self, teams: Vec<TeamViewModel>, cx: &mut Context<Self>) {
         let previous_channel = self
             .team()
             .zip(self.channel())
@@ -472,6 +449,7 @@ impl TeamsView {
         if let Some((team_id, channel_id)) = next_channel {
             self.restore_channel_draft(&team_id, &channel_id);
         }
+        self.sync_channel_views(cx);
     }
 
     pub fn search_index(&self) -> (Vec<String>, Vec<(String, String)>) {
@@ -600,6 +578,23 @@ impl TeamsView {
     }
     pub fn set_tabs(&mut self, tabs: Vec<TeamTabViewModel>) {
         self.tabs = tabs;
+    }
+    pub fn set_channel_tabs(
+        &mut self,
+        tabs: Vec<TeamTabViewModel>,
+        loading: bool,
+        issue: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs = tabs.clone();
+        if let Some(tabs_view) = self.tabs_view.as_ref() {
+            tabs_view.update(cx, |view, cx| {
+                view.replace_tabs(tabs);
+                view.set_loading(loading);
+                view.set_issue(issue);
+                cx.notify();
+            });
+        }
     }
     pub fn set_channels(&mut self, team_id: &str, channels: Vec<ChannelViewModel>) {
         let selected_id = self.team().map(|team| team.id.clone());
@@ -885,6 +880,28 @@ impl TeamsView {
     }
     fn commit_overlay(&mut self, cx: &mut Context<Self>) {
         let mode = self.overlay.unwrap_or_default();
+        if matches!(
+            mode,
+            "create-team"
+                | "create-channel"
+                | "edit-team"
+                | "rename-channel"
+                | "archive-channel"
+                | "delete-channel"
+                | "archive-team"
+        ) {
+            self.overlay = None;
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "team-sidebar.managementUnavailable",
+                    "Esta ação ainda não está conectada ao Microsoft Teams. Nenhuma alteração foi aplicada.",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let values = self.overlay_fields.clone();
         match mode {
             "edit-post" => {
@@ -961,310 +978,6 @@ impl TeamsView {
                     request_id,
                 });
             }
-            "create-team" => {
-                let name = values[0].trim();
-                if name.is_empty() {
-                    self.overlay = None;
-                    return;
-                }
-                if self.teams.iter().any(|team| team.name == name) {
-                    self.notice = Some(
-                        tr(
-                            self.locale,
-                            "team-sidebar.duplicateTeam",
-                            "Já existe uma equipe com esse nome.",
-                        )
-                        .to_string(),
-                    );
-                    self.overlay = None;
-                    cx.notify();
-                    return;
-                }
-                let name = name.to_owned();
-                let description = values[1].trim().to_owned();
-                let channel = if values[2].trim().is_empty() {
-                    tr(self.locale, "team-sidebar.generalChannel", "Geral").to_string()
-                } else {
-                    values[2].trim().to_owned()
-                };
-                let channel_id = format!("local:channel:{}", uuid::Uuid::new_v4());
-                self.teams.push(TeamViewModel {
-                    id: name.clone(),
-                    name: name.clone(),
-                    description: description.clone(),
-                    archived: false,
-                    permissions: TeamPermissionSettings::default(),
-                    channels: vec![ChannelViewModel {
-                        id: channel_id,
-                        name: channel.clone(),
-                        description: tr(
-                            self.locale,
-                            "team-sidebar.defaultChannelDescription",
-                            "Canal da equipe",
-                        )
-                        .to_string(),
-                        membership_type: "standard".into(),
-                        ..Default::default()
-                    }],
-                });
-                self.selected_team = Some(self.teams.len() - 1);
-                self.selected_channel = Some(0);
-                self.emit(TeamAction::CreateTeam {
-                    name,
-                    description,
-                    first_channel: channel,
-                });
-            }
-            "create-channel" => {
-                let Some(team_index) = self.selected_team else {
-                    return;
-                };
-                if !self.selected_team_can_create_channels() {
-                    return;
-                }
-                let name = values[0].trim();
-                let name = name.chars().take(50).collect::<String>();
-                if name.trim().is_empty() {
-                    self.overlay = None;
-                    return;
-                }
-                if self.teams[team_index]
-                    .channels
-                    .iter()
-                    .any(|channel| channel.name == name.trim())
-                {
-                    self.notice = Some(
-                        tr(
-                            self.locale,
-                            "team-sidebar.duplicateChannel",
-                            "Já existe um canal com esse nome nesta equipe.",
-                        )
-                        .to_string(),
-                    );
-                    self.overlay = None;
-                    cx.notify();
-                    return;
-                }
-                let name = name.trim().to_owned();
-                let description = values[1].trim().chars().take(120).collect::<String>();
-                let channel_id = format!("local:channel:{}", uuid::Uuid::new_v4());
-                let membership_type =
-                    if ["standard", "private", "shared"].contains(&values[2].as_str()) {
-                        values[2].clone()
-                    } else {
-                        "standard".into()
-                    };
-                if membership_type == "private" && !self.selected_team_can_create_private_channels()
-                {
-                    self.overlay_fields[2] = "standard".into();
-                    self.notice = Some(
-                        tr(
-                            self.locale,
-                            "team-sidebar.privateChannelNotAllowed",
-                            "A equipe não permite criar canais privados.",
-                        )
-                        .to_string(),
-                    );
-                    return;
-                }
-                self.teams[team_index].channels.push(ChannelViewModel {
-                    id: channel_id,
-                    name: name.clone(),
-                    description: description.clone(),
-                    membership_type: membership_type.clone(),
-                    ..Default::default()
-                });
-                self.selected_channel = Some(self.teams[team_index].channels.len() - 1);
-                self.emit(TeamAction::CreateChannel {
-                    name,
-                    description,
-                    membership_type,
-                });
-            }
-            "edit-team" => {
-                let Some(team_index) = self.selected_team else {
-                    return;
-                };
-                let old_name = self.teams[team_index].name.clone();
-                let name = values[0].trim().chars().take(60).collect::<String>();
-                if name.is_empty() {
-                    self.overlay = None;
-                    return;
-                }
-                if name != old_name && self.teams.iter().any(|team| team.name == name) {
-                    self.notice = Some(
-                        tr(
-                            self.locale,
-                            "team-sidebar.duplicateTeam",
-                            "Já existe uma equipe com esse nome.",
-                        )
-                        .to_string(),
-                    );
-                    self.overlay = None;
-                    cx.notify();
-                    return;
-                }
-                let name = name.trim().to_owned();
-                let description = values[1].trim().chars().take(120).collect::<String>();
-                self.teams[team_index].name = name.clone();
-                self.teams[team_index].id = name.clone();
-                self.teams[team_index].description = description.clone();
-                for post in &mut self.posts {
-                    if post.team_name == old_name {
-                        post.team_name = name.clone();
-                    }
-                }
-                for file in &mut self.files {
-                    if file.team_name == old_name {
-                        file.team_name = name.clone();
-                    }
-                }
-                for tab in &mut self.tabs {
-                    if tab.team_name == old_name {
-                        tab.team_name = name.clone();
-                    }
-                }
-                if let Some(files_view) = self.files_view.as_ref() {
-                    files_view.update(cx, |view, cx| {
-                        for file in &mut view.files {
-                            if file.team_name == old_name {
-                                file.team_name = name.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-                if let Some(tabs_view) = self.tabs_view.as_ref() {
-                    tabs_view.update(cx, |view, cx| {
-                        for tab in &mut view.tabs {
-                            if tab.team_name == old_name {
-                                tab.team_name = name.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-                self.emit(TeamAction::UpdateTeam { name, description });
-            }
-            "rename-channel" => {
-                let (Some(team_index), Some(channel_index)) =
-                    (self.selected_team, self.selected_channel)
-                else {
-                    return;
-                };
-                if !self.selected_team_can_create_channels() {
-                    return;
-                }
-                let old_name = self.teams[team_index].channels[channel_index].name.clone();
-                let name = values[0].trim().chars().take(50).collect::<String>();
-                if name.is_empty() {
-                    self.overlay = None;
-                    return;
-                }
-                if name != old_name
-                    && self.teams[team_index]
-                        .channels
-                        .iter()
-                        .any(|channel| channel.name == name)
-                {
-                    self.notice = Some(
-                        tr(
-                            self.locale,
-                            "team-sidebar.duplicateChannel",
-                            "Já existe um canal com esse nome nesta equipe.",
-                        )
-                        .to_string(),
-                    );
-                    self.overlay = None;
-                    cx.notify();
-                    return;
-                }
-                let name = name.trim().to_owned();
-                let team_name = self.teams[team_index].name.clone();
-                let description = values[1].trim().chars().take(120).collect::<String>();
-                self.teams[team_index].channels[channel_index].name = name.clone();
-                self.teams[team_index].channels[channel_index].description = description.clone();
-                for post in &mut self.posts {
-                    if post.team_name == team_name && post.channel_name == old_name {
-                        post.channel_name = name.clone();
-                    }
-                }
-                for file in &mut self.files {
-                    if file.team_name == team_name && file.channel_name == old_name {
-                        file.channel_name = name.clone();
-                    }
-                }
-                for tab in &mut self.tabs {
-                    if tab.team_name == team_name && tab.channel_name == old_name {
-                        tab.channel_name = name.clone();
-                    }
-                }
-                if let Some(files_view) = self.files_view.as_ref() {
-                    files_view.update(cx, |view, cx| {
-                        for file in &mut view.files {
-                            if file.team_name == team_name && file.channel_name == old_name {
-                                file.channel_name = name.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-                if let Some(tabs_view) = self.tabs_view.as_ref() {
-                    tabs_view.update(cx, |view, cx| {
-                        for tab in &mut view.tabs {
-                            if tab.team_name == team_name && tab.channel_name == old_name {
-                                tab.channel_name = name.clone();
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
-                self.emit(TeamAction::RenameChannel { name, description });
-            }
-            "archive-channel" => {
-                if let (Some(team), Some(channel)) = (self.selected_team, self.selected_channel) {
-                    let team_id = self.teams[team].id.clone();
-                    let channel_name = self.teams[team].channels[channel].name.clone();
-                    let was_archived = self.teams[team].channels[channel].archived;
-                    self.teams[team].channels[channel].archived = !was_archived;
-                    self.emit(TeamAction::ArchiveChannel {
-                        team_id,
-                        channel_name,
-                        archived: !was_archived,
-                    });
-                    if !was_archived {
-                        self.selected_channel = self.teams[team]
-                            .channels
-                            .iter()
-                            .position(|candidate| !candidate.archived);
-                    }
-                }
-            }
-            "delete-channel" => {
-                if !self.selected_team_can_delete_channels() {
-                    return;
-                }
-                if let (Some(team), Some(channel)) = (self.selected_team, self.selected_channel) {
-                    let team_id = self.teams[team].id.clone();
-                    let channel_name = self.teams[team].channels[channel].name.clone();
-                    self.teams[team].channels.remove(channel);
-                    self.selected_channel = (!self.teams[team].channels.is_empty()).then_some(0);
-                    self.emit(TeamAction::DeleteChannel {
-                        team_id,
-                        channel_name,
-                    });
-                }
-            }
-            "archive-team" => {
-                if let Some(team) = self.selected_team {
-                    let team_id = self.teams[team].id.clone();
-                    self.teams[team].archived = !self.teams[team].archived;
-                    self.emit(TeamAction::ArchiveTeam {
-                        team_id,
-                        archived: self.teams[team].archived,
-                    });
-                }
-            }
             _ => {}
         }
         if mode == "post-thread" {
@@ -1307,7 +1020,7 @@ impl TeamsView {
         if let Some(tabs_view) = self.tabs_view.as_ref() {
             tabs_view.update(cx, |view, cx| {
                 view.set_theme_locale(theme, locale);
-                view.set_context(team, channel, cx);
+                view.set_context(team_id.clone(), channel_id.clone(), team, channel, cx);
             });
         }
     }
@@ -1956,6 +1669,7 @@ impl Render for TeamsView {
                                 t.color("transparent")
                             })
                             .hover(|style| style.bg(rgb(t.surface2)))
+                            .cursor_pointer()
                             .child(fluent_icon(
                                 if pinned {
                                     "PinFilled"
@@ -2146,7 +1860,7 @@ impl Render for TeamsView {
                         div()
                             .text_size(px(19.))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child(tr(l, "team-sidebar.title", "Equipes")),
+                            .child(tr(l, "team-sidebar.title", "Equipes e canais")),
                     )
                     .child(team_button(
                         t,
@@ -2871,19 +2585,11 @@ impl Render for TeamsView {
                                     tr(l, "team-sidebar.archiveTeam", "Arquivar equipe")
                                 },
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(team) = this.selected_team {
-                                        let team_id = this.teams[team].id.clone();
-                                        this.teams[team].archived = !this.teams[team].archived;
-                                        this.emit(TeamAction::ArchiveTeam {
-                                            team_id,
-                                            archived: this.teams[team].archived,
-                                        });
-                                        this.notice = Some(tr(
-                                            this.locale,
-                                            "demo.localListUpdated",
-                                            "Estado da equipe atualizado localmente.",
-                                        ).to_string());
-                                    }
+                                    this.notice = Some(tr(
+                                        this.locale,
+                                        "team-sidebar.managementUnavailable",
+                                        "Esta ação ainda não está conectada ao Microsoft Teams. Nenhuma alteração foi aplicada.",
+                                    ).to_string());
                                     this.overlay = None;
                                     cx.notify();
                                 }),
@@ -3150,6 +2856,9 @@ impl Render for TeamsView {
                                         } else {
                                             t.muted2
                                         }))
+                                        .when(channels_allowed, |selector| {
+                                            selector.cursor_pointer()
+                                        })
                                         .child(selected_type)
                                         .child("⌄")
                                         .on_mouse_down(

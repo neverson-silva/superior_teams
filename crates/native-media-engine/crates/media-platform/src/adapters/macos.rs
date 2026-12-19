@@ -1,7 +1,6 @@
 mod audio_check;
 mod call_audio;
 mod human_framing;
-mod noise_suppression;
 mod person_segmentation;
 
 use crate::macos::MacCoreVideoOutputPool;
@@ -387,7 +386,7 @@ impl MacVideoEncoderRequest {
         let format = &frame.metadata().format;
         let expected = (self.config.width, self.config.height);
         let actual = (format.width, format.height);
-        if actual != expected {
+        if actual.0 < expected.0 || actual.1 < expected.1 {
             return Err(MacVideoEncoderError::FrameDimensionsMismatch { expected, actual });
         }
         let storage = MacVideoEncoder::native_input(frame)?;
@@ -597,6 +596,18 @@ struct MacRealtimeEncoder {
 impl RealtimeVideoEncoder for MacRealtimeEncoder {
     fn stream_config(&self) -> Option<Arc<EncodedVideoStreamConfig>> {
         self.encoder.stream_config()
+    }
+
+    fn set_target_bitrate(&mut self, bitrate_bps: u32) -> Result<(), VideoIoError> {
+        self.encoder
+            .set_target_bitrate(bitrate_bps)
+            .map_err(|error| VideoIoError::Adapter(error.to_string()))
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), VideoIoError> {
+        self.encoder
+            .request_keyframe()
+            .map_err(|error| VideoIoError::Adapter(error.to_string()))
     }
 
     fn latest_processed_frame(&self) -> Option<VideoFrame> {
@@ -855,6 +866,15 @@ impl RealtimeVideoEncoder for MacRealtimeEncoder {
             } else {
                 None
             };
+            let frame_dims = (
+                frame.metadata().format.width,
+                frame.metadata().format.height,
+            );
+            if metal.output_pool.dimensions() != frame_dims {
+                metal.output_pool =
+                    crate::macos::MacCoreVideoOutputPool::new_bgra(frame_dims.0, frame_dims.1, 4)
+                        .map_err(|error| VideoIoError::Adapter(error.to_string()))?;
+            }
             let imported = metal
                 .importer
                 .import_frame(frame)

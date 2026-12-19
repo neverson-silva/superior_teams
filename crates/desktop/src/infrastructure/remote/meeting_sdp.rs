@@ -314,15 +314,21 @@ pub fn media_shape_summary(sdp: &str) -> String {
             let message_feedback = media
                 .values("rtcp-fb")
                 .any(|value| value.contains("x-message app"));
+            let formats = media.formats.join(",");
             format!(
-                "{}:{} label={} dir={} range={} range_valid={} ssrc_in_range={} rtcp_rsize={} xmsg_fb={} x_source={} source_streamid={} h264_payloads={} h264_profile={}",
+                "{}:{} label={} dir={} setup={} formats={} range={} range_valid={} ssrcs={} ssrc_in_range={} extmaps={} candidates={} rtcp_rsize={} xmsg_fb={} x_source={} source_streamid={} h264_payloads={} h264_profile={}",
                 media.kind,
                 media.mid().unwrap_or("-"),
                 label,
                 direction,
+                media.value("setup").unwrap_or("-"),
+                if formats.is_empty() { "-" } else { &formats },
                 range,
                 range_valid,
+                media.values("ssrc").count(),
                 primary_ssrc_in_range,
+                media.values("extmap").count(),
+                media.values("candidate").count(),
                 media.has("rtcp-rsize"),
                 message_feedback,
                 media.value("x-source").is_some(),
@@ -575,10 +581,139 @@ pub fn to_teams_offer(
         }
     }
     let description = SessionDescription { session, media };
-    Ok(SignaledOffer {
-        sdp: write(&description),
-        lines,
-    })
+    let mut sdp = write(&description);
+    let browser_candidates: Vec<String> = browser
+        .media
+        .iter()
+        .flat_map(|line| line.values("candidate"))
+        .map(str::to_owned)
+        .collect();
+    if !browser_candidates.is_empty() {
+        sdp = with_candidates(&sdp, &browser_candidates)?;
+    }
+    Ok(SignaledOffer { sdp, lines })
+}
+
+fn teams_candidate_from_browser(browser: &str) -> Option<String> {
+    let line = browser
+        .trim()
+        .trim_start_matches("a=")
+        .trim_start_matches("candidate:");
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let [
+        foundation,
+        component,
+        transport,
+        priority,
+        address,
+        port,
+        "typ",
+        kind,
+        rest @ ..,
+    ] = tokens.as_slice()
+    else {
+        return None;
+    };
+    if address.ends_with(".local") {
+        return None;
+    }
+    let mut related = Vec::new();
+    let mut tcp_type = None;
+    for pair in rest.chunks(2) {
+        match pair {
+            ["raddr", value] | ["rport", value] => related.push(format!("{} {value}", pair[0])),
+            ["tcptype", value] => tcp_type = Some(*value),
+            _ => {}
+        }
+    }
+    let transport = match (transport.to_ascii_lowercase().as_str(), tcp_type) {
+        ("udp", _) => "UDP",
+        ("tcp", Some("active")) => "TCP-ACT",
+        ("tcp", Some("passive")) => "TCP-PASS",
+        ("tcp", Some("so")) => "TCP-SO",
+        _ => return None,
+    };
+    let mut text =
+        format!("{foundation} {component} {transport} {priority} {address} {port} typ {kind}");
+    for part in related {
+        text.push(' ');
+        text.push_str(&part);
+    }
+    Some(text)
+}
+
+fn default_candidate_address(candidates: &[String]) -> Option<(String, String)> {
+    let rank = |kind: &str| match kind {
+        "relay" => 0,
+        "srflx" => 1,
+        _ => 2,
+    };
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let tokens: Vec<&str> = candidate.split_whitespace().collect();
+            (tokens.get(1) == Some(&"1")).then_some(())?;
+            let transport_rank = if tokens.get(2) == Some(&"UDP") { 0 } else { 1 };
+            Some((
+                (transport_rank, rank(tokens.get(7)?)),
+                tokens.get(4)?.to_string(),
+                tokens.get(5)?.to_string(),
+            ))
+        })
+        .min_by_key(|(rank, _, _)| *rank)
+        .map(|(_, address, port)| (address, port))
+}
+
+fn with_candidates(teams_sdp: &str, browser_candidates: &[String]) -> Result<String> {
+    let mut description = parse(teams_sdp)?;
+    let candidates: Vec<String> = browser_candidates
+        .iter()
+        .filter_map(|candidate| teams_candidate_from_browser(candidate))
+        .collect();
+    let Some((address, port)) = default_candidate_address(&candidates) else {
+        return Ok(teams_sdp.to_owned());
+    };
+    let connection = if address.contains(':') {
+        format!("IN IP6 {address}")
+    } else {
+        format!("IN IP4 {address}")
+    };
+    if description.session.connection.is_some() {
+        description.session.connection = Some(connection.clone());
+    }
+    for media in &mut description.media {
+        if media.port == "0" {
+            continue;
+        }
+        media.port = port.clone();
+        media.connection = Some(connection.clone());
+        let carried_candidates = media
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name == "candidate");
+        let mut attributes = Vec::with_capacity(media.attributes.len() + candidates.len());
+        for attribute in media.attributes.drain(..) {
+            match attribute.name.as_str() {
+                "candidate" => {}
+                "rtcp" => attributes.push(Attribute::with_value("rtcp", &port)),
+                _ => attributes.push(attribute),
+            }
+        }
+        if carried_candidates {
+            let position = attributes
+                .iter()
+                .position(|attribute| attribute.name == "ssrc" || attribute.name == "label")
+                .unwrap_or(attributes.len());
+            for (offset, candidate) in candidates.iter().enumerate() {
+                attributes.insert(
+                    position + offset,
+                    Attribute::with_value("candidate", candidate),
+                );
+            }
+        }
+        media.attributes = attributes;
+    }
+    Ok(write(&description))
 }
 
 fn signal_rejected_line(source: &Media, role: LineRole, multi_stream: Option<usize>) -> Media {
@@ -733,7 +868,13 @@ fn signal_rtp_line(
                 let is_opus = rtpmap
                     .get(payload)
                     .is_some_and(|encoding| encoding.to_ascii_lowercase().starts_with("opus/"));
-                let cleaned = if video {
+                let is_h264 = rtpmap
+                    .get(payload)
+                    .is_some_and(|encoding| encoding.to_ascii_lowercase().starts_with("h264/"));
+                let cleaned = if video && is_h264 {
+                    let without_teams_hint = value.replace(";sps-pps-idr-in-keyframe=1", "");
+                    with_h264_send_quality(&without_teams_hint)
+                } else if video {
                     value.replace(";sps-pps-idr-in-keyframe=1", "")
                 } else if is_opus {
                     with_fmtp_parameters(value, &OPUS_RECEIVE_FULLBAND)
@@ -806,8 +947,13 @@ fn reserve_main_video_ssrc_range(
     };
 
     if let Some(ssrc) = preferred_ssrc.filter(|ssrc| *ssrc > 0) {
+        let preferred_start = ssrc.min(max_start);
         let earliest_start = ssrc.saturating_sub(SSRC_RANGE_SIZE - 1).max(1);
-        for candidate in earliest_start..=ssrc.min(max_start) {
+        // Teams assigns `rid=1` to the start of `x-ssrc-range`, so place the
+        // sender's actual SSRC at `start` whenever that range is free.
+        for candidate in
+            std::iter::once(preferred_start).chain((earliest_start..preferred_start).rev())
+        {
             let end = candidate + SSRC_RANGE_SIZE - 1;
             let overlaps = used
                 .iter()
@@ -968,7 +1114,7 @@ pub fn to_browser_answer(
     let mut session = answer.session.clone();
     session
         .attributes
-        .retain(|attribute| attribute.name.starts_with("x-"));
+        .retain(|attribute| attribute.name.starts_with("x-") || attribute.name == "ice-lite");
     session
         .attributes
         .push(Attribute::flag("extmap-allow-mixed"));
@@ -1097,9 +1243,96 @@ const OPUS_RECEIVE_FULLBAND: [(&str, &str); 2] = [
     ("sprop-maxcapturerate", "48000"),
 ];
 
+const H264_SEND_START: [(&str, &str); 1] = [("x-google-start-bitrate", "1500")];
+const H264_PROFILE_LEVEL_ID: &str = "profile-level-id";
+
 /// Advertise the Opus send quality expected by the local RTC peer.
 fn with_opus_send_quality(fmtp: &str) -> String {
     with_fmtp_parameters(fmtp, &OPUS_SEND_QUALITY)
+}
+
+/// Keep H.264's declared level consistent with its frame-size/rate limits.
+/// Teams can return a level below the max-fs/max-mbps it advertises, which
+/// causes the negotiated video path to start below the requested quality.
+fn with_h264_send_quality(fmtp: &str) -> String {
+    let (payload, parameters) = fmtp
+        .split_once(' ')
+        .map_or((None, fmtp), |(payload, parameters)| {
+            (Some(payload), parameters)
+        });
+    let mut max_fs = None;
+    let mut max_mbps = None;
+    let mut has_profile_level_id = false;
+    for parameter in parameters.split(';') {
+        let Some((name, value)) = parameter.trim().split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("max-fs") {
+            max_fs = value.trim().parse::<u32>().ok();
+        } else if name.eq_ignore_ascii_case("max-mbps") {
+            max_mbps = value.trim().parse::<u32>().ok();
+        } else if name.eq_ignore_ascii_case(H264_PROFILE_LEVEL_ID) {
+            has_profile_level_id = true;
+        }
+    }
+    if !has_profile_level_id {
+        return fmtp.to_owned();
+    }
+
+    let needed_level = max_fs
+        .zip(max_mbps)
+        .and_then(|(max_fs, max_mbps)| h264_level_for(max_fs, max_mbps));
+    let mut updated_parameters = Vec::new();
+    for parameter in parameters
+        .split(';')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let Some((name, value)) = parameter.split_once('=') else {
+            updated_parameters.push(parameter.to_owned());
+            continue;
+        };
+        if name.eq_ignore_ascii_case(H264_PROFILE_LEVEL_ID)
+            && value.len() == 6
+            && let Some(needed_level) = needed_level
+            && let Ok(current_level) = u8::from_str_radix(&value[4..], 16)
+            && current_level < needed_level
+        {
+            updated_parameters.push(format!("{name}={}{needed_level:02x}", &value[..4]));
+        } else {
+            updated_parameters.push(parameter.to_owned());
+        }
+    }
+    let updated = match payload {
+        Some(payload) => format!("{payload} {}", updated_parameters.join(";")),
+        None => updated_parameters.join(";"),
+    };
+    with_fmtp_parameters(&updated, &H264_SEND_START)
+}
+
+fn h264_level_for(max_fs: u32, max_mbps: u32) -> Option<u8> {
+    const LEVELS: [(u8, u32, u32); 16] = [
+        (0x0a, 99, 1_485),
+        (0x0b, 396, 3_000),
+        (0x0c, 396, 6_000),
+        (0x0d, 396, 11_880),
+        (0x14, 396, 11_880),
+        (0x15, 792, 19_800),
+        (0x16, 1_620, 20_250),
+        (0x1e, 1_620, 40_500),
+        (0x1f, 3_600, 108_000),
+        (0x20, 5_120, 216_000),
+        (0x28, 8_192, 245_760),
+        (0x29, 8_192, 245_760),
+        (0x2a, 8_704, 522_240),
+        (0x32, 22_080, 589_824),
+        (0x33, 36_864, 983_040),
+        (0x34, 36_864, 2_073_600),
+    ];
+    LEVELS
+        .into_iter()
+        .find(|(_, fs, mbps)| *fs >= max_fs && *mbps >= max_mbps)
+        .map(|(level, _, _)| level)
 }
 
 fn with_fmtp_parameters(fmtp: &str, parameters: &[(&str, &str)]) -> String {
@@ -1191,11 +1424,14 @@ fn browser_rtp_line(
             .collect::<Vec<_>>()
             .join(";");
         let is_opus = codec_payload("opus").is_some_and(|opus| *opus == payload);
+        let is_h264 = codec_payload("h264").is_some_and(|h264| *h264 == payload);
         fmtp_payloads.insert(payload);
         attributes.push(Attribute::new(
             "fmtp",
             if is_opus {
                 with_opus_send_quality(&cleaned)
+            } else if is_h264 {
+                with_h264_send_quality(&cleaned)
             } else {
                 cleaned
             },

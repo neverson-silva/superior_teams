@@ -84,6 +84,7 @@ impl Render for ChatList {
                                     } else {
                                         "⌄"
                                     }))
+                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.collapsed[section_index] =
                                             !this.collapsed[section_index];

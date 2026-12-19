@@ -26,6 +26,11 @@ impl NotificationPosition {
         size: Size<Pixels>,
         margin: Pixels,
     ) -> Bounds<Pixels> {
+        let size = Size::new(
+            size.width.min(visible.size.width),
+            size.height.min(visible.size.height),
+        );
+        let margin = margin.max(gpui::px(0.));
         let x = match self.horizontal {
             NotificationHorizontal::Left => visible.origin.x + margin,
             NotificationHorizontal::Center => {
@@ -41,7 +46,33 @@ impl NotificationPosition {
                 visible.origin.y + visible.size.height - size.height - margin
             }
         };
+        let x = x
+            .max(visible.origin.x)
+            .min(visible.origin.x + visible.size.width - size.width);
+        let y = y
+            .max(visible.origin.y)
+            .min(visible.origin.y + visible.size.height - size.height);
         Bounds::new(point(x, y), size)
+    }
+
+    pub fn stacked_window_bounds(
+        self,
+        visible: Bounds<Pixels>,
+        size: Size<Pixels>,
+        margin: Pixels,
+        stack_index: usize,
+        gap: Pixels,
+    ) -> Bounds<Pixels> {
+        let mut bounds = self.window_bounds(visible, size, margin);
+        let distance = (size.height + gap) * stack_index as f32;
+        let y = match self.vertical {
+            NotificationVertical::Top => bounds.origin.y + distance,
+            NotificationVertical::Bottom => bounds.origin.y - distance,
+        };
+        let min_y = visible.origin.y + margin;
+        let max_y = visible.origin.y + visible.size.height - size.height - margin;
+        bounds.origin.y = y.max(min_y).min(max_y.max(min_y));
+        bounds
     }
 }
 
@@ -153,5 +184,22 @@ const fn position(
     NotificationPosition {
         horizontal,
         vertical,
+    }
+}
+
+#[cfg(test)]
+mod incoming_tests {
+    use super::*;
+    use gpui::{px, size};
+    #[test]
+    fn incoming_notification_stays_inside_negative_origin_work_area() {
+        let work = Bounds::new(point(px(-1920.), px(28.)), size(px(1920.), px(1000.)));
+        let placed = position(NotificationHorizontal::Right, NotificationVertical::Top)
+            .window_bounds(work, size(px(328.), px(310.)), px(16.));
+        assert_eq!(placed.origin, point(px(-344.), px(44.)));
+        let tiny = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.)));
+        let placed = position(NotificationHorizontal::Right, NotificationVertical::Bottom)
+            .window_bounds(tiny, size(px(328.), px(310.)), px(16.));
+        assert_eq!(placed, tiny);
     }
 }

@@ -192,6 +192,8 @@ pub(super) fn send_message(
                         vec![crate::domain::message_content::OutgoingBlock::Text {
                             text: body,
                             mentions,
+                            custom_emojis: Vec::new(),
+                            format_markdown: true,
                         }],
                         client_message_id.clone(),
                         important,
@@ -561,6 +563,8 @@ pub(super) fn send_image_message(
                     blocks.push(crate::domain::message_content::OutgoingBlock::Text {
                         text: body,
                         mentions: Vec::new(),
+                        custom_emojis: Vec::new(),
+                        format_markdown: true,
                     });
                 }
                 blocks.push(image_block);
@@ -705,6 +709,8 @@ pub(super) fn send_file_message(
                     blocks.push(crate::domain::message_content::OutgoingBlock::Text {
                         text: body,
                         mentions: Vec::new(),
+                        custom_emojis: Vec::new(),
+                        format_markdown: true,
                     });
                 }
                 blocks.push(crate::domain::message_content::OutgoingBlock::File {

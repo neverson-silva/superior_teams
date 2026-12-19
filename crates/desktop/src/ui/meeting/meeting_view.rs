@@ -12,14 +12,18 @@ use super::{
 };
 use crate::ui::shared::{ModalId, ModalManager};
 use crate::ui::theme::Theme;
-use crate::ui::windowing::{WindowChromePolicy, WindowResizeHandlesView};
+use crate::ui::windowing::{
+    MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS, MEETING_TITLEBAR_HEIGHT_POINTS,
+    WindowChromePolicy, WindowResizeHandlesView,
+};
 use crate::ui::{
     chat::avatar_image_source,
     i18n::{Locale, tr},
 };
 use gpui::{
-    Animation, AnimationExt, Context, Entity, ImageSource, Render, RenderImage, Window, div,
-    prelude::*,
+    Animation, AnimationExt, Context, CursorStyle, Entity, ImageSource, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, Window, div,
+    prelude::*, px,
 };
 use std::time::Duration;
 
@@ -49,6 +53,9 @@ pub struct MeetingView {
     screen_state: Rc<Cell<MeetingScreen>>,
     connecting_user_name: String,
     connecting_user_image: Option<ImageSource>,
+    connecting_drag_press_position: Option<Point<Pixels>>,
+    connecting_titlebar_drag_started: bool,
+    mac_titlebar_double_click_action: String,
     live_entry_generation: u64,
     invite_on_join: bool,
     action_handler: Option<Rc<dyn Fn(MeetingViewAction)>>,
@@ -143,6 +150,21 @@ impl MeetingView {
             })
             .detach();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let view = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let action = cx
+                    .background_executor()
+                    .spawn(async { crate::ui::navigation::mac_titlebar_double_click_action() })
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    view.mac_titlebar_double_click_action = action;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let effects_panel = cx.new(|_| MeetingEffectsPanel::new(theme, locale));
         let resize_handles = cx.new(|_| {
             WindowResizeHandlesView::new(WindowChromePolicy::current().needs_resize_handles)
@@ -167,6 +189,9 @@ impl MeetingView {
             screen_state: Rc::new(Cell::new(MeetingScreen::Prejoin)),
             connecting_user_name: String::new(),
             connecting_user_image: None,
+            connecting_drag_press_position: None,
+            connecting_titlebar_drag_started: false,
+            mac_titlebar_double_click_action: "maximize".to_owned(),
             live_entry_generation: 0,
             invite_on_join: false,
             action_handler: handler,
@@ -186,34 +211,47 @@ impl MeetingView {
             panel.visible = false;
             cx.notify();
         });
-        let (camera_on, camera_label, microphone_label, speaker_label) =
-            self.prejoin.read_with(cx, |view, _| {
-                let selected_label = |devices: &[MediaDevice], selected: usize, fallback: &str| {
-                    devices
-                        .get(selected)
-                        .map(|device| device.description.clone())
-                        .filter(|description| !description.trim().is_empty())
-                        .unwrap_or_else(|| fallback.to_owned())
-                };
-                (
-                    view.camera_on,
-                    selected_label(
-                        &view.camera_devices,
-                        view.selected_camera,
-                        tr(view.locale, "meeting.defaultCamera", "Câmera padrão").as_ref(),
-                    ),
-                    selected_label(
-                        &view.microphone_devices,
-                        view.selected_microphone,
-                        tr(view.locale, "meeting.defaultMicrophone", "Microfone padrão").as_ref(),
-                    ),
-                    selected_label(
-                        &view.speaker_devices,
-                        view.selected_speaker,
-                        tr(view.locale, "meeting.defaultSpeaker", "Alto-falante padrão").as_ref(),
-                    ),
-                )
-            });
+        let (
+            camera_on,
+            camera_label,
+            microphone_label,
+            speaker_label,
+            camera_devices,
+            selected_camera_id,
+        ) = self.prejoin.read_with(cx, |view, _| {
+            let selected_label = |devices: &[MediaDevice], selected: usize, fallback: &str| {
+                devices
+                    .get(selected)
+                    .map(|device| device.description.clone())
+                    .filter(|description| !description.trim().is_empty())
+                    .unwrap_or_else(|| fallback.to_owned())
+            };
+            let selected_camera_id = view
+                .camera_devices
+                .get(view.selected_camera)
+                .map(|device| device.id.clone())
+                .unwrap_or_default();
+            (
+                view.camera_on,
+                selected_label(
+                    &view.camera_devices,
+                    view.selected_camera,
+                    tr(view.locale, "meeting.defaultCamera", "Câmera padrão").as_ref(),
+                ),
+                selected_label(
+                    &view.microphone_devices,
+                    view.selected_microphone,
+                    tr(view.locale, "meeting.defaultMicrophone", "Microfone padrão").as_ref(),
+                ),
+                selected_label(
+                    &view.speaker_devices,
+                    view.selected_speaker,
+                    tr(view.locale, "meeting.defaultSpeaker", "Alto-falante padrão").as_ref(),
+                ),
+                view.camera_devices.clone(),
+                selected_camera_id,
+            )
+        });
         let open_invite = std::mem::take(&mut self.invite_on_join);
         self.prejoin.update(cx, |view, cx| {
             view.visible = false;
@@ -223,6 +261,7 @@ impl MeetingView {
         self.live.update(cx, |view, cx| {
             view.begin_window_entry(camera_on, cx);
             view.set_device_labels(camera_label, microphone_label, speaker_label);
+            view.set_camera_devices(camera_devices, selected_camera_id);
             if open_invite {
                 view.open_invite_dialog(cx);
             }
@@ -715,6 +754,51 @@ impl MeetingView {
         });
     }
 
+    pub fn set_live_meeting_locked(&self, cx: &mut Context<Self>, locked: bool) {
+        self.live.update(cx, move |view, cx| {
+            view.set_meeting_locked(locked, cx);
+        });
+    }
+
+    pub fn set_live_meeting_options_result(
+        &self,
+        cx: &mut Context<Self>,
+        result: Result<crate::domain::meeting::MeetingOptions, String>,
+    ) {
+        self.live.update(cx, move |view, cx| {
+            view.set_meeting_options_result(result, cx);
+        });
+    }
+
+    pub fn set_live_meeting_options_save_result(
+        &self,
+        cx: &mut Context<Self>,
+        result: Result<crate::domain::meeting::MeetingOptions, String>,
+    ) {
+        self.live.update(cx, move |view, cx| {
+            view.set_meeting_options_save_result(result, cx);
+        });
+    }
+
+    pub fn set_live_media_status_json(&self, cx: &mut Context<Self>, json: &str) {
+        let json = json.to_owned();
+        self.live.update(cx, move |view, cx| {
+            view.set_media_status_json(&json, cx);
+        });
+    }
+
+    pub fn set_live_caption_preferences(
+        &self,
+        cx: &mut Context<Self>,
+        language: &str,
+        size: &str,
+        position: &str,
+    ) {
+        self.live.update(cx, |view, _| {
+            view.set_caption_preferences(language, size, position);
+        });
+    }
+
     pub fn set_live_reactions(
         &self,
         cx: &mut Context<Self>,
@@ -798,6 +882,58 @@ impl MeetingView {
             self.connecting_user_image.clone(),
         )
     }
+
+    fn connecting_titlebar_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count > 1 {
+            self.connecting_drag_press_position = None;
+            self.connecting_titlebar_drag_started = false;
+            if !cfg!(target_os = "macos") || self.mac_titlebar_double_click_action == "maximize" {
+                window.zoom_window();
+            } else if self.mac_titlebar_double_click_action == "minimize" {
+                window.minimize_window();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        self.connecting_drag_press_position = Some(event.position);
+        self.connecting_titlebar_drag_started = false;
+    }
+
+    fn connecting_titlebar_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let Some(start) = self.connecting_drag_press_position else {
+            return;
+        };
+        if !event.dragging() || self.connecting_titlebar_drag_started {
+            return;
+        }
+        let dx = (event.position.x - start.x) / px(1.);
+        let dy = (event.position.y - start.y) / px(1.);
+        if (dx * dx + dy * dy).sqrt() >= 4.0 {
+            self.connecting_titlebar_drag_started = true;
+            window.start_window_move();
+        }
+    }
+
+    fn connecting_titlebar_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connecting_drag_press_position = None;
+        self.connecting_titlebar_drag_started = false;
+        cx.notify();
+    }
 }
 
 impl Render for MeetingView {
@@ -828,6 +964,50 @@ impl Render for MeetingView {
             .h_full()
             .child(screen)
             .child(self.effects_panel.clone().into_any_element());
+        let content = content.when(
+            self.screen == MeetingScreen::Connecting
+                && (cfg!(target_os = "macos") || cfg!(target_os = "linux")),
+            |content| {
+                let theme = self.prejoin.read_with(cx, |view, _| view.theme);
+                content.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(MEETING_TITLEBAR_HEIGHT_POINTS))
+                        .bg(gpui::rgb(
+                            theme.color_rgb("meetingPrejoinTitlebarBackground"),
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(if cfg!(target_os = "macos") {
+                                    px(MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS)
+                                } else {
+                                    px(0.)
+                                })
+                                .right_0()
+                                .cursor(CursorStyle::Arrow)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_down),
+                                )
+                                .on_mouse_move(cx.listener(Self::connecting_titlebar_mouse_move))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_up),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_up),
+                                ),
+                        ),
+                )
+            },
+        );
         let content = content.when(has_modal, |content| {
             content.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"

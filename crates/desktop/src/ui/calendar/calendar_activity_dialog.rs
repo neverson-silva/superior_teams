@@ -375,6 +375,7 @@ impl Render for CalendarActivityDialog {
                                 .py(px(5.))
                                 .text_color(rgb(t.brand_bright))
                                 .id("calendar-activity-back")
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.selected_record = None;
                                     this.transcript_text.clear();
@@ -478,6 +479,7 @@ impl Render for CalendarActivityDialog {
                                         .p(px(10.))
                                         .rounded_sm()
                                         .bg(rgb(t.surface2))
+                                        .cursor_pointer()
                                         .id(format!(
                                             "calendar-activity-attendance-record-{index}-{}",
                                             row.id
@@ -591,8 +593,9 @@ fn format_activity_date(value: &str, locale: Locale) -> String {
     .to_string()
 }
 
-fn keyboard_button<E: gpui::InteractiveElement>(element: E, theme: Theme) -> E {
+fn keyboard_button<E: gpui::InteractiveElement + gpui::Styled>(element: E, theme: Theme) -> E {
     element
+        .cursor_pointer()
         .tab_index(0)
         .focus_visible(|style| style.border_2().border_color(rgb(theme.brand_bright)))
 }

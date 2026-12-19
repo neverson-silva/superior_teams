@@ -323,6 +323,7 @@ impl CardBody {
                 width: None,
                 height: None,
                 inline_emoji: false,
+                custom_emoji: None,
             });
         } else if !alt.is_empty() {
             self.text(alt);
@@ -461,6 +462,7 @@ impl CardBody {
                 width: None,
                 height: None,
                 inline_emoji: false,
+                custom_emoji: None,
             });
         } else if let Some(label) =
             card_text(&element["name"]).or_else(|| card_text(&element["title"]))

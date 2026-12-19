@@ -15,6 +15,10 @@ pub struct DeviceSettings {
     pub mirror_local_video: bool,
     pub adjust_brightness: bool,
     pub soft_focus: bool,
+    pub save_call_reports: bool,
+    pub live_captions_language: String,
+    pub live_captions_size: String,
+    pub live_captions_position: String,
 }
 
 impl Default for DeviceSettings {
@@ -28,6 +32,10 @@ impl Default for DeviceSettings {
             mirror_local_video: true,
             adjust_brightness: false,
             soft_focus: false,
+            save_call_reports: true,
+            live_captions_language: "en-US".to_owned(),
+            live_captions_size: "medium".to_owned(),
+            live_captions_position: "bottom".to_owned(),
         }
     }
 }

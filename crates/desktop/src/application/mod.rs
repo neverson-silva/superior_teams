@@ -2,6 +2,7 @@
 
 pub mod activity_badge;
 pub mod bootstrap;
+pub mod call_report;
 pub mod chat_sync_service;
 pub mod live_meeting_monitor;
 pub mod meeting_call;
@@ -16,3 +17,5 @@ pub mod settings_service;
 pub mod typing_manager;
 
 pub mod notifications;
+
+pub(crate) mod incoming_calls;

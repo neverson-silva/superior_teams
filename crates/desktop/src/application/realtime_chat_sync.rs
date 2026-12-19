@@ -47,6 +47,31 @@ pub struct RealtimeChatSync {
     pub applied_inline: bool,
 }
 
+/// Decodes a complete inline Trouter message (`new_message`, `message_update`,
+/// `call_event`, or `meeting_member_joined`) synchronously in memory with zero I/O,
+/// so the UI can render it immediately before async DB persistence completes.
+pub fn try_decode_inline_realtime_message(
+    chat_id: &str,
+    current_user_id: &str,
+    kind: &str,
+    resource: &Value,
+) -> Option<crate::domain::message::Message> {
+    if !matches!(
+        kind,
+        "new_message" | "message_update" | "call_event" | "meeting_member_joined"
+    ) {
+        return None;
+    }
+    let parsed = parse_inline_trouter_message(chat_id, current_user_id, resource)?;
+    let has_useful_body = !parsed.body.is_empty()
+        || parsed.delivery_state == "deleted"
+        || parsed.delivery_state == "system"
+        || !parsed.content.blocks.is_empty()
+        || !parsed.content.attachments.is_empty()
+        || parsed.content.meeting_event.is_some();
+    has_useful_body.then_some(parsed)
+}
+
 pub(crate) fn is_chat_message_event(kind: &str) -> bool {
     matches!(
         kind,
@@ -233,49 +258,43 @@ pub async fn apply_realtime_event_inline_with_message_id<R: MessageRemote>(
 
     // Save complete message frames directly, resolving only chat metadata
     // when this is the first push for a conversation.
-    if matches!(kind, "new_message" | "message_update")
-        && let Some(resource) = inline_resource
-    {
+    if let Some(resource) = inline_resource {
         #[cfg(feature = "dev-profiling")]
         let parse_started = std::time::Instant::now();
         let current_user_id = engine.current_display_user_id().await.unwrap_or_default();
-        if let Some(parsed) = parse_inline_trouter_message(&chat_id, &current_user_id, resource) {
-            let has_useful_body = !parsed.body.is_empty()
-                || parsed.delivery_state == "deleted"
-                || !parsed.content.blocks.is_empty()
-                || !parsed.content.attachments.is_empty();
-            if has_useful_body {
-                realtime_sync_profile!(
-                    debug,
-                    stage = "inline_message_parse_finished",
-                    event_kind,
-                    useful_body = true,
-                    elapsed_us = parse_started.elapsed().as_micros() as u64,
-                    "inline realtime message parsed"
-                );
-                #[cfg(feature = "dev-profiling")]
-                let apply_started = std::time::Instant::now();
-                if existing_chat.is_none() {
-                    engine.resolve_search_chat(chat_id.clone()).await?;
-                }
-                let updated_message = (kind == "message_update").then(|| parsed.clone());
-                let page = engine.apply_inline_message(parsed).await?;
-                let conversation = engine.cached_chat(chat_id).await?;
-                realtime_sync_profile!(
-                    info,
-                    stage = "inline_message_applied",
-                    event_kind,
-                    elapsed_us = apply_started.elapsed().as_micros() as u64,
-                    total_elapsed_us = operation_started.elapsed().as_micros() as u64,
-                    "inline realtime message applied to local read model"
-                );
-                return Ok(RealtimeChatSync {
-                    messages: Some(page),
-                    updated_message,
-                    conversation,
-                    applied_inline: true,
-                });
+        if let Some(parsed) =
+            try_decode_inline_realtime_message(&chat_id, &current_user_id, kind, resource)
+        {
+            realtime_sync_profile!(
+                debug,
+                stage = "inline_message_parse_finished",
+                event_kind,
+                useful_body = true,
+                elapsed_us = parse_started.elapsed().as_micros() as u64,
+                "inline realtime message parsed"
+            );
+            #[cfg(feature = "dev-profiling")]
+            let apply_started = std::time::Instant::now();
+            if existing_chat.is_none() {
+                engine.resolve_search_chat(chat_id.clone()).await?;
             }
+            let updated_message = (kind == "message_update").then(|| parsed.clone());
+            let page = engine.apply_inline_message(parsed).await?;
+            let conversation = engine.cached_chat(chat_id).await?;
+            realtime_sync_profile!(
+                info,
+                stage = "inline_message_applied",
+                event_kind,
+                elapsed_us = apply_started.elapsed().as_micros() as u64,
+                total_elapsed_us = operation_started.elapsed().as_micros() as u64,
+                "inline realtime message applied to local read model"
+            );
+            return Ok(RealtimeChatSync {
+                messages: Some(page),
+                updated_message,
+                conversation,
+                applied_inline: true,
+            });
         }
         realtime_sync_profile!(
             debug,

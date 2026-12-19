@@ -1540,6 +1540,8 @@ impl MessageRemote for StartupData {
                 vec![OutgoingBlock::Text {
                     text: content,
                     mentions: Vec::new(),
+                    custom_emojis: Vec::new(),
+                    format_markdown: false,
                 }],
                 false,
             )

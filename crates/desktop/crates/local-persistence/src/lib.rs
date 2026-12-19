@@ -24,15 +24,15 @@ use tokio::sync::{mpsc, oneshot};
 
 const BINCODE_RECORD_VERSION: u16 = 1;
 const RECORD_FORMAT_VERSION: u16 = 2;
-const BLOCK_CACHE_BYTES: usize = 16 << 20;
+const BLOCK_CACHE_BYTES: usize = 64 << 20;
 const MEMTABLE_BUDGET_BYTES: usize = 8 << 20;
 const WRITE_BUFFER_BYTES: usize = 4 << 20;
 const MAX_TRANSACTION_MUTATIONS: usize = 100_000;
 // Allows an 8 MiB caller payload to expand during JSON serialization, with
 // room for record metadata and indexes in the same transaction.
 const MAX_TRANSACTION_BYTES: usize = 32 << 20;
-const WRITER_QUEUE_CAPACITY: usize = 8;
-const WRITER_MAX_BATCH: usize = 4;
+const WRITER_QUEUE_CAPACITY: usize = 32;
+const WRITER_MAX_BATCH: usize = 16;
 
 static ENVIRONMENTS: OnceLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> = OnceLock::new();
 static BLOCK_CACHE: OnceLock<Cache> = OnceLock::new();
@@ -431,11 +431,10 @@ impl LocalStore {
                 }
             }
             let mut write_options = WriteOptions::default();
-            // Keep WAL enabled and make a successful storage operation durable
-            // before its future resolves. The bounded writer keeps this fsync
-            // work off GPUI's UI thread.
+            // Keep WAL enabled for process-crash durability while avoiding per-batch
+            // F_FULLFSYNC stalls on the single writer thread.
             write_options.disable_wal(false);
-            write_options.set_sync(true);
+            write_options.set_sync(false);
             #[cfg(test)]
             if self
                 .inner
@@ -769,6 +768,7 @@ fn rocksdb_options() -> Options {
     block_options.set_block_size(4 * 1024);
     block_options.set_block_cache(cache);
     block_options.set_cache_index_and_filter_blocks(true);
+    block_options.set_pin_l0_filter_and_index_blocks_in_cache(true);
 
     let mut options = Options::default();
     options.create_if_missing(true);
@@ -779,7 +779,7 @@ fn rocksdb_options() -> Options {
     options.set_db_write_buffer_size(MEMTABLE_BUDGET_BYTES);
     options.set_max_background_jobs(1);
     options.set_max_subcompactions(1);
-    options.set_max_open_files(64);
+    options.set_max_open_files(512);
     options.set_keep_log_file_num(2);
     options.set_compression_type(DBCompressionType::None);
     options.set_allow_mmap_reads(false);
@@ -1050,14 +1050,18 @@ impl WriteCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .cloned()
-            .ok_or_else(|| Arc::new(StoreError::WriterClosed))?;
-        sender
-            .send(command)
-            .await
-            .map_err(|_| Arc::new(StoreError::WriterClosed))?;
-        receiver
-            .await
-            .map_err(|_| Arc::new(StoreError::WriterClosed))?
+            .ok_or_else(|| {
+                eprintln!("[rocksdb-writer] submit failed: sender closed (WriterClosed)");
+                Arc::new(StoreError::WriterClosed)
+            })?;
+        sender.send(command).await.map_err(|_| {
+            eprintln!("[rocksdb-writer] submit failed: writer channel dropped (WriterClosed)");
+            Arc::new(StoreError::WriterClosed)
+        })?;
+        receiver.await.map_err(|_| {
+            eprintln!("[rocksdb-writer] submit failed: writer response dropped (WriterClosed)");
+            Arc::new(StoreError::WriterClosed)
+        })?
     }
 }
 

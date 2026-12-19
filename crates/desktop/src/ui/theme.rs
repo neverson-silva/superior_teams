@@ -87,17 +87,40 @@ pub enum ThemeVariant {
     System,
 }
 
-/// Logical-point tokens for the meeting control strip, calibrated against
-/// the supplied Teams reference captures. GPUI applies the backing scale.
+/// Logical-point tokens for the live meeting title bar and control strip.
+/// GPUI applies the backing display scale automatically, so these values
+/// must not be divided by `window.scale_factor()`.
 pub(crate) mod meeting_layout {
-    pub const TOOLBAR_HEIGHT_POINTS: f32 = 58.;
-    pub const TOOLBAR_CONTROL_HEIGHT_POINTS: f32 = 52.;
-    pub const TOOLBAR_ICON_SIZE_POINTS: f32 = 25.5;
+    // Live meeting title bar
+    pub const TITLEBAR_HEIGHT_POINTS: f32 = 30.;
+    pub const TITLEBAR_PADDING_X_POINTS: f32 = 12.;
+    pub const TITLEBAR_CONTENT_GAP_POINTS: f32 = 8.;
+    pub const TITLEBAR_TITLE_FONT_SIZE_POINTS: f32 = 13.;
+    pub const TITLEBAR_TITLE_LINE_HEIGHT_POINTS: f32 = 18.;
+    pub const TITLEBAR_AVATAR_SIZE_POINTS: f32 = 24.;
+    pub const TITLEBAR_MORE_BUTTON_SIZE_POINTS: f32 = 24.;
+    pub const TITLEBAR_MORE_ICON_SIZE_POINTS: f32 = 18.;
+
+    // Meeting control strip (toolbar)
+    pub const TOOLBAR_HEIGHT_POINTS: f32 = 56.;
+    pub const TOOLBAR_PADDING_X_POINTS: f32 = 12.;
+    pub const TOOLBAR_GROUP_GAP_POINTS: f32 = 8.;
+    pub const TOOLBAR_CONTROL_HEIGHT_POINTS: f32 = 48.;
+    pub const TOOLBAR_CONTROL_GAP_POINTS: f32 = 2.;
+    pub const TOOLBAR_ICON_SIZE_POINTS: f32 = 22.;
+    pub const TOOLBAR_CHEVRON_WIDTH_POINTS: f32 = 18.;
+    pub const TOOLBAR_CHEVRON_ICON_SIZE_POINTS: f32 = 15.;
+    pub const TOOLBAR_STATUS_GROUP_GAP_POINTS: f32 = 6.;
+    pub const TOOLBAR_STATUS_ICON_SIZE_POINTS: f32 = 15.5;
+    pub const TOOLBAR_TIMER_FONT_SIZE_POINTS: f32 = 14.5;
+    pub const TOOLBAR_TIMER_LINE_HEIGHT_POINTS: f32 = 18.;
+    pub const TOOLBAR_TIMER_MIN_WIDTH_POINTS: f32 = 52.;
     pub const TOOLBAR_LABEL_SIZE_POINTS: f32 = 11.5;
-    pub const TOOLBAR_LABEL_LINE_HEIGHT_POINTS: f32 = 15.;
-    pub const TOOLBAR_STATUS_ICON_SIZE_POINTS: f32 = 26.;
-    pub const TOOLBAR_TIMER_FONT_SIZE_POINTS: f32 = 17.5;
-    pub const TOOLBAR_VERTICAL_GAP_POINTS: f32 = 3.;
+    pub const TOOLBAR_LABEL_LINE_HEIGHT_POINTS: f32 = 14.;
+    pub const TOOLBAR_VERTICAL_GAP_POINTS: f32 = 2.;
+    pub const TOOLBAR_DIVIDER_HEIGHT_POINTS: f32 = 28.;
+    pub const TOOLBAR_DIVIDER_MARGIN_X_POINTS: f32 = 6.;
+    pub const TOOLBAR_LEAVE_BUTTON_WIDTH_POINTS: f32 = 52.;
 }
 
 /// Layout values shared by the conversation header, history and composer.

@@ -69,10 +69,10 @@ O caminho atual via `meeting-media://` é parte do app de referência e não ate
 
 ## Áudio e processamento
 
-- O código já usa o APM da fork libwebrtc para AEC/AGC/HPF/NS e contém uma etapa opcional DeepFilterNet. O callback de áudio tem orçamento e desativa o estágio quando excedido, mas falta telemetria por dispositivo/OS e prova de qualidade/latência.
+- O desktop injeta `SonoraAudioDspAdapter` pelo `AudioProcessor`. `deep-filter-rt` 0.2.0 fornece DeepFilterNet3 para captura mono a 48 kHz; Sonora mantém AEC/AGC/HPF e fornece supressão de fallback para formato incompatível, falha de inferência ou orçamento excedido. A integração usa a dependência publicada do Cargo, sem caminho local para `vendor/`. O [crate upstream](https://docs.rs/deep-filter-rt/0.2.0/deep_filter_rt/) documenta o runtime e o formato exigido.
 - CPAL oferece abstração de captura/saída, mas não substitui por si só integração nativa de loopback ou uma seleção PipeWire/CoreAudio/WASAPI. O caminho atual usa ADM nativo como normal, custom WASAPI de loopback em Windows e `parec` nos alvos não-Windows quando requer loopback.
 - A referência a `parec` descreve somente o aplicativo legado auditado. A Native Media Engine não o usa. No Linux, o adapter de áudio usa PipeWire nativo. PulseAudio e o serviço `pipewire-pulse` ficam fora do suporte atual.
-- RNNoise/DeepFilterNet/APM devem ser comparados por qualidade, latência, consumo, licença, alocação por callback e interoperabilidade; não acumular os três sem profiling. `AudioWorklet`/Web Audio devem sair do fluxo de reunião, inclusive o teste do pré-ingresso.
+- Qualidade, latência, consumo e interoperabilidade da combinação DeepFilterNet3 + Sonora ainda precisam de medição em runtime por plataforma. `AudioWorklet`/Web Audio devem sair do fluxo de reunião, inclusive o teste do pré-ingresso.
 
 ## Critérios técnicos para a arquitetura seguinte
 

@@ -148,7 +148,9 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
         *engine_slot.lock().await = None;
         *database_slot.lock().await = None;
         *user_id_slot.lock().await = None;
-        let mut result = match auth.restore_session().await {
+        let (session, bound_account_id) =
+            tokio::join!(auth.restore_session(), auth.cached_account_id());
+        let mut result = match session {
             Ok(true) => {
                 crate::startup_trace::event(
                     "session_restored",
@@ -160,16 +162,20 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 // local snapshot is ready. Marking the session authenticated
                 // here starts session warmup with an empty chat catalog and
                 // exposes an empty frame before bootstrap_local publishes it.
-                prepare_local_startup(
-                    &auth,
-                    &startup_data,
-                    &database_slot,
-                    &engine_slot,
-                    &user_id_slot,
-                    expected_generation,
-                )
-                .await
-                .map(Some)
+                match bound_account_id {
+                    Ok(account_id) => prepare_local_startup(
+                        &auth,
+                        account_id,
+                        &startup_data,
+                        &database_slot,
+                        &engine_slot,
+                        &user_id_slot,
+                        expected_generation,
+                    )
+                    .await
+                    .map(Some),
+                    Err(error) => Err(error),
+                }
             }
             Ok(false) => {
                 crate::startup_trace::event(
@@ -209,27 +215,29 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
             object.as_mut().set_busy(false);
             match result {
                 Ok(Some(prepared)) => {
-                    let PreparedLocalStartup { bootstrap, .. } = prepared;
+                    let PreparedLocalStartup {
+                        bootstrap,
+                        conversation_rows,
+                        section_rows,
+                        message_rows,
+                        ..
+                    } = prepared;
                     let bootstrap_activity_unread = bootstrap.activity_feed_snapshot.bell_count();
                     let bootstrap_chat_unread = bootstrap.chat_unread_count;
                     let local_snapshot_ready = bootstrap.local_snapshot_ready;
-                    let local_has_more_chats = bootstrap.has_more_conversations;
                     let startup_conversation_count = bootstrap.conversations.len();
                     let startup_message_count = bootstrap.initial_messages.len();
                     object.as_mut().set_hidden_chat_ids(bootstrap.hidden_chat_ids);
                     object.as_mut().set_selected_chat_id(String::from(
                         bootstrap.selected_chat_id.as_deref().unwrap_or_default(),
                     ));
-                    let bootstrap_rows = conversations_json(&bootstrap.conversations);
-                    let bootstrap_sections = serde_json::to_string(&bootstrap.chat_sections)
-                        .unwrap_or_else(|_| "[]".into());
                     crate::startup_trace::row_update(
                         "state_updated",
                         expected_generation,
                         &startup_operation,
                         "local_bootstrap",
                         object.conversations_json(),
-                        &bootstrap_rows,
+                        &conversation_rows,
                     );
                     crate::startup_trace::sample(
                         "state_hydration_completed",
@@ -244,10 +252,10 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                     );
                     object
                         .as_mut()
-                        .set_conversations_json(String::from(bootstrap_rows));
+                        .set_conversations_json(conversation_rows);
                     object
                         .as_mut()
-                        .set_chat_sections_json(String::from(bootstrap_sections));
+                        .set_chat_sections_json(section_rows);
                     object
                         .as_mut()
                         .queue_chat_profile_updates(String::from(bootstrap.profiles_json));
@@ -263,9 +271,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_current_user_photo(String::from(bootstrap.current_user_photo));
                     object
                         .as_mut()
-                        .set_messages_json(String::from(messages_json(
-                            &bootstrap.initial_messages,
-                        )));
+                        .set_messages_json(message_rows);
                     object
                         .as_mut()
                         .set_has_more_older_messages(bootstrap.initial_messages_has_more_older);
@@ -277,7 +283,7 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_rail_unread_counts(bootstrap_chat_unread, bootstrap_activity_unread);
                     object.as_mut().set_startup_error(String::from(""));
                     object.as_mut().set_sync_ready(true);
-                    object.as_mut().set_has_more_chats(local_has_more_chats);
+                    object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_auth_state(AUTHENTICATED);
                     object.as_mut().set_auth_error_code(0);
                     object.as_mut().set_startup_ready(local_snapshot_ready);
@@ -332,6 +338,9 @@ pub(super) fn initialize(mut this: Pin<&mut backend_model::AppBackend>) {
                 calendar_sync_coordinator,
                 activity_feed_snapshot,
                 other_device_call_tracker,
+                live_meeting_monitor: Arc::new(tokio::sync::Mutex::new(
+                    crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
+                )),
             };
             refresh_catalog_in_background(
                 auth.clone(),
@@ -506,7 +515,9 @@ fn begin_interactive_reauthentication(mut this: Pin<&mut backend_model::AppBacke
                     .set_auth_verification_uri(login.verification_uri);
                 object.as_mut().complete_sign_in();
             }
-            Err(error) if error.code == "auth_cancelled" => return,
+            Err(error) if error.code == "auth_cancelled" => {
+                object.as_mut().set_reauth_in_progress(false);
+            }
             Err(error) => {
                 eprintln!("[auth] could not begin Microsoft reauthentication: {error}");
                 object.as_mut().set_reauth_in_progress(false);
@@ -602,36 +613,19 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                     &startup_operation,
                     "",
                 );
-                match auth.restore_session().await {
-                    Ok(true) => {
-                        crate::startup_trace::event(
-                            "session_restored",
-                            expected_generation,
-                            &startup_operation,
-                            "authenticated=true source=first_login",
-                        );
-                        let auth_dispatcher = ui_dispatcher.clone();
-                        let auth_generation = startup_generation.clone();
-                        let _ = auth_dispatcher.queue(move |mut object| {
-                            if auth_generation.load(Ordering::Acquire) == expected_generation {
-                                object.as_mut().set_auth_state(AUTHENTICATED);
-                                object.as_mut().set_auth_error_code(0);
-                            }
-                        });
-                        prepare_local_startup(
-                            &auth,
-                            &startup_data,
-                            &database_slot,
-                            &engine_slot,
-                            &user_id_slot,
-                            expected_generation,
-                        )
-                        .await
-                        .map(Some)
-                    }
-                    Ok(false) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                // The exchange stored the new credential. Keep the startup
+                // shell until the account's local snapshot is ready.
+                prepare_local_startup(
+                    &auth,
+                    None,
+                    &startup_data,
+                    &database_slot,
+                    &engine_slot,
+                    &user_id_slot,
+                    expected_generation,
+                )
+                .await
+                .map(Some)
             }
             Err(error) => Err(error),
         };
@@ -673,11 +667,16 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                 .set_auth_verification_uri(String::from(""));
             match result {
                 Ok(Some(prepared)) => {
-                    let PreparedLocalStartup { bootstrap, .. } = prepared;
+                    let PreparedLocalStartup {
+                        bootstrap,
+                        conversation_rows,
+                        section_rows,
+                        message_rows,
+                        ..
+                    } = prepared;
                     let bootstrap_activity_unread = bootstrap.activity_feed_snapshot.bell_count();
                     let bootstrap_chat_unread = bootstrap.chat_unread_count;
                     let local_snapshot_ready = bootstrap.local_snapshot_ready;
-                    let local_has_more_chats = bootstrap.has_more_conversations;
                     let startup_conversation_count = bootstrap.conversations.len();
                     let startup_message_count = bootstrap.initial_messages.len();
                     crate::startup_trace::sample(
@@ -694,19 +693,15 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                     object
                         .as_mut()
                         .set_hidden_chat_ids(bootstrap.hidden_chat_ids);
-                    let bootstrap_sections = serde_json::to_string(&bootstrap.chat_sections)
-                        .unwrap_or_else(|_| "[]".into());
                     object.as_mut().set_selected_chat_id(String::from(
                         bootstrap.selected_chat_id.as_deref().unwrap_or_default(),
                     ));
                     object
                         .as_mut()
-                        .set_conversations_json(String::from(conversations_json(
-                            &bootstrap.conversations,
-                        )));
+                        .set_conversations_json(conversation_rows);
                     object
                         .as_mut()
-                        .set_chat_sections_json(String::from(bootstrap_sections));
+                        .set_chat_sections_json(section_rows);
                     object
                         .as_mut()
                         .queue_chat_profile_updates(bootstrap.profiles_json);
@@ -723,9 +718,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                         .queue_chat_presence_updates(bootstrap.presence_updates_json);
                     object
                         .as_mut()
-                        .set_messages_json(String::from(messages_json(
-                            &bootstrap.initial_messages,
-                        )));
+                        .set_messages_json(message_rows);
                     object
                         .as_mut()
                         .set_has_more_older_messages(bootstrap.initial_messages_has_more_older);
@@ -737,7 +730,7 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                         .set_rail_unread_counts(bootstrap_chat_unread, bootstrap_activity_unread);
                     object.as_mut().set_startup_error(String::from(""));
                     object.as_mut().set_sync_ready(true);
-                    object.as_mut().set_has_more_chats(local_has_more_chats);
+                    object.as_mut().set_has_more_chats(false);
                     object.as_mut().set_auth_state(AUTHENTICATED);
                     object.as_mut().set_auth_error_code(0);
                     object.as_mut().set_startup_ready(local_snapshot_ready);
@@ -791,6 +784,9 @@ pub(super) fn complete_sign_in(mut this: Pin<&mut backend_model::AppBackend>) {
                 calendar_sync_coordinator,
                 activity_feed_snapshot,
                 other_device_call_tracker,
+                live_meeting_monitor: Arc::new(tokio::sync::Mutex::new(
+                    crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
+                )),
             };
             refresh_catalog_in_background(
                 auth.clone(),
@@ -894,13 +890,18 @@ fn complete_in_session_reauth(mut this: Pin<&mut backend_model::AppBackend>, sil
         if startup_generation.load(Ordering::Acquire) != expected_generation {
             return;
         }
+        // Only an OAuth result that requires user interaction should open the
+        // full sign-in window. Conditional Access network blocks (for example,
+        // an unavailable VPN) keep the session and can be retried after access
+        // is restored; prompting for credentials cannot resolve that policy.
         if silent
             && result
                 .as_ref()
                 .is_err_and(|error| error.code == "auth_required")
-            && auth.reauth_required()
         {
-            eprintln!("[auth] silent_session_recovery outcome=interaction_required");
+            eprintln!(
+                "[auth] silent_session_recovery outcome=interactive_reauthentication_required"
+            );
             let _ = ui_dispatcher.queue(move |mut object| {
                 if object.rust().auth_state == AUTHENTICATED
                     && object.rust().startup_generation.load(Ordering::Acquire)
@@ -961,6 +962,9 @@ fn complete_in_session_reauth(mut this: Pin<&mut backend_model::AppBackend>, sil
                         calendar_sync_coordinator,
                         activity_feed_snapshot,
                         other_device_call_tracker,
+                        live_meeting_monitor: Arc::new(tokio::sync::Mutex::new(
+                            crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
+                        )),
                     };
                     refresh_catalog_in_background(
                         auth,
@@ -986,7 +990,12 @@ fn complete_in_session_reauth(mut this: Pin<&mut backend_model::AppBackend>, sil
                     .await;
                 }
             }
-            Err(error) if error.code == "auth_cancelled" => return,
+            Err(error) if error.code == "auth_cancelled" => {
+                let _ = ui_dispatcher.queue(move |mut object| {
+                    object.as_mut().set_reauth_in_progress(false);
+                });
+                return;
+            }
             Err(error) => {
                 eprintln!("[auth] in-session reauthentication failed: {error}");
                 let _ = ui_dispatcher.queue(move |mut object| {
@@ -1120,7 +1129,7 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 crate::application::presence_manager::PresenceManager::new();
-            *active_incoming_ring.lock().await = None;
+            active_incoming_ring.lock().await.clear();
             *other_device_call_tracker.lock().await =
                 crate::application::other_device_call::OtherDeviceCallTracker::new();
             *activity_feed_snapshot.lock().await =
@@ -1160,6 +1169,9 @@ pub(super) fn sign_out(mut this: Pin<&mut backend_model::AppBackend>) {
                 calendar_sync_coordinator,
                 activity_feed_snapshot,
                 other_device_call_tracker,
+                live_meeting_monitor: Arc::new(tokio::sync::Mutex::new(
+                    crate::application::live_meeting_monitor::LiveMeetingMonitor::new(),
+                )),
             };
             start_realtime_listener(
                 auth.clone(),

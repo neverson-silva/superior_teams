@@ -762,21 +762,44 @@ impl RocksDatabase {
     }
 
     async fn current_calendar_account(&self) -> Result<(String, Vec<u8>), AppError> {
-        self.read_named(|txn: &ReadTransaction<'_>, store: &LocalStore| {
-            let account_id = metadata_in_read(txn, store, CURRENT_USER_METADATA_KEY)?
-                .filter(|id| !id.trim().is_empty())
+        let (account_id, existing_key) = self
+            .read_named(|txn: &ReadTransaction<'_>, store: &LocalStore| {
+                let account_id = metadata_in_read(txn, store, CURRENT_USER_METADATA_KEY)?
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        calendar_rejected(
+                            "calendar_account_identity_missing",
+                            "A conta Microsoft ainda não foi confirmada para sincronizar a agenda.",
+                        )
+                    })?;
+                let account_key =
+                    identity_key_in_read(txn, store, "calendar_account", account_id.as_bytes())?;
+                Ok((account_id, account_key))
+            })
+            .await?;
+        if let Some(account_key) = existing_key {
+            return Ok((account_id, account_key));
+        }
+        let account_id_for_write = account_id.clone();
+        let account_key = self
+            .write_named(move |txn: &mut WriteTransaction<'_>, store: &LocalStore| {
+                let key = identity_key_in_write(
+                    txn,
+                    store,
+                    "calendar_account",
+                    account_id_for_write.as_bytes(),
+                    true,
+                )?
                 .ok_or_else(|| {
                     calendar_rejected(
                         "calendar_account_identity_missing",
-                        "A conta Microsoft ainda não foi confirmada para sincronizar a agenda.",
+                        "Não foi possível criar a identidade local da conta de agenda.",
                     )
                 })?;
-            let account_key =
-                identity_key_in_read(txn, store, "calendar_account", account_id.as_bytes())?
-                    .ok_or(StoreError::WriterClosed)?;
-            Ok((account_id, account_key))
-        })
-        .await
+                Ok((key, true))
+            })
+            .await?;
+        Ok((account_id, account_key))
     }
 
     async fn clear_calendar_delta_events_bounded(
@@ -879,7 +902,12 @@ impl RocksDatabase {
                             &identity,
                             true,
                         )?
-                        .ok_or(StoreError::WriterClosed)?;
+                        .ok_or_else(|| {
+                            calendar_rejected(
+                                "calendar_event_identity_missing",
+                                "Não foi possível criar a identidade local do evento de agenda.",
+                            )
+                        })?;
                         if let Some(old) = store
                             .get_for_update(txn, "calendar_delta_events", &primary_key)?
                             .map(decode_record::<CalendarDeltaEventRecord>)
@@ -1007,7 +1035,12 @@ impl RocksDatabase {
                             event.id.as_bytes(),
                             true,
                         )?
-                        .ok_or(StoreError::WriterClosed)?;
+                        .ok_or_else(|| {
+                            calendar_rejected(
+                                "calendar_event_identity_missing",
+                                "Não foi possível criar a identidade local do evento de agenda.",
+                            )
+                        })?;
                         let item_key = calendar_range_item_key(&range_ref, &event_key);
                         store.put(
                             txn,

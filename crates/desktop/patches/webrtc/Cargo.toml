@@ -1,0 +1,37 @@
+[package]
+name = "webrtc"
+version = "0.21.4"
+edition = "2024"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+license = "MIT/Apache-2.0"
+description = "Async-friendly WebRTC implementation in Rust"
+homepage = "https://webrtc.rs"
+documentation = "https://docs.rs/webrtc"
+repository = "https://github.com/webrtc-rs/webrtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[features]
+default = ["runtime-tokio", "crypto-ring"]
+runtime-tokio = ["dep:tokio"]
+runtime-smol = ["dep:smol"]
+runtime-mock = []
+crypto-ring = ["rtc/crypto-ring"]
+crypto-aws-lc-rs = ["rtc/crypto-aws-lc-rs"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rtc = { version = "=0.21.4", default-features = false }
+bytes = "1.12.0"
+async-trait = "0.1.89"
+log = "0.4.33"
+futures = "0.3.32"
+async-channel = "2.5.0"
+async-broadcast = "0.7.2"
+event-listener = "5.4.1"
+quinn-udp = { version = "0.6.1", default-features = false, features = ["log"] }
+socket2 = "0.6.5"
+tokio = { version = "1.52.3", features = ["net", "time", "sync", "rt", "rt-multi-thread"], optional = true }
+smol = { version = "2.0.2", optional = true }

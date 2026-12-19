@@ -266,7 +266,7 @@ impl SettingsPageView {
             .child(
                 div()
                     .id("absence-back")
-                    .cursor_pointer()
+                    .when(!busy, |element| element.cursor_pointer())
                     .child(self.text("settings.general", ""))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !busy {
@@ -293,18 +293,23 @@ impl SettingsPageView {
             .text_color(rgb(p.text))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(20.))
-                    .child(absence_icon(p))
+                    .child(div().flex_none().child(absence_icon(p)))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap(px(2.))
                             .child(self.text("settings.absence.activate", ""))
                             .child(
                                 div()
+                                    .w_full()
                                     .text_size(px(12.5))
                                     .line_height(px(16.))
                                     .text_color(rgb(p.secondary))
@@ -314,6 +319,7 @@ impl SettingsPageView {
                     .child(
                         div()
                             .id("absence-toggle")
+                            .flex_none()
                             .role(gpui::Role::Switch)
                             .aria_label(self.text("settings.absence.activate", ""))
                             .aria_toggled(if enabled {
@@ -324,7 +330,6 @@ impl SettingsPageView {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .mr(px(36.))
                             .when(!available, |e| e.opacity(0.4))
                             .child(self.text(
                                 if enabled {
@@ -335,6 +340,7 @@ impl SettingsPageView {
                                 "",
                             ))
                             .child(self.toggle_control(enabled))
+                            .when(available, |element| element.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if available {
                                     this.absence.draft.status =
@@ -355,13 +361,9 @@ impl SettingsPageView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .mb(px(2.))
-                            .child(
-                                div()
-                                    .w(px(144.))
-                                    .child(self.text("settings.absence.message", "")),
-                            )
+                            .gap(px(8.))
+                            .mb(px(6.))
+                            .child(div().child(self.text("settings.absence.message", "")))
                             .child(div().id("absence-message-info").child(fluent_icon(
                                 "InfoRegular",
                                 "muted",
@@ -391,6 +393,7 @@ impl SettingsPageView {
                             .text_color(rgb(p.secondary))
                             .child(self.text("settings.absence.external", "")),
                     )
+                    .when(edit, |element| element.cursor_pointer())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if edit {
                             this.absence.draft.external_audience =
@@ -425,6 +428,7 @@ impl SettingsPageView {
                             .gap(px(12.))
                             .child(self.checkbox_control(contacts, edit))
                             .child(self.text("settings.absence.contacts", ""))
+                            .when(edit, |element| element.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if edit {
                                     this.absence.draft.external_audience =
@@ -456,6 +460,7 @@ impl SettingsPageView {
                         .text_color(rgb(p.secondary))
                         .child(self.text("settings.absence.period", "")),
                 )
+                .when(edit, |element| element.cursor_pointer())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if edit {
                         this.absence.draft.status = if scheduled {

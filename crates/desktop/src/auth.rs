@@ -26,9 +26,10 @@ use sha2::Digest as _;
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use url::Url;
 
-const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
+pub(crate) const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
 const TENANT: &str = "common";
-const INITIAL_SCOPE: &str = "https://api.spaces.skype.com/.default offline_access";
+const GRAPH_CUSTOM_EMOJI_SCOPE: &str = "TeamworkCustomEmoji.Read";
+const INITIAL_SCOPE: &str = "https://api.spaces.skype.com/.default https://graph.microsoft.com/TeamworkCustomEmoji.Read offline_access";
 const CALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
 pub(crate) const REDIRECT_URI: &str =
     "https://login.microsoftonline.com/common/oauth2/nativeclient";
@@ -939,6 +940,11 @@ impl AuthService {
                 .as_deref()
                 .is_some_and(|detail| detail.contains("AADSTS53003"))
             {
+                // Conditional Access can block token renewal when the required
+                // network (for example, the corporate VPN) is unavailable. Keep
+                // the session intact, but surface the sign-in banner so the user
+                // can recover after restoring access to that network.
+                self.mark_reauth_required();
                 return Err(AuthError::new(
                     "auth_access_blocked",
                     "A política da organização bloqueou o acesso. Verifique a rede ou a VPN.",
@@ -1285,6 +1291,10 @@ fn token_url() -> String {
 fn refresh_scope(resource: &str, scope: &str) -> String {
     let resource = resource.trim_end_matches('/');
     let requested = if resource.eq_ignore_ascii_case("https://graph.microsoft.com")
+        && scope.eq_ignore_ascii_case(GRAPH_CUSTOM_EMOJI_SCOPE)
+    {
+        format!("{resource}/{GRAPH_CUSTOM_EMOJI_SCOPE}")
+    } else if resource.eq_ignore_ascii_case("https://graph.microsoft.com")
         || resource.eq_ignore_ascii_case(IC3_RESOURCE)
         || resource.eq_ignore_ascii_case("https://api.spaces.skype.com")
         || resource.eq_ignore_ascii_case("https://presence.teams.microsoft.com")
@@ -1552,7 +1562,7 @@ mod tests {
         assert_eq!(CLIENT_ID, "1fec8e78-bce4-4aaf-ab1b-5451cc387264");
         assert_eq!(
             INITIAL_SCOPE,
-            "https://api.spaces.skype.com/.default offline_access"
+            "https://api.spaces.skype.com/.default https://graph.microsoft.com/TeamworkCustomEmoji.Read offline_access"
         );
     }
 
@@ -1565,6 +1575,10 @@ mod tests {
         assert_eq!(
             refresh_scope("https://graph.microsoft.com/", "Chat.Read"),
             "https://graph.microsoft.com/.default offline_access"
+        );
+        assert_eq!(
+            refresh_scope("https://graph.microsoft.com/", GRAPH_CUSTOM_EMOJI_SCOPE),
+            "https://graph.microsoft.com/TeamworkCustomEmoji.Read offline_access"
         );
         assert_eq!(
             refresh_scope("https://custom.example", "items.read"),

@@ -21,7 +21,6 @@ const CONVERSATION_PAGE_SIZE: usize = 256;
 const CONVERSATION_SAVE_CHUNK_SIZE: usize = 32;
 const CONVERSATION_SAVE_CHUNK_BYTES: usize = 6 << 20;
 const CONVERSATION_SAVE_MAX_ROW_BYTES: usize = 12 << 20;
-const STARTUP_CHATLIST_PAGE_SIZE: usize = 22;
 const TIMELINE_MESSAGE_LIMIT: usize = 12;
 const ACCOUNT_CLEAR_BATCH: usize = 512;
 
@@ -57,13 +56,10 @@ impl RocksDatabase {
                 }
 
                 let chat_sections = read_chat_sections(txn, store)?;
-                let (mut conversations, has_more_conversations) = activity_page_read(
-                    txn,
-                    store,
-                    "conversations_by_activity",
-                    0,
-                    STARTUP_CHATLIST_PAGE_SIZE,
-                )?;
+                // Publish the complete local catalog once. The UI virtualizes
+                // the rows, and subsequent pages belong to remote sync.
+                let (mut conversations, _) =
+                    activity_page_read(txn, store, "conversations_by_activity", 0, usize::MAX)?;
                 let base_conversation_count = conversations.len();
                 let mut ids: HashSet<String> = conversations
                     .iter()
@@ -144,7 +140,6 @@ impl RocksDatabase {
                 Ok(LocalStartupSnapshot {
                     base_conversation_count,
                     conversations,
-                    has_more_conversations,
                     chat_sections,
                     hidden_chat_ids,
                     selected_chat_id,
@@ -156,15 +151,29 @@ impl RocksDatabase {
             })
             .await?;
 
-        if let Some(chat_id) = snapshot.selected_chat_id.clone() {
+        if let Some(chat_id) = snapshot.selected_chat_id.clone()
+            && !snapshot.initial_messages.is_empty()
+        {
+            // Cache retention is bookkeeping. The initial snapshot is usable
+            // even while this account's writer is busy.
+            let database = self.clone();
             let messages = snapshot.initial_messages.clone();
-            self.write_named(move |txn: &mut WriteTransaction<'_>, store: &LocalStore| {
-                super::messages::touch_cached_message_pages_in_write(
-                    txn, store, &chat_id, &messages,
-                )?;
-                Ok(((), false))
-            })
-            .await?;
+            self.runtime.spawn(async move {
+                if let Err(error) = database
+                    .write_named(move |txn: &mut WriteTransaction<'_>, store: &LocalStore| {
+                        super::messages::touch_cached_message_pages_in_write(
+                            txn, store, &chat_id, &messages,
+                        )?;
+                        Ok(((), false))
+                    })
+                    .await
+                {
+                    eprintln!(
+                        "[message-cache] startup page touch failed code={}",
+                        error.code
+                    );
+                }
+            });
         }
         Ok(snapshot)
     }
@@ -1718,6 +1727,8 @@ pub(super) fn clear_metadata_account_keys_in_write(
         "last_selected_chat_id",
         CHAT_SECTIONS_METADATA_KEY,
         "current_user_profile",
+        super::RICH_MEDIA_RECENT_EMOJI_KEY,
+        super::RICH_MEDIA_RECENT_STICKER_KEY,
         "media_scan_v1",
         "media_scan_v2",
         "media_scan_v4",
@@ -2157,7 +2168,7 @@ fn recent_named_member_after_write(
     }
 }
 
-fn put_conversation_indexes(
+fn put_conversation_core_indexes(
     txn: &mut WriteTransaction<'_>,
     store: &LocalStore,
     primary: &[u8],
@@ -2210,7 +2221,15 @@ fn put_conversation_indexes(
             primary,
         )?;
     }
+    Ok(())
+}
 
+fn put_conversation_search_grams(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
     for gram in conversation_search_grams(record) {
         let mut posting = vec![b'c'];
         push_string_component(&mut posting, &gram);
@@ -2221,7 +2240,15 @@ fn put_conversation_indexes(
         push_string_component(&mut reverse, &gram);
         store.put(txn, "search_terms_by_message", &reverse, primary)?;
     }
+    Ok(())
+}
 
+fn put_conversation_member_activity(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
     let activity = recent_time(&record.conversation);
     if conversation_is_global_search_type(record) {
         for (normalized, original_id, display_name) in conversation_member_rows(record) {
@@ -2244,7 +2271,18 @@ fn put_conversation_indexes(
     Ok(())
 }
 
-fn remove_conversation_indexes(
+fn put_conversation_indexes(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
+    put_conversation_core_indexes(txn, store, primary, record)?;
+    put_conversation_search_grams(txn, store, primary, record)?;
+    put_conversation_member_activity(txn, store, primary, record)
+}
+
+fn remove_conversation_core_indexes(
     txn: &mut WriteTransaction<'_>,
     store: &LocalStore,
     primary: &[u8],
@@ -2271,6 +2309,15 @@ fn remove_conversation_indexes(
     if let Some(key) = conversation_override_key(record, primary) {
         store.delete(txn, "conversations_by_unread_override", &key)?;
     }
+    Ok(())
+}
+
+fn remove_conversation_search_grams(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
     for gram in conversation_search_grams(record) {
         let mut posting = vec![b'c'];
         push_string_component(&mut posting, &gram);
@@ -2281,7 +2328,15 @@ fn remove_conversation_indexes(
         push_string_component(&mut reverse, &gram);
         store.delete(txn, "search_terms_by_message", &reverse)?;
     }
+    Ok(())
+}
 
+fn remove_conversation_member_activity(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
     let activity = recent_time(&record.conversation);
     if conversation_is_global_search_type(record) {
         for (normalized, _, _) in conversation_member_rows(record) {
@@ -2314,6 +2369,17 @@ fn remove_conversation_indexes(
         }
     }
     Ok(())
+}
+
+fn remove_conversation_indexes(
+    txn: &mut WriteTransaction<'_>,
+    store: &LocalStore,
+    primary: &[u8],
+    record: &StoredConversationRecord,
+) -> Result<(), StoreError> {
+    remove_conversation_core_indexes(txn, store, primary, record)?;
+    remove_conversation_search_grams(txn, store, primary, record)?;
+    remove_conversation_member_activity(txn, store, primary, record)
 }
 
 fn store_conversation_record(
@@ -2377,9 +2443,27 @@ fn update_conversation_record(
         return Ok(false);
     }
     remove_chat_avatar_if_replaced(txn, store, old, &normalized)?;
-    remove_conversation_indexes(txn, store, &primary, old)?;
+    remove_conversation_core_indexes(txn, store, &primary, old)?;
+    let search_changed = old.search_title != normalized.search_title
+        || old.search_preview != normalized.search_preview;
+    if search_changed {
+        remove_conversation_search_grams(txn, store, &primary, old)?;
+    }
+    let member_activity_changed = conversation_is_global_search_type(old)
+        != conversation_is_global_search_type(&normalized)
+        || recent_time(&old.conversation) != recent_time(&normalized.conversation)
+        || conversation_member_rows(old) != conversation_member_rows(&normalized);
+    if member_activity_changed {
+        remove_conversation_member_activity(txn, store, &primary, old)?;
+    }
     store.put(txn, "conversations", &primary, &new_encoded)?;
-    put_conversation_indexes(txn, store, &primary, &normalized)?;
+    put_conversation_core_indexes(txn, store, &primary, &normalized)?;
+    if search_changed {
+        put_conversation_search_grams(txn, store, &primary, &normalized)?;
+    }
+    if member_activity_changed {
+        put_conversation_member_activity(txn, store, &primary, &normalized)?;
+    }
     Ok(true)
 }
 
@@ -2567,11 +2651,9 @@ fn project_conversation_read(
     if let Some(raw) = store.get(txn, "conversation_preferences", &primary)? {
         conversation.muted = decode_record(raw)?;
     }
-    if conversation.chat_type == "meeting" {
-        conversation.is_active_meeting = Some(active_meeting_read(txn, store, &conversation.id)?);
-    } else {
-        conversation.is_active_meeting = Some(false);
-    }
+    // Meeting activity comes from the live meeting monitor. Walking each
+    // meeting's timeline here makes catalog reads depend on message history.
+    conversation.is_active_meeting = Some(false);
     Ok(conversation)
 }
 
@@ -2688,53 +2770,6 @@ fn is_non_moving_roster_event(message: &Message) -> bool {
             .and_then(|event| event.get("kind"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|kind| matches!(kind, "membersRemoved" | "memberLeft" | "renamed"))
-}
-
-fn is_call_event(message: &Message) -> bool {
-    message.delivery_state == "system"
-        && message
-            .content
-            .meeting_event
-            .as_ref()
-            .and_then(|event| event.get("kind"))
-            .and_then(serde_json::Value::as_str)
-            == Some("call")
-}
-
-fn is_call_started_event(message: &Message) -> bool {
-    is_call_event(message)
-        && message
-            .content
-            .meeting_event
-            .as_ref()
-            .and_then(|event| event.pointer("/detail/@odata.type"))
-            .and_then(serde_json::Value::as_str)
-            == Some("#microsoft.graph.callStartedEventMessageDetail")
-}
-
-fn active_meeting_read(
-    txn: &ReadTransaction<'_>,
-    store: &LocalStore,
-    chat_id: &str,
-) -> Result<bool, StoreError> {
-    const BATCH: usize = 256;
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = recent_timeline_page_read(txn, store, chat_id, after.as_deref(), BATCH)?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let count = rows.len();
-        for (key, message) in &rows {
-            after = Some(key.clone());
-            if is_call_event(message) {
-                return Ok(is_call_started_event(message));
-            }
-        }
-        if count < BATCH {
-            return Ok(false);
-        }
-    }
 }
 
 fn latest_moving_message_write(

@@ -324,27 +324,14 @@ impl<R: MessageRemote> MessageEngine<R> {
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub async fn set_chat_muted(&self, chat_id: String, muted: bool) -> Result<(), AppError> {
         validate_chat_message_action_id(&chat_id, "chat")?;
-        let conversation = self
-            .database
-            .conversation_by_id(chat_id.clone())
-            .await?
-            .ok_or_else(|| AppError::new("chat_not_found", "A conversa não está disponível."))?;
         self.validate_current_user().await?;
-
-        let previous_muted = conversation.muted;
-        self.database
-            .set_conversation_muted(chat_id.clone(), muted)
-            .await?;
-        if let Err(error) = self.remote.set_chat_muted(chat_id.clone(), muted).await {
-            if let Err(rollback_error) = self
-                .database
-                .set_conversation_muted(chat_id, previous_muted)
-                .await
-            {
-                eprintln!("[chat-mute] local rollback failed: {rollback_error}");
+        self.remote.set_chat_muted(chat_id.clone(), muted).await?;
+        let db = self.database.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db.set_conversation_muted(chat_id, muted).await {
+                eprintln!("[chat-mute] async local cache update failed: {error}");
             }
-            return Err(error);
-        }
+        });
         Ok(())
     }
 

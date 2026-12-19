@@ -50,16 +50,22 @@ impl Render for AppRoot {
         self.notifications.set_window(window);
         if self.chat_activation_subscription.is_none() {
             self.main_window_active = window.is_window_active();
-            Pin::new(&mut self.backend).set_user_activity(self.main_window_active);
+            // Keep Trouter user.activity active while the desktop session is open;
+            // marking "inactive" on brief window-focus changes causes Trouter to
+            // throttle/coalesce realtime pushes while the user works in other apps.
+            Pin::new(&mut self.backend).set_user_activity(true);
             self.chat_activation_subscription =
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     let active = window.is_window_active();
                     if active != this.main_window_active {
                         this.main_window_active = active;
-                        Pin::new(&mut this.backend).set_user_activity(active);
-                        if active && this.page == NavigationTarget::Chat {
-                            let chat = this.chat.read(cx).selected_chat_id().to_owned();
-                            this.clear_chat_notifications(&chat, cx);
+                        if active {
+                            Pin::new(&mut this.backend).set_user_activity(true);
+                            Pin::new(&mut this.backend).check_realtime_liveness();
+                            if this.page == NavigationTarget::Chat {
+                                let chat = this.chat.read(cx).selected_chat_id().to_owned();
+                                this.clear_chat_notifications(&chat, cx);
+                            }
                         }
                         // The Linux frame changes its shadow and border opacity
                         // with activation, even when the page itself is idle.
@@ -237,7 +243,7 @@ impl Render for AppRoot {
                         element.child(self.render_teams_connectivity_banner(cx))
                     })
                     .when(self.reauth_required, |element| {
-                        element.child(self.render_reauth_banner(cx))
+                        element.child(self.render_reauth_banner(window, cx))
                     })
                     .when(self.active_other_device_call.is_some(), |element| {
                         element.child(self.render_other_device_call_banner(cx))
@@ -350,32 +356,6 @@ impl Render for AppRoot {
                                         ),
                                 ),
                         )
-                    })
-                    .when_some(self.active_incoming_call.clone(), |element, data| {
-                        let accept_audio_data = data.clone();
-                        let accept_video_data = data.clone();
-                        let theme = self.theme;
-                        element.child(div().absolute().bottom(px(16.)).right(px(16.)).child(
-                            crate::ui::meeting::render_incoming_call_toast(
-                                theme,
-                                self.locale,
-                                &data,
-                                move |this: &mut Self, cx| {
-                                    this.accept_incoming_call_overlay(
-                                        &accept_audio_data,
-                                        false,
-                                        cx,
-                                    );
-                                },
-                                move |this: &mut Self, cx| {
-                                    this.accept_incoming_call_overlay(&accept_video_data, true, cx);
-                                },
-                                |this: &mut Self, cx| {
-                                    this.decline_incoming_call_overlay(cx);
-                                },
-                                cx,
-                            ),
-                        ))
                     })
                     .child(self.commander.clone())
                     .when(application_modal_active, |element| {
@@ -518,45 +498,6 @@ impl AppRoot {
         self.open_meeting_prejoin_window(cx);
     }
 
-    pub(super) fn decline_incoming_call_overlay(&mut self, cx: &mut Context<Self>) {
-        self.active_incoming_call = None;
-        Pin::new(&mut self.backend).decline_incoming_call();
-        self.sync_call_notification(false);
-        cx.notify();
-    }
-
-    pub(super) fn accept_incoming_call_overlay(
-        &mut self,
-        data: &crate::ui::meeting::IncomingCallToastData,
-        with_video: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_incoming_call = None;
-        Pin::new(&mut self.backend).accept_incoming_call(with_video);
-        self.sync_call_notification(false);
-        let title = if !data.subject.trim().is_empty() {
-            data.subject.clone()
-        } else {
-            data.caller_name.clone()
-        };
-        if let Some(thread) = data.thread_id.as_deref().filter(|id| !id.trim().is_empty()) {
-            let join_url = format!(
-                "https://teams.microsoft.com/l/meetup-join/{}/0",
-                percent_encoding::utf8_percent_encode(thread, percent_encoding::NON_ALPHANUMERIC)
-            );
-            self.open_prejoin_for_realtime_meeting(title, join_url, with_video, cx);
-        } else {
-            // 1:1 direct call accepted directly via POST {links.acceptance}
-            // without requiring a meeting thread_id.
-            self.meeting.update(cx, |view, cx| {
-                view.set_prejoin_data(cx, title, "");
-                view.show_live(cx);
-            });
-            self.open_live_meeting_window(cx);
-        }
-        cx.notify();
-    }
-
     fn render_teams_connectivity_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let background = self.theme.color_rgb("connectivityBannerBackground");
         let border = self.theme.color_rgb("connectivityBannerBorder");
@@ -650,7 +591,11 @@ impl AppRoot {
             .into_any_element()
     }
 
-    fn render_reauth_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_reauth_banner(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let (
             bg,
             border,
@@ -687,6 +632,21 @@ impl AppRoot {
         );
         let cta = tr(self.locale, "auth.signInRequiredCta", "Entrar");
         let in_progress = self.reauth_in_progress;
+        let theme = self.theme;
+        let spinner = in_progress.then(|| {
+            window.use_keyed_state("reauth-banner-spinner", cx, |_, _| {
+                let id = match theme.variant {
+                    ThemeVariant::Dark => fluent_ui::ThemeId::Dark,
+                    ThemeVariant::Light => fluent_ui::ThemeId::Light,
+                    ThemeVariant::Classic => fluent_ui::ThemeId::Classic,
+                    ThemeVariant::HighContrast => fluent_ui::ThemeId::HighContrast,
+                    ThemeVariant::System if theme.is_dark => fluent_ui::ThemeId::Dark,
+                    ThemeVariant::System => fluent_ui::ThemeId::Light,
+                };
+                fluent_ui::components::Spinner::new(fluent_ui::ThemeResolver.resolve(id))
+                    .size(fluent_ui::components::SpinnerSize::ExtraTiny)
+            })
+        });
 
         div()
             .id("auth-sign-in-required-banner")
@@ -743,20 +703,23 @@ impl AppRoot {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(6.))
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(btn_text))
-                    .when(in_progress, |el| el.opacity(0.65))
+                    .when(in_progress, |el| el.opacity(0.75))
                     .when(!in_progress, |el| {
                         el.cursor_pointer()
                             .hover(|style| style.bg(rgb(btn_hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.reauth_in_progress = true;
                                 let _ = this.intent_sender.send(AppIntent::Authentication(
                                     AuthenticationIntent::Reauthenticate,
                                 ));
                                 cx.notify();
                             }))
                     })
+                    .when_some(spinner, |el, spinner| el.child(spinner))
                     .child(cta),
             )
             .into_any_element()

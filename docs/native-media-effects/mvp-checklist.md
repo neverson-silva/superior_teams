@@ -17,7 +17,7 @@ Este checklist foca exclusivamente no **MVP necessário para o Superior Teams** 
 | Área | Item MVP | Status | Observações |
 |---|---|---|---|
 | **Áudio** | AEC3 (Cancelamento de Eco) via `sonora` com render reference real | Implementado no `native-media-effects` | Processamento em blocos de 10 ms (480 samples @ 48 kHz) |
-| **Áudio** | Noise Suppression (`Off`, `Low`, `High`) via `sonora` | Implementado | Complementa/unifica com `DeepFilterNet` existente |
+| **Áudio** | Supressão neural DeepFilterNet3 com fallback de supressão do Sonora | Implementado no pipeline | Modelo em quadros mono de 10 ms a 48 kHz; formatos incompatíveis e falhas usam Sonora |
 | **Áudio** | AGC2 (Automatic Gain Control) + Limiter + High-Pass Filter | Implementado | Via `sonora::GainController2` e `HighPassFilter` |
 | **Áudio** | VAD / Medição de nível RMS em tempo real | Implementado | Para indicador de microfone e noise gate |
 | **Vídeo** | Segmentação de pessoa nativa (Apple Vision `VNGeneratePersonSegmentationRequest` + fallback CPU) | Implementado | Usa `objc2-vision` quando feature `vision` ativa |

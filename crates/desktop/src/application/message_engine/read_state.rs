@@ -70,8 +70,15 @@ impl<R: MessageRemote> MessageEngine<R> {
                 last_message_read_date_time,
             )
             .await?;
-        self.database
-            .mark_conversation_unread_at(chat_id, local_read_marker)
-            .await
+        let db = self.database.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db
+                .mark_conversation_unread_at(chat_id, local_read_marker)
+                .await
+            {
+                eprintln!("[chat-unread] async local cache update failed: {error}");
+            }
+        });
+        Ok(())
     }
 }

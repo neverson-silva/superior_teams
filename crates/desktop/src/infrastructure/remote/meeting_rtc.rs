@@ -6,69 +6,57 @@
 //! Teams WebRTC adapter backed by `webrtc` and the platform media ports.
 
 mod h264;
+mod teams_turn;
+mod video_jitter;
+mod video_send_clock;
 pub use h264::H264Depacketizer;
+pub use teams_turn::resolve_relay_server;
 
 use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
     sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
+        Arc, RwLock as StdRwLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
-use rtc::{
-    media::Sample,
-    media_stream::MediaStreamTrack,
-    peer_connection::{
-        configuration::{
-            interceptor_registry::register_default_interceptors,
-            media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine},
-        },
-        sdp::RTCSessionDescription,
-        state::{RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState},
-    },
-    rtp_transceiver::{
-        RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
-        rtp_sender::{
-            RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-            RTCRtpHeaderExtensionCapability, RtpCodecKind,
-        },
-    },
-    statistics::report::RTCStatsReport,
-    stun::{
-        addr::AlternateServer,
-        attributes::{ATTR_ALTERNATE_SERVER, ATTR_FINGERPRINT, ATTR_NONCE, ATTR_REALM},
-        error_code::ErrorCodeAttribute,
-        fingerprint::FINGERPRINT,
-        message::{CLASS_ERROR_RESPONSE, Getter, Message as StunMessage, TransactionId},
-    },
-    turn::proto::{PROTO_UDP, allocate_request, reqtrans::RequestedTransport},
-};
-use tokio::sync::{RwLock, mpsc, watch};
+use rtc_interceptor::Slot;
+use rtc_media::Sample;
+use rtc_shared::marshal::{Marshal, MarshalSize};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc, watch};
 use uuid::Uuid;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     media_stream::{
+        MediaStreamTrack,
         track_local::{TrackLocal, static_sample::TrackLocalStaticSample},
         track_remote::{TrackRemote, TrackRemoteEvent},
     },
     peer_connection::{
-        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCStatsReportEntry, StatsSelector,
+        MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine, PeerConnection, PeerConnectionBuilder,
+        PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit,
+        RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy,
+        RTCPFeedback, RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent,
+        RTCPeerConnectionState, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+        RTCRtpEncodingParameters, RTCRtpHeaderExtensionCapability, RTCSessionDescription,
+        RTCStatsReport, RTCStatsReportEntry, Registry, RtpCodecKind, StatsSelector,
+        TYPE_RTCP_FB_CCM, TYPE_RTCP_FB_GOOG_REMB, TYPE_RTCP_FB_NACK, register_default_interceptors,
     },
-    rtp_transceiver::RTCRtpReceiverId,
+    rtp_transceiver::{RTCRtpReceiverId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit},
 };
 
 const GATHERING_TIMEOUT: Duration = Duration::from_secs(20);
+const PEER_EVENT_QUEUE_CAPACITY: usize = 64;
+const PEER_CONTROL_QUEUE_CAPACITY: usize = 64;
 const OPUS_PAYLOAD_TYPE: u8 = 111;
 // Teams answers the baseline H.264 video line with PT 107. The RTC sender
 // validates packets against the local payload mapping, so offer that same PT.
 const H264_PAYLOAD_TYPE: u8 = 107;
+const REMOTE_VIDEO_RTP_STALL_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_MS_SDP_SSRC: u32 = 4_294_967_040;
 
 /// Teams TURN grant. The TURN client performs the standard realm challenge
@@ -79,121 +67,6 @@ pub struct TurnGrant {
     pub password: String,
 }
 
-/// Resolve the commercial TURN front door's RFC 8656 `300 Try Alternate`
-/// before giving the server to the webrtc-rs driver. The driver's TURN client
-/// handles allocation/authentication/refresh; this probe sends no credentials.
-pub async fn resolve_relay_server(
-    mut server: SocketAddr,
-    generation: u64,
-    operation: &str,
-) -> io::Result<SocketAddr> {
-    let mut visited = std::collections::HashSet::new();
-    for hop in 0..4 {
-        if !visited.insert(server) {
-            return Err(io::Error::other("Teams TURN redirect loop"));
-        }
-        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-        socket.connect(server).await?;
-        let mut request = StunMessage::new();
-        request
-            .build(&[
-                Box::new(TransactionId::new()),
-                Box::new(allocate_request()),
-                Box::new(RequestedTransport {
-                    protocol: PROTO_UDP,
-                }),
-                Box::new(FINGERPRINT),
-            ])
-            .map_err(io::Error::other)?;
-        let mut buffer = [0_u8; 4096];
-        let mut answer = None;
-        for attempt in 0..3 {
-            socket.send(&request.raw).await?;
-            let received = tokio::time::timeout(
-                Duration::from_millis(500_u64 << attempt),
-                socket.recv(&mut buffer),
-            )
-            .await;
-            let size = match received {
-                Ok(result) => result?,
-                Err(_) => continue,
-            };
-            let mut response = StunMessage::new();
-            response.raw = buffer[..size].to_vec();
-            response.decode().map_err(io::Error::other)?;
-            if response.transaction_id != request.transaction_id {
-                continue;
-            }
-            if response.typ.method != request.typ.method
-                || response.typ.class != CLASS_ERROR_RESPONSE
-            {
-                return Err(io::Error::other("Unexpected Teams TURN discovery response"));
-            }
-            if response.get(ATTR_FINGERPRINT).is_ok() {
-                FINGERPRINT.check(&response).map_err(io::Error::other)?;
-            }
-            answer = Some(response);
-            break;
-        }
-        let response = answer.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::TimedOut, "Teams TURN discovery timed out")
-        })?;
-        let mut error = ErrorCodeAttribute::default();
-        error.get_from(&response).map_err(io::Error::other)?;
-        crate::startup_trace::meeting_event(
-            "meeting_turn_discovery",
-            generation,
-            operation,
-            &format!("hop={hop} status={}", error.code.0),
-        );
-        let realm = response.get(ATTR_REALM).map_err(io::Error::other)?;
-        if std::str::from_utf8(&realm)
-            .ok()
-            .map(|realm| realm.trim_matches('"'))
-            != Some("rtcmedia")
-        {
-            return Err(io::Error::other("Unexpected Teams TURN realm"));
-        }
-        match error.code.0 {
-            401 => {
-                response.get(ATTR_NONCE).map_err(io::Error::other)?;
-                return Ok(server);
-            }
-            300 => {
-                let mut alternate = AlternateServer::default();
-                alternate
-                    .get_from_as(&response, ATTR_ALTERNATE_SERVER)
-                    .map_err(io::Error::other)?;
-                let std::net::IpAddr::V4(ip) = alternate.ip else {
-                    return Err(io::Error::other(
-                        "Teams TURN redirect has an unsupported address family",
-                    ));
-                };
-                if alternate.port == 0
-                    || ip.is_unspecified()
-                    || ip.is_loopback()
-                    || ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_multicast()
-                    || ip.is_broadcast()
-                {
-                    return Err(io::Error::other(
-                        "Teams TURN redirect has an invalid relay address",
-                    ));
-                }
-                server = SocketAddr::new(alternate.ip, alternate.port);
-            }
-            _ => {
-                return Err(io::Error::other(format!(
-                    "Teams TURN discovery failed with code {}",
-                    error.code.0
-                )));
-            }
-        }
-    }
-    Err(io::Error::other("Teams TURN redirect limit exceeded"))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Codec {
     Opus,
@@ -202,7 +75,7 @@ pub enum Codec {
 
 impl Codec {
     fn parameters(self) -> (RtpCodecKind, RTCRtpCodecParameters) {
-        let (kind, payload_type, mime, clock_rate, channels, fmtp) = match self {
+        let (kind, payload_type, mime, clock_rate, channels, fmtp, rtcp_feedback) = match self {
             Self::Opus => (
                 RtpCodecKind::Audio,
                 OPUS_PAYLOAD_TYPE,
@@ -210,6 +83,7 @@ impl Codec {
                 48_000,
                 2,
                 "minptime=10",
+                Vec::new(),
             ),
             Self::H264 => (
                 RtpCodecKind::Video,
@@ -217,7 +91,25 @@ impl Codec {
                 MIME_TYPE_H264,
                 90_000,
                 0,
-                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028;max-fs=8160;max-mbps=244800",
+                vec![
+                    RTCPFeedback {
+                        typ: TYPE_RTCP_FB_NACK.to_owned(),
+                        parameter: String::new(),
+                    },
+                    RTCPFeedback {
+                        typ: TYPE_RTCP_FB_NACK.to_owned(),
+                        parameter: "pli".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: TYPE_RTCP_FB_CCM.to_owned(),
+                        parameter: "fir".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: TYPE_RTCP_FB_GOOG_REMB.to_owned(),
+                        parameter: String::new(),
+                    },
+                ],
             ),
         };
         (
@@ -228,7 +120,7 @@ impl Codec {
                     clock_rate,
                     channels,
                     sdp_fmtp_line: fmtp.into(),
-                    rtcp_feedback: Vec::new(),
+                    rtcp_feedback,
                 },
                 payload_type,
             },
@@ -238,16 +130,47 @@ impl Codec {
 
 /// Encoded local media track. The WebRTC library owns RTP packetization,
 /// sequencing, SRTP, and transport; callers provide codec access units.
+struct TextHeaderExtension(Bytes);
+
+impl MarshalSize for TextHeaderExtension {
+    fn marshal_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Marshal for TextHeaderExtension {
+    fn marshal_to(&self, buf: &mut [u8]) -> webrtc::error::Result<usize> {
+        if buf.len() < self.0.len() {
+            return Err(webrtc::error::Error::ErrBufferTooSmall);
+        }
+        buf[..self.0.len()].copy_from_slice(&self.0);
+        Ok(self.0.len())
+    }
+}
+
 #[derive(Clone)]
 pub struct OutboundTrack {
     track: Arc<TrackLocalStaticSample>,
     ssrc: u32,
     payload_type: Arc<AtomicU8>,
+    mid: Arc<StdRwLock<Option<String>>>,
+    rtp_stream_id: Option<Bytes>,
+    video_clock: Option<Arc<tokio::sync::Mutex<video_send_clock::VideoSendClock>>>,
 }
 
 impl OutboundTrack {
+    pub fn ssrc(&self) -> u32 {
+        self.ssrc
+    }
+
     pub fn set_payload_type(&self, payload_type: u8) {
         self.payload_type.store(payload_type, Ordering::Relaxed);
+    }
+
+    pub fn set_mid(&self, mid: String) {
+        if let Ok(mut slot) = self.mid.write() {
+            *slot = Some(mid);
+        }
     }
 
     pub async fn write_sample(
@@ -256,18 +179,64 @@ impl OutboundTrack {
         timestamp: Instant,
         duration: Duration,
     ) -> io::Result<()> {
+        // StaticSample advances RTP time from duration, not Sample.timestamp.
+        // Advance the video clock with an empty sample before this picture, then
+        // emit its payload with zero duration. Empty H.264 samples produce no RTP.
+        // This keeps capture gaps, overload drops and camera restarts on the
+        // same 90 kHz timeline without buffering a picture to learn its duration.
+        let mut video_clock = match &self.video_clock {
+            Some(clock) => Some(clock.lock().await),
+            None => None,
+        };
+        if let Some(clock) = video_clock.as_mut() {
+            let advance = clock.advance(timestamp);
+            if !advance.is_zero() {
+                let mut gap = Sample::new(timestamp);
+                gap.duration = advance;
+                self.track
+                    .write_sample(
+                        self.ssrc,
+                        self.payload_type.load(Ordering::Relaxed),
+                        &gap,
+                        &[],
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+        }
         let sample = Sample {
             data,
             timestamp,
-            duration,
+            duration: if video_clock.is_some() {
+                Duration::ZERO
+            } else {
+                duration
+            },
             ..Sample::new(timestamp)
         };
+        let mid_bytes = self.mid.read().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|mid| Bytes::from(mid.as_bytes().to_vec()))
+        });
+        let mut extensions = Vec::with_capacity(2);
+        if let Some(mid_bytes) = mid_bytes {
+            extensions.push(rtc_rtp::extension::HeaderExtension::Custom {
+                uri: std::borrow::Cow::Borrowed("urn:ietf:params:rtp-hdrext:sdes:mid"),
+                extension: Box::new(TextHeaderExtension(mid_bytes)),
+            });
+        }
+        if let Some(rtp_stream_id) = self.rtp_stream_id.as_ref() {
+            extensions.push(rtc_rtp::extension::HeaderExtension::Custom {
+                uri: std::borrow::Cow::Borrowed("urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"),
+                extension: Box::new(TextHeaderExtension(rtp_stream_id.clone())),
+            });
+        }
         self.track
             .write_sample(
                 self.ssrc,
                 self.payload_type.load(Ordering::Relaxed),
                 &sample,
-                &[],
+                &extensions,
             )
             .await
             .map_err(io::Error::other)
@@ -280,6 +249,7 @@ pub struct MediaPacket {
     pub timestamp: u32,
     pub marker: bool,
     pub source_id: u32,
+    pub contributing_sources: Vec<u32>,
     pub audio_level: Option<RemoteAudioLevel>,
     pub payload: Bytes,
 }
@@ -311,6 +281,14 @@ pub struct StreamQualitySnapshot {
     pub inbound: Vec<InboundStreamQuality>,
     /// Receiver reports describe how the meeting service receives this client.
     pub outbound: Vec<OutboundStreamQuality>,
+    /// Worst round-trip time reported by the remote receiver for an outbound
+    /// stream. Missing receiver reports remain unavailable instead of being
+    /// inferred from local timestamps.
+    pub round_trip_ms: Option<f32>,
+    /// Cumulative RTP byte counters, used by the call owner to calculate a
+    /// measured bitrate between consecutive snapshots.
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -348,6 +326,13 @@ pub enum Event {
         source_id: u32,
         timestamp: u32,
         annex_b: Bytes,
+        received_at: Instant,
+        #[cfg(feature = "dev-profiling")]
+        peer_event_queue_depth: usize,
+        frame_sequence: u64,
+        damage_generation: u64,
+        recovery: Arc<AtomicBool>,
+        recovery_notify: Arc<Notify>,
     },
     ChannelOpen(usize),
     ChannelClosed(usize),
@@ -367,9 +352,101 @@ enum PeerEvent {
 #[derive(Clone)]
 struct MeetingPeerHandler {
     events: mpsc::Sender<PeerEvent>,
+    control_overflow: watch::Sender<bool>,
     gathering_complete: watch::Sender<bool>,
     generation: u64,
     operation: String,
+}
+
+impl MeetingPeerHandler {
+    fn publish_control_event(&self, event: PeerEvent) {
+        // WebRTC invokes these callbacks on its driver. Waiting for the call loop
+        // to drain a queue could block the driver while that loop awaits WebRTC.
+        if matches!(
+            self.events.try_send(event),
+            Err(mpsc::error::TrySendError::Full(_))
+        ) {
+            self.control_overflow.send_replace(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_handler_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connection_events_precede_queued_media() {
+        let mut peer = RtcPeer::bind_relay(
+            "127.0.0.1:0".parse().unwrap(),
+            TurnGrant {
+                server: "127.0.0.1:9".parse().unwrap(),
+                username: "local-test".to_owned(),
+                password: "local-test".to_owned(),
+            },
+            0,
+            "control-priority-test",
+        )
+        .await
+        .unwrap();
+        // No offer or gathering: exercise the production queues with a real
+        // driver, without contacting the configured relay or using devices.
+        peer.events
+            .try_send(PeerEvent::Application(Event::ChannelClosed(7)))
+            .unwrap();
+        let (control, receiver) = mpsc::channel(1);
+        peer.control_receiver = receiver;
+        let handler = MeetingPeerHandler {
+            events: control,
+            control_overflow: watch::channel(false).0,
+            gathering_complete: watch::channel(false).0,
+            generation: 0,
+            operation: "test".to_owned(),
+        };
+        handler.publish_control_event(PeerEvent::Connection(ConnectionState::Failed));
+        assert!(matches!(
+            peer.next_event().await.unwrap(),
+            Event::Connection(ConnectionState::Failed)
+        ));
+        assert!(matches!(
+            peer.next_event().await.unwrap(),
+            Event::ChannelClosed(7)
+        ));
+        peer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_control_queue_overflow_without_waiting_for_a_consumer() {
+        let (events, mut receiver) = mpsc::channel(1);
+        let (control_overflow, overflow) = watch::channel(false);
+        let (gathering_complete, _) = watch::channel(false);
+        let handler = MeetingPeerHandler {
+            events,
+            control_overflow,
+            gathering_complete,
+            generation: 0,
+            operation: "test".to_owned(),
+        };
+        handler
+            .on_connection_state_change(RTCPeerConnectionState::Connecting)
+            .await;
+        assert!(!*overflow.borrow());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handler.on_connection_state_change(RTCPeerConnectionState::Connected),
+        )
+        .await
+        .expect("the callback must return even when its queue is full");
+        assert!(*overflow.borrow());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(PeerEvent::Connection(ConnectionState::Connecting))
+        ));
+        assert!(
+            *overflow.borrow(),
+            "draining the queue must not clear a dropped event"
+        );
+    }
 }
 
 #[async_trait::async_trait]
@@ -427,29 +504,98 @@ impl PeerConnectionEventHandler for MeetingPeerHandler {
             | RTCPeerConnectionState::Connecting => ConnectionState::Connecting,
             _ => ConnectionState::Connecting,
         };
-        let _ = self.events.send(PeerEvent::Connection(state)).await;
+        self.publish_control_event(PeerEvent::Connection(state));
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        let _ = self.events.send(PeerEvent::RemoteTrack(track)).await;
+        self.publish_control_event(PeerEvent::RemoteTrack(track));
     }
 
     async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
-        let _ = self.events.send(PeerEvent::DataChannel(channel)).await;
+        self.publish_control_event(PeerEvent::DataChannel(channel));
     }
 }
 
 pub struct RtcPeer {
+    video_expiry: broadcast::Sender<video_jitter::VideoExpiry>,
+    event_tasks: tokio::task::JoinSet<()>,
     peer: Arc<dyn PeerConnection>,
+    runtime: tokio::runtime::Handle,
+    transport_closed: bool,
     receiver_mids: Arc<RwLock<HashMap<RTCRtpReceiverId, String>>>,
+    remote_video_feedback: Arc<RwLock<HashMap<String, VideoFeedbackCapabilities>>>,
     events: mpsc::Sender<PeerEvent>,
     event_receiver: mpsc::Receiver<PeerEvent>,
+    control_receiver: mpsc::Receiver<PeerEvent>,
+    control_overflow: watch::Receiver<bool>,
     gathering_complete: watch::Receiver<bool>,
     channels: HashMap<usize, Arc<dyn DataChannel>>,
     next_channel_id: usize,
     audio_level_extension_id: Option<u8>,
     generation: u64,
     operation: String,
+    pending_remote_track: Option<Arc<dyn TrackRemote>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct VideoFeedbackCapabilities {
+    pli: bool,
+    fir: bool,
+}
+
+/// Read recovery feedback from the remote SDP, scoped to each H.264 media
+/// section. TrackRemote::codec() returns the registered codec parameters on
+/// this backend and can omit feedback negotiated in SDP, which would disable
+/// PLI/FIR recovery even when the peer explicitly offered it.
+fn remote_h264_feedback_by_mid(sdp: &str) -> HashMap<String, VideoFeedbackCapabilities> {
+    let Ok(description) = super::meeting_sdp::parse(sdp) else {
+        return HashMap::new();
+    };
+
+    description
+        .media
+        .into_iter()
+        .filter(|media| media.kind.eq_ignore_ascii_case("video"))
+        .filter_map(|media| {
+            let mid = media.mid()?.to_owned();
+            let h264_payloads = media
+                .values("rtpmap")
+                .filter_map(|value| value.split_once(' '))
+                .filter_map(|(payload, encoding)| {
+                    encoding
+                        .split('/')
+                        .next()
+                        .is_some_and(|codec| codec.eq_ignore_ascii_case("h264"))
+                        .then_some(payload)
+                })
+                .collect::<Vec<_>>();
+            if h264_payloads.is_empty() {
+                return None;
+            }
+
+            let mut capabilities = VideoFeedbackCapabilities::default();
+            for feedback in media.values("rtcp-fb") {
+                let mut fields = feedback.split_whitespace();
+                let Some(scope) = fields.next() else {
+                    continue;
+                };
+                let applies_to_h264 = scope == "*" || h264_payloads.contains(&scope);
+                if !applies_to_h264 {
+                    continue;
+                }
+                let (Some(kind), Some(parameter)) = (fields.next(), fields.next()) else {
+                    continue;
+                };
+                if kind.eq_ignore_ascii_case("nack") && parameter.eq_ignore_ascii_case("pli") {
+                    capabilities.pli = true;
+                } else if kind.eq_ignore_ascii_case("ccm") && parameter.eq_ignore_ascii_case("fir")
+                {
+                    capabilities.fir = true;
+                }
+            }
+            Some((mid, capabilities))
+        })
+        .collect()
 }
 
 /// Cloneable access to bounded, read-only peer statistics. The call event pump
@@ -475,7 +621,7 @@ fn rtp_jitter_ms(jitter_ticks: f64, kind: &str) -> Option<f32> {
 
 #[cfg(test)]
 mod quality_tests {
-    use super::rtp_jitter_ms;
+    use super::{VideoFeedbackCapabilities, remote_h264_feedback_by_mid, rtp_jitter_ms};
 
     #[test]
     fn converts_rtp_clock_ticks_to_milliseconds_per_codec() {
@@ -483,6 +629,45 @@ mod quality_tests {
         assert_eq!(rtp_jitter_ms(1_800.0, "video"), Some(20.0));
         assert_eq!(rtp_jitter_ms(f64::NAN, "audio"), None);
         assert_eq!(rtp_jitter_ms(10.0, "data"), None);
+    }
+
+    #[test]
+    fn scopes_keyframe_feedback_to_the_h264_media_section_and_payload() {
+        let sdp = concat!(
+            "v=0\r\n",
+            "o=- 1 1 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "t=0 0\r\n",
+            "m=audio 9 RTP/AVP 111\r\n",
+            "a=mid:0\r\n",
+            "a=rtcp-fb:* nack pli\r\n",
+            "m=video 9 RTP/AVP 107 109\r\n",
+            "a=mid:1\r\n",
+            "a=rtpmap:107 H264/90000\r\n",
+            "a=rtcp-fb:* nack pli\r\n",
+            "a=rtcp-fb:109 ccm fir\r\n",
+            "m=video 9 RTP/AVP 108\r\n",
+            "a=mid:2\r\n",
+            "a=rtpmap:108 H264/90000\r\n",
+            "a=rtcp-fb:108 ccm fir\r\n",
+        );
+
+        let feedback = remote_h264_feedback_by_mid(sdp);
+
+        assert_eq!(
+            feedback.get("1"),
+            Some(&VideoFeedbackCapabilities {
+                pli: true,
+                fir: false
+            })
+        );
+        assert_eq!(
+            feedback.get("2"),
+            Some(&VideoFeedbackCapabilities {
+                pli: false,
+                fir: true
+            })
+        );
     }
 }
 
@@ -500,9 +685,11 @@ impl RtcStatsHandle {
         if trace_transport {
             self.trace_stats_report(&report);
         }
+        let mut bytes_received = 0_u64;
         let inbound = report
             .inbound_rtp_streams()
             .map(|stream| {
+                bytes_received = bytes_received.saturating_add(stream.bytes_received);
                 let received = stream.received_rtp_stream_stats.packets_received as f64;
                 let lost = stream.received_rtp_stream_stats.packets_lost.max(0) as f64;
                 let expected = received + lost;
@@ -533,9 +720,14 @@ impl RtcStatsHandle {
                 }
             })
             .collect();
+        let mut bytes_sent = 0_u64;
         let outbound = report
             .iter()
             .filter_map(|entry| {
+                if let RTCStatsReportEntry::OutboundRtp(stream) = entry {
+                    bytes_sent = bytes_sent.saturating_add(stream.sent_rtp_stream_stats.bytes_sent);
+                    return None;
+                }
                 let RTCStatsReportEntry::RemoteInboundRtp(stream) = entry else {
                     return None;
                 };
@@ -555,7 +747,23 @@ impl RtcStatsHandle {
                 })
             })
             .collect();
-        Ok(StreamQualitySnapshot { inbound, outbound })
+        let round_trip_ms = report
+            .iter()
+            .filter_map(|entry| {
+                let RTCStatsReportEntry::RemoteInboundRtp(stream) = entry else {
+                    return None;
+                };
+                let milliseconds = stream.round_trip_time * 1000.0;
+                (milliseconds.is_finite() && milliseconds >= 0.0).then_some(milliseconds as f32)
+            })
+            .reduce(f32::max);
+        Ok(StreamQualitySnapshot {
+            inbound,
+            outbound,
+            round_trip_ms,
+            bytes_sent,
+            bytes_received,
+        })
     }
 
     /// Opt-in shape and packet counters; never log candidate addresses or ICE credentials.
@@ -599,9 +807,13 @@ impl RtcStatsHandle {
                 RTCStatsReportEntry::IceCandidatePair(pair) if pairs < 16 => {
                     pairs += 1;
                     format!(
-                        "phase=pair state={:?} nominated={} requests_sent={} requests_received={} responses_sent={} responses_received={}",
+                        "phase=pair state={:?} nominated={} current_rtt_ms={:.2} total_rtt_ms={:.2} available_in_bps={:.0} available_out_bps={:.0} requests_sent={} requests_received={} responses_sent={} responses_received={}",
                         pair.state,
                         pair.nominated,
+                        pair.current_round_trip_time * 1000.0,
+                        pair.total_round_trip_time * 1000.0,
+                        pair.available_incoming_bitrate,
+                        pair.available_outgoing_bitrate,
                         pair.requests_sent,
                         pair.requests_received,
                         pair.responses_sent,
@@ -609,11 +821,13 @@ impl RtcStatsHandle {
                     )
                 }
                 RTCStatsReportEntry::Transport(transport) => format!(
-                    "phase=transport ice={:?} ice_role={:?} dtls={:?} dtls_role={:?} packets_sent={} packets_received={} bytes_sent={} bytes_received={}",
+                    "phase=transport ice={:?} ice_role={:?} dtls={:?} dtls_role={:?} srtp={} dtls_cipher={} packets_sent={} packets_received={} bytes_sent={} bytes_received={}",
                     transport.ice_state,
                     transport.ice_role,
                     transport.dtls_state,
                     transport.dtls_role,
+                    transport.srtp_cipher,
+                    transport.dtls_cipher,
                     transport.packets_sent,
                     transport.packets_received,
                     transport.bytes_sent,
@@ -622,9 +836,8 @@ impl RtcStatsHandle {
                 RTCStatsReportEntry::InboundRtp(stream) => {
                     inbound_streams += 1;
                     let received = &stream.received_rtp_stream_stats;
-                    let jitter_seconds = received.jitter;
-                    let jitter_ms = (jitter_seconds.is_finite() && jitter_seconds >= 0.0)
-                        .then_some(jitter_seconds * 1000.0);
+                    let jitter_ms =
+                        rtp_jitter_ms(received.jitter, &received.rtp_stream_stats.kind.to_string());
                     format!(
                         "phase=inbound_rtp kind={} mid={} packets_received={} packets_lost={} bytes_received={} jitter_ms={:?} frames_received={} frames_decoded={} frames_rendered={} frames_dropped={} frame_width={} frame_height={} fps={:.1} decoder={}",
                         received.rtp_stream_stats.kind,
@@ -647,12 +860,17 @@ impl RtcStatsHandle {
                     outbound_streams += 1;
                     let sent = &stream.sent_rtp_stream_stats;
                     format!(
-                        "phase=outbound_rtp kind={} mid={} active={} packets_sent={} bytes_sent={} frames_encoded={} frames_sent={} fps={:.1} frame_width={} frame_height={} encoder={} quality_limit={:?}",
+                        "phase=outbound_rtp kind={} mid={} rid={} ssrc={} active={} packets_sent={} bytes_sent={} nack={} pli={} fir={} frames_encoded={} frames_sent={} fps={:.1} frame_width={} frame_height={} encoder={} quality_limit={:?}",
                         sent.rtp_stream_stats.kind,
                         stream.mid,
+                        stream.rid,
+                        sent.rtp_stream_stats.ssrc,
                         stream.active,
                         sent.packets_sent,
                         sent.bytes_sent,
+                        stream.nack_count,
+                        stream.pli_count,
+                        stream.fir_count,
                         stream.frames_encoded,
                         stream.frames_sent,
                         stream.frames_per_second,
@@ -753,9 +971,24 @@ impl RtcPeer {
                 Some(RTCRtpTransceiverDirection::Sendrecv),
             )
             .map_err(io::Error::other)?;
-        let registry =
-            register_default_interceptors(webrtc::peer_connection::Registry::new(), &mut media)
+        for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
+            media
+                .register_header_extension(
+                    RTCRtpHeaderExtensionCapability {
+                        uri: "urn:ietf:params:rtp-hdrext:sdes:mid".to_owned(),
+                    },
+                    kind,
+                    Some(RTCRtpTransceiverDirection::Sendrecv),
+                )
                 .map_err(io::Error::other)?;
+        }
+        let (video_expiry, _) = broadcast::channel(32);
+        let registry = register_default_interceptors(Registry::new(), &mut media)
+            .map_err(io::Error::other)?
+            .with(
+                Slot::JitterBuffer,
+                video_jitter::VideoJitter::new(video_expiry.clone()),
+            );
         let configuration = RTCConfigurationBuilder::new()
             .with_ice_servers(vec![RTCIceServer {
                 urls: vec![format!("turn:{}?transport=udp", grant.server)],
@@ -765,10 +998,13 @@ impl RtcPeer {
             }])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
             .build();
-        let (events, event_receiver) = mpsc::channel(64);
+        let (events, event_receiver) = mpsc::channel(PEER_EVENT_QUEUE_CAPACITY);
+        let (control_events, control_receiver) = mpsc::channel(PEER_CONTROL_QUEUE_CAPACITY);
+        let (control_overflow_sender, control_overflow) = watch::channel(false);
         let (gathering_sender, gathering_complete) = watch::channel(false);
         let handler = MeetingPeerHandler {
-            events: events.clone(),
+            events: control_events,
+            control_overflow: control_overflow_sender,
             gathering_complete: gathering_sender,
             generation,
             operation: operation.to_owned(),
@@ -785,16 +1021,24 @@ impl RtcPeer {
         let receiver_mids = Arc::new(RwLock::new(HashMap::new()));
 
         Ok(Self {
+            video_expiry,
+            event_tasks: tokio::task::JoinSet::new(),
             peer: Arc::new(peer),
+            runtime: tokio::runtime::Handle::current(),
+            transport_closed: false,
             receiver_mids,
+            remote_video_feedback: Arc::new(RwLock::new(HashMap::new())),
             events,
             event_receiver,
+            control_receiver,
+            control_overflow,
             gathering_complete,
             channels: HashMap::new(),
             next_channel_id: 0,
             audio_level_extension_id: None,
             generation,
             operation: operation.to_owned(),
+            pending_remote_track: None,
         })
     }
 
@@ -833,9 +1077,10 @@ impl RtcPeer {
         stream_id: &str,
         track_id: &str,
         codec: Codec,
+        rtp_stream_id: Option<&str>,
     ) -> io::Result<OutboundTrack> {
         let (kind, parameters) = codec.parameters();
-        let ssrc = (((Uuid::new_v4().as_u128() >> 96) % u128::from(MAX_MS_SDP_SSRC)) as u32)
+        let ssrc = (((Uuid::new_v4().as_u128() >> 96) % u128::from(MAX_MS_SDP_SSRC - 100)) as u32)
             .saturating_add(1);
         let track = MediaStreamTrack::new(
             stream_id.into(),
@@ -844,6 +1089,7 @@ impl RtcPeer {
             kind,
             vec![RTCRtpEncodingParameters {
                 rtp_coding_parameters: RTCRtpCodingParameters {
+                    rid: rtp_stream_id.unwrap_or_default().to_owned(),
                     ssrc: Some(ssrc),
                     ..Default::default()
                 },
@@ -855,13 +1101,26 @@ impl RtcPeer {
             Arc::new(TrackLocalStaticSample::new(Instant::now(), track).map_err(io::Error::other)?);
         let local_track: Arc<dyn TrackLocal> = track.clone();
         self.peer
-            .add_track(local_track)
+            .add_transceiver_from_track(
+                local_track,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendrecv,
+                    ..Default::default()
+                }),
+            )
             .await
             .map_err(io::Error::other)?;
         Ok(OutboundTrack {
             track,
             ssrc,
             payload_type: Arc::new(AtomicU8::new(parameters.payload_type)),
+            mid: Arc::new(StdRwLock::new(None)),
+            rtp_stream_id: rtp_stream_id.map(|id| Bytes::copy_from_slice(id.as_bytes())),
+            video_clock: (codec == Codec::H264).then(|| {
+                Arc::new(tokio::sync::Mutex::new(
+                    video_send_clock::VideoSendClock::default(),
+                ))
+            }),
         })
     }
 
@@ -926,14 +1185,188 @@ impl RtcPeer {
         Ok(sdp)
     }
 
+    /// Answer an incoming Teams offer on this same peer. Track objects are
+    /// reserved before applying the offer; receiving video remains available
+    /// when the user explicitly chooses an audio-only answer.
+    pub async fn create_incoming_answer(&self, sdp: String, camera: bool) -> io::Result<String> {
+        self.trace_sdp("remote_offer", &sdp);
+        let parsed_sdp = super::meeting_sdp::parse(&sdp).map_err(io::Error::other)?;
+        let video_mids = parsed_sdp
+            .media
+            .iter()
+            .filter(|line| line.kind == "video")
+            .filter_map(|line| line.mid().map(str::to_owned))
+            .collect::<Vec<_>>();
+        *self.remote_video_feedback.write().await = remote_h264_feedback_by_mid(&sdp);
+        self.peer
+            .set_remote_description(RTCSessionDescription::offer(sdp).map_err(io::Error::other)?)
+            .await
+            .map_err(io::Error::other)?;
+        let mut first_video = true;
+        for transceiver in self.peer.get_transceivers().await {
+            if transceiver
+                .mid()
+                .await
+                .map_err(io::Error::other)?
+                .is_some_and(|mid| video_mids.contains(&mid))
+            {
+                if first_video {
+                    if !camera {
+                        transceiver
+                            .set_direction(RTCRtpTransceiverDirection::Recvonly)
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    first_video = false;
+                }
+            }
+        }
+        let answer = self
+            .peer
+            .create_answer(None)
+            .await
+            .map_err(io::Error::other)?;
+        self.peer
+            .set_local_description(answer)
+            .await
+            .map_err(io::Error::other)?;
+        let mut complete = self.gathering_complete.clone();
+        tokio::time::timeout(GATHERING_TIMEOUT, async move {
+            while !*complete.borrow() {
+                complete.changed().await.map_err(io::Error::other)?;
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "Incoming ICE gathering timed out")
+        })??;
+        self.refresh_receiver_mids().await;
+        self.peer
+            .local_description()
+            .await
+            .map(|description| description.sdp)
+            .ok_or_else(|| io::Error::other("Missing incoming answer"))
+    }
+
+    pub async fn track_mid(&self, track: &OutboundTrack) -> Option<String> {
+        let target_ssrc = track.ssrc();
+        for transceiver in self.peer.get_transceivers().await {
+            let Ok(Some(mid)) = transceiver.mid().await else {
+                continue;
+            };
+            let Ok(Some(sender)) = transceiver.sender().await else {
+                continue;
+            };
+            let Ok(parameters) = sender.get_parameters().await else {
+                continue;
+            };
+            if parameters
+                .encodings
+                .iter()
+                .any(|encoding| encoding.rtp_coding_parameters.ssrc == Some(target_ssrc))
+            {
+                return Some(mid);
+            }
+        }
+        None
+    }
+
+    pub async fn sender_codec_payload_type(&self, mid: &str, codec: &str) -> Option<u8> {
+        for transceiver in self.peer.get_transceivers().await {
+            let Ok(Some(transceiver_mid)) = transceiver.mid().await else {
+                continue;
+            };
+            if transceiver_mid != mid {
+                continue;
+            }
+            let Ok(Some(sender)) = transceiver.sender().await else {
+                continue;
+            };
+            let Ok(parameters) = sender.get_parameters().await else {
+                continue;
+            };
+            return parameters.rtp_parameters.codecs.iter().find_map(|entry| {
+                let name = entry.rtp_codec.mime_type.split('/').nth(1)?;
+                name.eq_ignore_ascii_case(codec)
+                    .then_some(entry.payload_type)
+            });
+        }
+        None
+    }
+
+    async fn trace_transceivers(&self) {
+        if !crate::startup_trace::meeting_enabled() {
+            return;
+        }
+        for transceiver in self.peer.get_transceivers().await {
+            let mid = transceiver
+                .mid()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "-".to_owned());
+            let direction = transceiver
+                .direction()
+                .await
+                .map_or_else(|_| "err".to_owned(), |d| format!("{d:?}"));
+            let current_direction = transceiver
+                .current_direction()
+                .await
+                .map_or_else(|_| "err".to_owned(), |d| format!("{d:?}"));
+            let sender_summary = match transceiver.sender().await {
+                Ok(Some(sender)) => match sender.get_parameters().await {
+                    Ok(params) => {
+                        let codecs = params
+                            .rtp_parameters
+                            .codecs
+                            .iter()
+                            .map(|c| format!("{}:{}", c.rtp_codec.mime_type, c.payload_type))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let ssrcs = params
+                            .encodings
+                            .iter()
+                            .filter_map(|e| e.rtp_coding_parameters.ssrc)
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let exts = params
+                            .rtp_parameters
+                            .header_extensions
+                            .iter()
+                            .map(|e| format!("{}:{}", e.id, e.uri))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("codecs=[{codecs}] ssrcs=[{ssrcs}] exts=[{exts}]")
+                    }
+                    Err(error) => format!("params_err={error}"),
+                },
+                Ok(None) => "sender=none".to_owned(),
+                Err(error) => format!("sender_err={error}"),
+            };
+            crate::startup_trace::meeting_event(
+                "meeting_rtc_transceiver",
+                self.generation,
+                &self.operation,
+                &format!(
+                    "mid={mid} dir={direction} current_dir={current_direction} {sender_summary}"
+                ),
+            );
+        }
+    }
+
     pub async fn set_remote_answer(&self, sdp: String) -> io::Result<()> {
         self.trace_sdp("remote_answer", &sdp);
+        let remote_video_feedback = remote_h264_feedback_by_mid(&sdp);
         let answer = RTCSessionDescription::answer(sdp).map_err(io::Error::other)?;
         self.peer
             .set_remote_description(answer)
             .await
             .map_err(io::Error::other)?;
+        *self.remote_video_feedback.write().await = remote_video_feedback;
         self.refresh_receiver_mids().await;
+        self.trace_transceivers().await;
         Ok(())
     }
 
@@ -944,7 +1377,7 @@ impl RtcPeer {
         line: Option<u16>,
     ) -> io::Result<()> {
         self.peer
-            .add_ice_candidate(rtc::peer_connection::transport::RTCIceCandidateInit {
+            .add_ice_candidate(RTCIceCandidateInit {
                 candidate,
                 sdp_mid: mid,
                 sdp_mline_index: line,
@@ -963,7 +1396,8 @@ impl RtcPeer {
         let id = self.next_channel_id;
         self.next_channel_id = self.next_channel_id.wrapping_add(1);
         self.channels.insert(id, channel.clone());
-        spawn_data_channel(id, channel, self.events.clone());
+        self.event_tasks
+            .spawn(read_data_channel(id, channel, self.events.clone()));
         Ok(id)
     }
 
@@ -981,10 +1415,54 @@ impl RtcPeer {
     /// Receive the next peer, media, or data-channel event from the background driver.
     pub async fn next_event(&mut self) -> io::Result<Event> {
         loop {
-            match self.event_receiver.recv().await {
+            if *self.control_overflow.borrow() {
+                return Err(io::Error::other("WebRTC control event queue overflowed"));
+            }
+            let event = if let Some(track) = self.pending_remote_track.clone() {
+                Some(PeerEvent::RemoteTrack(track))
+            } else {
+                tokio::select! {
+                    // Connection failure and track lifecycle must remain responsive
+                    // while the bounded media queue is continuously ready.
+                    biased;
+                    overflow = self.control_overflow.wait_for(|overflow| *overflow) => {
+                        return match overflow {
+                            Ok(_) => Err(io::Error::other("WebRTC control event queue overflowed")),
+                            Err(_) => Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "WebRTC control event stream closed",
+                            )),
+                        };
+                    }
+                    event = self.control_receiver.recv() => event,
+                    result = self.event_tasks.join_next(), if !self.event_tasks.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            return Err(io::Error::other(error));
+                        }
+                        continue;
+                    }
+                    event = self.event_receiver.recv() => event,
+                }
+            };
+            match event {
                 Some(PeerEvent::Connection(state)) => return Ok(Event::Connection(state)),
-                Some(PeerEvent::Application(event)) => return Ok(event),
+                Some(PeerEvent::Application(event)) => {
+                    #[cfg(feature = "dev-profiling")]
+                    let mut event = event;
+                    #[cfg(feature = "dev-profiling")]
+                    if let Event::VideoAccessUnit {
+                        peer_event_queue_depth,
+                        ..
+                    } = &mut event
+                    {
+                        *peer_event_queue_depth = self.event_receiver.len();
+                    }
+                    return Ok(event);
+                }
                 Some(PeerEvent::RemoteTrack(track)) => {
+                    // Keep ownership across awaits: the call loop polls this future in a
+                    // select!, and cancellation must not lose an already dequeued track.
+                    self.pending_remote_track = Some(track.clone());
                     // The WebRTC driver attaches its receiver to the transceiver
                     // immediately before emitting on_track. Refresh here as the
                     // earlier SDP-time snapshot may have been taken before that
@@ -995,7 +1473,10 @@ impl RtcPeer {
                     let codec = match track.kind().await {
                         RtpCodecKind::Audio => Codec::Opus,
                         RtpCodecKind::Video => Codec::H264,
-                        _ => continue,
+                        _ => {
+                            self.pending_remote_track = None;
+                            continue;
+                        }
                     };
                     let screen_share = is_screen_share_track(&stream_id, &track_id);
                     crate::startup_trace::meeting_event(
@@ -1007,21 +1488,25 @@ impl RtcPeer {
                             crate::startup_trace::short_hash(&track_id)
                         ),
                     );
-                    spawn_remote_track(
+                    self.pending_remote_track = None;
+                    self.event_tasks.spawn(read_remote_track(
                         track,
                         track_id.clone(),
                         codec,
                         screen_share,
                         self.audio_level_extension_id,
                         self.receiver_mids.clone(),
+                        self.remote_video_feedback.clone(),
+                        self.video_expiry.subscribe(),
                         self.generation,
                         self.operation.clone(),
                         self.events.clone(),
-                    );
+                    ));
                 }
                 Some(PeerEvent::DataChannel(channel)) => {
                     let id = channel.id();
-                    spawn_data_channel(id, channel, self.events.clone());
+                    self.event_tasks
+                        .spawn(read_data_channel(id, channel, self.events.clone()));
                 }
                 None => {
                     return Err(io::Error::new(
@@ -1034,8 +1519,31 @@ impl RtcPeer {
     }
 
     /// Close the peer connection and release its ICE/TURN allocations.
-    pub async fn close(self) -> io::Result<()> {
-        self.peer.close().await.map_err(io::Error::other)
+    pub async fn close(mut self) -> io::Result<()> {
+        self.control_receiver.close();
+        self.event_receiver.close();
+        self.event_tasks.abort_all();
+        let result = self.peer.close().await.map_err(io::Error::other);
+        self.transport_closed = result.is_ok();
+        self.event_tasks.shutdown().await;
+        result
+    }
+}
+
+impl Drop for RtcPeer {
+    fn drop(&mut self) {
+        if self.transport_closed {
+            return;
+        }
+        self.control_receiver.close();
+        self.event_receiver.close();
+        self.event_tasks.abort_all();
+        // When the call future is cancelled, WebRTC's default driver still
+        // needs an explicit close. Dispatch cleanup on the runtime that owns it.
+        let peer = self.peer.clone();
+        self.runtime.spawn(async move {
+            let _ = peer.close().await;
+        });
     }
 }
 
@@ -1046,141 +1554,494 @@ fn is_screen_share_track(stream_id: &str, track_id: &str) -> bool {
         || track_id.eq_ignore_ascii_case("applicationsharing-video")
 }
 
-fn spawn_data_channel(id: usize, channel: Arc<dyn DataChannel>, events: mpsc::Sender<PeerEvent>) {
-    tokio::spawn(async move {
-        while let Some(event) = channel.poll().await {
-            let event = match event {
-                DataChannelEvent::OnOpen => Some(Event::ChannelOpen(id)),
-                DataChannelEvent::OnMessage(message) => Some(Event::ChannelData {
-                    id,
-                    payload: message.data.freeze(),
-                }),
-                DataChannelEvent::OnClose => {
-                    let _ = events
-                        .send(PeerEvent::Application(Event::ChannelClosed(id)))
-                        .await;
-                    break;
-                }
-                _ => None,
-            };
-            if let Some(event) = event
-                && events.send(PeerEvent::Application(event)).await.is_err()
-            {
+async fn read_data_channel(
+    id: usize,
+    channel: Arc<dyn DataChannel>,
+    events: mpsc::Sender<PeerEvent>,
+) {
+    while let Some(event) = channel.poll().await {
+        let event = match event {
+            DataChannelEvent::OnOpen => Some(Event::ChannelOpen(id)),
+            DataChannelEvent::OnMessage(message) => Some(Event::ChannelData {
+                id,
+                payload: message.data.freeze(),
+            }),
+            DataChannelEvent::OnClose => {
+                let _ = events
+                    .send(PeerEvent::Application(Event::ChannelClosed(id)))
+                    .await;
                 break;
             }
+            _ => None,
+        };
+        if let Some(event) = event
+            && events.send(PeerEvent::Application(event)).await.is_err()
+        {
+            break;
         }
-    });
+    }
 }
 
-fn spawn_remote_track(
+async fn read_remote_track(
     track: Arc<dyn TrackRemote>,
     track_id: String,
     codec: Codec,
     screen_share: bool,
     audio_level_extension_id: Option<u8>,
     receiver_mids: Arc<RwLock<HashMap<RTCRtpReceiverId, String>>>,
+    remote_video_feedback: Arc<RwLock<HashMap<String, VideoFeedbackCapabilities>>>,
+    mut video_expiry: broadcast::Receiver<video_jitter::VideoExpiry>,
     generation: u64,
     operation: String,
     events: mpsc::Sender<PeerEvent>,
 ) {
-    tokio::spawn(async move {
-        let mut depacketizer = H264Depacketizer::default();
-        let mut traced_first_video_access_unit = false;
-        let mut mid = None;
-        while let Some(event) = track.poll().await {
-            match event {
-                TrackRemoteEvent::OnOpen(info) => {
-                    mid = receiver_mids.read().await.get(&info.receiver_id).cloned();
+    let mut depacketizer = H264Depacketizer::default();
+    let mut traced_first_video_access_unit = false;
+    let mut mid = None;
+    let recovery = Arc::new(AtomicBool::new(true));
+    let recovery_notify = Arc::new(Notify::new());
+    let mut frame_sequence = 0_u64;
+    let mut last_source: Option<u32> = None;
+    let mut pli_supported = false;
+    let mut fir_supported = false;
+    let mut fir_sequence_number = 0_u8;
+    let mut last_recovery_request_at = None;
+    let mut recovery_request_interval = Duration::from_secs(1);
+    let mut last_rtp_packet_at = None;
+    let mut last_access_unit_at = None;
+    let mut video_stall_started_at = None;
+    let mut received_rtp_packets = 0_u64;
+    let mut received_access_units = 0_u64;
+    let track_close_reason;
+    let mut peer_queue_drops = 0_u64;
+    let mut last_peer_queue_report_at = Instant::now();
+    let mut feedback_task = tokio::task::JoinSet::new();
+    let mut expiry_observed_at = None;
+    let mut recovery_tick = tokio::time::interval(Duration::from_secs(1));
+    recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let (track_event_ready, event) = tokio::select! {
+            event = track.poll() => (true, event),
+            expiry = video_expiry.recv(), if codec == Codec::H264 => {
+                match expiry {
+                    Ok(expiry) if last_source == Some(expiry.ssrc) => {
+                        if !recovery.swap(true, Ordering::AcqRel) {
+                            recovery_request_interval = Duration::from_secs(1);
+                            expiry_observed_at = None;
+                        }
+                        expiry_observed_at.get_or_insert(expiry.observed_at);
+                        (false, None)
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        track_close_reason = "video_expiry_channel_closed";
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            _ = feedback_task.join_next(), if !feedback_task.is_empty() => (false, None),
+            _ = recovery_notify.notified(), if codec == Codec::H264 => (false, None),
+            _ = recovery_tick.tick(), if codec == Codec::H264 => (false, None),
+        };
+        if !track_event_ready {
+            let now = Instant::now();
+            if codec == Codec::H264
+                && video_stall_started_at.is_none()
+                && last_rtp_packet_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= REMOTE_VIDEO_RTP_STALL_TIMEOUT
+                })
+            {
+                let last_packet = last_rtp_packet_at.expect("checked above");
+                video_stall_started_at = Some(last_packet + REMOTE_VIDEO_RTP_STALL_TIMEOUT);
+                recovery.store(true, Ordering::Release);
+                if crate::startup_trace::meeting_enabled() {
                     crate::startup_trace::meeting_event(
-                        "meeting_remote_track_mid_resolution",
+                        "meeting_remote_video_stall",
                         generation,
                         &operation,
                         &format!(
-                            "codec={codec:?} receiver_id={:?} mid={}",
-                            info.receiver_id,
-                            mid.as_deref().unwrap_or("unknown")
+                            "mid={} track_hash={} source_hash={} silence_ms={} last_access_unit_age_ms={} packets={} access_units={} action=request_keyframe",
+                            mid.as_deref().unwrap_or("unknown"),
+                            crate::startup_trace::short_hash(&track_id),
+                            last_source.map_or_else(
+                                || "unknown".to_owned(),
+                                |source| crate::startup_trace::short_hash(&source.to_string())
+                            ),
+                            now.saturating_duration_since(last_packet).as_millis(),
+                            last_access_unit_at.map_or_else(
+                                || "none".to_owned(),
+                                |last| now.saturating_duration_since(last).as_millis().to_string()
+                            ),
+                            received_rtp_packets,
+                            received_access_units,
                         ),
                     );
-                    if events
-                        .send(PeerEvent::Application(Event::TrackOpened {
-                            track_id: track_id.clone(),
-                            codec,
-                            screen_share,
-                            mid: mid.clone(),
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
                 }
-                TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::H264 => {
-                    let sequence = packet.header.sequence_number;
-                    let timestamp = packet.header.timestamp;
-                    let marker = packet.header.marker;
-                    let source_id = packet.header.ssrc;
-                    let Some(annex_b) =
-                        depacketizer.push(sequence, timestamp, marker, &packet.payload)
-                    else {
-                        continue;
-                    };
-                    if !traced_first_video_access_unit {
-                        traced_first_video_access_unit = true;
+            }
+            let request_rate_limited = last_recovery_request_at.is_some_and(|last| {
+                now.saturating_duration_since(last) < recovery_request_interval
+            });
+            if recovery.load(Ordering::Acquire)
+                && (pli_supported || fir_supported)
+                && !request_rate_limited
+                && feedback_task.is_empty()
+                && let Some(media_ssrc) = last_source
+            {
+                let (request_name, request): (&str, Box<dyn rtc_rtcp::Packet>) = if pli_supported {
+                    (
+                            "pli",
+                            Box::new(
+                                rtc_rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc,
+                                },
+                            ),
+                        )
+                } else {
+                    fir_sequence_number = fir_sequence_number.wrapping_add(1);
+                    (
+                        "fir",
+                        Box::new(
+                            rtc_rtcp::payload_feedbacks::full_intra_request::FullIntraRequest {
+                                sender_ssrc: 0,
+                                media_ssrc,
+                                fir: vec![
+                                    rtc_rtcp::payload_feedbacks::full_intra_request::FirEntry {
+                                        ssrc: media_ssrc,
+                                        sequence_number: fir_sequence_number,
+                                    },
+                                ],
+                            },
+                        ),
+                    )
+                };
+                last_recovery_request_at = Some(now);
+                let expiry_observed_at = expiry_observed_at.take();
+                let feedback_track = track.clone();
+                let feedback_operation = operation.clone();
+                let feedback_mid = mid.clone();
+                // A pending RTCP write must not hold up this track's RTP reads.
+                // The reader owns at most one feedback task and aborts it on exit.
+                feedback_task.spawn(async move {
+                    let request_started = Instant::now();
+                    let result = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        feedback_track.write_rtcp(vec![request]),
+                    )
+                    .await;
+                    crate::startup_trace::meeting_event(
+                        "meeting_video_recovery",
+                        generation,
+                        &feedback_operation,
+                        &format!(
+                            "mid={} source_hash={} request={request_name} outcome={} expiry_to_request_us={:?}",
+                            feedback_mid.as_deref().unwrap_or("unknown"),
+                            crate::startup_trace::short_hash(&media_ssrc.to_string()),
+                            if matches!(result, Ok(Ok(()))) {
+                                "sent"
+                            } else {
+                                "failed"
+                            },
+                            expiry_observed_at
+                                .map(|expiry| now.saturating_duration_since(expiry).as_micros()),
+                        ),
+                    );
+                });
+                recovery_request_interval = recovery_request_interval
+                    .saturating_mul(2)
+                    .min(Duration::from_secs(4));
+            }
+            if !recovery.load(Ordering::Acquire) {
+                recovery_request_interval = Duration::from_secs(1);
+                expiry_observed_at = None;
+            }
+            continue;
+        }
+        let Some(event) = event else {
+            track_close_reason = "track_poll_ended";
+            break;
+        };
+        match event {
+            TrackRemoteEvent::OnOpen(info) => {
+                mid = receiver_mids.read().await.get(&info.receiver_id).cloned();
+                crate::startup_trace::meeting_event(
+                    "meeting_remote_track_mid_resolution",
+                    generation,
+                    &operation,
+                    &format!(
+                        "codec={codec:?} receiver_id={:?} mid={}",
+                        info.receiver_id,
+                        mid.as_deref().unwrap_or("unknown")
+                    ),
+                );
+                if events
+                    .send(PeerEvent::Application(Event::TrackOpened {
+                        track_id: track_id.clone(),
+                        codec,
+                        screen_share,
+                        mid: mid.clone(),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    track_close_reason = "application_event_channel_closed";
+                    break;
+                }
+            }
+            TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::H264 => {
+                let packet_received_at = Instant::now();
+                received_rtp_packets = received_rtp_packets.saturating_add(1);
+                if let Some(last_packet) = last_rtp_packet_at
+                    && packet_received_at.saturating_duration_since(last_packet)
+                        >= REMOTE_VIDEO_RTP_STALL_TIMEOUT
+                {
+                    let silence = packet_received_at.saturating_duration_since(last_packet);
+                    // Silence alone does not imply lost H.264 references.
+                    // Keep ordering state: push() validates sequence gaps,
+                    // incomplete pictures and malformed fragments below.
+                    // SSRC changes retain their explicit reset path.
+                    recovery.store(true, Ordering::Release);
+                    recovery_notify.notify_one();
+                    if crate::startup_trace::meeting_enabled() {
                         crate::startup_trace::meeting_event(
-                            "meeting_remote_video_access_unit",
+                            "meeting_remote_video_resumed",
                             generation,
                             &operation,
                             &format!(
-                                "screen_share={screen_share} mid={} track_hash={} source_hash={} bytes={}",
+                                "mid={} track_hash={} source_hash={} silence_ms={} packets={} access_units={} action=validate_rtp_continuity",
                                 mid.as_deref().unwrap_or("unknown"),
                                 crate::startup_trace::short_hash(&track_id),
-                                crate::startup_trace::short_hash(&source_id.to_string()),
-                                annex_b.len()
+                                last_source.map_or_else(
+                                    || "unknown".to_owned(),
+                                    |source| crate::startup_trace::short_hash(&source.to_string())
+                                ),
+                                silence.as_millis(),
+                                received_rtp_packets,
+                                received_access_units,
                             ),
                         );
                     }
-                    let event = Event::VideoAccessUnit {
-                        track_id: track_id.clone(),
-                        mid: mid.clone(),
-                        screen_share,
-                        source_id,
-                        timestamp,
-                        annex_b,
+                    video_stall_started_at = None;
+                }
+                last_rtp_packet_at = Some(packet_received_at);
+                let sequence = packet.header.sequence_number;
+                let timestamp = packet.header.timestamp;
+                let marker = packet.header.marker;
+                let source_id = packet.header.ssrc;
+                if last_source != Some(source_id) {
+                    expiry_observed_at = None;
+                    let previous_generation = depacketizer.discontinuities;
+                    depacketizer = H264Depacketizer::default();
+                    depacketizer.discontinuities = previous_generation.saturating_add(1);
+                    recovery.store(true, Ordering::Release);
+                    recovery_notify.notify_one();
+                    last_source = Some(source_id);
+                    let sdp_feedback = {
+                        let feedback_by_mid = remote_video_feedback.read().await;
+                        mid.as_ref()
+                            .and_then(|mid| feedback_by_mid.get(mid))
+                            .copied()
                     };
-                    if events.send(PeerEvent::Application(event)).await.is_err() {
+                    let (feedback, feedback_source, codec_resolved) =
+                        if let Some(capabilities) = sdp_feedback {
+                            pli_supported = capabilities.pli;
+                            fir_supported = capabilities.fir;
+                            let mut feedback = Vec::new();
+                            if capabilities.pli {
+                                feedback.push("nack:pli".to_owned());
+                            }
+                            if capabilities.fir {
+                                feedback.push("ccm:fir".to_owned());
+                            }
+                            (feedback, "remote_sdp", true)
+                        } else {
+                            let negotiated_codec = track.codec(source_id).await;
+                            let feedback = negotiated_codec
+                                .as_ref()
+                                .map(|codec| {
+                                    codec
+                                        .rtcp_feedback
+                                        .iter()
+                                        .map(|feedback| {
+                                            format!("{}:{}", feedback.typ, feedback.parameter)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            pli_supported = feedback.iter().any(|feedback| feedback == "nack:pli");
+                            fir_supported = feedback.iter().any(|feedback| feedback == "ccm:fir");
+                            (feedback, "track_codec_fallback", negotiated_codec.is_some())
+                        };
+                    crate::startup_trace::meeting_event(
+                        "meeting_video_feedback_capabilities",
+                        generation,
+                        &operation,
+                        &format!(
+                            "mid={} codec_resolved={} feedback_source={feedback_source} pli_supported={} fir_supported={} feedback={feedback:?}",
+                            mid.as_deref().unwrap_or("unknown"),
+                            codec_resolved,
+                            pli_supported,
+                            fir_supported,
+                        ),
+                    );
+                }
+                let previous_damage = depacketizer.discontinuities;
+                let assembled = depacketizer.push(sequence, timestamp, marker, &packet.payload);
+                if previous_damage != depacketizer.discontinuities {
+                    recovery.store(true, Ordering::Release);
+                    recovery_notify.notify_one();
+                    #[cfg(feature = "dev-profiling")]
+                    if let Some(discontinuity) = depacketizer.take_discontinuity() {
+                        crate::startup_trace::meeting_event(
+                            "meeting_h264_access_unit_discontinuity",
+                            generation,
+                            &operation,
+                            &format!(
+                                "mid={} track_hash={} source_hash={} reason={} expected_sequence={:?} received_sequence={} missing_packets={} rtp_timestamp={} marker={}",
+                                mid.as_deref().unwrap_or("unknown"),
+                                crate::startup_trace::short_hash(&track_id),
+                                crate::startup_trace::short_hash(&source_id.to_string()),
+                                discontinuity.reason,
+                                discontinuity.expected_sequence,
+                                discontinuity.received_sequence,
+                                discontinuity.missing_packets,
+                                discontinuity.timestamp,
+                                discontinuity.marker,
+                            ),
+                        );
+                    }
+                }
+                let Some(annex_b) = assembled else {
+                    continue;
+                };
+                received_access_units = received_access_units.saturating_add(1);
+                last_access_unit_at = Some(packet_received_at);
+                if !traced_first_video_access_unit {
+                    traced_first_video_access_unit = true;
+                    crate::startup_trace::meeting_event(
+                        "meeting_remote_video_access_unit",
+                        generation,
+                        &operation,
+                        &format!(
+                            "screen_share={screen_share} mid={} track_hash={} source_hash={} bytes={}",
+                            mid.as_deref().unwrap_or("unknown"),
+                            crate::startup_trace::short_hash(&track_id),
+                            crate::startup_trace::short_hash(&source_id.to_string()),
+                            annex_b.len()
+                        ),
+                    );
+                }
+                frame_sequence = frame_sequence.saturating_add(1);
+                let received_at = Instant::now();
+                let event = Event::VideoAccessUnit {
+                    track_id: track_id.clone(),
+                    mid: mid.clone(),
+                    screen_share,
+                    source_id,
+                    timestamp,
+                    annex_b,
+                    received_at,
+                    #[cfg(feature = "dev-profiling")]
+                    peer_event_queue_depth: 0,
+                    frame_sequence,
+                    damage_generation: depacketizer.discontinuities,
+                    recovery: recovery.clone(),
+                    recovery_notify: recovery_notify.clone(),
+                };
+                match events.try_send(PeerEvent::Application(event)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Do not stall RTP reads behind the shared application
+                        // event queue. This AU is reference-dependent; signal
+                        // recovery and let the next sequence gap move the
+                        // decoder to a fresh IDR.
+                        recovery.store(true, Ordering::Release);
+                        recovery_notify.notify_one();
+                        peer_queue_drops = peer_queue_drops.saturating_add(1);
+                        if last_peer_queue_report_at.elapsed() >= Duration::from_secs(5) {
+                            crate::startup_trace::meeting_event(
+                                "meeting_video_ingress_queue",
+                                generation,
+                                &operation,
+                                &format!(
+                                    "track_hash={} outcome=full dropped_access_units={} window_ms={}",
+                                    crate::startup_trace::short_hash(&track_id),
+                                    peer_queue_drops,
+                                    last_peer_queue_report_at.elapsed().as_millis(),
+                                ),
+                            );
+                            peer_queue_drops = 0;
+                            last_peer_queue_report_at = Instant::now();
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        track_close_reason = "application_event_channel_closed";
                         break;
                     }
                 }
-                TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::Opus => {
-                    let source_id = packet.header.ssrc;
-                    let audio_level = audio_level_extension_id
-                        .and_then(|extension_id| packet.header.get_extension(extension_id))
-                        .and_then(|payload| payload.first().copied())
-                        .map(|value| RemoteAudioLevel {
-                            level: value & 0x7f,
-                            voice: value & 0x80 != 0,
-                        });
-                    let event = Event::Media {
-                        track_id: track_id.clone(),
-                        packet: MediaPacket {
-                            sequence: packet.header.sequence_number,
-                            timestamp: packet.header.timestamp,
-                            marker: packet.header.marker,
-                            source_id,
-                            audio_level,
-                            payload: packet.payload,
-                        },
-                    };
-                    if events.send(PeerEvent::Application(event)).await.is_err() {
-                        break;
-                    }
-                }
-                TrackRemoteEvent::OnEnded => break,
-                _ => {}
             }
+            TrackRemoteEvent::OnRtpPacket(packet) if codec == Codec::Opus => {
+                let source_id = packet.header.ssrc;
+                let audio_level = audio_level_extension_id
+                    .and_then(|extension_id| packet.header.get_extension(extension_id))
+                    .and_then(|payload| payload.first().copied())
+                    .map(|value| RemoteAudioLevel {
+                        level: value & 0x7f,
+                        voice: value & 0x80 != 0,
+                    });
+                let event = Event::Media {
+                    track_id: track_id.clone(),
+                    packet: MediaPacket {
+                        sequence: packet.header.sequence_number,
+                        timestamp: packet.header.timestamp,
+                        marker: packet.header.marker,
+                        source_id,
+                        contributing_sources: packet.header.csrc.clone(),
+                        audio_level,
+                        payload: packet.payload,
+                    },
+                };
+                if events.send(PeerEvent::Application(event)).await.is_err() {
+                    track_close_reason = "application_event_channel_closed";
+                    break;
+                }
+            }
+            TrackRemoteEvent::OnEnded => {
+                track_close_reason = "remote_track_ended";
+                break;
+            }
+            _ => {}
         }
-        let _ = events
-            .send(PeerEvent::Application(Event::TrackClosed(track_id)))
-            .await;
-    });
+    }
+    if codec == Codec::H264 && crate::startup_trace::meeting_enabled() {
+        let now = Instant::now();
+        crate::startup_trace::meeting_event(
+            "meeting_remote_video_track_closed",
+            generation,
+            &operation,
+            &format!(
+                "mid={} track_hash={} source_hash={} reason={} packets={} access_units={} last_packet_age_ms={} last_access_unit_age_ms={}",
+                mid.as_deref().unwrap_or("unknown"),
+                crate::startup_trace::short_hash(&track_id),
+                last_source.map_or_else(
+                    || "unknown".to_owned(),
+                    |source| crate::startup_trace::short_hash(&source.to_string())
+                ),
+                track_close_reason,
+                received_rtp_packets,
+                received_access_units,
+                last_rtp_packet_at.map_or_else(
+                    || "none".to_owned(),
+                    |last| now.saturating_duration_since(last).as_millis().to_string()
+                ),
+                last_access_unit_at.map_or_else(
+                    || "none".to_owned(),
+                    |last| now.saturating_duration_since(last).as_millis().to_string()
+                ),
+            ),
+        );
+    }
+    let _ = events
+        .send(PeerEvent::Application(Event::TrackClosed(track_id)))
+        .await;
 }

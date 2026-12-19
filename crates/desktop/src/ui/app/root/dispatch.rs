@@ -67,10 +67,23 @@ impl AppRoot {
     pub(super) fn handle_intent(&mut self, intent: AppIntent, cx: &mut Context<Self>) {
         let _profile = crate::dev_profiling::profile_scope("ui.app.root.dispatch.handle_intent");
         let was_searching = self.search_results_visible;
+        let was_settings = self.page == NavigationTarget::Settings;
         match intent {
+            AppIntent::IncomingCall {
+                call_id,
+                generation,
+                action,
+            } => self.handle_incoming_call_action(call_id, generation, action, cx),
             AppIntent::Navigation(intent) => match intent {
                 NavigationIntent::ProfileRequested => self.toggle_account_profile(cx),
-                NavigationIntent::Navigate(NavigationTarget::Calls) => {}
+                NavigationIntent::Navigate(NavigationTarget::Calls) => {
+                    self.page = NavigationTarget::Calls;
+                    self.search_results_visible = false;
+                    self.rail
+                        .update(cx, |view, cx| view.set_page(NavigationTarget::Calls, cx));
+                    self.chat
+                        .update(cx, |view, cx| view.set_calls_open(true, cx));
+                }
                 NavigationIntent::Navigate(target) => {
                     self.page = target;
                     self.search_results_visible = false;
@@ -362,8 +375,7 @@ impl AppRoot {
                 notification_id,
                 action,
             } => self.handle_meeting_toast_action(notification_id, action, cx),
-            AppIntent::MeetingFeedback(MeetingFeedbackAction::Dismiss)
-            | AppIntent::MeetingFeedback(MeetingFeedbackAction::Submit) => {
+            AppIntent::MeetingFeedback(MeetingFeedbackAction::Dismiss) => {
                 self.close_meeting_feedback_window(cx)
             }
             AppIntent::Meeting(action) => self.handle_meeting(action, cx),
@@ -685,6 +697,15 @@ impl AppRoot {
                 MessageAttachmentPreviewDialogIntent::Download { .. } => {}
             },
         }
+        if was_settings
+            && self.page != NavigationTarget::Settings
+            && self.live_meeting_window.is_none()
+            && self
+                .settings
+                .read_with(cx, |view, _| view.is_device_camera_preview_running())
+        {
+            Pin::new(&mut self.backend).stop_meeting_camera_preview();
+        }
         if was_searching != self.search_results_visible {
             if self.search_results_visible {
                 self.update_search_results(cx);
@@ -790,9 +811,14 @@ impl AppRoot {
                     request_id,
                 );
                 Pin::new(&mut self.backend).load_channel_files(
+                    team_id.clone(),
+                    channel_id.clone(),
+                    None,
+                    uuid::Uuid::new_v4().to_string(),
+                );
+                Pin::new(&mut self.backend).load_channel_tabs(
                     team_id,
                     channel_id,
-                    None,
                     uuid::Uuid::new_v4().to_string(),
                 );
             }
@@ -803,6 +829,27 @@ impl AppRoot {
                 request_id,
             } => Pin::new(&mut self.backend)
                 .load_channel_files(team_id, channel_id, folder_id, request_id),
+            TeamAction::LoadChannelTabs {
+                team_id,
+                channel_id,
+                request_id,
+            } => Pin::new(&mut self.backend).load_channel_tabs(team_id, channel_id, request_id),
+            TeamAction::OpenChannelTab { web_url } => {
+                let safe_url = url::Url::parse(&web_url).ok().filter(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.port().is_none()
+                        && matches!(
+                            url.host_str(),
+                            Some("teams.microsoft.com" | "teams.cloud.microsoft")
+                        )
+                        && url.path().starts_with("/l/channel/")
+                });
+                if let Some(url) = safe_url {
+                    cx.open_url(url.as_str());
+                }
+            }
             TeamAction::CreateChannelFileFolder {
                 team_id,
                 channel_id,
@@ -982,15 +1029,7 @@ impl AppRoot {
                 request_id,
             ),
             TeamAction::OpenTeam(_) => self.load_selected_team_channel(cx),
-            TeamAction::CreateTeam { .. }
-            | TeamAction::CreateChannel { .. }
-            | TeamAction::UpdateTeam { .. }
-            | TeamAction::ArchiveTeam { .. }
-            | TeamAction::RenameChannel { .. }
-            | TeamAction::ArchiveChannel { .. }
-            | TeamAction::DeleteChannel { .. }
-            | TeamAction::React { .. }
-            | TeamAction::OpenThread { .. } => {}
+            TeamAction::React { .. } | TeamAction::OpenThread { .. } => {}
             TeamAction::SharePost { .. } => {
                 let message = tr(self.locale, "message-actions.copyLink", "Copiar link");
                 self.open_service_info(message.to_string(), cx);

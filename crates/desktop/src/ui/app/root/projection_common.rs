@@ -63,6 +63,12 @@ pub(super) fn format_backend_issue(locale: Locale, detail: &str) -> String {
     message
 }
 
+pub(super) fn backend_issue_has_key(detail: &str, key: &str) -> bool {
+    serde_json::from_str::<Value>(detail)
+        .ok()
+        .is_some_and(|issue| issue.get("key").and_then(Value::as_str) == Some(key))
+}
+
 pub(super) fn js_string_value(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),

@@ -14,8 +14,6 @@ pub use application_modal::application_modal_input_shield;
 #[cfg(target_os = "linux")]
 pub(crate) use linux_window_frame::LinuxWindowFrame;
 pub(crate) use native_window::is_builtin_display;
-#[cfg(target_os = "macos")]
-pub(crate) use window_chrome_policy::position_meeting_titlebar_traffic_lights;
 pub(crate) use window_chrome_policy::{
     CLIENT_WINDOW_CORNER_RADIUS_POINTS, client_window_corner_mask, clip_client_window_corners,
 };
@@ -25,6 +23,10 @@ pub use window_chrome_policy::{
     MEETING_TITLEBAR_MORE_ICON_SIZE_PHYSICAL, MEETING_TITLEBAR_PROFILE_SIZE_PHYSICAL,
     WindowChromeMode, WindowChromePolicy, WindowPlatform,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use window_chrome_policy::{
+    position_meeting_titlebar_traffic_lights, position_titlebar_traffic_lights_for_height,
+};
 pub(crate) use window_controls::{
     WindowControlIcon, app_rail_width, app_titlebar_height, client_window_controls,
     uses_client_titlebar, uses_custom_titlebar_layout, uses_rounded_application_shell,
@@ -32,3 +34,5 @@ pub(crate) use window_controls::{
 };
 pub use window_resize_handles::WindowResizeHandlesView;
 pub use window_role::{ApplicationIntentKind, WindowModality, WindowRelationship, WindowRole};
+
+pub(crate) mod incoming_call_surface;

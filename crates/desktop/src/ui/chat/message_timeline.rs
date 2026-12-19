@@ -1491,6 +1491,9 @@ impl ChatView {
             })
             .child(column)
             .when(message.mine, |element| {
+                let is_last_outgoing = !self.messages[index + 1..].iter().any(|row| {
+                    row.mine && !matches!(row.delivery_state.as_str(), "system" | "deleted")
+                });
                 element.child(div().self_end().flex_shrink_0().mb(px(2.)).child(
                     message_delivery_status::render(
                         theme,
@@ -1502,6 +1505,7 @@ impl ChatView {
                         },
                         &message.read_receipt_state,
                         true,
+                        is_last_outgoing,
                     ),
                 ))
             })

@@ -217,7 +217,7 @@ impl AppRoot {
             }
             SettingsIntent::NotificationsChanged(preferences) => {
                 self.notifications.preferences = preferences;
-                self.hide_desktop_messages();
+                self.hide_desktop_messages(cx);
                 let mut persisted = load_preferences();
                 persisted.notifications = preferences;
                 write_preferences(persisted);
@@ -230,7 +230,10 @@ impl AppRoot {
                     cx,
                 );
             }
-            SettingsIntent::DevicesSelected => self.refresh_settings_devices(cx),
+            SettingsIntent::DevicesSelected => {
+                self.refresh_settings_devices(cx);
+                self.refresh_call_report_availability(cx);
+            }
             SettingsIntent::DeviceSettingsChanged(settings) => {
                 self.apply_device_settings(settings, cx);
             }
@@ -244,6 +247,16 @@ impl AppRoot {
             }
             SettingsIntent::DeviceTestCallRequested => self.request_device_test_call(cx),
             SettingsIntent::DeviceLocalAudioTestRequested => self.run_local_device_audio_test(cx),
+            SettingsIntent::OpenCallReportsFolderRequested => {
+                let Some(directory) = crate::infrastructure::local::app_dirs()
+                    .map(|dirs| dirs.data_dir().join("call-reports"))
+                else {
+                    return;
+                };
+                if let Ok(url) = url::Url::from_directory_path(&directory) {
+                    cx.open_url(url.as_str());
+                }
+            }
             SettingsIntent::GeneralSettingsChanged(change) => {
                 let previous = self.general_settings.clone();
                 let before = self.general_settings.show_menu_bar_extension;
@@ -434,6 +447,37 @@ impl AppRoot {
         }
     }
 
+    fn refresh_call_report_availability(&mut self, cx: &mut Context<Self>) {
+        let Some(directory) = crate::infrastructure::local::app_dirs()
+            .map(|dirs| dirs.data_dir().join("call-reports"))
+        else {
+            self.settings.update(cx, |view, cx| {
+                view.set_device_call_report_available(false, cx)
+            });
+            return;
+        };
+        let root = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::read_dir(directory)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.settings.update(cx, |view, cx| {
+                    view.set_device_call_report_available(available, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
     fn refresh_settings_devices(&mut self, cx: &mut Context<Self>) {
         self.settings_devices_generation = self.settings_devices_generation.wrapping_add(1);
         let expected = self.settings_devices_generation;
@@ -604,6 +648,7 @@ impl AppRoot {
             microphone_device_id: self.device_settings.microphone_id.clone(),
             speaker_device_id: self.device_settings.speaker_id.clone(),
             audio_mode: crate::application::meeting_join::JoinAudioMode::Computer,
+            transfer_other_devices: false,
             background_choice: "none".into(),
             invite_on_join: false,
             account_display_name,
@@ -631,7 +676,21 @@ impl AppRoot {
             );
         });
         self.open_meeting_prejoin_window(cx);
-        self.begin_meeting_join_with_config(config, false, cx);
+        if !self.begin_meeting_join_with_config(config, false, cx) {
+            self.settings_test_call_active = false;
+            self.settings.update(cx, |view, cx| {
+                view.set_device_test_call_feedback(
+                    false,
+                    tr(
+                        view.locale,
+                        "settings.devices.callAlreadyActive",
+                        "A chamada de teste só pode começar quando não houver outra chamada ativa.",
+                    )
+                    .to_string(),
+                    cx,
+                );
+            });
+        }
     }
 
     fn run_local_device_audio_test(&mut self, cx: &mut Context<Self>) {
@@ -838,7 +897,7 @@ impl AppRoot {
         let appearance_settings = self.appearance_settings.clone();
         let general_settings = self.general_settings.clone();
         self.chat.update(cx, |view, cx| {
-            view.set_theme_locale(theme, locale);
+            view.set_theme_locale(theme, locale, cx);
             view.set_show_previews(show_previews);
             view.set_emoji_skin_tone(appearance_settings.emoji_skin_tone);
             cx.notify();

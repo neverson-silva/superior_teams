@@ -10,6 +10,50 @@ fn syntax_set() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
+/// Returns `(token, display_name)` pairs for all languages supported by the
+/// bundled `two-face` / `syntect` registry whose token is valid for Teams code blocks.
+pub fn supported_languages() -> &'static [(String, String)] {
+    static LANGUAGES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        let mut seen = std::collections::HashSet::new();
+        seen.insert("plaintext".to_owned());
+        let mut list = Vec::new();
+        for syntax in syntax_set().syntaxes() {
+            let candidate = syntax
+                .file_extensions
+                .iter()
+                .find(|ext| {
+                    !ext.is_empty()
+                        && ext.len() <= 32
+                        && ext
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '-'))
+                })
+                .map(|ext| ext.to_ascii_lowercase())
+                .or_else(|| {
+                    let lower = syntax.name.trim().to_ascii_lowercase();
+                    (!lower.is_empty()
+                        && lower.len() <= 32
+                        && lower
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '-')))
+                    .then_some(lower)
+                });
+            let Some(token) = candidate else {
+                continue;
+            };
+            if seen.insert(token.clone()) {
+                list.push((token, syntax.name.clone()));
+            }
+        }
+        list.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+        let mut result = Vec::with_capacity(list.len() + 1);
+        result.push(("plaintext".to_owned(), "Plain Text".to_owned()));
+        result.extend(list);
+        result
+    })
+}
+
 fn category(scopes: &ScopeStack) -> u8 {
     let path = scopes
         .as_slice()

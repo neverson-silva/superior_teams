@@ -20,6 +20,7 @@ use gpui::{
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 const CAMERA_TOOLBAR_HEIGHT: f32 = 42.;
+const MACOS_TRAFFIC_LIGHTS_DRAG_SAFE_START: f32 = 66.;
 const CAMERA_SELECTOR_HEIGHT: f32 = 32.;
 const CAMERA_SELECTOR_ICON_SIZE: f32 = 18.;
 const DEVICE_CHEVRON_SIZE: f32 = 12.;
@@ -1446,10 +1447,17 @@ impl Render for MeetingPrejoin {
         let window_corner_radius = px(12.);
         let scale_factor = window.scale_factor().max(1.);
         let viewport_width = window.viewport_size().width / px(1.);
-        let content_width = (viewport_width - 48.0).clamp(0.0, 960.0);
-        let available_panel_width = (content_width - 12.0).max(0.0);
-        let camera_width = available_panel_width * 0.53;
-        let audio_width = available_panel_width - camera_width;
+        let stacked_layout = viewport_width < 680.0;
+        let horizontal_padding = if stacked_layout { 16.0 } else { 24.0 };
+        let content_width = (viewport_width - horizontal_padding * 2.0).clamp(0.0, 960.0);
+        let (camera_width, audio_width) = if stacked_layout {
+            (content_width, content_width)
+        } else {
+            let available_panel_width = (content_width - 12.0).max(0.0);
+            let camera_width = available_panel_width * 0.53;
+            let audio_width = available_panel_width - camera_width;
+            (camera_width, audio_width)
+        };
         let preview_height = camera_width * 9.0 / 16.0;
         let title_width = content_width.min(420.0);
         let camera_name = self
@@ -1665,6 +1673,75 @@ impl Render for MeetingPrejoin {
                     )),
             );
 
+        let preview_status = crate::ui::shared::CameraPreviewStatus::from_backend(
+            self.camera_state,
+            &self.camera_issue,
+        );
+        let preview_status_text: SharedString = match self.camera_state {
+            CameraPreviewState::Off => tr(
+                self.locale,
+                "meeting.cameraOffTitle",
+                "Sua câmera está desativada",
+            ),
+            CameraPreviewState::Requesting => tr(
+                self.locale,
+                "meeting.connectingCamera",
+                "Conectando à câmera…",
+            ),
+            CameraPreviewState::Ready => camera_name.clone().into(),
+            CameraPreviewState::Error => {
+                if self.camera_issue == "camera_permission_denied"
+                    || self
+                        .camera_issue
+                        .contains("camera access is not authorized")
+                {
+                    tr(
+                        self.locale,
+                        "meeting.cameraPermission",
+                        "O acesso à câmera foi negado. Confira as permissões do sistema e tente novamente.",
+                    )
+                } else if matches!(
+                    self.camera_issue.as_str(),
+                    "camera_permission_request_timeout" | "camera_permission_request_failed"
+                ) {
+                    tr(
+                        self.locale,
+                        "meeting.cameraStartFailed",
+                        "Não foi possível iniciar a câmera. Confira a permissão do app nas configurações do sistema.",
+                    )
+                } else if self.camera_issue.is_empty() {
+                    tr(
+                        self.locale,
+                        "meeting.cameraPermissionIssue",
+                        "Não foi possível acessar a câmera.",
+                    )
+                } else {
+                    self.camera_issue.clone().into()
+                }
+            }
+        };
+        let retry_action = (self.camera_state == CameraPreviewState::Error).then(|| {
+            div()
+                .id("prejoin-camera-retry")
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.brand_bright))
+                .hover(|style| style.bg(rgb(theme.color_rgb("meetingPrejoinControlHover"))))
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.camera_issue.clear();
+                        this.camera_state = CameraPreviewState::Requesting;
+                        this.dispatch(MeetingPrejoinAction::RetryCamera, cx);
+                    }),
+                )
+                .child(tr(self.locale, "meeting.retry", "Tentar novamente"))
+                .into_any_element()
+        });
+
         let camera_panel = div()
             .w(px(camera_width))
             .flex()
@@ -1675,126 +1752,28 @@ impl Render for MeetingPrejoin {
             .bg(rgb(theme.color_rgb("meetingPrejoinPanelBackground")))
             .overflow_hidden()
             .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(preview_height))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .bg(rgb(theme.color_rgb("meetingPrejoinCameraBackground")))
-                    .when_some(preview_image, |element, frame| {
-                        element.child(img(frame).size_full().object_fit(ObjectFit::Cover))
-                    })
-                    .when(self.camera_preview_image.is_none(), |element| {
-                        element
-                            .child(fluent_icon(camera_icon, "muted", 24.))
-                            .child(if self.camera_state == CameraPreviewState::Requesting {
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme.brand_bright))
-                                    .child("◌")
-                            } else {
-                                div()
-                            })
-                            .child(
-                                div()
-                                    .px(px(12.))
-                                    .text_center()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(
-                                        if self.camera_state == CameraPreviewState::Error {
-                                            theme.danger
-                                        } else {
-                                            theme.muted
-                                        },
-                                    ))
-                                    .child(match self.camera_state {
-                                        CameraPreviewState::Off => tr(
-                                            self.locale,
-                                            "meeting.cameraOffTitle",
-                                            "Sua câmera está desativada",
-                                        )
-                                        .to_string(),
-                                        CameraPreviewState::Requesting => tr(
-                                            self.locale,
-                                            "meeting.connectingCamera",
-                                            "Conectando à câmera…",
-                                        )
-                                        .to_string(),
-                                        CameraPreviewState::Ready => camera_name.clone(),
-                                        CameraPreviewState::Error => {
-                                            if self.camera_issue == "camera_permission_denied"
-                                                || self.camera_issue.contains(
-                                                    "camera access is not authorized",
-                                                )
-                                            {
-                                                tr(
-                                                    self.locale,
-                                                    "meeting.cameraPermission",
-                                                    "O acesso à câmera foi negado. Confira as permissões do sistema e tente novamente.",
-                                                )
-                                                .to_string()
-                                            } else if matches!(
-                                                self.camera_issue.as_str(),
-                                                "camera_permission_request_timeout"
-                                                    | "camera_permission_request_failed"
-                                            ) {
-                                                tr(
-                                                    self.locale,
-                                                    "meeting.cameraStartFailed",
-                                                    "Não foi possível iniciar a câmera. Confira a permissão do app nas configurações do sistema.",
-                                                )
-                                                .to_string()
-                                            } else if self.camera_issue.is_empty() {
-                                                tr(
-                                                    self.locale,
-                                                    "meeting.cameraPermissionIssue",
-                                                    "Não foi possível acessar a câmera.",
-                                                )
-                                                .to_string()
-                                            } else {
-                                                self.camera_issue.clone()
-                                            }
-                                        }
-                                    }),
-                            )
-                            .when(self.camera_state == CameraPreviewState::Error, |element| {
-                                element.child(
-                                    div()
-                                        .id("prejoin-camera-retry")
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .rounded(px(4.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme.brand_bright))
-                                        .hover(|style| {
-                                            style.bg(rgb(
-                                                theme.color_rgb("meetingPrejoinControlHover")
-                                            ))
-                                        })
-                                        .cursor_pointer()
-                                        .on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.camera_issue.clear();
-                                                this.camera_state = CameraPreviewState::Requesting;
-                                                this.dispatch(
-                                                    MeetingPrejoinAction::RetryCamera,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(tr(
-                                            self.locale,
-                                            "meeting.retry",
-                                            "Tentar novamente",
-                                        )),
-                                )
-                            })
-                    }),
+                crate::ui::shared::render_camera_preview_surface(
+                    crate::ui::shared::CameraPreviewSurfaceProps {
+                        width: camera_width,
+                        height: preview_height,
+                        frame: preview_image,
+                        object_fit: ObjectFit::Cover,
+                        background_rgb: theme.color_rgb("meetingPrejoinCameraBackground"),
+                        border_rgb: None,
+                        status: preview_status,
+                        status_text: preview_status_text,
+                        status_color_rgb: if self.camera_state == CameraPreviewState::Error {
+                            theme.danger
+                        } else {
+                            theme.muted
+                        },
+                        icon_color_rgb: theme.muted,
+                        spinner_color_rgb: theme.brand_bright,
+                        empty_action: retry_action,
+                        active_overlay_action: None,
+                    },
+                )
+                .rounded(px(0.)),
             )
             .child(
                 div()
@@ -1842,7 +1821,11 @@ impl Render for MeetingPrejoin {
                                 div()
                                     .id("prejoin-effects-button")
                                     .role(gpui::Role::Button)
-                                    .aria_label(tr(self.locale, "meeting.effectsAndAvatars", "Efeitos e avatares"))
+                                    .aria_label(tr(
+                                        self.locale,
+                                        "meeting.effectsAndAvatars",
+                                        "Efeitos e avatares",
+                                    ))
                                     .h(px(CAMERA_SELECTOR_HEIGHT))
                                     .flex()
                                     .items_center()
@@ -2123,6 +2106,7 @@ impl Render for MeetingPrejoin {
             .relative()
             .w(px(content_width))
             .flex()
+            .when(stacked_layout, |element| element.flex_col())
             .items_start()
             .gap(px(12.))
             .child(camera_panel)
@@ -2484,6 +2468,47 @@ impl Render for MeetingPrejoin {
         let participant_popover_bounds = *self.meeting_participants_popover_bounds.borrow();
 
         let show_titlebar = !cfg!(target_os = "linux") || client_titlebar;
+        let titlebar_edge_drag_enabled =
+            show_titlebar && (cfg!(target_os = "macos") || cfg!(target_os = "linux"));
+        let left_titlebar_drag_region = div()
+            .absolute()
+            .top_0()
+            .left(px(if cfg!(target_os = "macos") {
+                MACOS_TRAFFIC_LIGHTS_DRAG_SAFE_START
+            } else {
+                0.
+            }))
+            .w(px(if !titlebar_edge_drag_enabled {
+                0.
+            } else if cfg!(target_os = "macos") {
+                MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS
+                    - MACOS_TRAFFIC_LIGHTS_DRAG_SAFE_START
+            } else {
+                12.
+            }))
+            .h_full()
+            .cursor(CursorStyle::Arrow)
+            .when(titlebar_edge_drag_enabled, |region| {
+                region
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::titlebar_mouse_down))
+                    .on_mouse_move(cx.listener(Self::titlebar_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::titlebar_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::titlebar_mouse_up))
+            });
+        let right_titlebar_drag_region = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .w(px(if titlebar_edge_drag_enabled { 12. } else { 0. }))
+            .h_full()
+            .cursor(CursorStyle::Arrow)
+            .when(titlebar_edge_drag_enabled, |region| {
+                region
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::titlebar_mouse_down))
+                    .on_mouse_move(cx.listener(Self::titlebar_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::titlebar_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::titlebar_mouse_up))
+            });
         let more_button = div()
             .size(px(MEETING_TITLEBAR_MORE_BUTTON_SIZE_PHYSICAL / scale_factor))
             .flex()
@@ -2560,6 +2585,7 @@ impl Render for MeetingPrejoin {
             .text_color(rgb(theme.text))
             .child(if show_titlebar {
                 div()
+                    .relative()
                     .w_full()
                     .h(px(MEETING_TITLEBAR_HEIGHT_POINTS))
                     .flex()
@@ -2578,6 +2604,8 @@ impl Render for MeetingPrejoin {
                     .when(window_corners.top_right, |titlebar| {
                         titlebar.rounded_tr(window_corner_radius)
                     })
+                    .child(left_titlebar_drag_region)
+                    .child(right_titlebar_drag_region)
                     .child(drag_region)
                     .child(more_button)
                     .child(avatar)
@@ -2600,13 +2628,18 @@ impl Render for MeetingPrejoin {
             })
             .child(
                 div()
+                    .id("prejoin-content-scroll")
                     .w_full()
                     .flex_grow(1.)
                     .flex()
                     .justify_center()
-                    .items_center()
-                    .overflow_hidden()
-                    .px(px(24.))
+                    .when(stacked_layout, |element| {
+                        element.items_start().py(px(12.)).overflow_y_scroll()
+                    })
+                    .when(!stacked_layout, |element| {
+                        element.items_center().overflow_hidden()
+                    })
+                    .px(px(horizontal_padding))
                     .child(content),
             )
             .child(

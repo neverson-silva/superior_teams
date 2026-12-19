@@ -115,7 +115,6 @@ pub struct StartupBootstrap {
     pub hidden_chat_ids: HashSet<String>,
     pub chat_sections: Vec<ChatSection>,
     pub local_snapshot_ready: bool,
-    pub has_more_conversations: bool,
     pub selected_chat_id: Option<String>,
     pub initial_messages: Vec<Message>,
     pub initial_messages_has_more_older: bool,
@@ -146,7 +145,7 @@ pub use avatars::{
 pub use calendar_delta::{CalendarDeltaBatch, CalendarPushSource, TrouterCalendarPushSource};
 pub use incoming_call::{
     ActiveRingEvent, AttachedCallLinks, EVT_GROUP_VIDEO_CALL, EVT_TEAMS_CALL,
-    IncomingCallNotification, RingEndReason, RingStateMachine,
+    IncomingCallNotification, RingEndReason,
 };
 pub(crate) use messages::outgoing_image_content_type;
 use messages::plain_text;
@@ -165,6 +164,7 @@ mod calendar_mapping;
 mod catalog;
 mod catalog_mapping;
 pub(crate) use catalog_mapping::message_mentions_person;
+mod call_history;
 mod cards;
 mod channel_files;
 mod channel_notifications;
@@ -179,14 +179,21 @@ mod file_upload;
 mod graph_catalog;
 pub mod incoming_call;
 mod meeting;
+mod meeting_options;
 mod message_media;
 mod messages;
 mod models;
+pub(crate) mod organization_custom_emojis;
 mod organizations;
 mod serialization;
 mod substrate_search;
 
-pub(crate) use messages::ComposerGif;
+pub(crate) use super::meeting_recorder::{
+    add_bot_body, caption_command_body, captions_data_id, captions_enabled_metadata, consent_body,
+    parse_caption_entries, recorder_bot, recorder_resource, recorder_scope, recording_command_body,
+    update_recording_status,
+};
+pub(crate) use meeting_options::MeetingOptionsService;
 
 /// Maps an inline ChatSvc/Trouter `resource` JSON object directly into a domain
 /// [`Message`] without performing an additional HTTP fetch.

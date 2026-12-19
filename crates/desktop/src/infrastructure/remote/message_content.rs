@@ -151,6 +151,7 @@ fn append_attachment_media(content: &mut MessageContent, context: &MarkupContext
                     width: None,
                     height: None,
                     inline_emoji: false,
+                    custom_emoji: None,
                 });
             }
         }
@@ -631,6 +632,7 @@ fn walk(
                                 width: None,
                                 height: None,
                                 inline_emoji,
+                                custom_emoji: None,
                             }
                         })
                     })
@@ -760,6 +762,21 @@ fn walk(
                 return;
             }
             if tag == "customemoji" {
+                let alt = element.attr("alt").unwrap_or_default().trim().to_owned();
+                let custom_emoji = element
+                    .attr("id")
+                    .map(str::trim)
+                    .filter(|id| {
+                        crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_id(id)
+                    })
+                    .and_then(|id| {
+                        let display_name = alt.trim_matches(':');
+                        crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_name(display_name)
+                            .then(|| crate::domain::message_content::CustomEmojiReference {
+                                id: id.to_owned(),
+                                display_name: display_name.to_owned(),
+                            })
+                    });
                 blocks.push(MessageBlock::Image {
                     source: element
                         .attr("source")
@@ -771,10 +788,11 @@ fn walk(
                             )
                         })
                         .unwrap_or(ImageSource::Unavailable),
-                    alt: element.attr("alt").unwrap_or_default().trim().to_owned(),
+                    alt,
                     width: None,
                     height: None,
                     inline_emoji: true,
+                    custom_emoji,
                 });
                 return;
             }
@@ -818,6 +836,20 @@ fn walk(
                     width: dimension("width"),
                     height: dimension("height"),
                     inline_emoji: emoji_item || custom_emoji,
+                    custom_emoji: element
+                        .attr("id")
+                        .map(str::trim)
+                        .filter(|id| {
+                            crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_id(id)
+                        })
+                        .and_then(|id| {
+                            let display_name = alt.trim_matches(':');
+                            crate::infrastructure::remote::teams::organization_custom_emojis::valid_custom_emoji_name(display_name)
+                                .then(|| crate::domain::message_content::CustomEmojiReference {
+                                    id: id.to_owned(),
+                                    display_name: display_name.to_owned(),
+                                })
+                        }),
                 });
                 return;
             }

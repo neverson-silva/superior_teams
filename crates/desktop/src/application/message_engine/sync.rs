@@ -54,7 +54,7 @@ impl<R: MessageRemote> MessageEngine<R> {
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
-    pub(super) async fn chat_sync_gate(&self, chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) async fn chat_sync_gate(&self, chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Self::chat_operation_gate(&self.chat_sync_locks, chat_id).await
     }
 
@@ -164,9 +164,46 @@ impl<R: MessageRemote> MessageEngine<R> {
                     )
                     .await;
                     if let Err(error) = applied {
+                        if error.code == "section_chat_unavailable" {
+                            tracing::warn!(
+                                target: "superior_teams::realtime",
+                                event = "inbox_replay_dropped",
+                                kind = %event.kind,
+                                code = %error.code,
+                                detail = %error.message,
+                                "[teams-realtime] inbox replay dropped kind={} code={} detail={}",
+                                event.kind,
+                                error.code,
+                                error.message,
+                            );
+                            eprintln!(
+                                "[teams-realtime] inbox replay dropped kind={} code={} detail={}",
+                                event.kind, error.code, error.message,
+                            );
+                            self.database
+                                .complete_realtime_message_invalidation(
+                                    event.chat_id,
+                                    event.message_id,
+                                    event.kind,
+                                    event.received_at,
+                                )
+                                .await?;
+                            continue;
+                        }
+                        tracing::warn!(
+                            target: "superior_teams::realtime",
+                            event = "inbox_replay_failed",
+                            kind = %event.kind,
+                            code = %error.code,
+                            detail = %error.message,
+                            "[teams-realtime] inbox replay failed kind={} code={} detail={}",
+                            event.kind,
+                            error.code,
+                            error.message,
+                        );
                         eprintln!(
-                            "[teams-realtime] inbox replay failed kind={} code={}",
-                            event.kind, error.code,
+                            "[teams-realtime] inbox replay failed kind={} code={} detail={}",
+                            event.kind, error.code, error.message,
                         );
                         self.database
                             .defer_realtime_message_invalidation(
@@ -641,18 +678,6 @@ impl<R: MessageRemote> MessageEngine<R> {
     pub(super) async fn local_latest_page(&self, chat_id: String) -> Result<MessagePage, AppError> {
         let mut latest = self.database.latest_messages(chat_id, PAGE_SIZE).await?;
         classify_messages(&mut latest, &self.display_user().await?);
-        if let Some(message) = latest.items.last() {
-            let preview = message_preview(message);
-            if !preview.trim().is_empty() || message.is_membership_change_event() {
-                self.database
-                    .update_conversation_preview(
-                        message.chat_id.clone(),
-                        preview,
-                        message.created_at.clone(),
-                    )
-                    .await?;
-            }
-        }
         self.cache_messages(&latest.items);
         Ok(latest)
     }

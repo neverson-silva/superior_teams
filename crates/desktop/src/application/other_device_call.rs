@@ -58,6 +58,8 @@ pub struct OtherDeviceCall {
 pub fn parse_user_call_info(item: &Value) -> Option<(String, bool, Option<OtherDeviceCall>)> {
     let call_id = item
         .get("correlationId")
+        .or_else(|| item.get("callId"))
+        .or_else(|| item.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?
@@ -70,7 +72,11 @@ pub fn parse_user_call_info(item: &Value) -> Option<(String, bool, Option<OtherD
     let state_ended = item
         .get("callState")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("ended") || s.eq_ignore_ascii_case("disconnected"));
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("ended")
+                || s.eq_ignore_ascii_case("disconnected")
+                || s.eq_ignore_ascii_case("terminated")
+        });
     if pa_ended || state_ended {
         return Some((call_id, true, None));
     }
@@ -327,6 +333,13 @@ pub async fn fetch_active_calls_from_userstore(
             .map_err(|e| e.to_string())?;
         let status = resp.status();
         if status.as_u16() == 404 {
+            tracing::info!(
+                target: "superior_teams::other_device_call",
+                event = "userstore_http_response",
+                status = 404,
+                shape = "not_found",
+                items = 0,
+            );
             return Ok(Vec::new());
         }
         if attempt == 0
@@ -344,11 +357,43 @@ pub async fn fetch_active_calls_from_userstore(
         }
         let val: Value = resp.json().await.map_err(|e| e.to_string())?;
         if let Some(arr) = val.as_array() {
+            tracing::info!(
+                target: "superior_teams::other_device_call",
+                event = "userstore_http_response",
+                status = status.as_u16(),
+                shape = "array",
+                items = arr.len(),
+            );
             return Ok(arr.clone());
         }
-        if let Some(arr) = val.get("conversations").and_then(Value::as_array) {
+        if let Some(arr) = val
+            .get("conversations")
+            .or_else(|| val.get("activeCalls"))
+            .or_else(|| val.get("calls"))
+            .or_else(|| val.get("value"))
+            .and_then(Value::as_array)
+        {
+            tracing::info!(
+                target: "superior_teams::other_device_call",
+                event = "userstore_http_response",
+                status = status.as_u16(),
+                shape = "object_array",
+                items = arr.len(),
+            );
             return Ok(arr.clone());
         }
+        let keys = val
+            .as_object()
+            .map(|obj| obj.keys().cloned().collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        tracing::warn!(
+            target: "superior_teams::other_device_call",
+            event = "userstore_http_response",
+            status = status.as_u16(),
+            shape = "unrecognized",
+            keys = %keys,
+            items = 0,
+        );
         return Ok(Vec::new());
     }
     Ok(Vec::new())
@@ -587,5 +632,23 @@ mod tests {
             banner.conversation_controller.as_deref(),
             Some("https://cc.skype.com/cc/v1/123")
         );
+    }
+
+    #[test]
+    fn parses_call_id_fallback_and_ignores_terminated_calls() {
+        let mut tracker = OtherDeviceCallTracker::new();
+        let active = json!({
+            "callId": "call-fallback-1",
+            "conversationId": "19:meeting_abc@thread.v2",
+            "callState": "connected"
+        });
+        let terminated = json!({
+            "callId": "call-fallback-2",
+            "conversationId": "19:meeting_old@thread.v2",
+            "callState": "terminated"
+        });
+        assert!(tracker.replace_from_call_store(&[active, terminated]));
+        let banner = tracker.current_banner_call().expect("active call banner");
+        assert_eq!(banner.call_id, "call-fallback-1");
     }
 }

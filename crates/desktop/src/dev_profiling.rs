@@ -368,6 +368,51 @@ fn install_tracing() {
         .with(profile_file_layer::<_>(profile_log.clone(), span_events));
     if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
         eprintln!("[PROFILE] could not install tracing subscriber: {error}");
+    } else {
+        install_rtc_log_bridge();
+    }
+}
+
+struct RtcLogBridge;
+
+impl log::Log for RtcLogBridge {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let target = record.target();
+        match record.level() {
+            log::Level::Error => {
+                tracing::error!(
+                    target: "superior_teams::rtc_log",
+                    log_target = target,
+                    "{}",
+                    record.args()
+                );
+            }
+            log::Level::Warn => {
+                tracing::warn!(
+                    target: "superior_teams::rtc_log",
+                    log_target = target,
+                    "{}",
+                    record.args()
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn install_rtc_log_bridge() {
+    static BRIDGE: RtcLogBridge = RtcLogBridge;
+    if log::set_logger(&BRIDGE).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
     }
 }
 
@@ -429,6 +474,8 @@ fn sample_process() {
     let pids = [pid];
     let refresh_kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, refresh_kind);
+    let mut previous_cpu_time = process_cpu_time();
+    let mut previous_cpu_sample_at = Instant::now();
 
     while !STOP_SAMPLER.load(Ordering::Acquire) {
         thread::park_timeout(interval);
@@ -442,8 +489,29 @@ fn sample_process() {
             continue;
         };
 
-        let cpu_pct = process.cpu_usage();
-        let logical_cpu_count = system.cpus().len().max(1);
+        let sampled_at = Instant::now();
+        let current_cpu_time = process_cpu_time();
+        #[cfg(unix)]
+        let (cpu_pct, cpu_source) = match (previous_cpu_time, current_cpu_time) {
+            (Some(previous), Some(current)) => {
+                let wall = sampled_at
+                    .saturating_duration_since(previous_cpu_sample_at)
+                    .as_secs_f64();
+                let cpu = current.saturating_sub(previous).as_secs_f64();
+                let usage = if wall > 0.0 {
+                    (cpu / wall * 100.0) as f32
+                } else {
+                    0.0
+                };
+                (usage, "getrusage")
+            }
+            _ => (process.cpu_usage(), "sysinfo_fallback"),
+        };
+        #[cfg(not(unix))]
+        let (cpu_pct, cpu_source) = (process.cpu_usage(), "sysinfo");
+        previous_cpu_time = current_cpu_time;
+        previous_cpu_sample_at = sampled_at;
+        let logical_cpu_count = thread::available_parallelism().map_or(1, |count| count.get());
         let cpu_machine_pct = cpu_pct / logical_cpu_count as f32;
         let rss_bytes = process.memory();
         let virtual_bytes = process.virtual_memory();
@@ -474,6 +542,7 @@ fn sample_process() {
             elapsed_ms,
             cpu_pct,
             cpu_machine_pct,
+            cpu_source,
             logical_cpu_count,
             rss_bytes,
             virtual_bytes,
@@ -488,3 +557,89 @@ fn sample_process() {
         }
     }
 }
+
+#[cfg(unix)]
+fn process_cpu_time() -> Option<Duration> {
+    let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return None;
+    }
+
+    let timeval_micros = |time: libc::timeval| {
+        (time.tv_sec.max(0) as u128) * 1_000_000 + (time.tv_usec.max(0) as u128)
+    };
+    let total_micros = timeval_micros(usage.ru_utime) + timeval_micros(usage.ru_stime);
+    Some(Duration::from_micros(
+        total_micros.min(u64::MAX as u128) as u64
+    ))
+}
+
+#[cfg(not(unix))]
+fn process_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Local opt-in still inspection. Never enabled by profiling alone. At most
+/// 32 stills per process, one per stream/stage, on the caller's media worker.
+pub fn video_snapshot_requested(stage: &str, stream: &str) -> bool {
+    if std::env::var_os("SUPERIOR_REMOTE_VIDEO_SNAPSHOT_DIR").is_none() {
+        return false;
+    }
+    let keys = video_snapshot_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    keys.len() < 32 && !keys.contains(&format!("{stream}-{stage}"))
+}
+
+fn video_snapshot_keys() -> &'static Mutex<std::collections::HashSet<String>> {
+    static KEYS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    KEYS.get_or_init(Default::default)
+}
+pub fn video_snapshot_bgra(stage: &str, stream: &str, width: u32, height: u32, pixels: &[u8]) {
+    let Some(directory) = std::env::var_os("SUPERIOR_REMOTE_VIDEO_SNAPSHOT_DIR") else {
+        return;
+    };
+    let key = format!("{stream}-{stage}");
+    {
+        let mut keys = video_snapshot_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if keys.len() >= 32 || !keys.insert(key.clone()) {
+            return;
+        }
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(pixels.len()) {
+        return;
+    }
+    let mut rgba = pixels.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let result = fs::create_dir_all(&directory).and_then(|_| {
+        image::save_buffer(
+            Path::new(&directory).join(format!("{key}.png")),
+            &rgba,
+            width,
+            height,
+            image::ColorType::Rgba8,
+        )
+        .map_err(io::Error::other)
+    });
+    crate::startup_trace::meeting_event(
+        "meeting_video_snapshot",
+        crate::startup_trace::generation(),
+        "video-diagnostics",
+        &format!(
+            "stage={stage} stream={stream} width={width} height={height} ok={}",
+            result.is_ok()
+        ),
+    );
+}
+
+mod video_presentation;
+pub use video_presentation::{
+    video_image_converted, video_image_selected, video_image_view_applied,
+};

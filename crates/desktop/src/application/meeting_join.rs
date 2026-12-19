@@ -26,6 +26,163 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeetingInvitationInput {
+    pub join_url: String,
+    pub meeting_data_json: String,
+}
+
+/// Converts the join field in Calls into a validated Teams meeting target.
+/// A public meeting URL remains opaque; meeting codes are sent to the existing
+/// Teams resolve flow with the code and optional passcode.
+pub fn parse_meeting_invitation_input(
+    value: &str,
+    passcode: &str,
+) -> Result<MeetingInvitationInput, &'static str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 16 * 1024 || value.chars().any(char::is_control) {
+        return Err("meeting_input_invalid");
+    }
+
+    if let Ok(mut url) = url::Url::parse(value) {
+        let public_code_link = url.path().starts_with("/meet/");
+        let trusted_host = matches!(
+            url.host_str(),
+            Some("teams.microsoft.com" | "teams.cloud.microsoft")
+        ) || (public_code_link && url.host_str() == Some("teams.live.com"));
+        if url.scheme() != "https"
+            || !trusted_host
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("meeting_input_invalid");
+        }
+
+        if let Some(code) = url.path().strip_prefix("/meet/") {
+            if code.is_empty()
+                || code.len() > 128
+                || !code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("meeting_input_invalid");
+            }
+            let code = code.to_owned();
+            let supplied_passcode = normalize_meeting_passcode(passcode)?;
+            let passcode = if supplied_passcode.is_empty() {
+                url.query_pairs()
+                    .find(|(key, _)| key == "p")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default()
+            } else {
+                supplied_passcode
+            };
+            if !passcode.is_empty() {
+                url.query_pairs_mut().clear().append_pair("p", &passcode);
+            }
+            let meeting_data = serde_json::json!({
+                "meetingCode": code,
+                "passcode": if passcode.is_empty() { serde_json::Value::Null } else { serde_json::json!(passcode) },
+                "meetingUrl": url.as_str(),
+            });
+            return Ok(MeetingInvitationInput {
+                join_url: url.to_string(),
+                meeting_data_json: meeting_data.to_string(),
+            });
+        }
+
+        let segments = url
+            .path_segments()
+            .map(|segments| segments.collect::<Vec<_>>())
+            .unwrap_or_default();
+        let thread_is_valid = segments.get(2).is_some_and(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8()
+                .is_ok_and(|thread| {
+                    thread.starts_with("19:")
+                        && thread.len() <= 2048
+                        && (thread.ends_with("@thread.v2") || thread.ends_with("@thread.skype"))
+                })
+        });
+        let message_is_valid = segments.get(3).is_some_and(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8()
+                .is_ok_and(|message| {
+                    !message.is_empty()
+                        && message.len() <= 128
+                        && !message.chars().any(char::is_control)
+                })
+        });
+        if segments.len() != 4
+            || segments[0] != "l"
+            || segments[1] != "meetup-join"
+            || !matches!(
+                url.host_str(),
+                Some("teams.microsoft.com" | "teams.cloud.microsoft")
+            )
+            || !thread_is_valid
+            || !message_is_valid
+        {
+            return Err("meeting_input_invalid");
+        }
+        return Ok(MeetingInvitationInput {
+            join_url: url.to_string(),
+            meeting_data_json: "{}".into(),
+        });
+    }
+
+    let digits = value
+        .chars()
+        .filter(|character| !character.is_whitespace() && *character != '-')
+        .collect::<String>();
+    if !(9..=16).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("meeting_input_invalid");
+    }
+    let (host, supported_range) = if matches!(digits.as_bytes()[0], b'2'..=b'4')
+        || matches!(digits.get(..2), Some("90" | "91" | "92"))
+    {
+        ("teams.microsoft.com", true)
+    } else if matches!(digits.get(..2), Some("93" | "94" | "95")) {
+        ("teams.live.com", true)
+    } else {
+        ("", false)
+    };
+    if !supported_range {
+        return Err("meeting_input_invalid");
+    }
+    let passcode = normalize_meeting_passcode(passcode)?;
+    let mut url = url::Url::parse(&format!("https://{host}/meet/{digits}"))
+        .map_err(|_| "meeting_input_invalid")?;
+    if !passcode.is_empty() {
+        url.query_pairs_mut().append_pair("p", &passcode);
+    }
+    let meeting_data = serde_json::json!({
+        "meetingCode": digits,
+        "passcode": if passcode.is_empty() { serde_json::Value::Null } else { serde_json::json!(passcode) },
+        "meetingUrl": url.as_str(),
+    });
+    Ok(MeetingInvitationInput {
+        join_url: url.to_string(),
+        meeting_data_json: meeting_data.to_string(),
+    })
+}
+
+fn normalize_meeting_passcode(value: &str) -> Result<String, &'static str> {
+    if value.chars().any(char::is_control) {
+        return Err("meeting_input_invalid");
+    }
+    let passcode = value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    if passcode.len() > 128 || passcode.chars().any(char::is_control) {
+        return Err("meeting_input_invalid");
+    }
+    Ok(passcode)
+}
+
 pub type JoinAttemptId = u64;
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +275,8 @@ pub struct JoinConfiguration {
     pub microphone_device_id: Option<String>,
     pub speaker_device_id: Option<String>,
     pub audio_mode: JoinAudioMode,
+    /// Remove the call's other endpoints after this device joins.
+    pub transfer_other_devices: bool,
     /// `none`, `blur`, `custom` or a catalog id. The effect pipeline itself is
     /// shared engine state and is not reset by the join.
     pub background_choice: String,
@@ -645,6 +804,7 @@ mod tests {
             microphone_device_id: None,
             speaker_device_id: None,
             audio_mode: JoinAudioMode::Computer,
+            transfer_other_devices: false,
             background_choice: "blur".into(),
             invite_on_join: false,
             account_display_name: "Usuário".into(),

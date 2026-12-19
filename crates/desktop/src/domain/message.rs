@@ -567,6 +567,7 @@ mod sidebar_preview_tests {
             width: None,
             height: None,
             inline_emoji: false,
+            custom_emoji: None,
         }];
         assert_eq!(
             message.sidebar_preview(),
@@ -591,6 +592,7 @@ mod sidebar_preview_tests {
             width: None,
             height: None,
             inline_emoji: false,
+            custom_emoji: None,
         }];
         message.content.attachments = vec![serde_json::json!({
             "contentType": "image/png",
@@ -607,6 +609,7 @@ mod sidebar_preview_tests {
             width: None,
             height: None,
             inline_emoji: false,
+            custom_emoji: None,
         });
         assert_eq!(
             message.sidebar_preview(),

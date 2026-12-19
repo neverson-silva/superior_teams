@@ -3,7 +3,7 @@ name = "native-media-effects"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.94"
+rust-version = "1.96"
 description = "Hexagonal, hardware-accelerated real-time audio and video effects SDK for Superior Teams"
 
 [features]
@@ -18,6 +18,8 @@ superiorteams-media-core = { path = "../native-media-engine/crates/media-core" }
 sonora = "0.3.0"
 sonora-agc2 = "0.3.0"
 sonora-simd = "0.3.0"
+deep-filter-rt = "=0.2.0"
+ndarray = "0.17"
 
 # Neural person segmentation (pure Rust ONNX across macOS, Windows, and Linux)
 tract-onnx = "0.23"
@@ -77,6 +79,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package."deep-filter-rt"]
+opt-level = 3
+
+[profile.dev.package.tract-pulse]
+opt-level = 3
+
+[profile.dev.package.tract-pulse-opl]
 opt-level = 3
 
 [profile.dev.package.fast_image_resize]

@@ -19,8 +19,25 @@ struct GraphJoinedTeam {
 struct GraphTeamChannel {
     id: String,
     display_name: String,
+    description: Option<String>,
     #[serde(default)]
     membership_type: String,
+    is_archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphTeamChannelTab {
+    id: String,
+    display_name: String,
+    web_url: Option<String>,
+    teams_app: Option<GraphTeamChannelTabApp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphTeamChannelTabApp {
+    display_name: Option<String>,
 }
 
 impl StartupData {
@@ -102,10 +119,39 @@ impl StartupData {
         Ok(result)
     }
 
+    /// Reads channel tabs through the documented Microsoft Graph v1.0 tabs
+    /// collection. The native Files tab is intentionally not synthesized here:
+    /// Graph does not return it as a tab.
+    pub async fn load_channel_tabs(
+        &self,
+        team_id: &str,
+        channel_id: &str,
+    ) -> Result<Vec<crate::domain::teams::TeamChannelTab>, AppError> {
+        let route = format!(
+            "/teams/{}/channels/{}/tabs",
+            urlencoding_segment(team_id),
+            urlencoding_segment(channel_id),
+        );
+        let path = format!("{route}?$expand=teamsApp");
+        let tabs = self
+            .read_graph_collection::<GraphTeamChannelTab>(&path, &route, "TeamsTab.Read.All")
+            .await?;
+        Ok(tabs
+            .into_iter()
+            .map(|tab| crate::domain::teams::TeamChannelTab {
+                id: tab.id,
+                display_name: tab.display_name,
+                app_name: tab.teams_app.and_then(|app| app.display_name),
+                web_url: tab.web_url,
+            })
+            .collect())
+    }
+
     async fn load_team_channels(&self, team_id: &str) -> (Vec<TeamChannel>, Option<AppError>) {
         let encoded_team_id = urlencoding_segment(team_id);
         let route = format!("/teams/{encoded_team_id}/channels");
-        let mut path = format!("{route}?$select=id,displayName,membershipType&$top=50");
+        let mut path =
+            format!("{route}?$select=id,displayName,description,membershipType,isArchived&$top=50");
         let mut seen_links = std::collections::HashSet::new();
         let mut channels = Vec::new();
 
@@ -119,9 +165,9 @@ impl StartupData {
                 id: channel.id,
                 team_id: team_id.to_owned(),
                 display_name: channel.display_name,
-                description: None,
+                description: channel.description,
                 membership_type: channel.membership_type,
-                is_archived: false,
+                is_archived: channel.is_archived.unwrap_or(false),
             }));
 
             let Some(next_link) = page.next_link else {

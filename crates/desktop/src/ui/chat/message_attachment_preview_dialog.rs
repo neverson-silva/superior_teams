@@ -1610,6 +1610,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .bg(rgb(theme.surface2))
                                 .text_size(px(10.))
                                 .child("1:1")
+                                .cursor_pointer()
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
                                         StyledToolTip::new(
@@ -1639,6 +1640,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                     .py(px(5.))
                                     .rounded(px(5.))
                                     .bg(rgb(theme.surface2))
+                                    .cursor_pointer()
                                     .child(if gif_playing { "Ⅱ" } else { "▶" })
                                     .tooltip(move |_, cx| {
                                         let (key, fallback) = if gif_playing {
@@ -1664,6 +1666,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .py(px(5.))
                                 .rounded(px(5.))
                                 .bg(rgb(theme.surface2))
+                                .cursor_pointer()
                                 .child(fluent_icon("ArrowDownloadRegular", "muted", 16.))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
@@ -1728,6 +1731,7 @@ impl Render for MessageAttachmentPreviewDialog {
                         .justify_center()
                         .text_color(rgb(theme.color_rgb("textOnAccent")))
                         .child(fluent_icon("DismissRegular", "light", 20.))
+                        .cursor_pointer()
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
                                 StyledToolTip::new(
@@ -1760,6 +1764,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .justify_center()
                                 .text_color(rgb(theme.color_rgb("textOnAccent")))
                                 .child(fluent_icon("ChevronLeftRegular", "light", 24.))
+                                .cursor_pointer()
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
                                         StyledToolTip::new(
@@ -1792,6 +1797,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .justify_center()
                                 .text_color(rgb(theme.color_rgb("textOnAccent")))
                                 .child(fluent_icon("ChevronRightRegular", "light", 24.))
+                                .cursor_pointer()
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| {
                                         StyledToolTip::new(
@@ -1860,6 +1866,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .rounded(px(5.))
                                 .bg(rgb(theme.surface2))
                                 .text_size(px(15.))
+                                .cursor_pointer()
                                 .child("−")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.zoom = (this.zoom - 0.1).max(0.5);
@@ -1882,6 +1889,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .rounded(px(5.))
                                 .bg(rgb(theme.surface2))
                                 .text_size(px(15.))
+                                .cursor_pointer()
                                 .child("+")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.zoom = (this.zoom + 0.1).min(2.5);
@@ -1897,6 +1905,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .cursor_pointer()
                                 .child(fluent_icon("ArrowDownloadRegular", "muted", 16.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.emit(MessageAttachmentPreviewDialogIntent::Download {
@@ -2140,14 +2149,18 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .text_color(rgb(if local_media { theme.text } else { theme.muted }))
                                 .child(play_label)
                                 .when(local_audio, |element| {
-                                    element.on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_audio_playback(cx);
-                                    }))
+                                    element.cursor_pointer().on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_audio_playback(cx);
+                                        },
+                                    ))
                                 })
                                 .when(local_video, |element| {
-                                    element.on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_video_playback(cx);
-                                    }))
+                                    element.cursor_pointer().on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_video_playback(cx);
+                                        },
+                                    ))
                                 }),
                         )
                         .child(
@@ -2178,7 +2191,7 @@ impl Render for MessageAttachmentPreviewDialog {
                                     ))
                                 })
                                 .when(local_media, |element| {
-                                    element.on_click(cx.listener(
+                                    element.cursor_pointer().on_click(cx.listener(
                                         |this, event: &gpui::ClickEvent, window, cx| {
                                             let Some(position) = event.mouse_position() else {
                                                 return;
@@ -2210,13 +2223,15 @@ impl Render for MessageAttachmentPreviewDialog {
                                 .text_color(rgb(theme.muted))
                                 .child(tr(locale, "message-content.stop", "Parar"))
                                 .when(local_media, |element| {
-                                    element.on_click(cx.listener(|this, _, _, cx| {
-                                        if this.video_path.is_some() {
-                                            this.stop_video_playback(cx);
-                                        } else {
-                                            this.stop_audio_playback(cx);
-                                        }
-                                    }))
+                                    element.cursor_pointer().on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.video_path.is_some() {
+                                                this.stop_video_playback(cx);
+                                            } else {
+                                                this.stop_audio_playback(cx);
+                                            }
+                                        },
+                                    ))
                                 }),
                         ),
                 )
@@ -2263,6 +2278,7 @@ impl Render for MessageAttachmentPreviewDialog {
                     .text_size(px(18.))
                     .text_color(rgb(theme.muted))
                     .child("×")
+                    .cursor_pointer()
                     .on_click(close_header),
             );
         let panel = div()

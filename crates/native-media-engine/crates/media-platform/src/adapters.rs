@@ -77,7 +77,7 @@ mod audio_check_unavailable {
 mod voice_unavailable {
     use super::NativePlatformAdapters;
     use superiorteams_media_application::ports::call_audio::{
-        CallAudioError, CallAudioPort, VoiceCapture, VoicePlayback, VoiceProcessingSettings,
+        CallAudioError, CallAudioPort, VoiceCapture, VoicePlayback,
     };
 
     impl CallAudioPort for NativePlatformAdapters {
@@ -90,7 +90,6 @@ mod voice_unavailable {
         fn open_voice_capture(
             &self,
             _: Option<&str>,
-            _: VoiceProcessingSettings,
         ) -> Result<Box<dyn VoiceCapture>, CallAudioError> {
             Err(CallAudioError::Unavailable)
         }

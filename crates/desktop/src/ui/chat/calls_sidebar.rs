@@ -1,14 +1,18 @@
+use crate::domain::{
+    calendar::CalendarEvent,
+    call_history::{CallDirection, CallHistoryEntry, CallOutcome},
+};
 use crate::ui::{
-    assets::fluent_icon,
     i18n::{Locale, tr, tr_args},
-    shared::StyledToolTip,
+    shared::{StyledToolTip, SurfaceEdge, SurfaceElevation, elevated_divider},
+    teams::TeamTextField,
     theme::Theme,
 };
-use chrono::Datelike;
+use chrono::Local;
 use gpui::{Context, Render, SharedString, Window, div, prelude::*, px, rgb};
 use std::rc::Rc;
 
-/// Calls and day-agenda pane from `chat/CallsSidebar.qml`.
+/// Calls and day-agenda pane composed from the signed-in account's data.
 pub struct CallsSidebar {
     pub theme: Theme,
     pub locale: Locale,
@@ -27,83 +31,6 @@ impl CallsSidebar {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CallRecord {
-    peer: &'static str,
-    timestamp: &'static str,
-    direction: &'static str,
-    status: &'static str,
-    duration: &'static str,
-    meeting: bool,
-}
-
-const CALLS: [CallRecord; 8] = [
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "02/12",
-        direction: "outgoing",
-        status: "Efetuada",
-        duration: "2 min",
-        meeting: false,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "02/12",
-        direction: "outgoing",
-        status: "Efetuada",
-        duration: "2 s",
-        meeting: false,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "02/12",
-        direction: "incoming",
-        status: "Recebida",
-        duration: "41 s",
-        meeting: false,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "02/12",
-        direction: "incoming",
-        status: "Recebida",
-        duration: "3 min",
-        meeting: false,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "01/12",
-        direction: "incoming",
-        status: "Recebida",
-        duration: "5 min",
-        meeting: true,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "30/11",
-        direction: "outgoing",
-        status: "Efetuada",
-        duration: "2 min",
-        meeting: false,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "24/11",
-        direction: "outgoing",
-        status: "Efetuada",
-        duration: "6 min",
-        meeting: true,
-    },
-    CallRecord {
-        peer: "Gustavo Andrade Lemos",
-        timestamp: "24/11",
-        direction: "incoming",
-        status: "Perdidas",
-        duration: "",
-        meeting: false,
-    },
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CallCounts {
     all: usize,
@@ -111,64 +38,66 @@ struct CallCounts {
     missed: usize,
 }
 
-fn call_counts() -> CallCounts {
+fn call_counts(calls: &[CallHistoryEntry]) -> CallCounts {
     CallCounts {
-        all: CALLS.len(),
-        meetings: CALLS.iter().filter(|call| call.meeting).count(),
-        missed: CALLS
+        all: calls.len(),
+        meetings: calls.iter().filter(|call| call.is_meeting).count(),
+        missed: calls
             .iter()
-            .filter(|call| call.status == "Perdidas")
+            .filter(|call| {
+                call.direction == CallDirection::Incoming && call.outcome == CallOutcome::Missed
+            })
             .count(),
     }
 }
 
-struct AgendaRecord {
-    hour: &'static str,
-    duration: &'static str,
-    title: &'static str,
-    detail: &'static str,
-    status: &'static str,
-    has_join: bool,
+fn format_call_timestamp(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.with_timezone(&Local))
+        .map(|value| {
+            if value.date_naive() == Local::now().date_naive() {
+                value.format("%H:%M").to_string()
+            } else {
+                value.format("%d/%m").to_string()
+            }
+        })
+        .unwrap_or_default()
 }
 
-const AGENDA: [AgendaRecord; 3] = [
-    AgendaRecord {
-        hour: "10:00",
-        duration: "10:15",
-        title: "Daily - Finance & DX Platform",
-        detail: "Reuniões do Microsoft Teams",
-        status: "Encerrada",
-        has_join: false,
-    },
-    AgendaRecord {
-        hour: "12:30",
-        duration: "13:45",
-        title: "Almoço",
-        detail: "Link de reunião indisponível neste evento.",
-        status: "",
-        has_join: false,
-    },
-    AgendaRecord {
-        hour: "14:00",
-        duration: "14:15",
-        title: "\"Daily\" banking",
-        detail: "Reuniões do Microsoft Teams",
-        status: "",
-        has_join: true,
-    },
-];
+fn format_call_duration(seconds: Option<i64>, locale: Locale) -> String {
+    let Some(seconds) = seconds else {
+        return String::new();
+    };
+    if seconds >= 3600 {
+        format!("{} {}", seconds / 3600, tr(locale, "calls.hour", "h"))
+    } else if seconds >= 60 {
+        format!("{} {}", seconds / 60, tr(locale, "calls.minute", "min"))
+    } else {
+        format!("{} {}", seconds, tr(locale, "calls.second", "s"))
+    }
+}
 
 pub(super) fn render(
     theme: Theme,
     locale: Locale,
     active_tab: String,
     active_filter: String,
+    join_invitation_input: Option<gpui::Entity<TeamTextField>>,
+    join_passcode_input: Option<gpui::Entity<TeamTextField>>,
+    call_history_json: String,
+    call_history_busy: bool,
+    call_history_issue: String,
+    agenda_json: String,
     panel_width: f32,
     on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_calendar: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     on_tab: impl Fn(String, &mut gpui::App) + 'static,
     on_filter: impl Fn(String, &mut gpui::App) + 'static,
-    on_join: impl Fn(String, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_refresh: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_call: impl Fn(CallHistoryEntry, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_join: impl Fn(CalendarEvent, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_join_by_input: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let _profile = crate::dev_profiling::profile_scope("ui.chat.calls_sidebar.render_fn_1");
     let active_tab_id = active_tab.as_str();
@@ -176,16 +105,20 @@ pub(super) fn render(
     let on_tab = Rc::new(on_tab);
     let on_filter = Rc::new(on_filter);
     let on_calendar = Rc::new(on_calendar);
+    let on_refresh = Rc::new(on_refresh);
+    let on_call = Rc::new(on_call);
     let on_join = Rc::new(on_join);
+    let on_join_by_input = Rc::new(on_join_by_input);
+    let on_refresh_header = on_refresh.clone();
     let header = div()
+        .relative()
         .flex()
         .items_center()
         .gap(px(10.))
-        .h(px(56.))
-        .px(px(14.))
-        .border_b_1()
-        .border_color(rgb(theme.line))
-        .child(icon_tile(theme, "CallRegular", 20.))
+        .h(px(super::chat_layout::HEADER_HEIGHT))
+        .pl(px(12.))
+        .pr(px(10.))
+        .bg(rgb(theme.color_rgb("chatListHeaderBackground")))
         .child(
             div()
                 .flex_1()
@@ -193,6 +126,14 @@ pub(super) fn render(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(tr(locale, "calls.calls", "Chamadas")),
         )
+        .child(elevated_divider(
+            theme,
+            SurfaceEdge::Bottom,
+            SurfaceElevation::Subtle,
+            theme.line,
+            px(1.),
+            px(0.),
+        ))
         .child(icon_button(
             theme,
             locale,
@@ -200,33 +141,17 @@ pub(super) fn render(
             "calls-refresh",
             "calls.refreshCalls",
             "Atualizar chamadas",
-            || {},
+            move |event, window, cx| on_refresh_header(event, window, cx),
         ))
-        .child(
-            div()
-                .id("calls-close")
-                .size(px(32.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(18.))
-                .text_color(rgb(theme.muted))
-                .hover(|s| s.bg(theme.color("surface3")))
-                .cursor_pointer()
-                .child(fluent_icon(
-                    "DismissRegular",
-                    if theme.is_dark { "muted" } else { "light" },
-                    17.,
-                ))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        StyledToolTip::new(theme, tr(locale, "calls.closePane", "Fechar painel"))
-                    })
-                    .into()
-                })
-                .on_click(on_close),
-        );
+        .child(icon_button(
+            theme,
+            locale,
+            "DismissRegular",
+            "calls-close",
+            "calls.closePane",
+            "Fechar painel",
+            on_close,
+        ));
 
     let tab_items = [("calls", "Chamadas"), ("agenda", "Agenda do dia")]
         .into_iter()
@@ -241,20 +166,26 @@ pub(super) fn render(
             let on_tab = on_tab.clone();
             div()
                 .id(SharedString::from(format!("calls-tab-{key}")))
+                .role(gpui::Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(selected)
+                .focusable()
+                .tab_stop(selected)
                 .relative()
                 .flex_1()
-                .h(px(46.))
+                .h(px(48.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if selected {
-                    theme.brand_bright
-                } else {
-                    theme.muted
-                }))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(if selected { theme.text } else { theme.muted }))
                 .hover(|s| s.bg(theme.color("surface3")))
+                .focus_visible(|style| {
+                    style
+                        .border_b_2()
+                        .border_color(rgb(theme.color_rgb("focusOutline")))
+                })
                 .cursor_pointer()
                 .child(label)
                 .when(selected, |el| {
@@ -265,52 +196,82 @@ pub(super) fn render(
                             .right(px(16.))
                             .bottom(px(0.))
                             .h(px(2.))
+                            .rounded(px(1.))
                             .bg(rgb(theme.brand)),
                     )
                 })
                 .on_click(move |_, _, cx| on_tab(key_owned.clone(), cx))
         });
     let tabs = div()
+        .relative()
         .flex()
-        .h(px(46.))
+        .h(px(48.))
+        .flex_none()
         .border_b_1()
         .border_color(rgb(theme.line))
         .children(tab_items);
 
     let body = if active_tab_id == "agenda" {
-        agenda_content(theme, locale, on_calendar.clone(), on_join.clone()).into_any_element()
+        agenda_content(
+            theme,
+            locale,
+            &agenda_json,
+            on_calendar.clone(),
+            on_join.clone(),
+            on_refresh.clone(),
+        )
+        .into_any_element()
     } else {
         calls_content(
             theme,
             locale,
             active_filter_id,
+            &call_history_json,
+            call_history_busy,
+            &call_history_issue,
             on_filter.clone(),
             on_calendar.clone(),
+            on_refresh.clone(),
+            on_call.clone(),
+            join_invitation_input,
+            join_passcode_input,
+            on_join_by_input.clone(),
         )
         .into_any_element()
     };
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .w(px(panel_width))
         .h_full()
-        .border_l_1()
-        .border_color(rgb(theme.line))
-        .bg(theme.color("surface1"))
+        .bg(theme.chat_list_surface_background())
         .child(header)
         .child(tabs)
         .child(body)
+        .child(elevated_divider(
+            theme,
+            SurfaceEdge::Left,
+            SurfaceElevation::Subtle,
+            theme.chat_panel_boundary(),
+            px(1.),
+            px(0.),
+        ))
 }
 
-fn icon_tile(_theme: Theme, icon_name: &'static str, size: f32) -> gpui::Div {
+fn icon_tile(theme: Theme, icon_name: &'static str, size: f32) -> gpui::Div {
     div()
         .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .child(fluent_icon(icon_name, "brand", (size * 0.8).max(16.)))
+        .child(crate::ui::assets::tinted_fluent_icon(
+            icon_name,
+            theme.muted,
+            (size * 0.8).max(16.),
+        ))
 }
 
 fn icon_button(
@@ -320,10 +281,15 @@ fn icon_button(
     id: &'static str,
     tooltip_key: &'static str,
     tooltip_fallback: &'static str,
-    on_click: impl Fn() + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label = tr(locale, tooltip_key, tooltip_fallback);
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .focusable()
+        .tab_stop(true)
         .size(px(32.))
         .flex_none()
         .rounded(px(6.))
@@ -333,33 +299,31 @@ fn icon_button(
         .text_color(rgb(theme.muted))
         .hover(|s| s.bg(rgb(theme.surface2)))
         .active(|s| s.bg(theme.color("surface3")))
+        .focus_visible(|style| {
+            style
+                .border_2()
+                .border_color(rgb(theme.color_rgb("focusOutline")))
+        })
         .cursor_pointer()
-        .child(fluent_icon(
+        .child(crate::ui::assets::tinted_fluent_icon(
             icon_name,
-            if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
-                "brand"
-            } else if theme.is_dark {
-                "muted"
-            } else {
-                "light"
-            },
+            theme.muted,
             16.,
         ))
-        .tooltip(move |_, cx| {
-            cx.new(|_| StyledToolTip::new(theme, tr(locale, tooltip_key, tooltip_fallback)))
-                .into()
-        })
-        .on_click(move |_, _, _| on_click())
+        .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(theme, label.clone())).into())
+        .on_click(on_click)
 }
 
-fn icon_slot(icon_name: &'static str, tone: &'static str, size: f32) -> impl IntoElement {
+fn icon_slot(icon_name: &'static str, color: u32, size: f32) -> impl IntoElement {
     div()
         .size(px(size + 2.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .child(fluent_icon(icon_name, tone, size))
+        .child(crate::ui::assets::tinted_fluent_icon(
+            icon_name, color, size,
+        ))
 }
 
 fn secondary_button(
@@ -370,36 +334,46 @@ fn secondary_button(
     trailing_icon: Option<&'static str>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .focusable()
+        .tab_stop(true)
         .w_full()
         .h(px(36.))
         .flex_none()
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(theme.line))
-        .bg(theme.color("surface1"))
+        .bg(theme.color("transparent"))
         .hover(|s| s.bg(rgb(theme.surface2)))
         .active(|s| s.bg(theme.color("surface3")))
+        .focus_visible(|style| {
+            style
+                .border_2()
+                .border_color(rgb(theme.color_rgb("focusOutline")))
+        })
         .flex()
         .items_center()
         .justify_center()
         .gap(px(8.))
-        .text_size(px(12.))
+        .text_size(px(13.))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(theme.brand_bright))
+        .text_color(rgb(theme.text))
         .cursor_pointer()
-        .child(icon_slot(leading_icon, "brand", 16.))
+        .child(icon_slot(leading_icon, theme.muted, 16.))
         .child(
             div()
                 .h_full()
                 .flex()
                 .items_center()
                 .line_height(px(18.))
-                .child(label.into()),
+                .child(label),
         )
         .when_some(trailing_icon, |element, icon| {
-            element.child(icon_slot(icon, "muted", 14.))
+            element.child(icon_slot(icon, theme.muted, 14.))
         })
         .on_click(on_click)
 }
@@ -411,8 +385,13 @@ fn primary_button(
     icon_name: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .focusable()
+        .tab_stop(true)
         .w_full()
         .h(px(32.))
         .flex_none()
@@ -420,6 +399,11 @@ fn primary_button(
         .bg(rgb(theme.brand))
         .hover(|s| s.bg(theme.color("brandHover")))
         .active(|s| s.bg(theme.color("brandPressed")))
+        .focus_visible(|style| {
+            style
+                .border_2()
+                .border_color(rgb(theme.color_rgb("focusOutline")))
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -428,31 +412,55 @@ fn primary_button(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme.color("textOnAccent"))
         .cursor_pointer()
-        .child(icon_slot(icon_name, "light", 15.))
+        .child(icon_slot(icon_name, theme.color_rgb("textOnAccent"), 15.))
         .child(
             div()
                 .h_full()
                 .flex()
                 .items_center()
                 .line_height(px(18.))
-                .child(label.into()),
+                .child(label),
         )
         .on_click(on_click)
 }
 
-fn calls_content<F, C>(
+fn calls_content<F, C, R, A, J>(
     theme: Theme,
     locale: Locale,
     active_filter: &str,
+    entries_json: &str,
+    busy: bool,
+    issue: &str,
     on_filter: Rc<F>,
     on_calendar: Rc<C>,
+    on_refresh: Rc<R>,
+    on_call: Rc<A>,
+    join_invitation_input: Option<gpui::Entity<TeamTextField>>,
+    join_passcode_input: Option<gpui::Entity<TeamTextField>>,
+    on_join_by_input: Rc<J>,
 ) -> impl IntoElement
 where
     F: Fn(String, &mut gpui::App) + 'static,
     C: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    R: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    A: Fn(CallHistoryEntry, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    J: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 {
-    let counts = call_counts();
+    let entries = serde_json::from_str::<Vec<CallHistoryEntry>>(entries_json).unwrap_or_default();
+    let counts = call_counts(&entries);
+    let total_seconds = entries
+        .iter()
+        .filter_map(|entry| entry.duration_seconds)
+        .sum::<i64>();
+    let call_time = format_call_duration(Some(total_seconds), locale);
     let recent_count = counts.all.to_string();
+    let selected_chip_color = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+        theme.brand
+    } else if theme.is_dark {
+        0x5053B2
+    } else {
+        theme.brand
+    };
     let filter_items = [
         ("all", tr(locale, "calls.all", "Todas"), counts.all),
         (
@@ -470,6 +478,7 @@ where
     .map(|(key, label, count)| {
         let key_owned = key.to_owned();
         let selected = key == active_filter;
+        let chip_label = SharedString::from(format!("{label} {count}"));
         let text_color = if selected {
             theme.color("textOnAccent")
         } else {
@@ -478,28 +487,42 @@ where
         let on_filter = on_filter.clone();
         div()
             .id(SharedString::from(format!("calls-filter-{key}")))
-            .h(px(28.))
+            .role(gpui::Role::Button)
+            .aria_label(chip_label.clone())
+            .focusable()
+            .tab_stop(true)
+            .h(px(24.))
             .flex_none()
-            .px(px(10.))
-            .rounded(px(8.))
+            .px(px(12.))
+            .rounded_full()
             .bg(if selected {
-                rgb(theme.brand)
+                rgb(selected_chip_color)
             } else {
                 theme.color("transparent")
             })
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_color(text_color)
+            .focus_visible(|style| {
+                style
+                    .border_2()
+                    .border_color(rgb(theme.color_rgb("focusOutline")))
+            })
             .cursor_pointer()
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(8.))
+                    .rounded_full()
                     .border_1()
-                    .border_color(rgb(if selected { theme.brand } else { theme.line })),
+                    .border_color(rgb(if selected {
+                        selected_chip_color
+                    } else {
+                        theme.line
+                    })),
             )
             .child(
                 div()
@@ -507,8 +530,9 @@ where
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
-                    .child(format!("{label} {count}")),
+                    .child(chip_label),
             )
+            .hover(|style| style.opacity(0.92))
             .on_click(move |_, _, cx| on_filter(key_owned.clone(), cx))
     });
 
@@ -518,7 +542,7 @@ where
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(9.))
+        .gap(px(10.))
         .child(
             div()
                 .flex()
@@ -534,15 +558,15 @@ where
                         .gap(px(2.))
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(tr(locale, "calls.meetings", "Reuniões")),
                         )
                         .child(
                             div()
                                 .min_w(px(0.))
-                                .text_size(px(10.))
-                                .line_height(px(14.))
+                                .text_size(px(12.))
+                                .line_height(px(16.))
                                 .text_color(rgb(theme.muted))
                                 .whitespace_normal()
                                 .child(tr(
@@ -563,16 +587,56 @@ where
         ));
     children.push(meetings_section.into_any_element());
 
+    if let (Some(join_invitation_input), Some(join_passcode_input)) =
+        (join_invitation_input, join_passcode_input)
+    {
+        children.push(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(tr(locale, "calls.joinWithId", "Entrar com link ou ID")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme.muted))
+                        .child(tr(
+                            locale,
+                            "calls.joinWithIdHelp",
+                            "Cole um link do Teams ou informe o ID e o código de acesso.",
+                        )),
+                )
+                .child(join_invitation_input)
+                .child(join_passcode_input)
+                .child(secondary_button(
+                    theme,
+                    "calls-join-with-id",
+                    tr(locale, "calls.joinWithIdButton", "Continuar"),
+                    "VideoRegular",
+                    None,
+                    move |event, window, cx| on_join_by_input(event, window, cx),
+                ))
+                .into_any_element(),
+        );
+    }
+
     children.push(
         div()
             .w_full()
-            .h(px(50.))
+            .h(px(54.))
             .flex_none()
             .px(px(2.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .child(icon_tile(theme, "ClockRegular", 20.))
+            .gap(px(9.))
+            .child(icon_tile(theme, "ClockRegular", 19.))
             .child(
                 div()
                     .flex_1()
@@ -582,13 +646,13 @@ where
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .child(tr(locale, "calls.callTime", "Tempo em chamadas")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(12.))
                             .text_color(rgb(theme.muted))
                             .child(tr_args(
                                 locale,
@@ -601,10 +665,10 @@ where
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.brand_bright))
-                    .child("—"),
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .child(call_time),
             )
             .into_any_element(),
     );
@@ -630,8 +694,8 @@ where
                     .w_full()
                     .flex()
                     .items_center()
-                    .text_size(px(12.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .child(tr(locale, "calls.recentCalls", "Chamadas recentes")),
             )
             .child(
@@ -642,23 +706,80 @@ where
                     .flex_none()
                     .items_center()
                     .gap(px(5.))
-                    .overflow_hidden()
                     .children(filter_items),
             )
             .into_any_element(),
     );
 
-    let call_rows = CALLS
+    if busy {
+        children.push(
+            div()
+                .w_full()
+                .py(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.muted))
+                .child(tr(
+                    locale,
+                    "calls.loadingCalls",
+                    "Carregando chamadas do Teams…",
+                ))
+                .into_any_element(),
+        );
+    }
+    if !issue.trim().is_empty() {
+        let on_refresh = on_refresh.clone();
+        children.push(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(theme.color("danger"))
+                .child(issue.to_owned())
+                .child(secondary_button(
+                    theme,
+                    "calls-history-retry",
+                    tr(locale, "calls.retry", "Tentar novamente"),
+                    "ArrowClockwiseRegular",
+                    None,
+                    move |event, window, cx| on_refresh(event, window, cx),
+                ))
+                .into_any_element(),
+        );
+    }
+
+    let call_rows = entries
         .iter()
         .enumerate()
         .filter_map(|(index, call)| {
-            let missed = call.status == "Perdidas";
-            if (active_filter == "meetings" && !call.meeting)
+            let missed =
+                call.direction == CallDirection::Incoming && call.outcome == CallOutcome::Missed;
+            if (active_filter == "meetings" && !call.is_meeting)
                 || (active_filter == "missed" && !missed)
             {
                 return None;
             }
+            let status = if missed {
+                tr(locale, "calls.unanswered", "Sem resposta")
+            } else if call.outcome == CallOutcome::Declined {
+                tr(locale, "calls.declined", "Recusada")
+            } else if call.is_meeting {
+                tr(locale, "calls.meeting", "Reunião")
+            } else if call.direction == CallDirection::Incoming {
+                tr(locale, "calls.received", "Recebida")
+            } else {
+                tr(locale, "calls.placed", "Efetuada")
+            };
+            let duration = format_call_duration(call.duration_seconds, locale);
+            let peer = call.peer_name.clone().unwrap_or_else(|| {
+                tr(locale, "calls.contactUnknown", "Contato sem identificação").to_string()
+            });
+            let timestamp = format_call_timestamp(&call.started_at);
             let row_group = SharedString::from(format!("call-history-row-{index}"));
+            let callback_entry = call.clone();
+            let on_call = on_call.clone();
+            let has_action = call.peer_id.is_some() || call.thread_id.is_some();
             Some(
                 div()
                     .id(row_group.clone())
@@ -667,30 +788,49 @@ where
                     .w_full()
                     .h(px(super::chat_list_item::CHAT_LIST_ROW_HEIGHT))
                     .flex_none()
-                    .pl(px(5.))
+                    .pl(px(6.))
                     .pr(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(6.))
                     .bg(theme.color("chatItemBackground"))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(div().absolute().inset_0().rounded(px(8.)).group_hover(
+                    .gap(px(8.))
+                    .when(has_action, |row| {
+                        row.role(gpui::Role::Button)
+                            .aria_label(SharedString::from(peer.clone()))
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .focus_visible(|style| {
+                                style
+                                    .border_2()
+                                    .border_color(rgb(theme.color_rgb("focusOutline")))
+                            })
+                    })
+                    .child(div().absolute().inset_0().rounded(px(6.)).group_hover(
                         row_group,
                         |style| {
                             style
                                 .border_1()
                                 .border_color(theme.color("chatItemHoverBorder"))
+                                .bg(theme.color("surface2"))
                         },
                     ))
                     .child(icon_slot(
-                        if missed {
+                        if call.is_meeting {
+                            "VideoRegular"
+                        } else if missed {
                             "CallMissedRegular"
-                        } else if call.direction == "incoming" {
+                        } else if call.direction == CallDirection::Incoming {
                             "CallInboundRegular"
                         } else {
                             "CallOutboundRegular"
                         },
-                        if missed { "danger" } else { "brand" },
+                        if missed {
+                            theme.color_rgb("danger")
+                        } else {
+                            theme.muted
+                        },
                         19.,
                     ))
                     .child(
@@ -712,35 +852,63 @@ where
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .text_size(px(12.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(call.peer),
+                                            .text_size(px(13.))
+                                            .font_weight(gpui::FontWeight::NORMAL)
+                                            .child(peer),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(10.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(theme.muted))
-                                            .child(call.timestamp),
+                                            .child(timestamp),
                                     ),
                             )
                             .child(
                                 div()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme.muted))
-                                    .child(if call.duration.is_empty() {
-                                        call.status.to_owned()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(if missed {
+                                        theme.color("danger")
                                     } else {
-                                        format!("{} · {}", call.status, call.duration)
+                                        rgb(theme.muted)
+                                    })
+                                    .child(if duration.is_empty() {
+                                        status.to_string()
+                                    } else {
+                                        format!("{status} · {duration}")
                                     }),
                             ),
                     )
+                    .cursor_pointer()
+                    .on_click(move |event, window, cx| {
+                        on_call(callback_entry.clone(), event, window, cx)
+                    })
                     .into_any_element(),
             )
         })
         .collect::<Vec<_>>();
+    if call_rows.is_empty() && !busy && issue.trim().is_empty() {
+        children.push(
+            div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(12.))
+                .text_color(rgb(theme.muted))
+                .child(if entries.is_empty() {
+                    tr(locale, "calls.noCalls", "O Teams não retornou chamadas.")
+                } else {
+                    tr(
+                        locale,
+                        "calls.noCallsCategory",
+                        "Nenhuma chamada nesta categoria.",
+                    )
+                })
+                .into_any_element(),
+        );
+    }
     children.push(
         div()
             .w_full()
@@ -753,74 +921,73 @@ where
     );
 
     let on_calendar_schedule = on_calendar.clone();
-    children.push(
-        secondary_button(
-            theme,
-            "calls-schedule-next",
-            tr(locale, "calls.scheduleNext", "Programar próxima chamada"),
-            "CalendarAddRegular",
-            None,
-            move |event, window, cx| on_calendar_schedule(event, window, cx),
-        )
-        .into_any_element(),
-    );
-
     div()
         .id("calls-tab-content")
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.))
-        .gap(px(10.))
-        .px(px(14.))
-        .py(px(12.))
-        .overflow_y_scroll()
-        .children(children)
+        .child(
+            div()
+                .id("calls-history-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(12.))
+                .overflow_y_scroll()
+                .children(children),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px(px(14.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.line))
+                .child(secondary_button(
+                    theme,
+                    "calls-schedule-next",
+                    tr(locale, "calls.scheduleNext", "Programar próxima chamada"),
+                    "CalendarAddRegular",
+                    None,
+                    move |event, window, cx| on_calendar_schedule(event, window, cx),
+                )),
+        )
 }
 
-fn agenda_content<C, J>(
+fn agenda_content<C, J, R>(
     theme: Theme,
     locale: Locale,
+    agenda_json: &str,
     on_calendar: Rc<C>,
     on_join: Rc<J>,
+    on_refresh: Rc<R>,
 ) -> impl IntoElement
 where
     C: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    J: Fn(String, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    J: Fn(CalendarEvent, &gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    R: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 {
-    let now = chrono::Local::now();
-    let weekdays = [
-        "domingo",
-        "segunda-feira",
-        "terça-feira",
-        "quarta-feira",
-        "quinta-feira",
-        "sexta-feira",
-        "sábado",
-    ];
-    let months = [
-        "janeiro",
-        "fevereiro",
-        "março",
-        "abril",
-        "maio",
-        "junho",
-        "julho",
-        "agosto",
-        "setembro",
-        "outubro",
-        "novembro",
-        "dezembro",
-    ];
-    let today_label = format!(
-        "{}, {} de {}",
-        weekdays[now.weekday().num_days_from_sunday() as usize],
-        now.day(),
-        months[now.month0() as usize]
-    );
+    let now = Local::now();
+    let today_label = now.format("%Y-%m-%d").to_string();
+    let events = serde_json::from_str::<Vec<CalendarEvent>>(agenda_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|event| {
+            !event.cancelled
+                && chrono::DateTime::parse_from_rfc3339(&event.starts_at)
+                    .ok()
+                    .is_some_and(|start| {
+                        start.with_timezone(&Local).date_naive() == now.date_naive()
+                    })
+        })
+        .collect::<Vec<_>>();
     let today = div()
         .w_full()
-        .h(px(64.))
+        .h(px(60.))
         .flex_none()
         .px(px(14.))
         .flex()
@@ -836,14 +1003,14 @@ where
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .child(tr(locale, "calls.today", "Agenda de hoje")),
                 )
                 .child(
                     div()
                         .min_w(px(0.))
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .text_color(rgb(theme.muted))
                         .truncate()
                         .child(today_label),
@@ -856,12 +1023,39 @@ where
             "agenda-refresh",
             "calls.refreshCalls",
             "Atualizar agenda",
-            || {},
+            move |event, window, cx| on_refresh(event, window, cx),
         ));
 
-    let event_cards = AGENDA.iter().map(|event| {
-        let title = event.title.to_owned();
+    let event_cards = events.iter().enumerate().map(|(index, event)| {
+        let event_to_join = event.clone();
+        let starts_at = chrono::DateTime::parse_from_rfc3339(&event.starts_at)
+            .ok()
+            .map(|value| value.with_timezone(&Local));
+        let ends_at = chrono::DateTime::parse_from_rfc3339(&event.ends_at)
+            .ok()
+            .map(|value| value.with_timezone(&Local));
+        let time = match (starts_at, ends_at) {
+            (Some(_), Some(_)) if event.all_day => {
+                tr(locale, "calls.allDay", "Dia todo").to_string()
+            }
+            (Some(start), Some(end)) => {
+                format!("{} – {}", start.format("%H:%M"), end.format("%H:%M"))
+            }
+            (Some(start), None) => start.format("%H:%M").to_string(),
+            _ => tr(locale, "calls.allDay", "Dia todo").to_string(),
+        };
+        let details = event
+            .organizer_name
+            .clone()
+            .or_else(|| event.location.clone())
+            .unwrap_or_else(|| tr(locale, "calls.teamsMeeting", "Reunião do Teams").to_string());
+        let join_url = event
+            .join_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        let on_join = on_join.clone();
         div()
+            .id(SharedString::from(format!("agenda-event-{index}")))
             .w_full()
             .flex_none()
             .px(px(8.))
@@ -891,53 +1085,49 @@ where
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(icon_slot("CalendarMonthRegular", "muted", 15.))
+                            .child(icon_slot("CalendarMonthRegular", theme.muted, 15.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(event.title),
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(if event.title.trim().is_empty() {
+                                        tr(locale, "calls.meetingUntitled", "Reunião sem título")
+                                    } else {
+                                        event.title.clone().into()
+                                    }),
                             ),
                     )
                     .child(
                         div()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(px(12.))
                             .text_color(rgb(theme.muted))
-                            .child(format!(
-                                "{} – {}{}",
-                                event.hour,
-                                event.duration,
-                                if event.status.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · {}", event.status)
-                                }
-                            )),
+                            .child(time),
                     )
                     .child(
                         div()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(10.))
-                            .line_height(px(14.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
                             .text_color(rgb(theme.muted))
-                            .child(event.detail),
+                            .child(details),
                     )
-                    .when(event.has_join, |column| {
+                    .when(join_url.is_some(), |column| {
                         column.child(primary_button(
                             theme,
                             "calls-join-meeting",
                             tr(locale, "calls.joinMeeting", "Entrar na reunião"),
                             "VideoRegular",
                             {
-                                let title = title.clone();
                                 let on_join = on_join.clone();
-                                move |event, window, cx| on_join(title.clone(), event, window, cx)
+                                move |event, window, cx| {
+                                    on_join(event_to_join.clone(), event, window, cx)
+                                }
                             },
                         ))
                     }),
@@ -964,6 +1154,16 @@ where
                 .px(px(10.))
                 .py(px(8.))
                 .overflow_y_scroll()
+                .when(events.is_empty(), |body| {
+                    body.child(
+                        div()
+                            .w_full()
+                            .py(px(14.))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.muted))
+                            .child(tr(locale, "calls.noMeetingToday", "Nenhuma reunião hoje")),
+                    )
+                })
                 .children(event_cards),
         )
         .child(div().w_full().h(px(1.)).flex_none().bg(rgb(theme.line)))
@@ -992,6 +1192,12 @@ impl Render for CallsSidebar {
             locale,
             active_tab,
             active_filter,
+            None,
+            None,
+            "[]".into(),
+            false,
+            String::new(),
+            "[]".into(),
             330.,
             |_, _, _| {},
             |_, _, _| {},
@@ -1011,30 +1217,10 @@ impl Render for CallsSidebar {
                     });
                 }
             },
+            |_, _, _| {},
             |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _| {},
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CALLS, call_counts};
-
-    #[test]
-    fn summary_counts_are_derived_from_call_records() {
-        let counts = call_counts();
-
-        assert_eq!(counts.all, CALLS.len());
-        assert_eq!(
-            counts.meetings,
-            CALLS.iter().filter(|call| call.meeting).count()
-        );
-        assert_eq!(
-            counts.missed,
-            CALLS
-                .iter()
-                .filter(|call| call.status == "Perdidas")
-                .count()
-        );
     }
 }

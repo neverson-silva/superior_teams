@@ -224,6 +224,7 @@ fn render_with_optional_input(
                         .text_color(rgb(theme.muted))
                         .hover(|style| style.bg(rgb(theme.surface)))
                         .child("−")
+                        .cursor_pointer()
                         .on_click(move |event, window, app| on_remove(index, event, window, app)),
                 )
             })
@@ -399,6 +400,7 @@ fn render_with_optional_input(
                             .text_color(rgb(theme.color_rgb("textOnAccent")))
                             .text_size(px(10.))
                             .child(tr(locale, "chat-members.close", "Fechar"))
+                            .cursor_pointer()
                             .on_click(move |event, window, app| close_footer(event, window, app)),
                     ),
                 ),

@@ -19,6 +19,10 @@ pub struct AudioDspStats {
 /// Outbound port for real-time audio DSP (AEC3, NS, AGC2, HPF, limiter).
 pub trait AudioDspPort: Send {
     fn backend(&self) -> HardwareBackend;
+    /// Reports an effect-specific fallback while keeping the DSP usable.
+    fn degraded_reason(&self) -> Option<&str> {
+        None
+    }
     fn configure(&mut self, config: &AudioEffectsConfig) -> Result<(), EffectsError>;
     fn process_capture(&mut self, block: &mut AudioBlock) -> Result<AudioDspStats, EffectsError>;
     fn process_render(&mut self, block: &AudioBlock) -> Result<(), EffectsError>;

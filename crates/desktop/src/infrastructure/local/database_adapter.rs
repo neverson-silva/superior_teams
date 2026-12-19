@@ -34,7 +34,6 @@ pub(crate) const PRESENCE_FRESH_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 pub struct LocalStartupSnapshot {
     pub(crate) base_conversation_count: usize,
     pub(crate) conversations: Vec<Conversation>,
-    pub(crate) has_more_conversations: bool,
     pub(crate) chat_sections: Vec<ChatSection>,
     pub(crate) hidden_chat_ids: HashSet<String>,
     pub(crate) selected_chat_id: Option<String>,

@@ -772,6 +772,17 @@ impl LinuxVideoEncoder {
             .and_then(|stream| stream.as_ref().map(Arc::clone))
     }
 
+    /// Requests an intra frame on the OpenH264 software backend. FFmpeg-backed
+    /// hardware sessions need to be recreated because their pipe protocol has
+    /// no frame-level keyframe control.
+    pub fn request_keyframe(&mut self) -> bool {
+        let Some(encoder) = self.encoder.as_mut() else {
+            return false;
+        };
+        encoder.force_intra_frame();
+        true
+    }
+
     pub fn metrics(&self) -> LinuxVideoCodecMetrics {
         let queue = self.queue.metrics();
         let hevc_process_input_bytes = self

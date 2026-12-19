@@ -11,8 +11,12 @@ pub mod meeting;
 pub mod message;
 pub mod message_content;
 pub mod presence;
+pub mod rich_media;
 pub mod search;
+pub mod sticker_catalog;
 pub mod teams;
 pub mod user;
 
 pub mod absence;
+
+pub mod incoming_call;

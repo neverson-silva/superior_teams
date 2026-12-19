@@ -76,6 +76,11 @@ pub fn ui_issue_json(code: &str) -> String {
         "teams_network_blocked" => "errors.teams_forbidden",
         "composer_gif_disabled" => "message-composer.gifSearchBlocked",
         "composer_gif_search_failed" => "errors.microsoft_request_failed",
+        "composer_media_response_invalid" | "composer_media_search_failed" => {
+            "message-composer.mediaSearchFailed"
+        }
+        "organization_custom_emoji_forbidden" => "message-composer.organizationEmojiPermission",
+        "organization_custom_emoji_response_invalid" => "message-composer.organizationEmojiFailed",
         "chat_topic_cache_update_failed" => "errors.message_cache_update_failed",
         "microsoft_request_failed" => "errors.microsoft_request_failed",
         "chat_not_found" => "errors.chat_not_found",

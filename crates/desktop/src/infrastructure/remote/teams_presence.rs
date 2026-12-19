@@ -28,6 +28,13 @@ const ORGID_PREFIX: &str = "8:orgid:";
 pub(crate) const MAX_LOOKUP_IDS: usize = 650;
 const MAX_SUBSCRIBE_IDS: usize = 200;
 
+static ACTIVE_ENDPOINT_ID: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn active_endpoint_slot() -> &'static std::sync::RwLock<Option<String>> {
+    ACTIVE_ENDPOINT_ID.get_or_init(|| std::sync::RwLock::new(None))
+}
+
 #[cfg(feature = "dev-profiling")]
 macro_rules! presence_profile {
     ($level:ident, $($fields:tt)*) => {
@@ -250,7 +257,7 @@ pub async fn current_user_presence(
 }
 
 #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
-pub(super) async fn graph_current_user_presence(
+pub(crate) async fn graph_current_user_presence(
     auth: &AuthService,
     user_id: &str,
 ) -> Result<CachedPresence, String> {
@@ -550,6 +557,55 @@ pub async fn register_endpoint(
         elapsed_us = started.elapsed().as_micros() as u64,
         "presence endpoint registration finished"
     );
+    if let Ok(mut slot) = active_endpoint_slot().write() {
+        *slot = Some(endpoint_id.to_owned());
+    }
+    Ok(())
+}
+
+/// Updates this desktop endpoint's availability/activity via Teams Unified Presence
+/// Service (`presence.teams.microsoft.com`), avoiding Graph `Presence.ReadWrite` 403s.
+#[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
+pub async fn set_call_endpoint_presence(
+    auth: &AuthService,
+    availability: &str,
+    activity: &str,
+) -> Result<(), String> {
+    let endpoint_id = {
+        let mut slot = active_endpoint_slot()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone()
+    };
+    let client = http_client();
+    let token = auth
+        .access_token(PRESENCE_RESOURCE, PRESENCE_SCOPE)
+        .await
+        .map_err(|error| error.message)?;
+    let headers = presence_pubsub_headers(&endpoint_id, "Teams-V2-Desktop", None)?;
+    let body = json!({
+        "id": endpoint_id,
+        "availability": availability,
+        "activity": activity,
+        "activityReporting": "Transport",
+        "deviceType": "Desktop",
+    });
+    let response = client
+        .put(ENDPOINTS_URL)
+        .bearer_auth(token)
+        .header("Origin", TEAMS_ORIGIN)
+        .headers(headers)
+        .json(&body)
+        .send_traced()
+        .await
+        .map_err(|error| format!("update call endpoint presence failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Teams presence endpoint returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
     Ok(())
 }
 

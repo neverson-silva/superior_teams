@@ -43,6 +43,8 @@ pub(crate) struct IncomingMessage {
     pub chat_id: String,
     pub message_id: String,
     pub title: String,
+    pub sender_name: String,
+    pub sender_id: Option<String>,
     pub preview: String,
     pub mentioned: bool,
     pub muted: bool,
@@ -81,6 +83,7 @@ pub(crate) enum Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "macos")]
 pub(crate) enum NotificationAuthorization {
     NotDetermined,
     Denied,
@@ -89,10 +92,17 @@ pub(crate) enum NotificationAuthorization {
     Unavailable,
 }
 
+#[derive(Clone)]
 pub(crate) struct Notice {
     pub id: String,
     pub title: String,
     pub body: String,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub sender_name: Option<String>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub sender_id: Option<String>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub preview_enabled: bool,
     pub sound: bool,
     pub call: bool,
     pub actions: Vec<(&'static str, String)>,
@@ -207,6 +217,15 @@ impl NotificationQueue {
 
     pub fn target(&self, id: &str) -> Option<&Target> {
         self.targets.get(id)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "windows",
+        all(target_os = "macos", feature = "dev-profiling")
+    ))]
+    pub fn visible_count(&self) -> usize {
+        self.visible.len()
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]

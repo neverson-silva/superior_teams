@@ -171,6 +171,65 @@ fn serialize_or_empty<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "[]".into())
 }
 
+fn set_channel_tabs_result(
+    mut object: Pin<&mut backend_model::AppBackend>,
+    request_id: &str,
+    result: Result<Vec<crate::domain::teams::TeamChannelTab>, crate::errors::AppError>,
+) {
+    if object.channel_tabs_request_id() != request_id {
+        return;
+    }
+    match result {
+        Ok(tabs) => {
+            object
+                .as_mut()
+                .set_channel_tabs_json(serialize_or_empty(&tabs));
+            object.as_mut().set_channel_tabs_issue(String::new());
+        }
+        Err(error) => {
+            object.as_mut().set_channel_tabs_json("[]".to_owned());
+            object.as_mut().set_channel_tabs_issue(error.message);
+        }
+    }
+    object.as_mut().set_channel_tabs_busy(false);
+}
+
+pub(super) fn load_channel_tabs(
+    mut this: Pin<&mut backend_model::AppBackend>,
+    team_id: String,
+    channel_id: String,
+    request_id: String,
+) {
+    this.as_mut()
+        .set_channel_tabs_request_id(request_id.clone());
+    this.as_mut().set_channel_tabs_team_id(team_id.clone());
+    this.as_mut()
+        .set_channel_tabs_channel_id(channel_id.clone());
+    this.as_mut().set_channel_tabs_json("[]".to_owned());
+    this.as_mut().set_channel_tabs_issue(String::new());
+    this.as_mut().set_channel_tabs_busy(true);
+
+    let auth = this.rust().auth.clone();
+    let cache = this.rust().teams_media_token_cache.clone();
+    let authz_cache = this.rust().authz_cache.clone();
+    let ui_dispatcher = this.ui_dispatcher();
+    let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        this.as_mut().set_channel_tabs_busy(false);
+        this.as_mut().set_channel_tabs_issue(String::from(
+            "O serviço de guias do canal ainda não está disponível.",
+        ));
+        return;
+    };
+
+    runtime.spawn(async move {
+        let startup_data = StartupData::with_caches(auth, cache, authz_cache);
+        let result = startup_data.load_channel_tabs(&team_id, &channel_id).await;
+        let _ = ui_dispatcher.queue(move |object| {
+            set_channel_tabs_result(object, &request_id, result);
+        });
+    });
+}
+
 fn channel_action_result(request_id: &str, success: bool, issue: &str) -> String {
     serde_json::json!({
         "requestId": request_id,
@@ -221,7 +280,19 @@ pub(super) fn load_team_catalog(mut this: Pin<&mut backend_model::AppBackend>) {
             .as_ref()
             .map(serialize_or_empty)
             .unwrap_or_else(|error| {
-                eprintln!("[teams] organization list failed: {}", error.code);
+                tracing::warn!(
+                    target: "superior_teams::teams",
+                    event = "organization_list_failed",
+                    code = %error.code,
+                    detail = %error.message,
+                    "[teams] organization list failed: {} detail={}",
+                    error.code,
+                    error.message,
+                );
+                eprintln!(
+                    "[teams] organization list failed: {} detail={}",
+                    error.code, error.message
+                );
                 "[]".to_owned()
             });
         let _ = ui_dispatcher.queue(move |mut object| {

@@ -22,15 +22,15 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle, Thread},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use superiorteams_media_engine::{
     NativeMediaEngine, VideoCaptureRequest, VideoCaptureSession, VideoIoError, VideoSourceId,
-    core::frame::VideoFrame,
+    core::{frame::VideoFrame, video_queue::VideoFrameQueue},
 };
 
 /// Frames queued per consumer. A slow consumer drops frames instead of making
@@ -47,7 +47,7 @@ static HOSTS_OPENED: AtomicU64 = AtomicU64::new(0);
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
 
 struct HostState {
-    subscribers: Vec<(u64, SyncSender<VideoFrame>)>,
+    subscribers: Vec<(u64, Arc<VideoFrameQueue>)>,
     stopping: bool,
     failure: Option<String>,
 }
@@ -99,20 +99,23 @@ impl HostShared {
 
     /// Registers a consumer unless the host is already shutting down.
     fn subscribe(self: &Arc<Self>) -> Option<CameraSubscription> {
-        let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE_FRAMES);
+        let queue = Arc::new(
+            VideoFrameQueue::new(SUBSCRIBER_QUEUE_FRAMES)
+                .expect("camera subscriber queue capacity is non-zero"),
+        );
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
         {
             let mut state = self.state();
             if state.stopping || !self.alive.load(Ordering::Acquire) {
                 return None;
             }
-            state.subscribers.push((id, tx));
+            state.subscribers.push((id, Arc::clone(&queue)));
         }
         self.unpark();
         Some(CameraSubscription {
             shared: Arc::clone(self),
             id,
-            rx,
+            queue,
             released: false,
         })
     }
@@ -156,7 +159,7 @@ fn trace(event: &str, fields: &str) {
 pub(crate) struct CameraSubscription {
     shared: Arc<HostShared>,
     id: u64,
-    rx: Receiver<VideoFrame>,
+    queue: Arc<VideoFrameQueue>,
     released: bool,
 }
 
@@ -176,17 +179,19 @@ impl CameraSubscription {
 
 impl VideoCaptureSession for CameraSubscription {
     fn try_next_frame(&mut self) -> Result<Option<VideoFrame>, VideoIoError> {
-        match self.rx.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(VideoIoError::Adapter(
-                self.shared
-                    .state()
-                    .failure
-                    .clone()
-                    .unwrap_or_else(|| "camera capture stopped".to_owned()),
-            )),
+        if let Some(frame) = self.queue.try_pop() {
+            return Ok(Some(frame));
         }
+        if self.shared.alive.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Err(VideoIoError::Adapter(
+            self.shared
+                .state()
+                .failure
+                .clone()
+                .unwrap_or_else(|| "camera capture stopped".to_owned()),
+        ))
     }
 
     fn stop(&mut self) -> Result<(), VideoIoError> {
@@ -375,6 +380,8 @@ fn host_main(
         }
     };
 
+    let mut queue_report_at = Instant::now();
+    let trace_queues = crate::startup_trace::meeting_enabled();
     loop {
         let consumers = {
             let mut state = shared.state();
@@ -404,6 +411,24 @@ fn host_main(
                 break;
             }
         }
+        if trace_queues && queue_report_at.elapsed() >= Duration::from_secs(5) {
+            let state = shared.state();
+            let queues = state
+                .subscribers
+                .iter()
+                .map(|(id, queue)| {
+                    let metrics = queue.metrics();
+                    format!(
+                        "subscriber={id}:queued={}:capacity={}:accepted={}:dropped_oldest={}",
+                        metrics.queued, metrics.capacity, metrics.accepted, metrics.dropped_oldest,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            drop(state);
+            trace("queue_window", &queues);
+            queue_report_at = Instant::now();
+        }
     }
 
     let _ = session.stop();
@@ -419,11 +444,9 @@ fn host_main(
 }
 
 fn fan_out(shared: &HostShared, frame: VideoFrame) {
-    let mut state = shared.state();
-    state
-        .subscribers
-        .retain(|(_, sender)| match sender.try_send(frame.clone()) {
-            Ok(()) | Err(TrySendError::Full(_)) => true,
-            Err(TrySendError::Disconnected(_)) => false,
-        });
+    let state = shared.state();
+    for (_, queue) in &state.subscribers {
+        let replaced = queue.push_latest(frame.clone());
+        drop(replaced);
+    }
 }

@@ -226,6 +226,26 @@ impl ChatConversationWindow {
         cx.notify();
     }
 
+    pub fn append_messages(&mut self, incoming: Vec<ChatMessage>, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for message in incoming {
+            if let Some(existing) = self
+                .messages
+                .iter_mut()
+                .find(|existing| existing.id == message.id)
+            {
+                *existing = message;
+                changed = true;
+            } else {
+                self.messages.push(message);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn set_conversation_issue(&mut self, issue: impl Into<String>, cx: &mut Context<Self>) {
         self.conversation_issue = issue.into();
         cx.notify();
@@ -432,6 +452,7 @@ impl Render for ChatConversationWindow {
                 .text_color(rgb(if active { t.text } else { t.muted }))
                 .text_size(px(12.))
                 .child(label)
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_tab = key.into();
                     this.conversation_issue.clear();
@@ -447,6 +468,14 @@ impl Render for ChatConversationWindow {
             .clone();
         let chat_id = self.chat_id.clone();
         let message_media = self.message_media.clone();
+        let last_outgoing_id = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.mine && !matches!(message.delivery_state.as_str(), "system" | "deleted")
+            })
+            .map(|message| message.id.clone());
         let messages = self
             .messages
             .iter()
@@ -625,6 +654,7 @@ impl Render for ChatConversationWindow {
                         &message.delivery_state,
                         &message.read_receipt_state,
                         own,
+                        own && last_outgoing_id.as_deref() == Some(message.id.as_str()),
                     ))
             })
             .collect::<Vec<_>>();
@@ -693,6 +723,7 @@ impl Render for ChatConversationWindow {
                         .text_size(px(10.))
                         .text_color(rgb(t.muted))
                         .child("↗")
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.conversation_issue = tr(
                                 this.locale,
@@ -770,6 +801,7 @@ impl Render for ChatConversationWindow {
                         .text_size(px(10.))
                         .text_color(rgb(t.muted))
                         .child("↗")
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.conversation_issue = tr(
                                 this.locale,
@@ -791,6 +823,7 @@ impl Render for ChatConversationWindow {
                             t.muted
                         }))
                         .child(if pending_remove { "✓" } else { "×" })
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.pending_remove_site.as_deref() == Some(app_name.as_str()) {
                                 if index < this.apps.len() {
@@ -830,6 +863,7 @@ impl Render for ChatConversationWindow {
                             .text_size(px(12.))
                             .text_color(rgb(t.brand_bright))
                             .child("＋")
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.add_site_open = !this.add_site_open;
                                 cx.notify();
@@ -929,6 +963,7 @@ impl Render for ChatConversationWindow {
                             .text_size(px(12.))
                             .text_color(rgb(t.muted))
                             .child("×")
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.conversation_issue.clear();
                                 cx.notify();
@@ -1181,6 +1216,7 @@ fn render_site_form(
                             theme.muted
                         }))
                         .child(tr(locale, "chat-tabs.addTab", "Adicionar guia"))
+                        .when(add_enabled, |button| button.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| this.add_site(cx))),
                 )
                 .child(
@@ -1192,6 +1228,7 @@ fn render_site_form(
                         .bg(rgb(theme.surface2))
                         .text_size(px(9.))
                         .child(tr(locale, "chat-members.cancel", "Cancelar"))
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.add_site_open = false;
                             cx.notify();
@@ -1479,6 +1516,7 @@ fn render_composer(
                                 .px(px(4.))
                                 .text_size(px(18.))
                                 .child(display)
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.insert_draft_at_selection(&value, cx);
                                     this.emoji_open = false;
@@ -1541,6 +1579,7 @@ fn format_button(
         .justify_center()
         .text_size(px(11.))
         .text_color(rgb(theme.muted))
+        .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.color_rgb("surface3"))))
         .child(label)
         .tooltip(move |_, cx| {

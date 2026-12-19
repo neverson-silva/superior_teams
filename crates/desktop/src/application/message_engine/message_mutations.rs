@@ -17,18 +17,20 @@ impl<R: MessageRemote> MessageEngine<R> {
                 "Atualize a lista de conversas para identificar sua conta antes de reagir.",
             ));
         }
-        let _sync = self.history_sync.lock().await;
-        let mut message = self
-            .database
-            .get_message(chat_id.clone(), message_id.clone())
-            .await?
-            .filter(|message| message.delivery_state == "sent")
-            .ok_or_else(|| {
-                AppError::new(
-                    "message_not_reactable",
-                    "Esta mensagem não está disponível para receber uma reação.",
-                )
-            })?;
+        let mut message = match self.message_cache.get(&chat_id, &message_id) {
+            Some(cached) if cached.delivery_state == "sent" => cached,
+            _ => self
+                .database
+                .get_message(chat_id.clone(), message_id.clone())
+                .await?
+                .filter(|message| message.delivery_state == "sent")
+                .ok_or_else(|| {
+                    AppError::new(
+                        "message_not_reactable",
+                        "Esta mensagem não está disponível para receber uma reação.",
+                    )
+                })?,
+        };
 
         self.remote
             .change_message_reaction(chat_id, message_id, reaction_type.clone(), remove)
@@ -37,15 +39,16 @@ impl<R: MessageRemote> MessageEngine<R> {
         // Keep the bounded process cache aligned with the already-confirmed
         // Graph write even if the subsequent local transaction fails.
         self.message_cache.insert(message.clone());
-        self.database
-            .save_graph_messages(vec![message.clone()])
-            .await
-            .map_err(|_| {
-                AppError::new(
-                    "message_cache_update_failed",
-                    "O Graph confirmou a reação, mas o histórico local não foi atualizado.",
-                )
-            })?;
+        let db = self.database.clone();
+        let persisted = message.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db.save_graph_messages(vec![persisted]).await {
+                eprintln!(
+                    "[message-reaction] async cache update failed: {}",
+                    error.code
+                );
+            }
+        });
         Ok(message)
     }
 
@@ -58,24 +61,34 @@ impl<R: MessageRemote> MessageEngine<R> {
     ) -> Result<Message, AppError> {
         let new_body = new_body.map(normalize_message_body).transpose()?;
         let user_id = self.validate_current_user().await?;
-        let _sync = self.history_sync.lock().await;
-        let mut message = self
-            .database
-            .get_message(chat_id, message_id)
-            .await?
-            .filter(|message| {
-                message
+        let mut message = match self.message_cache.get(&chat_id, &message_id) {
+            Some(cached)
+                if cached
                     .sender_id
                     .as_deref()
                     .is_some_and(|id| same_user(id, &user_id))
-                    && message.delivery_state == "sent"
-            })
-            .ok_or_else(|| {
-                AppError::new(
-                    "message_not_editable",
-                    "Só é possível alterar suas próprias mensagens enviadas.",
-                )
-            })?;
+                    && cached.delivery_state == "sent" =>
+            {
+                cached
+            }
+            _ => self
+                .database
+                .get_message(chat_id, message_id)
+                .await?
+                .filter(|message| {
+                    message
+                        .sender_id
+                        .as_deref()
+                        .is_some_and(|id| same_user(id, &user_id))
+                        && message.delivery_state == "sent"
+                })
+                .ok_or_else(|| {
+                    AppError::new(
+                        "message_not_editable",
+                        "Só é possível alterar suas próprias mensagens enviadas.",
+                    )
+                })?,
+        };
         if let Some(body) = new_body {
             self.remote.edit_message(&message, body.clone()).await?;
             message.body.clone_from(&body);
@@ -90,14 +103,14 @@ impl<R: MessageRemote> MessageEngine<R> {
             message.content = crate::domain::message_content::MessageContent::default();
             message.reactions.clear();
         }
-        self.database
-            .apply_message_change(message.clone())
-            .await
-            .map_err(|_| AppError::new(
-                "message_cache_update_failed",
-                "O Graph confirmou a alteração, mas o histórico local não foi atualizado. Reabra a conversa para sincronizar.",
-            ))?;
         self.message_cache.insert(message.clone());
+        let db = self.database.clone();
+        let persisted = message.clone();
+        tokio::spawn(async move {
+            if let Err(error) = db.apply_message_change(persisted).await {
+                eprintln!("[message-change] async cache update failed: {}", error.code);
+            }
+        });
         Ok(message)
     }
 
@@ -195,6 +208,15 @@ impl<R: MessageRemote> MessageEngine<R> {
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub(super) async fn validate_current_user(&self) -> Result<String, AppError> {
+        if let Some(id) = self
+            .display_user_id
+            .read()
+            .await
+            .clone()
+            .filter(|id| !id.is_empty())
+        {
+            return Ok(id);
+        }
         let current_user = self.remote.current_user().await?;
         let _history = self.history_sync.lock().await;
         let cached_id = self.database.current_user_id().await?;
@@ -204,6 +226,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                 .save_current_user_id(current_user.id.clone())
                 .await?;
         }
+        *self.display_user_id.write().await = Some(current_user.id.clone());
         Ok(current_user.id)
     }
 }

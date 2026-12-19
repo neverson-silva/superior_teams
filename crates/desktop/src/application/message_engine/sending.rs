@@ -16,12 +16,7 @@ impl<R: MessageRemote> MessageEngine<R> {
     // Bootstrap binds this engine to an authenticated per-account database.
     // Sending must not wait for Graph /me or the remote history sync mutex.
     async fn require_outgoing_account(&self) -> Result<(), AppError> {
-        if self
-            .database
-            .current_user_id()
-            .await?
-            .is_some_and(|id| !id.is_empty())
-        {
+        if !self.display_user().await?.is_empty() {
             return Ok(());
         }
         Err(AppError::new(
@@ -111,33 +106,39 @@ impl<R: MessageRemote> MessageEngine<R> {
             "⟪i18n:chat-preview.you⟫".to_string(),
             body.clone(),
         );
-        self.database
-            .enqueue_outgoing_message(
-                pending.clone(),
-                serde_json::to_string(&DurableOutgoingPayload::Text { body: body.clone() })
-                    .map_err(|error| AppError::new("outgoing_payload_encode", error.to_string()))?,
-            )
-            .await?;
-        self.database
-            .mark_outgoing_message_attempting(chat_id.clone(), local_id.clone())
-            .await?;
         match self
             .remote
             .send_message(chat_id.clone(), body.clone())
             .await
         {
             Ok(message) => {
-                self.database
-                    .reconcile_sent_message(local_id.clone(), message.clone())
-                    .await?;
                 self.message_cache.remove(&chat_id, &local_id);
                 self.message_cache.insert(message.clone());
+                let db = self.database.clone();
+                let sent_message = message.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = db.reconcile_sent_message(local_id, sent_message).await {
+                        eprintln!(
+                            "[message-outbox] reconcile sent message failed: {}",
+                            error.code
+                        );
+                    }
+                });
                 Ok(message)
             }
             Err(error) => {
-                self.database
-                    .mark_message_uncertain(chat_id, local_id)
-                    .await?;
+                if let Ok(payload) =
+                    serde_json::to_string(&DurableOutgoingPayload::Text { body: body.clone() })
+                {
+                    let _ = self
+                        .database
+                        .enqueue_outgoing_message(pending, payload)
+                        .await;
+                    let _ = self
+                        .database
+                        .mark_message_uncertain(chat_id, local_id)
+                        .await;
+                }
                 Err(error)
             }
         }
@@ -185,16 +186,26 @@ impl<R: MessageRemote> MessageEngine<R> {
         let mut total = 0usize;
         for block in &blocks {
             match block {
-                OutgoingBlock::Text { text, mentions } => {
+                OutgoingBlock::Text {
+                    text,
+                    mentions,
+                    format_markdown,
+                    ..
+                } => {
                     total = total.saturating_add(text.len());
                     if !text.chars().any(|ch| !ch.is_whitespace()) {
                         continue;
                     }
                     body_parts.push(text.clone());
                     if mentions.is_empty() {
-                        persisted.extend(crate::domain::message_content::compose_markdown_blocks(
-                            text,
-                        ));
+                        if *format_markdown {
+                            persisted.extend(
+                                crate::domain::message_content::compose_markdown_blocks(text),
+                            );
+                        } else {
+                            persisted
+                                .extend(crate::domain::message_content::compose_plain_blocks(text));
+                        }
                     } else {
                         persisted.push(MessageBlock::Text { text: text.clone() });
                     }
@@ -242,6 +253,7 @@ impl<R: MessageRemote> MessageEngine<R> {
                         width: None,
                         height: None,
                         inline_emoji: false,
+                        custom_emoji: None,
                     });
                 }
                 OutgoingBlock::File { path, name } => {
@@ -324,18 +336,12 @@ impl<R: MessageRemote> MessageEngine<R> {
         );
         pending.is_important = is_important;
         pending.content.blocks = persisted;
-        let payload = serde_json::to_string(&serde_json::json!({
+        let fallback_payload = serde_json::to_string(&serde_json::json!({
             "kind": "rich",
             "blocks": &blocks,
             "is_important": is_important,
         }))
-        .map_err(|error| AppError::new("outgoing_payload_encode", error.to_string()))?;
-        self.database
-            .enqueue_outgoing_message(pending.clone(), payload)
-            .await?;
-        self.database
-            .mark_outgoing_message_attempting(chat_id.clone(), client_message_id.clone())
-            .await?;
+        .ok();
         let send_result = match (upload_progress, upload_cancel) {
             (Some(progress), Some(cancel)) => {
                 self.remote
@@ -356,17 +362,34 @@ impl<R: MessageRemote> MessageEngine<R> {
         };
         match send_result {
             Ok(message) => {
-                self.database
-                    .reconcile_sent_message(client_message_id.clone(), message.clone())
-                    .await?;
                 self.message_cache.remove(&chat_id, &client_message_id);
                 self.message_cache.insert(message.clone());
+                let db = self.database.clone();
+                let sent_message = message.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = db
+                        .reconcile_sent_message(client_message_id, sent_message)
+                        .await
+                    {
+                        eprintln!(
+                            "[message-outbox] reconcile sent message failed: {}",
+                            error.code
+                        );
+                    }
+                });
                 Ok(message)
             }
             Err(error) => {
-                self.database
-                    .mark_message_uncertain(chat_id, client_message_id)
-                    .await?;
+                if let Some(payload) = fallback_payload {
+                    let _ = self
+                        .database
+                        .enqueue_outgoing_message(pending, payload)
+                        .await;
+                    let _ = self
+                        .database
+                        .mark_message_uncertain(chat_id, client_message_id)
+                        .await;
+                }
                 Err(error)
             }
         }

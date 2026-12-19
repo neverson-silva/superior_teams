@@ -5743,9 +5743,12 @@ fn evict_expired_message_cache_pages_in_write(
     end.extend_from_slice(&[u8::MAX; 480]);
     let mut evicted = 0usize;
     let mut deleted_messages = 0usize;
+    let mut scanned_pages = 0usize;
     let mut after: Option<Vec<u8>> = None;
     loop {
-        if deleted_messages >= MESSAGE_CACHE_AGE_EVICTION_BATCH_SIZE {
+        if deleted_messages >= MESSAGE_CACHE_AGE_EVICTION_BATCH_SIZE
+            || scanned_pages >= MESSAGE_CACHE_AGE_EVICTION_MAX_PAGES
+        {
             break;
         }
         let rows = match after.as_deref() {
@@ -5769,9 +5772,12 @@ fn evict_expired_message_cache_pages_in_write(
         }
         after = rows.last().map(|(key, _)| key.clone());
         for (_, primary) in &rows {
-            if deleted_messages >= MESSAGE_CACHE_AGE_EVICTION_BATCH_SIZE {
+            if deleted_messages >= MESSAGE_CACHE_AGE_EVICTION_BATCH_SIZE
+                || scanned_pages >= MESSAGE_CACHE_AGE_EVICTION_MAX_PAGES
+            {
                 break;
             }
+            scanned_pages = scanned_pages.saturating_add(1);
             let Some(encoded) = store.get_for_update(txn, "message_cache_pages", primary)? else {
                 continue;
             };

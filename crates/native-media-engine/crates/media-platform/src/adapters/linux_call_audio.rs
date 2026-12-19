@@ -14,7 +14,7 @@ use superiorteams_media_application::ports::{
     audio::AudioCheckError,
     call_audio::{
         CallAudioError, CallAudioPort, MAX_OPUS_CALL_BYTES, OPUS_CALL_FRAME_SAMPLES, OPUS_CLOCK_HZ,
-        VoiceCallRouteLease, VoiceCapture, VoicePacket, VoicePlayback, VoiceProcessingSettings,
+        VoiceCallRouteLease, VoiceCapture, VoicePacket, VoicePlayback,
     },
     foundation::{AudioEndpoints, DeviceInventoryPort},
 };
@@ -79,7 +79,6 @@ impl CallAudioPort for NativePlatformAdapters {
     fn open_voice_capture(
         &self,
         device_id: Option<&str>,
-        _processing: VoiceProcessingSettings,
     ) -> Result<Box<dyn VoiceCapture>, CallAudioError> {
         let selected = resolve_endpoint(device_id, AudioDirection::Input)?;
         let (target, profile_restore) = prepare_bluetooth_microphone(&selected.id)?;
@@ -301,12 +300,6 @@ impl VoiceCapture for PipeWireVoiceCapture {
             microphone_rms: Some(microphone_rms),
             voice_detected,
         }))
-    }
-
-    fn set_processing(&mut self, _settings: VoiceProcessingSettings) -> Result<(), CallAudioError> {
-        // Linux speech effects are supplied through AudioProcessor (the
-        // application attaches native-media-effects after opening the stream).
-        Ok(())
     }
 
     fn set_audio_processor(

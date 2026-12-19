@@ -30,9 +30,9 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-    kVTProfileLevel_H264_Baseline_AutoLevel, kVTProfileLevel_H264_High_AutoLevel,
-    kVTProfileLevel_H264_Main_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
-    kVTProfileLevel_HEVC_Main10_AutoLevel,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel,
+    kVTProfileLevel_HEVC_Main_AutoLevel, kVTProfileLevel_HEVC_Main10_AutoLevel,
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
@@ -67,6 +67,7 @@ pub struct MacVideoEncoder {
     duration: CMTime,
     hardware_accelerated: Option<bool>,
     last_timestamp_ns: Option<u64>,
+    force_next_keyframe: bool,
     finished: bool,
 }
 
@@ -177,6 +178,7 @@ impl MacVideoEncoder {
             duration,
             hardware_accelerated: None,
             last_timestamp_ns: None,
+            force_next_keyframe: false,
             finished: false,
         };
 
@@ -205,8 +207,7 @@ impl MacVideoEncoder {
             return Err(MacVideoEncoderError::AlreadyFinished);
         }
         let metadata = frame.metadata();
-        if metadata.format.width != self.config.width
-            || metadata.format.height != self.config.height
+        if metadata.format.width < self.config.width || metadata.format.height < self.config.height
         {
             return Err(MacVideoEncoderError::FrameDimensionsMismatch {
                 expected: (self.config.width, self.config.height),
@@ -237,6 +238,7 @@ impl MacVideoEncoder {
         let source_frame_refcon = ptr::without_provenance_mut(sequence);
         let presentation_time = unsafe { CMTime::new(timestamp, NANOSECONDS_TIMESCALE) };
         let mut flags = VTEncodeInfoFlags::empty();
+        let frame_properties = self.force_next_keyframe.then(force_keyframe_properties);
         let status = resource.with_pixel_buffer(|pixel_buffer: &CVPixelBuffer| {
             // SAFETY: The pixel buffer is retained by the frame, matches the
             // configured geometry, and remains immutable for this submission.
@@ -245,7 +247,7 @@ impl MacVideoEncoder {
                     pixel_buffer,
                     presentation_time,
                     self.duration,
-                    None,
+                    frame_properties.as_deref(),
                     source_frame_refcon,
                     &mut flags,
                 )
@@ -254,6 +256,9 @@ impl MacVideoEncoder {
         if status != 0 {
             return Err(MacVideoEncoderError::Encode(status));
         }
+        if !flags.contains(VTEncodeInfoFlags::FrameDropped) {
+            self.force_next_keyframe = false;
+        }
         self.last_timestamp_ns = Some(metadata.timestamp_ns);
         self.frames_submitted.fetch_add(1, Ordering::Relaxed);
         if flags.contains(VTEncodeInfoFlags::FrameDropped) {
@@ -261,6 +266,32 @@ impl MacVideoEncoder {
                 .frames_dropped
                 .fetch_add(1, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    pub fn set_target_bitrate(&mut self, bitrate_bps: u32) -> Result<(), MacVideoEncoderError> {
+        if self.finished {
+            return Err(MacVideoEncoderError::AlreadyFinished);
+        }
+        let bitrate = CFNumber::new_i32(
+            i32::try_from(bitrate_bps)
+                .map_err(|_| MacVideoEncoderError::NumericPropertyOutOfRange("bitrate"))?,
+        );
+        set_property(
+            &self.session,
+            unsafe { kVTCompressionPropertyKey_AverageBitRate },
+            &bitrate,
+            "average bitrate",
+        )?;
+        self.config.target_bitrate_bps = bitrate_bps;
+        Ok(())
+    }
+
+    pub fn request_keyframe(&mut self) -> Result<(), MacVideoEncoderError> {
+        if self.finished {
+            return Err(MacVideoEncoderError::AlreadyFinished);
+        }
+        self.force_next_keyframe = true;
         Ok(())
     }
 
@@ -860,11 +891,21 @@ fn encoder_specification(policy: HardwareAccelerationPolicy) -> CFRetained<CFDic
     unsafe { CFRetained::cast_unchecked(dictionary) }
 }
 
+fn force_keyframe_properties() -> CFRetained<CFDictionary> {
+    let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
+    let value = CFBoolean::new(true);
+    let keys: [&CFString; 1] = [key];
+    let values: [&CFType; 1] = [value];
+    let dictionary = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    // SAFETY: The dictionary contains the framework key and a retained CFBoolean.
+    unsafe { CFRetained::cast_unchecked(dictionary) }
+}
+
 fn profile_string(profile: VideoCodecProfile) -> &'static CFString {
     // SAFETY: These are immutable VideoToolbox framework constants.
     unsafe {
         match profile {
-            VideoCodecProfile::H264Baseline => kVTProfileLevel_H264_Baseline_AutoLevel,
+            VideoCodecProfile::H264Baseline => kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
             VideoCodecProfile::H264Main => kVTProfileLevel_H264_Main_AutoLevel,
             VideoCodecProfile::H264High => kVTProfileLevel_H264_High_AutoLevel,
             VideoCodecProfile::HevcMain => kVTProfileLevel_HEVC_Main_AutoLevel,

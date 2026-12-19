@@ -678,6 +678,7 @@ impl GlobalSearchPageView {
             .border_1()
             .border_color(rgb(theme.line))
             .bg(rgb(theme.color_rgb("chatList")))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.emit_intent(intent.clone());
                 cx.notify();
@@ -1486,6 +1487,7 @@ impl Render for GlobalSearchPageView {
                                             .border_1()
                                             .border_color(rgb(theme.line))
                                             .bg(rgb(theme.color_rgb("chatList")))
+                                            .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.emit_intent(intent.clone());
                                                 cx.notify();

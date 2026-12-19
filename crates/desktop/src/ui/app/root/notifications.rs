@@ -1,9 +1,17 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::application::notifications::NotificationAuthorization;
 use crate::ui::i18n::localize_backend_text;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(target_os = "macos", feature = "dev-profiling")
+))]
+use crate::ui::notifications::DesktopNotificationView;
 use crate::{
     application::notifications::{
-        ChatNotificationUpdate, DesktopEvent, Notice, NotificationAuthorization,
-        NotificationPreferences, NotificationQueue, Target,
+        ChatNotificationUpdate, DesktopEvent, Notice, NotificationPreferences, NotificationQueue,
+        Target,
     },
     infrastructure::local::desktop_notifications::DesktopNotifications,
 };
@@ -15,6 +23,14 @@ use std::{
 pub(super) struct AppNotifications {
     pub preferences: NotificationPreferences,
     desktop: DesktopNotifications,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "windows",
+        all(target_os = "macos", feature = "dev-profiling")
+    ))]
+    events: mpsc::UnboundedSender<DesktopEvent>,
+    #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+    custom_preview_tests: std::collections::HashSet<String>,
     queue: NotificationQueue,
     pending_tests: HashMap<String, bool>,
     generation: Option<u64>,
@@ -41,7 +57,15 @@ impl AppNotifications {
         .detach();
         Self {
             preferences,
-            desktop: DesktopNotifications::new(sender),
+            desktop: DesktopNotifications::new(sender.clone()),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "windows",
+                all(target_os = "macos", feature = "dev-profiling")
+            ))]
+            events: sender,
+            #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+            custom_preview_tests: std::collections::HashSet::new(),
             queue: NotificationQueue::default(),
             pending_tests: HashMap::new(),
             generation: None,
@@ -109,10 +133,31 @@ impl AppRoot {
             )
             .to_string(),
             body: tr(self.locale, body_key, body_fallback).to_string(),
+            sender_name: Some(
+                tr(self.locale, "notification.testSender", "Superior Teams").to_string(),
+            ),
+            sender_id: None,
+            preview_enabled: self.notifications.preferences.preview,
             sound,
             call: false,
             actions: Vec::new(),
         };
+        #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+        if std::env::var("SUPERIOR_TEAMS_CUSTOM_NOTIFICATION_PREVIEW")
+            .is_ok_and(|value| value == "1")
+        {
+            let mut notice = notice;
+            notice.sender_name = Some("Ana Costa".to_owned());
+            notice.actions.push((
+                "reply",
+                tr(self.locale, "notification.reply", "Responder").to_string(),
+            ));
+            self.notifications
+                .custom_preview_tests
+                .insert(notice.id.clone());
+            self.show_test_notification(notice, false, _cx);
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let Some(authorization) = self.notifications.desktop.notification_authorization()
@@ -197,14 +242,30 @@ impl AppRoot {
         &mut self,
         notice: Notice,
         settings_needed: bool,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let _profile =
             crate::dev_profiling::profile_scope("ui.app.root.notifications.show_test_notification");
         self.notifications
             .pending_tests
             .insert(notice.id.clone(), settings_needed);
-        self.notifications.desktop.show(notice);
+        let id = notice.id.clone();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let custom_window = true;
+        #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+        let custom_window = self.notifications.custom_preview_tests.contains(&notice.id);
+        #[cfg(all(target_os = "macos", not(feature = "dev-profiling")))]
+        let custom_window = false;
+        self.present_desktop_notice(notice, cx);
+        if custom_window {
+            cx.spawn(async move |root, cx| {
+                cx.background_executor().timer(Duration::from_secs(7)).await;
+                let _ = root.update(cx, |root, cx| {
+                    root.close_custom_notification_window(&id, cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn set_notification_test_feedback(
@@ -260,7 +321,7 @@ impl AppRoot {
         let next_generation = authenticated.then_some(generation);
         if self.notifications.generation != next_generation {
             for id in self.notifications.queue.reset() {
-                self.notifications.desktop.close(&id);
+                self.close_desktop_notice(&id, cx);
             }
             self.notifications.call = None;
             self.notifications.last_sound = None;
@@ -268,6 +329,9 @@ impl AppRoot {
             self.update_notification_badge(false, cx);
         }
         if !authenticated {
+            self.active_incoming_call = None;
+            self.close_incoming_notification(cx);
+            self.incoming_ringtone = None;
             return;
         }
         let dnd = matches!(
@@ -280,12 +344,12 @@ impl AppRoot {
         ) || self.active_other_device_call.is_some();
         let quiet = dnd || (self.notifications.preferences.mute_during_calls && calling);
         if quiet && !self.notifications.quiet {
-            self.hide_desktop_messages();
+            self.hide_desktop_messages(cx);
         }
         self.notifications.quiet = quiet;
 
         let selected = self.chat.read(cx).selected_chat_id().to_owned();
-        self.sync_call_notification(dnd);
+        self.sync_call_notification(dnd, cx);
         for update in updates {
             let event = match update {
                 ChatNotificationUpdate::Read(chat) => {
@@ -341,6 +405,9 @@ impl AppRoot {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     title,
                     body,
+                    sender_name: Some(event.sender_name),
+                    sender_id: event.sender_id,
+                    preview_enabled: self.notifications.preferences.preview,
                     sound: self.notifications.preferences.sound,
                     call: false,
                     actions,
@@ -355,21 +422,25 @@ impl AppRoot {
         self.drain_desktop_notifications(cx);
     }
 
-    pub(super) fn sync_call_notification(&mut self, dnd: bool) {
+    pub(super) fn sync_call_notification(&mut self, dnd: bool, cx: &mut Context<Self>) {
+        self.sync_incoming_notification(dnd, cx);
         let _profile =
             crate::dev_profiling::profile_scope("ui.app.root.notifications.sync_call_notification");
-        let incoming = self.active_incoming_call.as_ref().filter(|_| !dnd);
+        let incoming = self.active_incoming_call.clone().filter(|data| {
+            !dnd && self.incoming_native_fallback_id.as_deref() == Some(data.call_id.as_str())
+                && self.dismissed_incoming_id.as_deref() != Some(data.call_id.as_str())
+        });
         if self
             .notifications
             .call
             .as_ref()
             .map(|(call, _)| call.as_str())
-            == incoming.map(|data| data.call_id.as_str())
+            == incoming.as_ref().map(|data| data.call_id.as_str())
         {
             return;
         }
         if let Some((_, id)) = self.notifications.call.take() {
-            self.notifications.desktop.close(&id);
+            self.close_desktop_notice(&id, cx);
             self.notifications.queue.remove(&id);
         }
         let Some(data) = incoming else { return };
@@ -393,30 +464,38 @@ impl AppRoot {
             .queue
             .remember(id.clone(), Target::Call(data.call_id.clone()));
         if let Some(evicted) = evicted {
-            self.notifications.desktop.close(&evicted);
+            self.close_desktop_notice(&evicted, cx);
         }
         self.notifications.call = Some((data.call_id.clone(), id.clone()));
-        self.notifications.desktop.show(Notice {
-            id,
-            title: if data.subject.is_empty() {
-                data.caller_name.clone()
-            } else {
-                data.subject.clone()
-            },
-            body: tr(
-                self.locale,
-                if data.has_video_offer {
-                    "notification.videoCall"
+        self.present_desktop_notice(
+            Notice {
+                id,
+                title: if !self.notifications.preferences.preview {
+                    tr(self.locale, "incoming.title", "Chamada recebida").to_string()
+                } else if data.subject.is_empty() {
+                    data.caller_name.clone()
                 } else {
-                    "notification.voiceCall"
+                    data.subject.clone()
                 },
-                "Chamada recebida",
-            )
-            .to_string(),
-            sound: true,
-            call: true,
-            actions,
-        });
+                body: tr(
+                    self.locale,
+                    if data.has_video_offer {
+                        "notification.videoCall"
+                    } else {
+                        "notification.voiceCall"
+                    },
+                    "Chamada recebida",
+                )
+                .to_string(),
+                sender_name: Some(data.caller_name.clone()),
+                sender_id: None,
+                preview_enabled: self.notifications.preferences.preview,
+                sound: self.notifications.preferences.sound,
+                call: true,
+                actions,
+            },
+            cx,
+        );
     }
 
     fn drain_desktop_notifications(&mut self, cx: &mut Context<Self>) {
@@ -428,7 +507,7 @@ impl AppRoot {
         }
         while let Some((mut notice, evicted)) = self.notifications.queue.next() {
             if let Some(id) = evicted {
-                self.notifications.desktop.close(&id);
+                self.close_desktop_notice(&id, cx);
             }
             if notice.sound {
                 let now = Instant::now();
@@ -438,19 +517,242 @@ impl AppRoot {
                     .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3));
                 if notice.sound {
                     self.notifications.last_sound = Some(now);
+                    if !notice.call {
+                        crate::infrastructure::local::sound_cues::play(
+                            crate::infrastructure::local::sound_cues::SoundCue::MessageReceived,
+                            self.device_settings.speaker_id.clone(),
+                        );
+                        // Native cue already played; avoid a second OS default ding.
+                        notice.sound = false;
+                    }
                 }
             }
             let id = notice.id.clone();
-            self.notifications.desktop.show(notice);
+            self.present_desktop_notice(notice, cx);
             cx.spawn(async move |root, cx| {
                 cx.background_executor().timer(Duration::from_secs(7)).await;
                 let _ = root.update(cx, |root, cx| {
+                    root.close_custom_notification_window(&id, cx);
                     root.notifications.queue.release_slot(&id);
                     root.drain_desktop_notifications(cx);
                 });
             })
             .detach();
         }
+    }
+
+    fn present_desktop_notice(&mut self, notice: Notice, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(feature = "dev-profiling")]
+            if self.notifications.custom_preview_tests.contains(&notice.id) {
+                self.open_custom_desktop_notice(notice, _cx);
+                return;
+            }
+            self.notifications.desktop.show(notice);
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        self.open_custom_desktop_notice(notice, _cx);
+    }
+
+    fn close_desktop_notice(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.notifications.desktop.close(id);
+        self.close_custom_notification_window(id, cx);
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        all(target_os = "macos", feature = "dev-profiling")
+    ))]
+    fn close_custom_notification_window(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.window_open_requests
+            .remove(&WindowOpenKey::Notification(id.to_owned()));
+        let Some(window) = self.desktop_notification_windows.remove(id) else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "dev-profiling")))]
+    fn close_custom_notification_window(&mut self, _id: &str, _cx: &mut Context<Self>) {}
+
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        all(target_os = "macos", feature = "dev-profiling")
+    ))]
+    fn open_custom_desktop_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        use crate::ui::windowing::notification_placement::system_notification_position;
+        #[cfg(target_os = "linux")]
+        use crate::ui::windowing::notification_placement::{
+            NotificationHorizontal, NotificationVertical,
+        };
+        #[cfg(target_os = "linux")]
+        use gpui::WindowDecorations;
+        use gpui::{WindowBounds, WindowOptions};
+
+        let (width, height) = crate::ui::notifications::notification_window_size(&notice);
+        let position = system_notification_position();
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|display| Some(display.id()) == self.main_window_display_id)
+            .or_else(|| cx.primary_display());
+        let display_id = display.as_ref().map(|display| display.id());
+        let visible = display
+            .as_ref()
+            .map(|display| display.visible_bounds())
+            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))));
+        let stack_index = self.notifications.queue.visible_count().saturating_sub(1);
+        let bounds = position.stacked_window_bounds(
+            visible,
+            size(px(width), px(height)),
+            px(0.),
+            stack_index,
+            px(10.),
+        );
+        let role = WindowRole::DesktopNotification;
+        let options = |bounds| {
+            let mut options = WindowOptions {
+                display_id,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+            role.configure_options(&mut options);
+            #[cfg(target_os = "linux")]
+            {
+                options.window_decorations = Some(WindowDecorations::Client);
+            }
+            options
+        };
+        let popup_options = options(bounds);
+
+        #[cfg(target_os = "linux")]
+        let (window_options, fallback_options) = {
+            use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
+            if cx.compositor_name() == "Wayland" {
+                let mut anchor = Anchor::empty();
+                match position.horizontal {
+                    NotificationHorizontal::Left => anchor |= Anchor::LEFT,
+                    NotificationHorizontal::Right => anchor |= Anchor::RIGHT,
+                    NotificationHorizontal::Center => anchor |= Anchor::LEFT | Anchor::RIGHT,
+                }
+                match position.vertical {
+                    NotificationVertical::Top => anchor |= Anchor::TOP,
+                    NotificationVertical::Bottom => anchor |= Anchor::BOTTOM,
+                }
+                let edge = px(0.);
+                let centered_margin = ((visible.size.width - px(width)).max(px(0.))) / 2.;
+                let stack_offset = px((height + 10.) * stack_index as f32);
+                let zero = px(0.);
+                let top = if position.vertical == NotificationVertical::Top {
+                    edge + stack_offset
+                } else {
+                    zero
+                };
+                let right = if position.horizontal == NotificationHorizontal::Right {
+                    edge
+                } else if position.horizontal == NotificationHorizontal::Center {
+                    centered_margin
+                } else {
+                    zero
+                };
+                let bottom = if position.vertical == NotificationVertical::Bottom {
+                    edge + stack_offset
+                } else {
+                    zero
+                };
+                let left = if position.horizontal == NotificationHorizontal::Left {
+                    edge
+                } else if position.horizontal == NotificationHorizontal::Center {
+                    centered_margin
+                } else {
+                    zero
+                };
+                let mut layer_options = options(bounds);
+                layer_options.kind = gpui::WindowKind::LayerShell(LayerShellOptions {
+                    namespace: "superior-teams-desktop-notification".into(),
+                    layer: Layer::Overlay,
+                    anchor,
+                    margin: Some((top, right, bottom, left)),
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                    ..Default::default()
+                });
+                (layer_options, Some(popup_options))
+            } else {
+                (popup_options, None)
+            }
+        };
+
+        #[cfg(target_os = "windows")]
+        let (window_options, fallback_options) = (popup_options, None);
+
+        #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+        let (window_options, fallback_options) = (popup_options, None);
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let avatar = self
+            .notifications
+            .queue
+            .target(&notice.id)
+            .and_then(|target| match target {
+                Target::Message { chat_id, .. } => notice.sender_id.as_deref().and_then(|sender| {
+                    self.chat
+                        .read(cx)
+                        .notification_sender_photo_source(chat_id, sender)
+                }),
+                Target::Call(_) => None,
+            });
+        #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+        let avatar = None;
+        let locale = self.locale;
+        let theme = self.theme;
+        let sender = self.notifications.events.clone();
+        let finish_sender = sender.clone();
+        let finish_id = notice.id.clone();
+        let build = move |window: &mut Window, app: &mut gpui::App| {
+            role.configure_native(window, None, app);
+            window.set_window_title("Superior Teams");
+            let close_sender = sender.clone();
+            let close_id = notice.id.clone();
+            window.on_window_should_close(app, move |_, _| {
+                let _ = close_sender.send(DesktopEvent::Closed(close_id.clone()));
+                false
+            });
+            let notice = notice.clone();
+            let avatar = avatar.clone();
+            let sender = sender.clone();
+            app.new(|cx| {
+                DesktopNotificationView::new(notice, locale, theme, position, avatar, sender, cx)
+            })
+        };
+        self.open_tracked_window_with_fallback(
+            WindowOpenKey::Notification(finish_id.clone()),
+            window_options,
+            fallback_options,
+            build,
+            move |root, handle, _| {
+                if let Some(handle) = handle {
+                    root.desktop_notification_windows
+                        .insert(finish_id.clone(), gpui::AnyWindowHandle::from(handle));
+                    let _ = finish_sender.send(DesktopEvent::Shown(finish_id));
+                } else {
+                    let _ = finish_sender.send(DesktopEvent::Closed(finish_id));
+                }
+            },
+            cx,
+        );
     }
 
     fn handle_desktop_notification(&mut self, event: DesktopEvent, cx: &mut Context<Self>) {
@@ -460,33 +762,81 @@ impl AppRoot {
         match &event {
             DesktopEvent::Shown(id) => {
                 if let Some(settings_needed) = self.notifications.pending_tests.remove(id) {
-                    if settings_needed {
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    {
+                        let _ = settings_needed;
                         self.set_notification_test_feedback(
-                            "notification.testSentWithoutAlerts",
-                            "O macOS aceitou o teste, mas os alertas em banner estão desativados. Confira os Ajustes do Sistema.",
-                            true,
-                            cx,
-                        );
-                    } else {
-                        self.set_notification_test_feedback(
-                            "notification.testSent",
-                            "O macOS aceitou a notificação. Se ela não apareceu, confira o modo Foco e os Ajustes do app.",
+                            "notification.testSentCustom",
+                            "A notificação de teste foi exibida pelo Superior Teams.",
                             false,
                             cx,
                         );
+                        return;
                     }
-                    return;
+                    #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+                    if self.notifications.custom_preview_tests.remove(id) {
+                        let _ = settings_needed;
+                        self.set_notification_test_feedback(
+                            "notification.testSentCustom",
+                            "A notificação de teste foi exibida pelo Superior Teams.",
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        if settings_needed {
+                            self.set_notification_test_feedback(
+                                "notification.testSentWithoutAlerts",
+                                "O macOS aceitou o teste, mas os alertas em banner estão desativados. Confira os Ajustes do Sistema.",
+                                true,
+                                cx,
+                            );
+                        } else {
+                            self.set_notification_test_feedback(
+                                "notification.testSent",
+                                "O macOS aceitou a notificação. Se ela não apareceu, confira o modo Foco e os Ajustes do app.",
+                                false,
+                                cx,
+                            );
+                        }
+                        return;
+                    }
                 }
             }
             DesktopEvent::Closed(id) => {
                 if self.notifications.pending_tests.remove(id).is_some() {
-                    self.set_notification_test_feedback(
-                        "notification.testFailed",
-                        "O macOS não aceitou a notificação. Confira os Ajustes do Sistema e o modo Foco.",
-                        true,
-                        cx,
-                    );
-                    return;
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    {
+                        self.set_notification_test_feedback(
+                            "notification.testFailed",
+                            "Não foi possível exibir a notificação de teste.",
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
+                    if self.notifications.custom_preview_tests.remove(id) {
+                        self.set_notification_test_feedback(
+                            "notification.testFailed",
+                            "Não foi possível exibir a notificação de teste.",
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.set_notification_test_feedback(
+                            "notification.testFailed",
+                            "O macOS não aceitou a notificação. Confira os Ajustes do Sistema e o modo Foco.",
+                            true,
+                            cx,
+                        );
+                        return;
+                    }
                 }
             }
             DesktopEvent::Action { id, .. } => {
@@ -514,9 +864,10 @@ impl AppRoot {
             }
             DesktopEvent::Closed(id) => {
                 self.notifications.queue.remove(&id);
-                self.notifications.desktop.close(&id);
+                self.close_desktop_notice(&id, cx);
             }
             DesktopEvent::Action { id, action, reply } => {
+                self.close_desktop_notice(&id, cx);
                 let Some(target) = self.notifications.queue.target(&id).cloned() else {
                     return;
                 };
@@ -526,7 +877,7 @@ impl AppRoot {
                         message_id,
                         title,
                     } => match action.as_str() {
-                        "hide" => self.hide_desktop_messages(),
+                        "hide" => self.hide_desktop_messages(cx),
                         "read" => {
                             Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
                             self.clear_chat_notifications(&chat_id, cx);
@@ -583,10 +934,18 @@ impl AppRoot {
                             match action.as_str() {
                                 "accept" | "video" => {
                                     cx.activate(true);
-                                    self.accept_incoming_call_overlay(&data, action == "video", cx);
+                                    self.handle_incoming_call_action(data.call_id, self.backend.rust().startup_generation.load(Ordering::Acquire), if action == "video" { crate::domain::incoming_call::IncomingCallAction::AcceptVideo } else { crate::domain::incoming_call::IncomingCallAction::AcceptAudio }, cx);
                                 }
                                 "decline" => {
-                                    self.decline_incoming_call_overlay(cx);
+                                    self.handle_incoming_call_action(
+                                        data.call_id,
+                                        self.backend
+                                            .rust()
+                                            .startup_generation
+                                            .load(Ordering::Acquire),
+                                        crate::domain::incoming_call::IncomingCallAction::Decline,
+                                        cx,
+                                    );
                                 }
                                 "default" => {
                                     cx.activate(true);
@@ -597,7 +956,7 @@ impl AppRoot {
                                 }
                                 _ => {}
                             }
-                            self.sync_call_notification(false);
+                            self.sync_call_notification(false, cx);
                             cx.notify();
                         }
                     }
@@ -608,18 +967,20 @@ impl AppRoot {
     }
 
     pub(super) fn shutdown_desktop_notifications(&mut self, cx: &mut Context<Self>) {
+        self.close_incoming_notification(cx);
+        self.incoming_ringtone = None;
         let _profile = crate::dev_profiling::profile_scope(
             "ui.app.root.notifications.shutdown_desktop_notifications",
         );
         for id in self.notifications.queue.reset() {
-            self.notifications.desktop.close(&id);
+            self.close_desktop_notice(&id, cx);
         }
         self.update_notification_badge(false, cx);
     }
 
-    pub(super) fn hide_desktop_messages(&mut self) {
+    pub(super) fn hide_desktop_messages(&mut self, cx: &mut Context<Self>) {
         for id in self.notifications.queue.clear_messages() {
-            self.notifications.desktop.close(&id);
+            self.close_desktop_notice(&id, cx);
         }
     }
 
@@ -629,7 +990,7 @@ impl AppRoot {
         );
         let before = self.notifications.queue.badge();
         for id in self.notifications.queue.read_chat(chat) {
-            self.notifications.desktop.close(&id);
+            self.close_desktop_notice(&id, cx);
         }
         if self.notifications.queue.badge() != before {
             self.update_notification_badge(false, cx);

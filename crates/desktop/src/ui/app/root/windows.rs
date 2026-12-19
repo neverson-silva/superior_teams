@@ -6,6 +6,7 @@ use gpui::{WindowBackgroundAppearance, WindowDecorations};
 pub(super) enum WindowOpenKey {
     Role(WindowRole),
     DetachedChat(String),
+    Notification(String),
 }
 
 impl WindowOpenKey {
@@ -593,10 +594,13 @@ impl AppRoot {
             .as_ref()
             .map(|display| display.visible_bounds())
             .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1120.), px(700.))));
-        let dimensions = size(
-            visible.size.width.min(px(1120.)),
-            visible.size.height.min(px(700.)),
-        );
+        // The initial unselected state includes the issue details so the
+        // feedback choices are visible immediately; only a positive rating
+        // switches to the compact dimensions.
+        let dimensions = meeting_feedback::feedback_problem_window_dimensions(visible.size);
+        let problem_dimensions = dimensions;
+        let compact_dimensions = meeting_feedback::feedback_window_dimensions(visible.size);
+        let minimum_dimensions = meeting_feedback::feedback_window_min_dimensions(visible.size);
         let bounds = Bounds::new(
             point(
                 visible.origin.x + (visible.size.width - dimensions.width) / 2.,
@@ -607,24 +611,30 @@ impl AppRoot {
         let mut options = WindowOptions {
             display_id,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(
-                visible.size.width.min(px(620.)),
-                visible.size.height.min(px(560.)),
-            )),
-            titlebar: None,
+            window_min_size: Some(minimum_dimensions),
             focus: true,
             show: true,
-            is_movable: false,
+            is_movable: true,
             is_resizable: false,
-            is_minimizable: false,
+            is_minimizable: true,
             window_background: gpui::WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };
         let role = WindowRole::MeetingFeedback;
         role.configure_options(&mut options);
+        let mut chrome = WindowChromePolicy::current();
+        chrome.window_title = "Superior Teams";
+        chrome.configure_window_options(&mut options);
+        // Feedback is a compact, non-resizable dialog, while retaining the
+        // native close and minimize controls supplied by the platform.
+        options.is_resizable = false;
+        options.is_movable = true;
+        options.is_minimizable = true;
         #[cfg(target_os = "linux")]
         {
-            options.window_decorations = Some(WindowDecorations::Client);
+            // This view does not draw a client-side titlebar. Let the desktop
+            // environment supply its standard close controls and dragging.
+            options.window_decorations = Some(WindowDecorations::Server);
         }
 
         let theme = self.theme;
@@ -636,14 +646,23 @@ impl AppRoot {
             options,
             move |window, cx| {
                 role.configure_native(window, owner, cx);
-                window.set_window_title("Superior Teams · Qualidade da chamada");
+                window.set_window_title("Superior Teams");
                 let close_sender = intents.clone();
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = close_sender
                         .send(AppIntent::MeetingFeedback(MeetingFeedbackAction::Dismiss));
                     false
                 });
-                cx.new(|_| MeetingFeedbackView::new(theme, locale, intents))
+                cx.new(|view_cx| {
+                    MeetingFeedbackView::new(
+                        theme,
+                        locale,
+                        intents,
+                        compact_dimensions,
+                        problem_dimensions,
+                        view_cx,
+                    )
+                })
             },
             |root, handle, _| root.meeting_feedback_window = handle,
             cx,

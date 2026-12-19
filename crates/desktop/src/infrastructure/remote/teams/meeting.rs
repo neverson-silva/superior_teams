@@ -334,15 +334,21 @@ impl StartupData {
         let meeting_code = find_meeting_text(meeting, &["joinMeetingId", "meetingCode"])
             .map(|value| value.replace(' ', ""));
         let passcode = find_meeting_text(meeting, &["passcode"]);
-        let meeting_data = if let Some(code) = meeting_code {
-            serde_json::json!({
-                "meetingCode": code,
-                "passcode": passcode,
-                "meetingUrl": join_url,
-            })
-        } else {
-            serde_json::json!({ "meetingUrl": join_url })
-        };
+        let organizer_id = self
+            .auth
+            .cached_account_id()
+            .await
+            .ok()
+            .flatten()
+            .filter(|id| !id.trim().is_empty());
+        let mut meeting_data = serde_json::json!({ "meetingUrl": join_url });
+        if let Some(code) = meeting_code {
+            meeting_data["meetingCode"] = serde_json::json!(code);
+            meeting_data["passcode"] = serde_json::json!(passcode);
+        }
+        if let Some(organizer_id) = organizer_id {
+            meeting_data["_organizerId"] = serde_json::json!(organizer_id);
+        }
         let now = chrono::Local::now();
         Ok(InstantMeeting {
             id: find_meeting_text(meeting, &["id", "meetingId"])

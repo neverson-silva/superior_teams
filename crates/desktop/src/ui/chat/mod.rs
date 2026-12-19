@@ -67,7 +67,6 @@ use crate::domain::message::{
     ConversationMessageSearchResult, MessageReaction, ReactionPerson,
 };
 use crate::domain::user::DirectoryPerson;
-use crate::infrastructure::remote::teams::ComposerGif;
 use crate::ui::shared::StyledToolTip;
 use crate::ui::teams::{TeamTextArea, TeamTextField};
 use crate::ui::{
@@ -332,50 +331,7 @@ fn conversation_loading_skeleton(
         .into_any_element()
 }
 
-/// Limite de linhas da seção fallback "conversas" na visão padrão da lista.
-/// Sem teto, todo o catálogo (~980 chats) caía nessa seção: cada tick de
-/// presença reprojetava e re-renderizava centenas de linhas. A ordem de
-/// exibição (atividade decrescente) é preservada. Busca textual e as abas
-/// "Não lidas"/"Reuniões" continuam sem teto para não esconder resultados.
-/// Exceção: a conversa selecionada nunca some da lista, mesmo fora do top 22
-/// (ela volta ao topo sozinha na próxima atividade).
-pub(super) const MAX_FALLBACK_CONVERSATION_ROWS: usize = 22;
-
-/// Aplica o teto da seção fallback preservando a ordem, as demais seções e
-/// a conversa selecionada (mesmo fora do top 22). Opera sobre posições da
-/// lista de entrada para não realocar os modelos.
-#[cfg(any(not(target_os = "linux"), test))]
-fn cap_fallback_section_positions<S1: AsRef<str>, S2: AsRef<str>>(
-    rows: &[(S1, S2)],
-    fallback_section_ids: &HashSet<&str>,
-    selected_chat_id: Option<&str>,
-    limit: usize,
-) -> Vec<usize> {
-    let mut kept = 0usize;
-    let mut capped = Vec::with_capacity(rows.len().min(limit.saturating_add(8)));
-    for (position, (chat_id, section_id)) in rows.iter().enumerate() {
-        let chat_id = chat_id.as_ref();
-        let section_id = section_id.as_ref();
-        let is_fallback = if fallback_section_ids.is_empty() {
-            section_id == "conversations"
-        } else {
-            fallback_section_ids.contains(section_id)
-        };
-        if !is_fallback {
-            capped.push(position);
-            continue;
-        }
-        if Some(chat_id) == selected_chat_id {
-            capped.push(position);
-            continue;
-        }
-        if kept < limit {
-            kept += 1;
-            capped.push(position);
-        }
-    }
-    capped
-}
+const CHAT_SECTION_PAGE_SIZE: usize = 15;
 
 /// Chat list projection. It mirrors the roles consumed by ChatList.qml.
 #[derive(Clone, Debug, Default)]
@@ -1092,78 +1048,6 @@ mod chat_section_projection_tests {
         assert_eq!(title, "Neversón Bento da Silva (Você)");
         assert_eq!(initials, "NB");
     }
-
-    #[test]
-    fn fallback_section_is_capped_at_fifteen_in_display_order() {
-        use super::cap_fallback_section_positions;
-        use std::collections::HashSet;
-
-        let rows = (0..30)
-            .map(|index| (format!("chat-{index:02}"), "conversations".to_owned()))
-            .collect::<Vec<_>>();
-        let fallback: HashSet<&str> = ["conversations"].into_iter().collect();
-        let capped = cap_fallback_section_positions(&rows, &fallback, None, 15);
-
-        assert_eq!(capped.len(), 15);
-        assert_eq!(
-            capped,
-            (0..15).collect::<Vec<_>>(),
-            "mantém os 15 primeiros na ordem de exibição"
-        );
-    }
-
-    #[test]
-    fn fallback_cap_keeps_other_sections_and_the_selected_chat() {
-        use super::cap_fallback_section_positions;
-        use std::collections::HashSet;
-
-        let mut rows = vec![
-            ("fav-1".to_owned(), "favorites".to_owned()),
-            ("custom-1".to_owned(), "custom".to_owned()),
-        ];
-        rows.extend((0..30).map(|index| (format!("chat-{index:02}"), "conversations".to_owned())));
-        let fallback: HashSet<&str> = ["conversations"].into_iter().collect();
-        let capped = cap_fallback_section_positions(&rows, &fallback, Some("chat-29"), 15);
-
-        let kept = capped
-            .iter()
-            .map(|&position| rows[position].0.as_str())
-            .collect::<Vec<_>>();
-        let mut expected = vec!["fav-1", "custom-1"];
-        expected.extend((0..15).map(|index| match index {
-            0 => "chat-00",
-            1 => "chat-01",
-            2 => "chat-02",
-            3 => "chat-03",
-            4 => "chat-04",
-            5 => "chat-05",
-            6 => "chat-06",
-            7 => "chat-07",
-            8 => "chat-08",
-            9 => "chat-09",
-            10 => "chat-10",
-            11 => "chat-11",
-            12 => "chat-12",
-            13 => "chat-13",
-            _ => "chat-14",
-        }));
-        expected.push("chat-29");
-        assert_eq!(kept, expected, "selecionada nunca some da lista");
-    }
-
-    #[test]
-    fn fallback_cap_without_registered_sections_still_limits_conversations() {
-        use super::cap_fallback_section_positions;
-        use std::collections::HashSet;
-
-        let rows = (0..20)
-            .map(|index| (format!("chat-{index:02}"), "conversations".to_owned()))
-            .collect::<Vec<_>>();
-        let fallback: HashSet<&str> = HashSet::new();
-        let capped = cap_fallback_section_positions(&rows, &fallback, None, 15);
-
-        assert_eq!(capped.len(), 15);
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1430,9 +1314,84 @@ struct MentionQuery {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ComposerPickerTab {
     #[default]
+    All,
     Emoji,
     Gif,
     Sticker,
+}
+
+#[derive(Clone, Debug)]
+enum ComposerMediaSearchState<T> {
+    Idle,
+    Loading { query: String },
+    Loaded { query: String, items: Vec<T> },
+    Empty { query: String },
+    Error { query: String, issue: String },
+}
+
+#[derive(Clone)]
+struct ComposerMediaTileModel {
+    provider_id: Option<String>,
+    sticker_id: Option<String>,
+    title: String,
+    media_url: String,
+    preview_url: String,
+    dimensions: Option<crate::domain::rich_media::MediaDimensions>,
+}
+
+#[derive(Clone)]
+struct OrganizationCustomEmojiTileModel {
+    emoji: crate::domain::rich_media::OrganizationCustomEmoji,
+    image: Arc<gpui::Image>,
+}
+
+impl From<crate::domain::rich_media::AnimatedGif> for ComposerMediaTileModel {
+    fn from(media: crate::domain::rich_media::AnimatedGif) -> Self {
+        Self {
+            provider_id: media.provider_id,
+            sticker_id: None,
+            title: media.title,
+            media_url: media.media_url,
+            preview_url: media.preview_url,
+            dimensions: media.dimensions,
+        }
+    }
+}
+
+impl From<crate::domain::rich_media::Sticker> for ComposerMediaTileModel {
+    fn from(media: crate::domain::rich_media::Sticker) -> Self {
+        Self {
+            provider_id: media.provider_id,
+            sticker_id: None,
+            title: media.title,
+            media_url: media.media_url,
+            preview_url: media.preview_url,
+            dimensions: media.dimensions,
+        }
+    }
+}
+
+impl From<&'static crate::domain::sticker_catalog::StickerCatalogEntry> for ComposerMediaTileModel {
+    fn from(sticker: &'static crate::domain::sticker_catalog::StickerCatalogEntry) -> Self {
+        let url = sticker.url();
+        Self {
+            provider_id: Some(sticker.id.to_owned()),
+            sticker_id: Some(sticker.id.to_owned()),
+            title: sticker.name.to_owned(),
+            media_url: url.clone(),
+            preview_url: url,
+            dimensions: Some(crate::domain::rich_media::MediaDimensions {
+                width: 250,
+                height: 250,
+            }),
+        }
+    }
+}
+
+impl<T> Default for ComposerMediaSearchState<T> {
+    fn default() -> Self {
+        Self::Idle
+    }
 }
 
 /// Typed chat intents for the application layer. The shell connects these to
@@ -1446,6 +1405,12 @@ struct CardTaskOverlay {
     width: Option<u32>,
     height: Option<u32>,
     content: crate::domain::card_interaction::CardTaskContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerCodeSnippet {
+    pub language: String,
+    pub code: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1479,6 +1444,14 @@ pub enum ChatAction {
     ChatListWidthChanged(f32),
     JoinMeeting {
         title: String,
+    },
+    JoinMeetingInput {
+        value: String,
+        passcode: String,
+    },
+    LoadCallHistory,
+    CallBack {
+        peer_id: String,
     },
     JoinLiveMeeting {
         thread_id: String,
@@ -1515,10 +1488,13 @@ pub enum ChatAction {
         chat_id: String,
         client_message_id: String,
         body: String,
+        custom_emojis: Vec<crate::domain::rich_media::OrganizationCustomEmoji>,
         mentions: Vec<ChatMention>,
         important: bool,
         attachments: Vec<ChatAttachment>,
         quote: Option<ChatMessageQuote>,
+        format_markdown: bool,
+        snippets: Vec<ComposerCodeSnippet>,
     },
     AttachClipboardImage {
         bytes: Vec<u8>,
@@ -1544,11 +1520,17 @@ pub enum ChatAction {
         display_name: String,
         draft_revision: u64,
     },
-    SearchComposerGifs {
+    SearchComposerMedia {
         query: String,
         language: String,
-        stickers: bool,
+        kind: crate::domain::rich_media::RichMediaKind,
         revision: u64,
+    },
+    LoadOrganizationCustomEmojis {
+        revision: u64,
+    },
+    CancelComposerMediaSearch {
+        kind: Option<crate::domain::rich_media::RichMediaKind>,
     },
     ChangeMessage {
         chat_id: String,
@@ -1600,6 +1582,9 @@ pub enum ChatAction {
     },
     RememberReaction {
         reaction: String,
+    },
+    RememberSticker {
+        sticker_id: String,
     },
     MarkRead {
         chat_id: String,
@@ -2161,6 +2146,8 @@ fn optimistic_content_json(
     mentions: &[ChatMention],
     attachments: &[ChatAttachment],
     quote: Option<&ChatMessageQuote>,
+    format_markdown: bool,
+    snippets: &[ComposerCodeSnippet],
 ) -> String {
     let mut blocks = Vec::<serde_json::Value>::new();
     if let Some(quote) = quote {
@@ -2183,7 +2170,7 @@ fn optimistic_content_json(
                 .max(start)
                 .min(body.len());
             if start > cursor {
-                append_composed_content_blocks(&mut blocks, &body[cursor..start]);
+                append_composed_content_blocks(&mut blocks, &body[cursor..start], format_markdown);
             }
             if end > start {
                 blocks.push(serde_json::json!({
@@ -2195,11 +2182,18 @@ fn optimistic_content_json(
             cursor = cursor.max(end);
         }
         if cursor < body.len() {
-            append_composed_content_blocks(&mut blocks, &body[cursor..]);
+            append_composed_content_blocks(&mut blocks, &body[cursor..], format_markdown);
         }
         if blocks.is_empty() {
-            append_composed_content_blocks(&mut blocks, body);
+            append_composed_content_blocks(&mut blocks, body, format_markdown);
         }
+    }
+    for snippet in snippets {
+        blocks.push(serde_json::json!({
+            "kind": "code",
+            "language": snippet.language,
+            "code": snippet.code,
+        }));
     }
     let mut file_attachments = Vec::<serde_json::Value>::new();
     for attachment in attachments {
@@ -2224,9 +2218,18 @@ fn optimistic_content_json(
         .to_string()
 }
 
-fn append_composed_content_blocks(target: &mut Vec<serde_json::Value>, text: &str) {
-    target.extend(
+fn append_composed_content_blocks(
+    target: &mut Vec<serde_json::Value>,
+    text: &str,
+    format_markdown: bool,
+) {
+    let blocks = if format_markdown {
         crate::domain::message_content::compose_markdown_blocks(text)
+    } else {
+        crate::domain::message_content::compose_plain_blocks(text)
+    };
+    target.extend(
+        blocks
             .into_iter()
             .filter_map(|block| serde_json::to_value(block).ok()),
     );
@@ -2234,26 +2237,60 @@ fn append_composed_content_blocks(target: &mut Vec<serde_json::Value>, text: &st
 
 fn composer_emoji_aliases(glyph: &str) -> &'static str {
     match glyph {
-        "😀" => "grinning face smile grinsen lächeln",
-        "🙂" => "slightly smiling face smile lächeln",
-        "😃" | "😄" | "😁" => "smile grinsen lächeln",
-        "😂" | "🤣" => "laugh laughing joy lachen freude",
+        "😀" => "grinning face smile happy feliz felicidade grinsen lächeln",
+        "🙂" => "slightly smiling face smile happy feliz lächeln",
+        "😃" | "😄" | "😁" => "smile happy feliz felicidade grinsen lächeln",
+        "😂" | "🤣" => "laugh laughing risada rir joy lachen freude",
         "😉" => "wink zwinkern zwinker",
         "😍" => "heart eyes herzaugen",
-        "❤️" | "❤" => "heart herz liebe",
+        "❤️" | "❤" => "heart coração coracao amor herz liebe",
         "👍" => "thumbsup thumbs up daumenhoch",
         "👎" => "thumbsdown thumbs down daumenrunter",
-        "😢" | "😭" => "cry sad weinen traurig",
+        "😢" | "😭" => "cry sad triste weinen traurig",
         "😠" | "😡" => "angry mad wütend wuetend",
         "🤔" => "thinking nachdenklich denken",
         "😮" | "😲" => "surprised open mouth überrascht ueberrascht",
-        "🎉" | "🥳" => "party tada feiern partyhut",
-        "🙏" => "pray please beten bitte",
+        "🎉" | "🥳" => "party tada comemoração comemoracao parabéns parabens feiern partyhut",
+        "🙏" => "pray please thanks obrigado agradecimento beten bitte",
         "🔥" => "fire feuer",
         "🚀" => "rocket rakete",
         "✅" => "check white check mark haken",
         _ => "",
     }
+}
+
+fn normalize_emoji_search(value: &str) -> String {
+    value
+        .nfkd()
+        .filter(|character| {
+            !matches!(
+                *character as u32,
+                0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff
+            )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn emoji_label(glyph: &str) -> String {
+    let base = glyph
+        .chars()
+        .filter(|character| {
+            !matches!(*character as u32, 0x1f3fb..=0x1f3ff) && *character != '\u{fe0f}'
+        })
+        .collect::<String>();
+    crate::ui::chat::reaction_emoji_catalog::categories()
+        .iter()
+        .flat_map(|category| category.items.iter())
+        .find(|entry| entry.glyph == glyph || entry.glyph == base)
+        .map(|entry| entry.label.clone())
+        .or_else(|| {
+            emojis::get(glyph)
+                .or_else(|| emojis::get(&base))
+                .and_then(|emoji| emoji.shortcode())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Emoji".to_owned())
 }
 
 fn is_near_message_list_bottom(handle: &message_timeline::MessageTimeline) -> bool {
@@ -2420,6 +2457,7 @@ pub struct ChatView {
     reaction_picker_category: String,
     reaction_picker_search: Option<Entity<TeamTextField>>,
     reaction_picker_recent: Vec<String>,
+    recent_sticker_ids: Vec<String>,
     reaction_picker_anchor: Option<Bounds<Pixels>>,
     reaction_picker_anchor_message_index: Option<usize>,
     reaction_picker_anchor_from_chip: Option<bool>,
@@ -2470,8 +2508,7 @@ pub struct ChatView {
     hidden_team_ids: HashSet<String>,
     show_muted_chats: bool,
     show_meeting_chats: bool,
-    show_more_muted_chats: bool,
-    show_more_meeting_chats: bool,
+    chat_section_row_limits: HashMap<String, usize>,
     rename_chat_open: bool,
     rename_chat_name: String,
     rename_chat_input: Option<Entity<TeamTextField>>,
@@ -2517,12 +2554,19 @@ pub struct ChatView {
     schedule_send_busy: bool,
     composer_emoji_open: bool,
     composer_picker_tab: ComposerPickerTab,
-    composer_gif_query: String,
-    composer_gif_search: Option<Entity<TeamTextField>>,
-    composer_gif_results: Vec<ComposerGif>,
+    composer_picker_query: String,
+    composer_media_search: Option<Entity<TeamTextField>>,
+    composer_gif_results: ComposerMediaSearchState<crate::domain::rich_media::AnimatedGif>,
+    composer_sticker_results: ComposerMediaSearchState<crate::domain::rich_media::Sticker>,
+    composer_organization_emojis: ComposerMediaSearchState<OrganizationCustomEmojiTileModel>,
     composer_gif_search_revision: u64,
-    composer_gif_search_busy: bool,
-    composer_gif_search_issue: Option<String>,
+    composer_sticker_search_revision: u64,
+    composer_organization_emoji_revision: u64,
+    composer_emoji_category: String,
+    composer_picker_anchor: Option<Bounds<Pixels>>,
+    composer_hovered_gif: Option<String>,
+    composer_sticker_category: Option<String>,
+    composer_sticker_visible_count: usize,
     formatting_open: bool,
     call_menu_open: bool,
     call_menu_anchor: Option<Bounds<Pixels>>,
@@ -2533,6 +2577,14 @@ pub struct ChatView {
     calls_panel_generation: u64,
     calls_active_tab: String,
     calls_active_filter: String,
+    calls_history_json: String,
+    calls_history_busy: bool,
+    calls_history_issue: String,
+    calls_agenda_json: String,
+    calls_meeting_input: String,
+    calls_meeting_passcode: String,
+    calls_meeting_input_field: Option<Entity<TeamTextField>>,
+    calls_meeting_passcode_field: Option<Entity<TeamTextField>>,
     section_manager_open: bool,
     section_manager_target_id: Option<String>,
     section_manager_new_name: String,
@@ -2629,8 +2681,14 @@ pub struct ChatView {
     member_add_query: String,
     member_add_input: Option<Entity<TeamTextField>>,
     composer_input: Option<Entity<TeamTextArea>>,
-    composer_emoji_query: String,
-    composer_emoji_search: Option<Entity<TeamTextField>>,
+    composer_format_markdown: bool,
+    composer_snippets: Vec<ComposerCodeSnippet>,
+    snippet_editor_open: bool,
+    snippet_language: String,
+    snippet_language_menu_open: bool,
+    snippet_code_input: Option<Entity<TeamTextArea>>,
+    snippet_code_draft: String,
+    snippet_editing_index: Option<usize>,
     message_scroll_handle: message_timeline::MessageTimeline,
     has_more_older_messages: bool,
     has_more_newer_messages: bool,
@@ -2718,6 +2776,7 @@ impl ChatView {
             reaction_picker_category: String::from("recent"),
             reaction_picker_search: None,
             reaction_picker_recent: Vec::new(),
+            recent_sticker_ids: Vec::new(),
             reaction_picker_anchor: None,
             reaction_picker_anchor_message_index: None,
             reaction_picker_anchor_from_chip: None,
@@ -2768,8 +2827,7 @@ impl ChatView {
             hidden_team_ids: HashSet::new(),
             show_muted_chats: true,
             show_meeting_chats: true,
-            show_more_muted_chats: false,
-            show_more_meeting_chats: false,
+            chat_section_row_limits: HashMap::new(),
             rename_chat_open: false,
             rename_chat_name: String::new(),
             rename_chat_input: None,
@@ -2814,13 +2872,20 @@ impl ChatView {
             attachment_menu_open: false,
             schedule_send_busy: false,
             composer_emoji_open: false,
-            composer_picker_tab: ComposerPickerTab::Emoji,
-            composer_gif_query: String::new(),
-            composer_gif_search: None,
-            composer_gif_results: Vec::new(),
+            composer_picker_tab: ComposerPickerTab::All,
+            composer_picker_query: String::new(),
+            composer_media_search: None,
+            composer_gif_results: ComposerMediaSearchState::Idle,
+            composer_sticker_results: ComposerMediaSearchState::Idle,
+            composer_organization_emojis: ComposerMediaSearchState::Idle,
             composer_gif_search_revision: 0,
-            composer_gif_search_busy: false,
-            composer_gif_search_issue: None,
+            composer_sticker_search_revision: 0,
+            composer_organization_emoji_revision: 0,
+            composer_emoji_category: "smileys".into(),
+            composer_picker_anchor: None,
+            composer_hovered_gif: None,
+            composer_sticker_category: None,
+            composer_sticker_visible_count: 24,
             formatting_open: false,
             call_menu_open: false,
             call_menu_anchor: None,
@@ -2831,6 +2896,14 @@ impl ChatView {
             calls_panel_generation: 0,
             calls_active_tab: "calls".into(),
             calls_active_filter: "all".into(),
+            calls_history_json: "[]".into(),
+            calls_history_busy: false,
+            calls_history_issue: String::new(),
+            calls_agenda_json: "[]".into(),
+            calls_meeting_input: String::new(),
+            calls_meeting_passcode: String::new(),
+            calls_meeting_input_field: None,
+            calls_meeting_passcode_field: None,
             section_manager_open: false,
             section_manager_target_id: None,
             section_manager_new_name: String::new(),
@@ -2926,8 +2999,14 @@ impl ChatView {
             member_add_query: String::new(),
             member_add_input: None,
             composer_input: None,
-            composer_emoji_query: String::new(),
-            composer_emoji_search: None,
+            composer_format_markdown: true,
+            composer_snippets: Vec::new(),
+            snippet_editor_open: false,
+            snippet_language: "json".to_owned(),
+            snippet_language_menu_open: false,
+            snippet_code_input: None,
+            snippet_code_draft: String::new(),
+            snippet_editing_index: None,
             message_scroll_handle: message_timeline::MessageTimeline::new(),
             has_more_older_messages: false,
             has_more_newer_messages: false,
@@ -3135,6 +3214,7 @@ impl ChatView {
     pub fn set_authenticated(&mut self, authenticated: bool) {
         if self.authenticated != authenticated {
             self.chatlist_warmup_enqueued.clear();
+            self.chat_section_row_limits.clear();
             self.local_message_history.clear();
             self.local_message_overrides.clear();
             self.pending_send_contexts.clear();
@@ -3159,15 +3239,32 @@ impl ChatView {
             self.conversation_search_open = false;
             self.clear_conversation_search_page();
             self.message_scroll_handle.sync(&self.messages);
+            if !authenticated {
+                self.composer_organization_emoji_revision =
+                    self.composer_organization_emoji_revision.wrapping_add(1);
+                self.composer_organization_emojis = ComposerMediaSearchState::Idle;
+            }
         }
         self.authenticated = authenticated;
         if authenticated {
             self.enqueue_projected_chatlist_warmup();
         }
     }
-    pub fn set_theme_locale(&mut self, theme: Theme, locale: Locale) {
+    pub fn set_theme_locale(&mut self, theme: Theme, locale: Locale, cx: &mut Context<Self>) {
         self.theme = theme;
         self.locale = locale;
+        if let Some(field) = self.calls_meeting_input_field.clone() {
+            field.update(cx, |field, cx| {
+                field.set_theme_locale(theme, locale, cx);
+                field.set_colors(rgb(theme.surface), theme.line, cx);
+            });
+        }
+        if let Some(field) = self.calls_meeting_passcode_field.clone() {
+            field.update(cx, |field, cx| {
+                field.set_theme_locale(theme, locale, cx);
+                field.set_colors(rgb(theme.surface), theme.line, cx);
+            });
+        }
     }
     pub fn set_emoji_skin_tone(&mut self, tone: crate::domain::appearance_settings::EmojiSkinTone) {
         self.emoji_skin_tone = tone;
@@ -3186,6 +3283,102 @@ impl ChatView {
             self.close_calls_panel(cx);
         }
     }
+
+    fn ensure_calls_meeting_inputs(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TeamTextField>, Entity<TeamTextField>) {
+        if self.calls_meeting_input_field.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let weak = cx.entity().downgrade();
+            self.calls_meeting_input_field = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "calls.meetingInputPlaceholder",
+                    "Link de reunião ou ID",
+                    String::new(),
+                    Some(4096),
+                    34.,
+                    rgb(theme.surface),
+                    theme.line,
+                    true,
+                    move |value, app| {
+                        if let Some(view) = weak.upgrade() {
+                            let _ = view.update(app, |view, cx| {
+                                view.calls_meeting_input = value;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("calls-meeting-link-or-id")
+                .with_font_size(11.5)
+                .with_corner_radius(6.)
+            }));
+        }
+        if self.calls_meeting_passcode_field.is_none() {
+            let theme = self.theme;
+            let locale = self.locale;
+            let weak = cx.entity().downgrade();
+            self.calls_meeting_passcode_field = Some(cx.new(|field_cx| {
+                TeamTextField::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "calls.meetingPasscodePlaceholder",
+                    "Código de acesso (opcional)",
+                    String::new(),
+                    Some(128),
+                    34.,
+                    rgb(theme.surface),
+                    theme.line,
+                    true,
+                    move |value, app| {
+                        if let Some(view) = weak.upgrade() {
+                            let _ = view.update(app, |view, cx| {
+                                view.calls_meeting_passcode = value;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .with_id("calls-meeting-passcode")
+                .with_font_size(11.5)
+                .with_corner_radius(6.)
+            }));
+        }
+        (
+            self.calls_meeting_input_field
+                .as_ref()
+                .expect("meeting join input initialized")
+                .clone(),
+            self.calls_meeting_passcode_field
+                .as_ref()
+                .expect("meeting passcode input initialized")
+                .clone(),
+        )
+    }
+
+    pub fn set_call_history_state(
+        &mut self,
+        entries_json: String,
+        busy: bool,
+        issue: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.calls_history_json = entries_json;
+        self.calls_history_busy = busy;
+        self.calls_history_issue = issue;
+        cx.notify();
+    }
+
+    pub fn set_calls_agenda_json(&mut self, events_json: String, cx: &mut Context<Self>) {
+        self.calls_agenda_json = events_json;
+        cx.notify();
+    }
     pub fn toggle_calls(&mut self, cx: &mut Context<Self>) {
         if self.calls_open {
             self.close_calls_panel(cx);
@@ -3202,6 +3395,7 @@ impl ChatView {
         self.calls_open = true;
         self.calls_panel_visible = true;
         self.calls_panel_closing = false;
+        self.emit(ChatAction::LoadCallHistory);
         cx.notify();
     }
 
@@ -3507,8 +3701,8 @@ impl ChatView {
         }
         self.show_muted_chats = show_muted_chats;
         self.show_meeting_chats = show_meeting_chats;
-        self.show_more_muted_chats = false;
-        self.show_more_meeting_chats = false;
+        self.chat_section_row_limits.remove("system:muted-chats");
+        self.chat_section_row_limits.remove("system:meeting-chats");
         self.reproject_conversations();
         cx.notify();
     }
@@ -4282,6 +4476,35 @@ impl ChatView {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn notification_sender_photo_source(
+        &self,
+        chat_id: &str,
+        sender_id: &str,
+    ) -> Option<gpui::ImageSource> {
+        let sender_id = normalize_message_sender(sender_id);
+        if sender_id.is_empty() {
+            return None;
+        }
+        self.avatar_data
+            .get(chat_id)
+            .and_then(|avatar| {
+                avatar.members.iter().find_map(|member| {
+                    (normalize_message_sender(&member.user_id) == sender_id)
+                        .then_some(member.photo.as_deref())
+                        .flatten()
+                        .and_then(chat_profile_hover_card::chat_photo_source)
+                })
+            })
+            .or_else(|| {
+                self.message_avatar_profiles
+                    .get(&sender_id)?
+                    .photo
+                    .as_deref()
+                    .and_then(chat_profile_hover_card::chat_photo_source)
+            })
+    }
+
     fn card_input_fields_projection(
         &mut self,
         chat_id: &str,
@@ -4936,7 +5159,7 @@ impl ChatView {
         }
     }
 
-    pub fn set_recent_reactions(&mut self, reactions: Vec<String>) {
+    pub fn set_recent_reactions(&mut self, reactions: Vec<String>, cx: &mut Context<Self>) {
         let mut unique = Vec::new();
         for reaction in reactions {
             let reaction = reaction.trim();
@@ -4948,6 +5171,27 @@ impl ChatView {
             }
         }
         self.reaction_picker_recent = unique;
+        cx.notify();
+    }
+
+    pub(crate) fn set_recent_sticker_ids(
+        &mut self,
+        sticker_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique = Vec::new();
+        for sticker_id in sticker_ids {
+            if crate::domain::sticker_catalog::find(&sticker_id).is_some()
+                && !unique.iter().any(|item| item == &sticker_id)
+            {
+                unique.push(sticker_id);
+            }
+            if unique.len() == 24 {
+                break;
+            }
+        }
+        self.recent_sticker_ids = unique;
+        cx.notify();
     }
 
     pub fn apply_message_reaction_result(
@@ -5488,19 +5732,22 @@ impl ChatView {
         let mut existing = self
             .messages
             .iter()
-            .map(message_projection_key)
-            .collect::<HashSet<_>>();
+            .enumerate()
+            .map(|(idx, message)| (message_projection_key(message), idx))
+            .collect::<HashMap<_, _>>();
         let mut inserted = 0;
         let mut appended_messages = Vec::new();
         for mut message in incoming {
             let key = message_projection_key(&message);
-            if !existing.insert(key) {
-                continue;
-            }
             self.apply_message_overrides_for(chat_id, &mut message);
             appended_messages.push(message.clone());
-            self.messages.push(message);
-            inserted += 1;
+            if let Some(&idx) = existing.get(&key) {
+                self.messages[idx] = message;
+            } else {
+                existing.insert(key, self.messages.len());
+                self.messages.push(message);
+                inserted += 1;
+            }
         }
         self.remember_local_messages(chat_id, &appended_messages);
         self.messages.sort_by(compare_message_timeline);
@@ -6023,6 +6270,12 @@ impl ChatView {
             self.pending_mention_choice = None;
             self.pending_composer_selection = Some(0..0);
             self.composer_emoji_open = false;
+            self.composer_gif_search_revision = self.composer_gif_search_revision.wrapping_add(1);
+            self.composer_sticker_search_revision =
+                self.composer_sticker_search_revision.wrapping_add(1);
+            self.composer_gif_results = ComposerMediaSearchState::Idle;
+            self.composer_sticker_results = ComposerMediaSearchState::Idle;
+            self.emit(ChatAction::CancelComposerMediaSearch { kind: None });
             self.attachment_menu_open = false;
             self.selected_tab = "chat".into();
             self.conversation_search_open = false;
@@ -6420,12 +6673,15 @@ impl ChatView {
     }
 
     fn chat_section_visible_count(&self, section_id: &str, total: usize) -> usize {
-        let show_all = match section_id {
-            "system:muted-chats" => self.show_more_muted_chats,
-            "system:meeting-chats" => self.show_more_meeting_chats,
-            _ => true,
-        };
-        if show_all { total } else { total.min(5) }
+        if matches!(section_id, "system:channels" | "system:hidden-teams") {
+            return total;
+        }
+        total.min(
+            self.chat_section_row_limits
+                .get(section_id)
+                .copied()
+                .unwrap_or(CHAT_SECTION_PAGE_SIZE),
+        )
     }
 
     fn close_chatlist_filter(&mut self, cx: &mut Context<Self>) {
@@ -6514,72 +6770,13 @@ impl ChatView {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
     fn visible_indices(&self) -> Vec<usize> {
         let search = Self::normalize_chatlist_filter(&self.filter_text);
-        let apply_fallback_cap =
-            search.is_empty() && matches!(self.filter, ChatFilter::Chats) && !self.unread_only;
-        let fallback_section_ids = if apply_fallback_cap {
-            self.sections
-                .iter()
-                .filter(|section| section.kind == "conversations")
-                .map(|section| section.section_id.as_str())
-                .collect::<HashSet<_>>()
-        } else {
-            HashSet::new()
-        };
-        let mut visible = Vec::with_capacity(if apply_fallback_cap {
-            MAX_FALLBACK_CONVERSATION_ROWS + self.sections.len()
-        } else {
-            self.conversations.len()
-        });
-        let mut visible_fallback_rows = 0usize;
-        for (index, chat) in self.conversations.iter().enumerate() {
-            let is_selected = self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
-            let matches_search =
-                search.is_empty() || Self::normalize_chatlist_filter(&chat.title).contains(&search);
-            let matches_filter = match self.filter {
-                ChatFilter::Chats => true,
-                ChatFilter::Meetings => chat.meeting,
-            } && (!self.unread_only
-                || (!chat.unread.is_empty() && !chat.muted));
-            let matches_section_visibility = self.show_meeting_chats || !chat.meeting;
-            if !is_selected && (!matches_search || !matches_filter || !matches_section_visibility) {
-                continue;
-            }
-
-            if !apply_fallback_cap {
-                visible.push(index);
-                continue;
-            }
-
-            let section_id = chat.section_id.as_ref();
-            let is_fallback = if fallback_section_ids.is_empty() {
-                section_id == "conversations"
-            } else {
-                fallback_section_ids.contains(section_id)
-            };
-            if !is_fallback {
-                visible.push(index);
-            } else if self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str()) {
-                visible.push(index);
-            } else if visible_fallback_rows < MAX_FALLBACK_CONVERSATION_ROWS {
-                visible_fallback_rows += 1;
-                visible.push(index);
-            }
-        }
-        visible
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn visible_indices(&self) -> Vec<usize> {
-        let filtered: Vec<usize> = self
-            .conversations
+        self.conversations
             .iter()
             .enumerate()
             .filter_map(|(index, chat)| {
                 let is_selected = self.selected_chat_id.as_deref() == Some(chat.chat_id.as_str());
-                let search = Self::normalize_chatlist_filter(&self.filter_text);
                 let matches_search = search.is_empty()
                     || Self::normalize_chatlist_filter(&chat.title).contains(&search);
                 let matches_filter = match self.filter {
@@ -6591,37 +6788,7 @@ impl ChatView {
                 (is_selected || (matches_search && matches_filter && matches_section_visibility))
                     .then_some(index)
             })
-            .collect();
-        if !self.filter_text.trim().is_empty()
-            || !matches!(self.filter, ChatFilter::Chats)
-            || self.unread_only
-        {
-            return filtered;
-        }
-        let fallback_section_ids = self
-            .sections
-            .iter()
-            .filter(|section| section.kind == "conversations")
-            .map(|section| section.section_id.as_str())
-            .collect::<HashSet<_>>();
-        let rows = filtered
-            .iter()
-            .map(|&index| {
-                (
-                    self.conversations[index].chat_id.as_str(),
-                    self.conversations[index].section_id.as_ref(),
-                )
-            })
-            .collect::<Vec<(&str, &str)>>();
-        cap_fallback_section_positions(
-            &rows,
-            &fallback_section_ids,
-            self.selected_chat_id.as_deref(),
-            MAX_FALLBACK_CONVERSATION_ROWS,
-        )
-        .into_iter()
-        .map(|position| filtered[position])
-        .collect()
+            .collect()
     }
 
     /// Close an open profile hover card because another surface is taking
@@ -7527,6 +7694,7 @@ impl ChatView {
         let old_text = self.draft.clone();
         let wrapped = format!("{opening}{replacement}{closing}");
         self.draft.replace_range(start..end, &wrapped);
+        self.composer_format_markdown = true;
         self.sync_composer_text_with_undo(cx);
         self.outgoing_mentions =
             move_mention_ranges(&old_text, &self.draft, &self.outgoing_mentions);
@@ -7553,6 +7721,7 @@ impl ChatView {
         }
         let old_text = self.draft.clone();
         self.draft.replace_range(start..end, insertion);
+        self.composer_format_markdown = true;
         self.sync_composer_text_with_undo(cx);
         self.outgoing_mentions =
             move_mention_ranges(&old_text, &self.draft, &self.outgoing_mentions);
@@ -7561,7 +7730,7 @@ impl ChatView {
         self.mention_query = None;
         self.mention_candidates.clear();
         self.active_mention_index = 0;
-        self.composer_emoji_open = false;
+        self.close_composer_picker(cx);
         self.composer_draft_revision = self.composer_draft_revision.wrapping_add(1);
         cx.notify();
         self.schedule_composer_draft_save(cx);
@@ -8003,6 +8172,24 @@ impl ChatView {
                 }
                 return true;
             }
+            if let Some(clipboard_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                match crate::domain::message_content::parse_clipboard_content(&clipboard_text) {
+                    crate::domain::message_content::ClipboardPasteAction::JsonCode { pretty } => {
+                        self.composer_snippets.push(ComposerCodeSnippet {
+                            language: "json".to_owned(),
+                            code: pretty,
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::Markdown { text } => {
+                        self.composer_format_markdown = true;
+                        self.insert_composer_text(&text, cx);
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::PlainText(_) => {}
+                }
+            }
         }
         if modifiers.alt && key == "r" {
             let hovered_message = self.message_hovered_index.and_then(|index| {
@@ -8014,6 +8201,24 @@ impl ChatView {
                 self.begin_quote_reply(&message, cx);
                 cx.notify();
                 return true;
+            }
+            if let Some(clipboard_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                match crate::domain::message_content::parse_clipboard_content(&clipboard_text) {
+                    crate::domain::message_content::ClipboardPasteAction::JsonCode { pretty } => {
+                        self.composer_snippets.push(ComposerCodeSnippet {
+                            language: "json".to_owned(),
+                            code: pretty,
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::Markdown { text } => {
+                        self.composer_format_markdown = true;
+                        self.insert_composer_text(&text, cx);
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::PlainText(_) => {}
+                }
             }
         }
         if !modifiers.alt
@@ -8035,6 +8240,24 @@ impl ChatView {
                 cx.notify();
                 return true;
             }
+            if let Some(clipboard_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                match crate::domain::message_content::parse_clipboard_content(&clipboard_text) {
+                    crate::domain::message_content::ClipboardPasteAction::JsonCode { pretty } => {
+                        self.composer_snippets.push(ComposerCodeSnippet {
+                            language: "json".to_owned(),
+                            code: pretty,
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::Markdown { text } => {
+                        self.composer_format_markdown = true;
+                        self.insert_composer_text(&text, cx);
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::PlainText(_) => {}
+                }
+            }
         }
         if modifiers.control || modifiers.platform {
             let shortcut = match (key.as_str(), modifiers.shift) {
@@ -8054,6 +8277,24 @@ impl ChatView {
             if key == "k" && !modifiers.shift {
                 self.insert_composer_link(cx);
                 return true;
+            }
+            if let Some(clipboard_text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                match crate::domain::message_content::parse_clipboard_content(&clipboard_text) {
+                    crate::domain::message_content::ClipboardPasteAction::JsonCode { pretty } => {
+                        self.composer_snippets.push(ComposerCodeSnippet {
+                            language: "json".to_owned(),
+                            code: pretty,
+                        });
+                        cx.notify();
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::Markdown { text } => {
+                        self.composer_format_markdown = true;
+                        self.insert_composer_text(&text, cx);
+                        return true;
+                    }
+                    crate::domain::message_content::ClipboardPasteAction::PlainText(_) => {}
+                }
             }
         }
         let Some(query) = self.mention_query.clone() else {
@@ -8219,7 +8460,20 @@ impl ChatView {
         } else {
             self.draft.clone()
         };
-        if body.is_empty() && self.attachments.is_empty() {
+        if body.is_empty() && self.attachments.is_empty() && self.composer_snippets.is_empty() {
+            return;
+        }
+        let custom_emojis = self.organization_custom_emojis_in_text(&body);
+        if !custom_emojis.is_empty() && !self.attachments.is_empty() {
+            self.notice = Some(
+                tr(
+                    self.locale,
+                    "message-composer.customEmojiWithAttachment",
+                    "Envie os emojis personalizados da organização sem anexos nesta mensagem.",
+                )
+                .to_string(),
+            );
+            cx.notify();
             return;
         }
         if !self.attachments.is_empty() && !self.outgoing_mentions.is_empty() {
@@ -8263,6 +8517,8 @@ impl ChatView {
         self.reaction_overrides
             .retain(|(override_chat, _), _| override_chat != &chat_id);
         let important = self.important_draft;
+        let format_markdown = self.composer_format_markdown;
+        let snippets = std::mem::take(&mut self.composer_snippets);
         let attachments = std::mem::take(&mut self.attachments);
         let mentions = std::mem::take(&mut self.outgoing_mentions);
         let client_message_id = format!("local:{}", uuid::Uuid::new_v4());
@@ -8277,16 +8533,17 @@ impl ChatView {
         };
         let initials = section_projection_initials(&author);
         let display_body = if body.is_empty() {
-            attachments
-                .first()
-                .map(|attachment| {
-                    if attachments.len() == 1 {
-                        format!("📎 {}", attachment.name)
-                    } else {
-                        format!("📎 {} ({})", attachment.name, attachments.len())
-                    }
-                })
-                .unwrap_or_default()
+            if let Some(attachment) = attachments.first() {
+                if attachments.len() == 1 {
+                    format!("📎 {}", attachment.name)
+                } else {
+                    format!("📎 {} ({})", attachment.name, attachments.len())
+                }
+            } else if let Some(snippet) = snippets.first() {
+                format!("</> {}", snippet.language)
+            } else {
+                String::new()
+            }
         } else {
             body.clone()
         };
@@ -8310,7 +8567,14 @@ impl ChatView {
                 cancel_remove_index: None,
             });
         }
-        let content_json = optimistic_content_json(&body, &mentions, &attachments, quote.as_ref());
+        let content_json = optimistic_content_json(
+            &body,
+            &mentions,
+            &attachments,
+            quote.as_ref(),
+            format_markdown,
+            &snippets,
+        );
         self.messages.push(ChatMessage {
             id: client_message_id.clone(),
             created_at: created_at.clone(),
@@ -8372,14 +8636,18 @@ impl ChatView {
             self.emit(ChatAction::SendMessage {
                 chat_id: chat_id.clone(),
                 body,
+                custom_emojis,
                 client_message_id,
                 mentions,
                 important,
                 attachments,
                 quote,
+                format_markdown,
+                snippets,
             });
         }
         self.draft.clear();
+        self.composer_format_markdown = true;
         self.quoted_reply = None;
         self.outgoing_mentions.clear();
         self.attachments.clear();
@@ -8391,7 +8659,7 @@ impl ChatView {
         self.mention_candidates.clear();
         self.active_mention_index = 0;
         self.formatting_open = false;
-        self.composer_emoji_open = false;
+        self.close_composer_picker(cx);
         self.attachment_menu_open = false;
         self.message_scroll_handle.sync(&self.messages);
         self.message_scroll_handle.scroll_to_bottom();
@@ -8478,100 +8746,67 @@ impl ChatView {
         input
     }
 
-    fn ensure_composer_emoji_search(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
-        if self.composer_emoji_search.is_none() {
+    fn ensure_composer_media_search(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
+        if self.composer_media_search.is_none() {
             let theme = self.theme;
             let locale = self.locale;
-            let initial_query = self.composer_emoji_query.clone();
+            let initial_query = self.composer_picker_query.clone();
             let change_weak = cx.entity().downgrade();
-            self.composer_emoji_search = Some(cx.new(|field_cx| {
+            let tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
+                "brand"
+            } else if theme.is_dark {
+                "muted"
+            } else {
+                "light"
+            };
+            self.composer_media_search = Some(cx.new(|field_cx| {
                 TeamTextField::new(
                     field_cx,
                     theme,
                     locale,
-                    "message-composer.searchEmoji",
-                    "Buscar emoji",
-                    initial_query,
-                    Some(64),
-                    30.,
-                    rgb(theme.surface2),
-                    theme.line,
-                    true,
-                    move |text, app| {
-                        if let Some(view) = change_weak.upgrade() {
-                            view.update(app, |this, cx| {
-                                this.composer_emoji_query = text;
-                                cx.notify();
-                            });
-                        }
-                    },
-                )
-                .with_id("composer-emoji-search")
-                .with_font_size(10.)
-                .with_line_height(16.)
-                .with_horizontal_padding(8.)
-            }));
-        }
-        let input = self
-            .composer_emoji_search
-            .clone()
-            .expect("composer emoji search initialized");
-        let query = self.composer_emoji_query.clone();
-        let theme = self.theme;
-        let locale = self.locale;
-        input.update(cx, |field, field_cx| {
-            field.set_theme_locale(theme, locale, field_cx);
-            field.set_colors(rgb(theme.surface2), theme.line, field_cx);
-            if field.text != query {
-                field.set_text(query, field_cx);
-            }
-        });
-        input
-    }
-
-    fn ensure_composer_gif_search(&mut self, cx: &mut Context<Self>) -> Entity<TeamTextField> {
-        if self.composer_gif_search.is_none() {
-            let theme = self.theme;
-            let locale = self.locale;
-            let initial_query = self.composer_gif_query.clone();
-            let change_weak = cx.entity().downgrade();
-            self.composer_gif_search = Some(cx.new(|field_cx| {
-                TeamTextField::new(
-                    field_cx,
-                    theme,
-                    locale,
-                    "message-composer.searchGifOrSticker",
-                    "Buscar GIF ou figurinha",
+                    "message-composer.searchAll",
+                    "Buscar emojis, GIFs e figurinhas",
                     initial_query,
                     Some(128),
-                    30.,
+                    36.,
                     rgb(theme.surface2),
                     theme.line,
                     true,
                     move |text, app| {
                         if let Some(view) = change_weak.upgrade() {
                             view.update(app, |this, cx| {
-                                this.update_composer_gif_query(text, cx);
+                                this.update_composer_picker_query(text, cx);
                             });
                         }
                     },
                 )
-                .with_id("composer-gif-search")
-                .with_font_size(10.)
-                .with_line_height(16.)
-                .with_horizontal_padding(8.)
+                .with_id("composer-rich-media-search")
+                .with_font_size(12.)
+                .with_line_height(20.)
+                .with_horizontal_padding(10.)
+                .with_prefix_icon("SearchRegular", tone, 15.)
             }));
         }
         let input = self
-            .composer_gif_search
+            .composer_media_search
             .clone()
-            .expect("GIF search initialized");
-        let query = self.composer_gif_query.clone();
+            .expect("rich media search initialized");
+        let query = self.composer_picker_query.clone();
         let theme = self.theme;
         let locale = self.locale;
+        let placeholder_key = match self.composer_picker_tab {
+            ComposerPickerTab::All => "message-composer.searchAll",
+            ComposerPickerTab::Emoji => "message-composer.searchEmoji",
+            ComposerPickerTab::Gif => "message-composer.searchGifs",
+            ComposerPickerTab::Sticker => "message-composer.searchStickers",
+        };
+        let search_enabled = true;
+        let placeholder =
+            tr(locale, placeholder_key, "Buscar emojis, GIFs e figurinhas").to_string();
         input.update(cx, |field, field_cx| {
             field.set_theme_locale(theme, locale, field_cx);
             field.set_colors(rgb(theme.surface2), theme.line, field_cx);
+            field.configure(search_enabled, None, Some(placeholder), field_cx);
             if field.text != query {
                 field.set_text(query, field_cx);
             }
@@ -8579,80 +8814,1691 @@ impl ChatView {
         input
     }
 
-    fn update_composer_gif_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.composer_gif_query = query.trim().to_owned();
-        self.composer_gif_search_revision = self.composer_gif_search_revision.wrapping_add(1);
-        self.composer_gif_search_issue = None;
-        if self.composer_gif_query.chars().count() < 2 {
-            self.composer_gif_search_busy = false;
-            self.composer_gif_results.clear();
-        } else {
-            self.composer_gif_search_busy = true;
-            self.composer_gif_results.clear();
-            self.emit(ChatAction::SearchComposerGifs {
-                query: self.composer_gif_query.clone(),
-                language: self.locale.code().to_owned(),
-                stickers: self.composer_picker_tab == ComposerPickerTab::Sticker,
-                revision: self.composer_gif_search_revision,
-            });
+    fn update_composer_picker_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_owned();
+        if self.composer_picker_query == query {
+            return;
         }
-        cx.notify();
-    }
-
-    fn select_composer_picker_tab(&mut self, tab: ComposerPickerTab, cx: &mut Context<Self>) {
-        if self.composer_picker_tab != tab {
-            self.composer_gif_results.clear();
-            self.composer_gif_search_issue = None;
+        self.composer_picker_query = query.clone();
+        self.composer_sticker_visible_count = 24;
+        if !query.is_empty()
+            && matches!(
+                self.composer_picker_tab,
+                ComposerPickerTab::All | ComposerPickerTab::Emoji
+            )
+        {
+            self.request_organization_custom_emojis(false, cx);
         }
-        self.composer_picker_tab = tab;
-        if matches!(tab, ComposerPickerTab::Gif | ComposerPickerTab::Sticker) {
-            self.ensure_composer_gif_search(cx);
-            if self.composer_gif_query.chars().count() >= 2 {
-                self.update_composer_gif_query(self.composer_gif_query.clone(), cx);
+        let eligible_for_provider = query.is_empty() || query.chars().count() >= 2;
+        for kind in [
+            crate::domain::rich_media::RichMediaKind::Gif,
+            crate::domain::rich_media::RichMediaKind::Sticker,
+        ] {
+            if eligible_for_provider && self.composer_tab_uses_media(kind) {
+                self.request_composer_media(kind, &query, true, cx);
+            } else {
+                self.cancel_composer_media_search(kind);
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn set_composer_gif_search_result(
+    fn composer_tab_uses_media(&self, kind: crate::domain::rich_media::RichMediaKind) -> bool {
+        kind == crate::domain::rich_media::RichMediaKind::Gif
+            && matches!(
+                self.composer_picker_tab,
+                ComposerPickerTab::All | ComposerPickerTab::Gif
+            )
+    }
+
+    fn media_search_revision(&self, kind: crate::domain::rich_media::RichMediaKind) -> u64 {
+        match kind {
+            crate::domain::rich_media::RichMediaKind::Gif => self.composer_gif_search_revision,
+            crate::domain::rich_media::RichMediaKind::Sticker => {
+                self.composer_sticker_search_revision
+            }
+        }
+    }
+
+    fn bump_media_search_revision(
         &mut self,
+        kind: crate::domain::rich_media::RichMediaKind,
+    ) -> u64 {
+        let revision = match kind {
+            crate::domain::rich_media::RichMediaKind::Gif => &mut self.composer_gif_search_revision,
+            crate::domain::rich_media::RichMediaKind::Sticker => {
+                &mut self.composer_sticker_search_revision
+            }
+        };
+        *revision = revision.wrapping_add(1);
+        *revision
+    }
+
+    fn media_state_query(&self, kind: crate::domain::rich_media::RichMediaKind) -> Option<&str> {
+        match kind {
+            crate::domain::rich_media::RichMediaKind::Gif => match &self.composer_gif_results {
+                ComposerMediaSearchState::Idle => None,
+                ComposerMediaSearchState::Loading { query }
+                | ComposerMediaSearchState::Loaded { query, .. }
+                | ComposerMediaSearchState::Empty { query }
+                | ComposerMediaSearchState::Error { query, .. } => Some(query.as_str()),
+            },
+            crate::domain::rich_media::RichMediaKind::Sticker => {
+                match &self.composer_sticker_results {
+                    ComposerMediaSearchState::Idle => None,
+                    ComposerMediaSearchState::Loading { query }
+                    | ComposerMediaSearchState::Loaded { query, .. }
+                    | ComposerMediaSearchState::Empty { query }
+                    | ComposerMediaSearchState::Error { query, .. } => Some(query.as_str()),
+                }
+            }
+        }
+    }
+
+    fn request_composer_media(
+        &mut self,
+        kind: crate::domain::rich_media::RichMediaKind,
         query: &str,
-        revision: u64,
-        result: Result<Vec<ComposerGif>, String>,
+        force: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_gif_query != query.trim()
-            || self.composer_gif_search_revision != revision
-            || !self.composer_emoji_open
-            || !matches!(
-                self.composer_picker_tab,
-                ComposerPickerTab::Gif | ComposerPickerTab::Sticker
+        if kind == crate::domain::rich_media::RichMediaKind::Sticker {
+            return;
+        }
+        if !self.composer_emoji_open || !self.composer_tab_uses_media(kind) {
+            return;
+        }
+        let query = query.trim();
+        if !query.is_empty() && query.chars().count() < 2 {
+            self.cancel_composer_media_search(kind);
+            return;
+        }
+        if !force && self.media_state_query(kind) == Some(query) {
+            return;
+        }
+        let revision = self.bump_media_search_revision(kind);
+        match kind {
+            crate::domain::rich_media::RichMediaKind::Gif => {
+                self.composer_gif_results = ComposerMediaSearchState::Loading {
+                    query: query.to_owned(),
+                };
+            }
+            crate::domain::rich_media::RichMediaKind::Sticker => {
+                self.composer_sticker_results = ComposerMediaSearchState::Loading {
+                    query: query.to_owned(),
+                };
+            }
+        }
+        self.emit(ChatAction::SearchComposerMedia {
+            query: query.to_owned(),
+            language: self.locale.code().to_owned(),
+            kind,
+            revision,
+        });
+        cx.notify();
+    }
+
+    fn cancel_composer_media_search(&mut self, kind: crate::domain::rich_media::RichMediaKind) {
+        self.bump_media_search_revision(kind);
+        match kind {
+            crate::domain::rich_media::RichMediaKind::Gif => {
+                self.composer_gif_results = ComposerMediaSearchState::Idle;
+            }
+            crate::domain::rich_media::RichMediaKind::Sticker => {
+                self.composer_sticker_results = ComposerMediaSearchState::Idle;
+            }
+        }
+        self.emit(ChatAction::CancelComposerMediaSearch { kind: Some(kind) });
+    }
+
+    fn cancel_all_composer_media_searches(&mut self) {
+        self.cancel_composer_media_search(crate::domain::rich_media::RichMediaKind::Gif);
+        self.cancel_composer_media_search(crate::domain::rich_media::RichMediaKind::Sticker);
+    }
+
+    fn request_organization_custom_emojis(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !self.authenticated {
+            self.composer_organization_emojis = ComposerMediaSearchState::Error {
+                query: String::new(),
+                issue: crate::errors::ui_issue_json("auth_required"),
+            };
+            return;
+        }
+        if !force
+            && matches!(
+                &self.composer_organization_emojis,
+                ComposerMediaSearchState::Loading { .. } | ComposerMediaSearchState::Loaded { .. }
             )
         {
             return;
         }
-        self.composer_gif_search_busy = false;
-        match result {
-            Ok(gifs) => {
-                self.composer_gif_results = gifs;
-                self.composer_gif_search_issue = None;
+        self.composer_organization_emoji_revision =
+            self.composer_organization_emoji_revision.wrapping_add(1);
+        let revision = self.composer_organization_emoji_revision;
+        self.composer_organization_emojis = ComposerMediaSearchState::Loading {
+            query: String::new(),
+        };
+        self.emit(ChatAction::LoadOrganizationCustomEmojis { revision });
+        cx.notify();
+    }
+
+    pub(crate) fn organization_custom_emoji_load_is_current(&self, revision: u64) -> bool {
+        self.authenticated && self.composer_organization_emoji_revision == revision
+    }
+
+    pub(crate) fn set_composer_organization_custom_emojis(
+        &mut self,
+        revision: u64,
+        result: Result<Vec<crate::domain::rich_media::OrganizationCustomEmoji>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.organization_custom_emoji_load_is_current(revision) {
+            return;
+        }
+        self.composer_organization_emojis = match result {
+            Ok(emojis) => {
+                let items = emojis
+                    .into_iter()
+                    .map(|emoji| {
+                        let format = if emoji.content_type == "image/gif" {
+                            gpui::ImageFormat::Gif
+                        } else {
+                            gpui::ImageFormat::Png
+                        };
+                        let image =
+                            Arc::new(gpui::Image::from_bytes(format, emoji.content_bytes.clone()));
+                        OrganizationCustomEmojiTileModel { emoji, image }
+                    })
+                    .collect::<Vec<_>>();
+                if items.is_empty() {
+                    ComposerMediaSearchState::Empty {
+                        query: String::new(),
+                    }
+                } else {
+                    ComposerMediaSearchState::Loaded {
+                        query: String::new(),
+                        items,
+                    }
+                }
             }
-            Err(issue) => {
-                self.composer_gif_results.clear();
-                self.composer_gif_search_issue = Some(issue);
+            Err(issue) => ComposerMediaSearchState::Error {
+                query: String::new(),
+                issue,
+            },
+        };
+        cx.notify();
+    }
+
+    fn organization_custom_emojis_in_text(
+        &self,
+        text: &str,
+    ) -> Vec<crate::domain::rich_media::OrganizationCustomEmoji> {
+        let ComposerMediaSearchState::Loaded { items, .. } = &self.composer_organization_emojis
+        else {
+            return Vec::new();
+        };
+        let mut selected = Vec::new();
+        let mut total_bytes = 0usize;
+        for item in items {
+            let token = format!(":{}:", item.emoji.display_name);
+            if !text.contains(&token) {
+                continue;
+            }
+            let size = item.emoji.content_bytes.len();
+            if selected.len() >= 32 || total_bytes.saturating_add(size) > 8 * 1024 * 1024 {
+                break;
+            }
+            total_bytes += size;
+            selected.push(item.emoji.clone());
+        }
+        selected
+    }
+
+    fn select_composer_picker_tab(&mut self, tab: ComposerPickerTab, cx: &mut Context<Self>) {
+        if self.composer_picker_tab == tab {
+            return;
+        }
+        self.composer_picker_tab = tab;
+        if tab != ComposerPickerTab::Sticker {
+            self.composer_sticker_category = None;
+        }
+        self.composer_sticker_visible_count = 24;
+        if tab == ComposerPickerTab::Emoji && self.composer_picker_query.is_empty() {
+            self.composer_emoji_category = "recent".into();
+        }
+        if matches!(tab, ComposerPickerTab::All | ComposerPickerTab::Emoji)
+            && !self.composer_picker_query.is_empty()
+        {
+            self.request_organization_custom_emojis(false, cx);
+        }
+        let query = self.composer_picker_query.clone();
+        let eligible_for_provider = query.is_empty() || query.chars().count() >= 2;
+        for kind in [
+            crate::domain::rich_media::RichMediaKind::Gif,
+            crate::domain::rich_media::RichMediaKind::Sticker,
+        ] {
+            if self.composer_tab_uses_media(kind) && eligible_for_provider {
+                self.request_composer_media(kind, &query, false, cx);
+            } else {
+                self.cancel_composer_media_search(kind);
+            }
+        }
+        self.ensure_composer_media_search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_composer_media_search_result(
+        &mut self,
+        kind: crate::domain::rich_media::RichMediaKind,
+        query: &str,
+        revision: u64,
+        result: Result<crate::domain::rich_media::RichMediaSearchResults, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer_media_search_is_current(kind, query, revision) {
+            return;
+        }
+        let query = query.trim().to_owned();
+        match (kind, result) {
+            (
+                crate::domain::rich_media::RichMediaKind::Gif,
+                Ok(crate::domain::rich_media::RichMediaSearchResults::Gifs(items)),
+            ) => {
+                self.composer_gif_results = if items.is_empty() {
+                    ComposerMediaSearchState::Empty { query }
+                } else {
+                    ComposerMediaSearchState::Loaded { query, items }
+                };
+            }
+            (
+                crate::domain::rich_media::RichMediaKind::Sticker,
+                Ok(crate::domain::rich_media::RichMediaSearchResults::Stickers(items)),
+            ) => {
+                self.composer_sticker_results = if items.is_empty() {
+                    ComposerMediaSearchState::Empty { query }
+                } else {
+                    ComposerMediaSearchState::Loaded { query, items }
+                };
+            }
+            (kind, Err(issue)) => match kind {
+                crate::domain::rich_media::RichMediaKind::Gif => {
+                    self.composer_gif_results = ComposerMediaSearchState::Error { query, issue };
+                }
+                crate::domain::rich_media::RichMediaKind::Sticker => {
+                    self.composer_sticker_results =
+                        ComposerMediaSearchState::Error { query, issue };
+                }
+            },
+            (kind, Ok(_)) => {
+                let issue = tr(
+                    self.locale,
+                    "message-composer.mediaSearchFailed",
+                    "Não foi possível interpretar os resultados de mídia.",
+                )
+                .to_string();
+                match kind {
+                    crate::domain::rich_media::RichMediaKind::Gif => {
+                        self.composer_gif_results =
+                            ComposerMediaSearchState::Error { query, issue };
+                    }
+                    crate::domain::rich_media::RichMediaKind::Sticker => {
+                        self.composer_sticker_results =
+                            ComposerMediaSearchState::Error { query, issue };
+                    }
+                }
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn composer_gif_search_is_current(&self, query: &str, revision: u64) -> bool {
-        self.composer_gif_search_revision == revision
-            && self.composer_gif_query == query.trim()
+    pub(crate) fn composer_media_search_is_current(
+        &self,
+        kind: crate::domain::rich_media::RichMediaKind,
+        query: &str,
+        revision: u64,
+    ) -> bool {
+        self.media_search_revision(kind) == revision
+            && self.composer_picker_query == query.trim()
             && self.composer_emoji_open
-            && matches!(
-                self.composer_picker_tab,
-                ComposerPickerTab::Gif | ComposerPickerTab::Sticker
+            && self.composer_tab_uses_media(kind)
+    }
+
+    fn close_composer_picker(&mut self, cx: &mut Context<Self>) {
+        if self.composer_emoji_open {
+            self.composer_emoji_open = false;
+            self.composer_hovered_gif = None;
+            self.cancel_all_composer_media_searches();
+            self.emit(ChatAction::CancelComposerMediaSearch { kind: None });
+            cx.notify();
+        }
+    }
+
+    fn close_composer_picker_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_composer_picker(cx);
+        if let Some(input) = self.composer_input.clone() {
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    pub(crate) fn reset_account_rich_media(&mut self, cx: &mut Context<Self>) {
+        self.close_composer_picker(cx);
+        self.composer_gif_results = ComposerMediaSearchState::Idle;
+        self.composer_sticker_results = ComposerMediaSearchState::Idle;
+        self.composer_organization_emoji_revision =
+            self.composer_organization_emoji_revision.wrapping_add(1);
+        self.composer_organization_emojis = ComposerMediaSearchState::Idle;
+        self.set_recent_reactions(Vec::new(), cx);
+        self.set_recent_sticker_ids(Vec::new(), cx);
+    }
+
+    fn toggle_composer_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_emoji_open {
+            self.close_composer_picker(cx);
+            return;
+        }
+        self.composer_emoji_open = true;
+        self.composer_picker_tab = ComposerPickerTab::All;
+        self.attachment_menu_open = false;
+        self.composer_sticker_category = None;
+        self.composer_sticker_visible_count = 24;
+        self.request_organization_custom_emojis(false, cx);
+        self.ensure_composer_media_search(cx);
+        let query = self.composer_picker_query.clone();
+        for kind in [
+            crate::domain::rich_media::RichMediaKind::Gif,
+            crate::domain::rich_media::RichMediaKind::Sticker,
+        ] {
+            self.request_composer_media(kind, &query, false, cx);
+        }
+        if let Some(search) = self.composer_media_search.clone() {
+            let focus = search.read(cx).focus_handle();
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_composer_picker_overlay(
+        &mut self,
+        window: &mut Window,
+        conversation_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.composer_emoji_open {
+            return None;
+        }
+        let anchor = self.composer_picker_anchor?;
+        let viewport = window.bounds();
+        let available_above = (anchor.top() - viewport.top() - px(8.)).max(px(0.));
+        let available_below = (viewport.bottom() - anchor.bottom() - px(8.)).max(px(0.));
+        let place_above = (available_above >= px(360.) || available_above >= available_below)
+            && (available_above >= px(180.) || available_below < px(180.));
+        let available_height = if place_above {
+            available_above
+        } else {
+            available_below
+        };
+        let height = available_height.min(px(520.));
+        if height < px(180.) {
+            return None;
+        }
+        let width = px((conversation_width - 16.)
+            .clamp(180., 360.)
+            .min((viewport.size.width / px(1.) - 16.).max(180.)));
+        let (target, corner, offset) = if place_above {
+            (Anchor::TopRight, Anchor::BottomRight, px(-8.))
+        } else {
+            (Anchor::BottomRight, Anchor::TopRight, px(8.))
+        };
+        let picker = self.render_composer_picker(width, height, cx);
+        Some(
+            deferred(
+                anchored()
+                    .attach(anchor, target)
+                    .anchor(corner)
+                    .offset(point(px(0.), offset))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(picker),
             )
+            .priority(150)
+            .into_any_element(),
+        )
+    }
+
+    fn render_composer_picker(
+        &mut self,
+        width: Pixels,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let search = self.ensure_composer_media_search(cx);
+        let query = self.composer_picker_query.clone();
+        let search_view = search.clone();
+        let clear_search = (!query.is_empty()).then(|| {
+            div()
+                .id("composer-rich-media-search-clear")
+                .size(px(26.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_color(rgb(self.theme.muted))
+                .hover(|style| style.bg(rgb(self.theme.surface2)))
+                .child(crate::ui::assets::fluent_icon(
+                    "DismissRegular",
+                    "muted",
+                    13.,
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_composer_picker_query(String::new(), cx);
+                    let focus = search_view.update(cx, |field, cx| {
+                        field.set_text(String::new(), cx);
+                        field.focus_handle()
+                    });
+                    focus.focus(window, cx);
+                }))
+        });
+        let tabs = [
+            (
+                ComposerPickerTab::All,
+                "composer-picker-tab-all",
+                "message-composer.allTab",
+                "Todas",
+            ),
+            (
+                ComposerPickerTab::Emoji,
+                "composer-picker-tab-emoji",
+                "message-composer.emojiTab",
+                "Emoji",
+            ),
+            (
+                ComposerPickerTab::Gif,
+                "composer-picker-tab-gif",
+                "message-composer.gifTab",
+                "GIF",
+            ),
+            (
+                ComposerPickerTab::Sticker,
+                "composer-picker-tab-stickers",
+                "message-composer.stickersTab",
+                "Figurinhas",
+            ),
+        ]
+        .into_iter()
+        .map(|(tab, id, key, fallback)| {
+            let selected = self.composer_picker_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(42.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| {
+                    style
+                        .border_b_2()
+                        .border_color(rgb(theme.color_rgb("focusOutline")))
+                })
+                .text_size(px(12.))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if selected { theme.text } else { theme.muted }))
+                .child(tr(locale, key, fallback))
+                .child(
+                    div()
+                        .w(px(if selected { 28. } else { 0. }))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(rgb(theme.brand_bright)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_composer_picker_tab(tab, cx);
+                }))
+        })
+        .collect::<Vec<_>>();
+        let body = self.render_composer_picker_content(width, cx);
+        div()
+            .id("composer-rich-media-picker")
+            .w(width)
+            .h(height)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.surface))
+            .shadow(crate::ui::shared::floating_surface_shadow())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .px(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface))
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(52.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().flex_1().min_w(px(0.)).child(search))
+                    .children(clear_search),
+            )
+            .child(body)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_picker_content(
+        &mut self,
+        panel_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.composer_picker_tab {
+            ComposerPickerTab::All => self.render_composer_discovery(panel_width, cx),
+            ComposerPickerTab::Emoji => self.render_composer_emoji_content(panel_width, cx),
+            ComposerPickerTab::Gif => self.render_composer_gif_content(panel_width, cx),
+            ComposerPickerTab::Sticker => self.render_composer_sticker_content(panel_width, cx),
+        }
+    }
+
+    fn render_composer_picker_section_header(
+        &self,
+        title_key: &'static str,
+        fallback: &'static str,
+        tab: ComposerPickerTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb(px(7.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .child(tr(locale, title_key, fallback)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("picker-see-all-{title_key}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .px(px(3.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .hover(|style| style.text_color(rgb(theme.text)))
+                    .child(tr(locale, "message-composer.seeAll", "Ver todos"))
+                    .child(crate::ui::assets::fluent_icon(
+                        "ChevronRightRegular",
+                        "muted",
+                        12.,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_composer_picker_tab(tab, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_emoji_tiles(
+        &mut self,
+        entries: Vec<(String, String)>,
+        tile_size: f32,
+        emoji_size: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let tiles = entries
+            .into_iter()
+            .map(|(glyph, label)| {
+                let insertion = glyph.clone();
+                let tooltip = label.clone();
+                div()
+                    .id(SharedString::from(format!("rich-media-emoji-{glyph}")))
+                    .size(px(tile_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| {
+                        style
+                            .border_1()
+                            .border_color(rgb(theme.color_rgb("focusOutline")))
+                    })
+                    .text_size(px(emoji_size))
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .child(glyph)
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| StyledToolTip::new(theme, tooltip.clone()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remember_reaction(&insertion);
+                        this.insert_composer_text(&insertion, cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(tiles)
+            .into_any_element()
+    }
+
+    fn render_composer_gif_tiles(
+        &mut self,
+        items: Vec<crate::domain::rich_media::AnimatedGif>,
+        panel_width: Pixels,
+        columns: usize,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_composer_media_tiles(
+            items.into_iter().map(Into::into).collect(),
+            panel_width,
+            columns,
+            limit,
+            "GIF",
+            cx,
+        )
+    }
+
+    fn render_composer_sticker_tiles(
+        &mut self,
+        items: Vec<&'static crate::domain::sticker_catalog::StickerCatalogEntry>,
+        panel_width: Pixels,
+        columns: usize,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_composer_media_tiles(
+            items.into_iter().map(Into::into).collect(),
+            panel_width,
+            columns,
+            limit,
+            "Figurinha",
+            cx,
+        )
+    }
+
+    fn render_composer_media_tiles(
+        &mut self,
+        items: Vec<ComposerMediaTileModel>,
+        panel_width: Pixels,
+        columns: usize,
+        limit: usize,
+        alt_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let cache = self.ensure_message_image_cache(cx);
+        let gap = 8.0;
+        let inner_width = (panel_width / px(1.) - 24.0).max(120.);
+        let columns = columns.max(1);
+        let tile_width = (inner_width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
+        let tiles = items
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(index, media)| {
+                let title = media.title.clone();
+                let insertion = format!("![{alt_label}]({})", media.media_url);
+                let sticker_id = media.sticker_id.clone();
+                let tile_kind = if sticker_id.is_some() {
+                    "sticker"
+                } else {
+                    "gif"
+                };
+                let media_key = media
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| media.media_url.clone());
+                let raw_ratio = media
+                    .dimensions
+                    .map(|size| size.width as f32 / size.height.max(1) as f32)
+                    .unwrap_or(1.6)
+                    .clamp(0.7, 2.2);
+                let ratio = if alt_label == "Figurinha" {
+                    raw_ratio.clamp(0.8, 1.4)
+                } else {
+                    raw_ratio
+                };
+                let tile_height = (tile_width / ratio).clamp(58., 118.);
+                let animate = self.composer_hovered_gif.as_deref() == Some(media_key.as_str());
+                let preview = MessageImageTile {
+                    theme,
+                    locale: self.locale,
+                    source_url: media.preview_url,
+                    alt_text: title.clone(),
+                    gallery: Vec::new(),
+                    is_gallery: false,
+                    gallery_index: index,
+                }
+                .render_cached_preview(
+                    cache.clone(),
+                    animate,
+                    tile_width,
+                    tile_height,
+                );
+                let hover_key = media_key.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "composer-{tile_kind}-preview-{index}"
+                    )))
+                    .w(px(tile_width))
+                    .h(px(tile_height))
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface2))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(theme.brand_bright)))
+                    .child(preview)
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| StyledToolTip::new(theme, title.clone())).into()
+                    })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.composer_hovered_gif = Some(hover_key.clone());
+                        } else if this.composer_hovered_gif.as_deref() == Some(hover_key.as_str()) {
+                            this.composer_hovered_gif = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(sticker_id) = sticker_id.as_deref() {
+                            this.remember_sticker(sticker_id);
+                        }
+                        this.insert_composer_text(&insertion, cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(gap))
+            .children(tiles)
+            .into_any_element()
+    }
+
+    fn render_composer_emoji_content(
+        &mut self,
+        panel_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let query = normalize_emoji_search(&self.composer_picker_query);
+        let selected_category = self.composer_emoji_category.clone();
+        let recents = self.reaction_picker_recent.clone();
+        let organization_emojis = self.composer_organization_emojis.clone();
+        let categories = crate::ui::chat::reaction_emoji_catalog::categories();
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        if query.is_empty() && selected_category == "recent" {
+            for glyph in recents {
+                if !seen.insert(glyph.clone()) {
+                    continue;
+                }
+                let label = categories
+                    .iter()
+                    .flat_map(|category| category.items.iter())
+                    .find(|entry| entry.glyph == glyph)
+                    .map(|entry| entry.label.clone())
+                    .or_else(|| {
+                        emojis::get(&glyph)
+                            .and_then(|emoji| emoji.shortcode())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "Emoji".to_owned());
+                entries.push((glyph, label));
+            }
+        } else if selected_category != "organization" {
+            for category in categories {
+                if query.is_empty() && selected_category != category.id {
+                    continue;
+                }
+                for entry in &category.items {
+                    if !seen.insert(entry.glyph.clone()) {
+                        continue;
+                    }
+                    let shortcode = emojis::get(&entry.glyph)
+                        .map(|emoji| emoji.shortcodes().collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    let haystack = normalize_emoji_search(&format!(
+                        "{} {} {} {}",
+                        entry.label,
+                        entry.glyph,
+                        shortcode,
+                        composer_emoji_aliases(&entry.glyph)
+                    ));
+                    if query.is_empty() || haystack.contains(&query) {
+                        let glyph = crate::domain::appearance_settings::apply_default_skin_tone(
+                            &entry.glyph,
+                            self.emoji_skin_tone,
+                        );
+                        entries.push((glyph, entry.label.clone()));
+                        if entries.len() >= 240 {
+                            break;
+                        }
+                    }
+                }
+                if entries.len() >= 240 {
+                    break;
+                }
+            }
+        }
+        let no_items = if selected_category == "recent" && query.is_empty() {
+            tr(
+                locale,
+                "message-composer.recentEmojiEmpty",
+                "Os emojis usados aparecerão aqui.",
+            )
+        } else {
+            tr(
+                locale,
+                "message-composer.noEmoji",
+                "Nenhum emoji encontrado",
+            )
+        };
+        let tile_size = if panel_width >= px(345.) { 42. } else { 38. };
+        let no_emoji_entries = entries.is_empty() && selected_category != "organization";
+        let emoji_tiles = self.render_composer_emoji_tiles(entries, tile_size, 22., cx);
+        let show_organization_emojis = selected_category == "organization" || !query.is_empty();
+        let organization_items = match &organization_emojis {
+            ComposerMediaSearchState::Loaded { items, .. } => items
+                .iter()
+                .filter(|item| {
+                    query.is_empty()
+                        || normalize_emoji_search(&item.emoji.display_name).contains(&query)
+                })
+                .take(48)
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let organization_content = if !show_organization_emojis {
+            None
+        } else {
+            let status = match &organization_emojis {
+                ComposerMediaSearchState::Idle | ComposerMediaSearchState::Loading { .. } => {
+                    Some(tr(
+                        locale,
+                        "message-composer.organizationEmojisLoading",
+                        "Carregando emojis da organização…",
+                    ))
+                }
+                ComposerMediaSearchState::Empty { .. } => Some(tr(
+                    locale,
+                    "message-composer.organizationEmojisEmpty",
+                    "A organização ainda não tem emojis personalizados disponíveis.",
+                )),
+                ComposerMediaSearchState::Error { issue, .. } => {
+                    Some(SharedString::from(localize_backend_text(locale, issue)))
+                }
+                ComposerMediaSearchState::Loaded { .. } if organization_items.is_empty() => {
+                    Some(tr(
+                        locale,
+                        "message-composer.organizationEmojiNoMatch",
+                        "Nenhum emoji da organização corresponde à pesquisa.",
+                    ))
+                }
+                ComposerMediaSearchState::Loaded { .. } => None,
+            };
+            let items = organization_items.iter().enumerate().map(|(index, item)| {
+                let emoji = item.emoji.clone();
+                let tooltip = emoji.display_name.clone();
+                let insertion = format!(":{}:", emoji.display_name);
+                div()
+                    .id(SharedString::from(format!(
+                        "composer-organization-emoji-{}-{index}",
+                        emoji.id
+                    )))
+                    .size(px(tile_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .focusable()
+                    .tab_stop(true)
+                    .child(
+                        img(item.image.clone())
+                            .size(px(24.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| StyledToolTip::new(theme, tooltip.clone()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.insert_composer_text(&insertion, cx);
+                    }))
+            });
+            let content = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text))
+                        .child(tr(
+                            locale,
+                            "message-composer.organizationEmojiTitle",
+                            "Emojis da organização",
+                        )),
+                )
+                .children(status.into_iter().map(|status| {
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(status)
+                }))
+                .children(items)
+                .when(
+                    matches!(organization_emojis, ComposerMediaSearchState::Error { .. }),
+                    |content| {
+                        content.child(
+                            div()
+                                .id("composer-organization-emoji-retry")
+                                .self_start()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme.surface2)))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.text))
+                                .child(tr(locale, "calls.retry", "Tentar novamente"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_organization_custom_emojis(true, cx);
+                                })),
+                        )
+                    },
+                );
+            Some(content.into_any_element())
+        };
+        let category_bar = crate::ui::chat::reaction_emoji_catalog::CATEGORY_ICONS
+            .iter()
+            .map(|(id, icon)| {
+                let selected = selected_category == *id;
+                let category_id = (*id).to_owned();
+                let key = format!("reaction.categories.{id}");
+                let label = tr(locale, &key, id);
+                div()
+                    .id(SharedString::from(format!("composer-emoji-category-{id}")))
+                    .size(px(27.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .text_color(rgb(if selected {
+                        theme.brand_bright
+                    } else {
+                        theme.muted
+                    }))
+                    .when(selected, |style| {
+                        style.bg(rgb(theme.color_rgb("brandWash")))
+                    })
+                    .hover(|style| style.bg(rgb(theme.surface2)))
+                    .child(crate::ui::assets::fluent_icon(
+                        icon,
+                        if selected { "brand" } else { "muted" },
+                        15.,
+                    ))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| StyledToolTip::new(theme, label.clone())).into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.composer_emoji_category = category_id.clone();
+                        if category_id == "organization" {
+                            this.request_organization_custom_emojis(false, cx);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .id("composer-emoji-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                div()
+                    .id("composer-emoji-results")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(12.))
+                    .pt(px(5.))
+                    .overflow_y_scroll()
+                    .when(no_emoji_entries, |content| {
+                        content.child(
+                            div()
+                                .w_full()
+                                .py(px(16.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.muted))
+                                .child(no_items),
+                        )
+                    })
+                    .child(emoji_tiles)
+                    .children(organization_content),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(42.))
+                    .mx(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(theme.line))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .children(category_bar),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_gif_state(
+        &mut self,
+        panel_width: Pixels,
+        columns: usize,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let query = self.composer_picker_query.clone();
+        match self.composer_gif_results.clone() {
+            ComposerMediaSearchState::Loaded { items, .. } => {
+                self.render_composer_gif_tiles(items, panel_width, columns, limit, cx)
+            }
+            ComposerMediaSearchState::Idle if !query.is_empty() => div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(11.))
+                .text_color(rgb(theme.muted))
+                .child(tr(
+                    locale,
+                    "message-composer.mediaQueryPrompt",
+                    "Digite pelo menos 2 caracteres para pesquisar.",
+                ))
+                .into_any_element(),
+            ComposerMediaSearchState::Loading { .. } | ComposerMediaSearchState::Idle => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .children((0..columns.min(3)).map(|index| {
+                    div()
+                        .id(SharedString::from(format!("composer-gif-skeleton-{index}")))
+                        .w(px(88.))
+                        .h(px(60.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.color_rgb("surface3")))
+                }))
+                .into_any_element(),
+            ComposerMediaSearchState::Empty { query, .. } => div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(11.))
+                .text_color(rgb(theme.muted))
+                .child(if query.is_empty() {
+                    tr(
+                        locale,
+                        "message-composer.gifNoTrending",
+                        "O Teams não retornou GIFs em alta.",
+                    )
+                } else {
+                    tr(
+                        locale,
+                        "message-composer.gifNoResults",
+                        "Nenhum GIF encontrado.",
+                    )
+                })
+                .into_any_element(),
+            ComposerMediaSearchState::Error { issue, .. } => {
+                let message = localize_backend_text(locale, &issue);
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(6.))
+                    .py(px(10.))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.muted))
+                    .child(message)
+                    .child(
+                        div()
+                            .id("composer-gif-retry")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme.line))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme.surface2)))
+                            .text_color(rgb(theme.text))
+                            .child(tr(locale, "calls.retry", "Tentar novamente"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_composer_media(
+                                    crate::domain::rich_media::RichMediaKind::Gif,
+                                    &query,
+                                    true,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_composer_sticker_state(
+        &mut self,
+        panel_width: Pixels,
+        columns: usize,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self.composer_picker_query.trim().to_lowercase();
+        let selected_category = self.composer_sticker_category.clone();
+        let entries = if !query.is_empty() {
+            crate::domain::sticker_catalog::search(&query)
+                .into_iter()
+                .filter(|entry| {
+                    selected_category
+                        .as_deref()
+                        .is_none_or(|category| entry.category.eq_ignore_ascii_case(category))
+                })
+                .take(limit)
+                .collect::<Vec<_>>()
+        } else if let Some(category) = selected_category.as_deref() {
+            crate::domain::sticker_catalog::in_category(category)
+                .into_iter()
+                .take(limit)
+                .collect::<Vec<_>>()
+        } else if !self.recent_sticker_ids.is_empty() {
+            self.recent_sticker_ids
+                .iter()
+                .filter_map(|sticker_id| crate::domain::sticker_catalog::find(sticker_id))
+                .take(limit)
+                .collect::<Vec<_>>()
+        } else {
+            crate::domain::sticker_catalog::popular()
+                .into_iter()
+                .take(limit)
+                .collect::<Vec<_>>()
+        };
+        if entries.is_empty() {
+            return div()
+                .w_full()
+                .py(px(12.))
+                .text_size(px(11.))
+                .text_color(rgb(self.theme.muted))
+                .child(tr(
+                    self.locale,
+                    "message-composer.stickerNoResults",
+                    "Nenhuma figurinha encontrada.",
+                ))
+                .into_any_element();
+        }
+        self.render_composer_sticker_tiles(entries, panel_width, columns, limit, cx)
+    }
+
+    fn render_composer_sticker_categories(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let categories = crate::domain::sticker_catalog::categories();
+        let cards = categories
+            .into_iter()
+            .map(|category| {
+                let label = crate::domain::sticker_catalog::category_label(category);
+                let count = crate::domain::sticker_catalog::in_category(category).len();
+                div()
+                    .id(SharedString::from(format!("sticker-category-{category}")))
+                    .w_full()
+                    .h(px(42.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.surface2))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme.surface)))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.text))
+                            .text_ellipsis()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.composer_sticker_category = Some(category.to_owned());
+                        this.composer_sticker_visible_count = 24;
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        div()
+            .w_full()
+            .grid()
+            .grid_cols(2)
+            .gap(px(6.))
+            .children(cards)
+            .into_any_element()
+    }
+
+    fn render_composer_discovery(
+        &mut self,
+        panel_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let query = self.composer_picker_query.clone();
+        let is_searching = !query.is_empty();
+        let emoji_items = if is_searching {
+            self.composer_emoji_search_entries(&query, 12)
+        } else {
+            self.reaction_picker_recent
+                .iter()
+                .take(6)
+                .map(|glyph| (glyph.clone(), emoji_label(glyph)))
+                .collect::<Vec<_>>()
+        };
+        let has_emoji_items = !emoji_items.is_empty();
+        let emoji_header = self.render_composer_picker_section_header(
+            if is_searching {
+                "message-composer.emojiTab"
+            } else {
+                "message-composer.recentEmojis"
+            },
+            if is_searching {
+                "Emoji"
+            } else {
+                "Emojis recentes"
+            },
+            ComposerPickerTab::Emoji,
+            cx,
+        );
+        let emoji_preview = if has_emoji_items {
+            self.render_composer_emoji_tiles(emoji_items, 38., 21., cx)
+        } else {
+            div()
+                .w_full()
+                .text_size(px(11.))
+                .text_color(rgb(theme.muted))
+                .child(tr(
+                    locale,
+                    if is_searching {
+                        "message-composer.noEmoji"
+                    } else {
+                        "message-composer.recentEmojiEmpty"
+                    },
+                    if is_searching {
+                        "Nenhum emoji encontrado."
+                    } else {
+                        "Os emojis usados aparecerão aqui."
+                    },
+                ))
+                .into_any_element()
+        };
+        let gif_header = self.render_composer_picker_section_header(
+            "message-composer.gifTrending",
+            "GIFs em alta",
+            ComposerPickerTab::Gif,
+            cx,
+        );
+        let gifs = self.render_composer_gif_state(panel_width, 3, 3, cx);
+        let sticker_header = self.render_composer_picker_section_header(
+            "message-composer.stickers",
+            "Figurinhas",
+            ComposerPickerTab::Sticker,
+            cx,
+        );
+        let stickers = self.render_composer_sticker_state(panel_width, 4, 4, cx);
+        div()
+            .id("composer-rich-media-discovery")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(12.))
+            .px(px(12.))
+            .pt(px(3.))
+            .pb(px(12.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(emoji_header)
+                    .child(emoji_preview),
+            )
+            .child(div().flex().flex_col().child(gif_header).child(gifs))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(sticker_header)
+                    .child(stickers),
+            )
+            .into_any_element()
+    }
+
+    fn composer_emoji_search_entries(&self, query: &str, limit: usize) -> Vec<(String, String)> {
+        let query = normalize_emoji_search(query);
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for category in crate::ui::chat::reaction_emoji_catalog::categories() {
+            for entry in &category.items {
+                if !seen.insert(entry.glyph.clone()) {
+                    continue;
+                }
+                let shortcodes = emojis::get(&entry.glyph)
+                    .map(|emoji| emoji.shortcodes().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default();
+                let haystack = normalize_emoji_search(&format!(
+                    "{} {} {} {}",
+                    entry.label,
+                    entry.glyph,
+                    shortcodes,
+                    composer_emoji_aliases(&entry.glyph)
+                ));
+                if haystack.contains(&query) {
+                    entries.push((
+                        crate::domain::appearance_settings::apply_default_skin_tone(
+                            &entry.glyph,
+                            self.emoji_skin_tone,
+                        ),
+                        entry.label.clone(),
+                    ));
+                    if entries.len() >= limit {
+                        return entries;
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    fn render_composer_gif_content(
+        &mut self,
+        panel_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = if self.composer_picker_query.is_empty() {
+            tr(self.locale, "message-composer.gifTrending", "GIFs em alta")
+        } else {
+            tr(self.locale, "message-composer.gifResults", "Resultados")
+        };
+        let content = self.render_composer_gif_state(panel_width, 2, 12, cx);
+        div()
+            .id("composer-gif-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(12.))
+            .pt(px(7.))
+            .pb(px(12.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .pb(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(self.theme.text))
+                    .child(title),
+            )
+            .child(content)
+            .child(
+                div()
+                    .pt(px(10.))
+                    .text_size(px(10.))
+                    .text_color(rgb(self.theme.muted))
+                    .child(tr(
+                        self.locale,
+                        "message-composer.mediaViaTeams",
+                        "Mídia descoberta pela extensão do Teams",
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_sticker_content(
+        &mut self,
+        panel_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let query = self.composer_picker_query.trim().to_owned();
+        let selected_category = self.composer_sticker_category.clone();
+        let recent_is_visible =
+            query.is_empty() && selected_category.is_none() && !self.recent_sticker_ids.is_empty();
+        let title: SharedString = if let Some(category) = selected_category.as_deref() {
+            crate::domain::sticker_catalog::category_label(category).into()
+        } else if recent_is_visible {
+            tr(locale, "message-composer.recentStickers", "Recentes")
+        } else if query.is_empty() {
+            tr(
+                locale,
+                "message-composer.stickerTrending",
+                "Figurinhas populares",
+            )
+        } else {
+            tr(
+                locale,
+                "message-composer.stickerResults",
+                "Resultados de figurinhas",
+            )
+        };
+        let visible_count = if query.is_empty() && selected_category.is_none() {
+            if recent_is_visible { 24 } else { 6 }
+        } else {
+            self.composer_sticker_visible_count
+        };
+        let total_count = if let Some(category) = selected_category.as_deref() {
+            let entries = crate::domain::sticker_catalog::in_category(category);
+            if query.is_empty() {
+                entries.len()
+            } else {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        format!("{} {}", entry.name, entry.id)
+                            .to_lowercase()
+                            .contains(&query.to_lowercase())
+                    })
+                    .count()
+            }
+        } else if query.is_empty() {
+            if recent_is_visible {
+                self.recent_sticker_ids.len()
+            } else {
+                crate::domain::sticker_catalog::popular().len()
+            }
+        } else {
+            crate::domain::sticker_catalog::search(&query).len()
+        };
+        let content = self.render_composer_sticker_state(panel_width, 3, visible_count, cx);
+        let load_more = (visible_count < total_count).then(|| {
+            div()
+                .id("composer-sticker-load-more")
+                .self_center()
+                .mt(px(10.))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(theme.line))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.surface2)))
+                .text_size(px(11.))
+                .text_color(rgb(theme.text))
+                .child(tr(
+                    locale,
+                    "message-composer.loadMoreStickers",
+                    "Carregar mais",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.composer_sticker_visible_count =
+                        this.composer_sticker_visible_count.saturating_add(24);
+                    cx.notify();
+                }))
+        });
+        let category_navigation = selected_category.as_deref().map(|category| {
+            div()
+                .w_full()
+                .pb(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("composer-sticker-all-categories")
+                        .px(px(7.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme.surface2))
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.text))
+                        .child(tr(
+                            locale,
+                            "message-composer.stickerCategories",
+                            "Categorias",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.composer_sticker_category = None;
+                            this.composer_sticker_visible_count = 24;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme.muted))
+                        .child(crate::domain::sticker_catalog::category_label(category)),
+                )
+        });
+        let categories = (query.is_empty() && selected_category.is_none()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .pt(px(14.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text))
+                        .child(tr(
+                            locale,
+                            "message-composer.stickerCategories",
+                            "Categorias de figurinhas",
+                        )),
+                )
+                .child(self.render_composer_sticker_categories(cx))
+        });
+        div()
+            .id("composer-sticker-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(12.))
+            .pt(px(7.))
+            .pb(px(12.))
+            .overflow_y_scroll()
+            .when_some(category_navigation, |element, navigation| {
+                element.child(navigation)
+            })
+            .child(
+                div()
+                    .pb(px(7.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text))
+                    .child(title),
+            )
+            .child(content)
+            .children(load_more)
+            .when_some(categories, |element, categories| element.child(categories))
+            .child(
+                div()
+                    .pt(px(10.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme.muted))
+                    .child(tr(
+                        locale,
+                        "message-composer.stickerCatalogSource",
+                        "Figurinhas carregadas do CDN do Teams.",
+                    )),
+            )
+            .into_any_element()
     }
 
     fn add_local_member(&mut self, cx: &mut Context<Self>) {
@@ -8890,6 +10736,18 @@ impl ChatView {
         self.reaction_picker_recent.truncate(48);
         self.emit(ChatAction::RememberReaction {
             reaction: reaction.to_owned(),
+        });
+    }
+
+    fn remember_sticker(&mut self, sticker_id: &str) {
+        if crate::domain::sticker_catalog::find(sticker_id).is_none() {
+            return;
+        }
+        self.recent_sticker_ids.retain(|item| item != sticker_id);
+        self.recent_sticker_ids.insert(0, sticker_id.to_owned());
+        self.recent_sticker_ids.truncate(24);
+        self.emit(ChatAction::RememberSticker {
+            sticker_id: sticker_id.to_owned(),
         });
     }
 
@@ -9787,6 +11645,11 @@ impl Render for ChatView {
             .on_mouse_move(cx.listener(Self::drag_sidebar_scrollbar))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
+                    if this.composer_emoji_open {
+                        this.close_composer_picker_and_focus(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.context_menu_open {
                         if this.context_menu_move_submenu_open {
                             this.set_context_move_submenu_open(false, cx);
@@ -9821,11 +11684,18 @@ impl Render for ChatView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                     // The header toggle opens on click, after mouse-down. Keep
                     // the state from the start of the gesture so its opening
                     // click is not mistaken for an outside-panel dismissal.
                     this.calls_panel_open_on_mouse_down = this.calls_open;
+                    if this.composer_emoji_open
+                        && !this
+                            .composer_picker_anchor
+                            .is_some_and(|anchor| anchor.contains(&event.position))
+                    {
+                        this.close_composer_picker(cx);
+                    }
                 }),
             )
             .on_mouse_up(
@@ -9849,6 +11719,9 @@ impl Render for ChatView {
             );
         if let Some(profile_hover_overlay) = profile_hover_overlay {
             content = content.child(profile_hover_overlay);
+        }
+        if let Some(picker) = self.render_composer_picker_overlay(window, conversation_width, cx) {
+            content = content.child(picker);
         }
         if self.context_menu_open {
             content = content.child(self.render_context_menu(window, cx));
@@ -9934,6 +11807,9 @@ impl Render for ChatView {
         }
         if self.delete_message_key.is_some() {
             content = content.child(self.render_delete_message_dialog(cx));
+        }
+        if self.snippet_editor_open {
+            content = content.child(self.render_snippet_editor_dialog(cx));
         }
         if let Some(card_task) = self.render_card_task_overlay(window, cx) {
             content = content.child(card_task);
@@ -10434,13 +12310,31 @@ impl ChatView {
         if !self.authenticated {
             return;
         }
+        let mut rows_per_section = HashMap::<&str, usize>::new();
         let projected_ids = self
-            .conversations
-            .iter()
+            .visible_indices()
+            .into_iter()
+            .map(|index| &self.conversations[index])
             .filter(|chat| {
-                !chat.is_team_channel
+                let id = chat.section_id.as_ref();
+                let expanded = self
+                    .section_expanded_overrides
+                    .get(id)
+                    .copied()
+                    .or_else(|| {
+                        self.sections
+                            .iter()
+                            .find(|section| section.section_id == id)
+                            .map(|section| section.expanded)
+                    })
+                    .unwrap_or(true);
+                if chat.is_team_channel || !expanded {
+                    return false;
+                }
+                let count = rows_per_section.entry(id).or_default();
+                *count += 1;
+                *count <= self.chat_section_visible_count(id, *count)
                     && !chat.chat_id.starts_with("local:")
-                    && (self.show_meeting_chats || !chat.meeting)
             })
             .map(|chat| chat.chat_id.clone())
             .collect::<Vec<_>>();
@@ -10834,7 +12728,12 @@ impl ChatView {
             let mut section_height = header_height + row_gap;
             section_height +=
                 displayed_count as f32 * (chat_list_item::CHAT_LIST_ROW_HEIGHT + row_gap);
-            if expanded && displayed_count < count {
+            if expanded
+                && (displayed_count < count
+                    || self
+                        .chat_section_row_limits
+                        .contains_key(&section.section_id))
+            {
                 section_height += 28. + row_gap;
             }
             // A conversation can be dropped anywhere inside an expanded
@@ -10941,6 +12840,7 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .cursor_pointer()
                             .hover(|style| style.bg(theme.color("surface3")))
                             .child(crate::ui::assets::fluent_icon(
                                 "MoreHorizontalRegular",
@@ -11085,6 +12985,9 @@ impl ChatView {
                             },
                         )
                         .detach();
+                    }
+                    if expanded {
+                        this.enqueue_projected_chatlist_warmup();
                     }
                     if this.authenticated {
                         this.emit(ChatAction::SetSectionExpanded {
@@ -11673,18 +13576,13 @@ impl ChatView {
                 section_items.push(row);
                 rendered_chat_rows += 1;
             }
-            if displayed_count < section_indices.len()
-                || (matches!(
-                    section_id.as_str(),
-                    "system:muted-chats" | "system:meeting-chats"
-                ) && displayed_count > 5)
-            {
-                let is_muted = section_id == "system:muted-chats";
-                let expanded_rows = if is_muted {
-                    self.show_more_muted_chats
-                } else {
-                    self.show_more_meeting_chats
-                };
+            if skipped_height > 0. {
+                section_items.push(div().flex_none().h(px(skipped_height)).into_any_element());
+            }
+            let can_show_more = displayed_count < section_indices.len();
+            let expanded_rows =
+                !can_show_more && self.chat_section_row_limits.contains_key(&section_id);
+            if can_show_more || expanded_rows {
                 let label = tr(
                     locale,
                     if expanded_rows {
@@ -11714,19 +13612,20 @@ impl ChatView {
                         .hover(|style| style.text_color(rgb(theme.text)))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if section_id_for_click == "system:muted-chats" {
-                                this.show_more_muted_chats = !this.show_more_muted_chats;
-                            } else if section_id_for_click == "system:meeting-chats" {
-                                this.show_more_meeting_chats = !this.show_more_meeting_chats;
+                            if expanded_rows {
+                                this.chat_section_row_limits.remove(&section_id_for_click);
+                            } else {
+                                this.chat_section_row_limits.insert(
+                                    section_id_for_click.clone(),
+                                    displayed_count.saturating_add(CHAT_SECTION_PAGE_SIZE),
+                                );
+                                this.enqueue_projected_chatlist_warmup();
                             }
                             cx.notify();
                         }))
                         .into_any_element(),
                 );
                 content_layout_y += 28. + row_gap;
-            }
-            if skipped_height > 0. {
-                section_items.push(div().flex_none().h(px(skipped_height)).into_any_element());
             }
             let natural_content_height = content_layout_y - section_content_start_y;
             let target_content_height = if expanded { natural_content_height } else { 0. };
@@ -11866,6 +13765,7 @@ impl ChatView {
                     })),
             )
             .child(tr(locale, "chat-list.unread", "Não lido"))
+            .cursor_pointer()
             .hover(|style| style.opacity(0.92))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.unread_only = !this.unread_only;
@@ -11924,6 +13824,7 @@ impl ChatView {
                             })),
                     )
                     .child(label)
+                    .cursor_pointer()
                     .hover(|style| style.opacity(0.92))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = filter;
@@ -13183,6 +15084,7 @@ impl ChatView {
             .justify_center()
             .bg(crate::ui::navigation::basic_tool_button_background(theme))
             .active(move |style| style.bg(pressed))
+            .cursor_pointer()
             .child(crate::ui::assets::fluent_icon(icon, tone, 15.))
             .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(theme, label.clone())).into())
             .on_click(on_click)
@@ -13684,6 +15586,7 @@ impl ChatView {
                             .items_center()
                             .justify_center()
                             .text_color(rgb(theme.muted))
+                            .cursor_pointer()
                             .hover(|style| style.bg(rgb(theme.surface)))
                             .child("⋯")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -13692,6 +15595,7 @@ impl ChatView {
                                 cx.notify();
                             })),
                     )
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(index) = message_index {
                             this.message_scroll_handle.scroll_to_item(index);
@@ -14079,9 +15983,17 @@ impl ChatView {
             let panel_width = calls_panel_width;
             let active_tab = self.calls_active_tab.clone();
             let active_filter = self.calls_active_filter.clone();
+            let (join_invitation_input, join_passcode_input) = self.ensure_calls_meeting_inputs(cx);
             let weak_chat = cx.entity().downgrade();
             let weak_filter_chat = weak_chat.clone();
+            let weak_call_chat = weak_filter_chat.clone();
+            let weak_refresh_chat = weak_filter_chat.clone();
             let weak_join_chat = weak_filter_chat.clone();
+            let weak_join_input_chat = weak_filter_chat.clone();
+            let call_history_json = self.calls_history_json.clone();
+            let call_history_busy = self.calls_history_busy;
+            let call_history_issue = self.calls_history_issue.clone();
+            let agenda_json = self.calls_agenda_json.clone();
             let calls_panel_closing = self.calls_panel_closing;
             let calls_panel_generation = self.calls_panel_generation;
             let panel_top = if pinned_banner_visible { 40. } else { 0. };
@@ -14096,6 +16008,12 @@ impl ChatView {
                     self.locale,
                     active_tab,
                     active_filter,
+                    Some(join_invitation_input),
+                    Some(join_passcode_input),
+                    call_history_json,
+                    call_history_busy,
+                    call_history_issue,
+                    agenda_json,
                     panel_width,
                     cx.listener(|this, _, _, cx| {
                         this.close_calls_panel(cx);
@@ -14121,11 +16039,60 @@ impl ChatView {
                             });
                         }
                     },
-                    move |title, _, _, app| {
+                    move |_, _, app| {
+                        if let Some(entity) = weak_refresh_chat.upgrade() {
+                            entity.update(app, |this, cx| {
+                                this.calls_history_busy = true;
+                                this.emit(ChatAction::LoadCallHistory);
+                                cx.notify();
+                            });
+                        }
+                    },
+                    move |entry, _, _, app| {
+                        if let Some(entity) = weak_call_chat.upgrade() {
+                            entity.update(app, |this, cx| {
+                                this.close_calls_panel(cx);
+                                if entry.is_meeting {
+                                    if let Some(thread_id) = entry.thread_id.clone() {
+                                        this.emit(ChatAction::OpenChat {
+                                            chat_id: thread_id,
+                                            title: entry.peer_name.clone().unwrap_or_else(|| {
+                                                tr(
+                                                    this.locale,
+                                                    "calls.teamsMeeting",
+                                                    "Reunião do Teams",
+                                                )
+                                                .to_string()
+                                            }),
+                                        });
+                                    }
+                                } else if let Some(peer_id) = entry.peer_id.clone() {
+                                    this.emit(ChatAction::CallBack { peer_id });
+                                }
+                                cx.notify();
+                            });
+                        }
+                    },
+                    move |event, _, _, app| {
                         if let Some(entity) = weak_join_chat.upgrade() {
                             entity.update(app, |this, cx| {
                                 this.close_calls_panel(cx);
-                                this.emit(ChatAction::JoinMeeting { title });
+                                this.emit(ChatAction::JoinLiveMeeting {
+                                    thread_id: event.thread_id.unwrap_or_default(),
+                                    title: event.title,
+                                    join_url: event.join_url.unwrap_or_default(),
+                                });
+                            });
+                        }
+                    },
+                    move |_, _, app| {
+                        if let Some(entity) = weak_join_input_chat.upgrade() {
+                            entity.update(app, |this, cx| {
+                                this.emit(ChatAction::JoinMeetingInput {
+                                    value: this.calls_meeting_input.trim().to_owned(),
+                                    passcode: this.calls_meeting_passcode.trim().to_owned(),
+                                });
+                                cx.notify();
                             });
                         }
                     },
@@ -15454,6 +17421,397 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn open_snippet_editor(&mut self, editing_index: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(index) = editing_index
+            && let Some(existing) = self.composer_snippets.get(index).cloned()
+        {
+            self.snippet_language = existing.language;
+            self.snippet_code_draft = existing.code;
+            self.snippet_editing_index = Some(index);
+        } else {
+            self.snippet_language = "json".to_owned();
+            self.snippet_code_draft.clear();
+            self.snippet_editing_index = None;
+        }
+        self.snippet_language_menu_open = false;
+        self.snippet_code_input = None;
+        self.snippet_editor_open = true;
+        cx.notify();
+    }
+
+    fn render_composer_snippets(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let locale = self.locale;
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(12.))
+            .pt(px(4.))
+            .pb(px(6.));
+        for (index, snippet) in self.composer_snippets.iter().enumerate() {
+            let line_count = snippet.code.lines().count().max(1);
+            let preview_line = snippet
+                .code
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let preview_line: String = preview_line.chars().take(72).collect();
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.surface2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.color_rgb("surface3")))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.brand_bright))
+                                    .child(snippet.language.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme.text))
+                                    .child(preview_line),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.muted))
+                                    .child(format!("{line_count}L")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "composer-snippet-edit-{index}"
+                                    )))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme.brand_bright))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme.color_rgb("surface3"))))
+                                    .child(tr(locale, "common.edit", "Editar"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_snippet_editor(Some(index), cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "composer-snippet-remove-{index}"
+                                    )))
+                                    .size(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .text_color(rgb(theme.muted))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme.color_rgb("surface3"))))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if index < this.composer_snippets.len() {
+                                            this.composer_snippets.remove(index);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn render_snippet_editor_dialog(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let languages = crate::syntax_highlighting::supported_languages();
+        if self.snippet_code_input.is_none() {
+            let weak_self = cx.entity().downgrade();
+            let language = self.snippet_language.clone();
+            let initial_code = self.snippet_code_draft.clone();
+            let input = cx.new(|field_cx| {
+                let mut area = TeamTextArea::new(
+                    field_cx,
+                    theme,
+                    locale,
+                    "Cole ou digite o código aqui…",
+                    "Código",
+                    initial_code,
+                    500.,
+                    220.,
+                    theme.color("surface2"),
+                    theme.line,
+                    move |value, app| {
+                        let _ = weak_self.update(app, |view, cx| {
+                            view.snippet_code_draft = value;
+                            cx.notify();
+                        });
+                    },
+                )
+                .with_text_metrics(12.5, 19.);
+                area.set_code_language(language, false, field_cx);
+                area
+            });
+            self.snippet_code_input = Some(input);
+        }
+        let code_input = self
+            .snippet_code_input
+            .clone()
+            .expect("snippet code input initialized");
+        let current_language = self.snippet_language.clone();
+        code_input.update(cx, |field, field_cx| {
+            field.set_theme_locale(theme, locale, field_cx);
+            field.set_code_language(current_language, false, field_cx);
+        });
+        let can_insert = !self.snippet_code_draft.trim().is_empty();
+        let editing = self.snippet_editing_index.is_some();
+
+        div()
+            .id("snippet-editor-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(crate::ui::shared::modal_backdrop_color(theme))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.snippet_editor_open = false;
+                    this.snippet_language_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("snippet-editor-dialog")
+                    .w(px(560.))
+                    .max_w(px(560.))
+                    .p(px(20.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(crate::ui::shared::modal_border_color(theme)))
+                    .bg(crate::ui::shared::modal_surface_color(theme))
+                    .shadow(crate::ui::shared::modal_shadow(theme))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(crate::ui::shared::modal_text_primary_color(
+                                        theme,
+                                    )))
+                                    .child(tr(
+                                        locale,
+                                        "message-composer.codeBlock",
+                                        "Bloco de código",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("snippet-language-selector")
+                                    .relative()
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme.line))
+                                    .bg(rgb(theme.surface2))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.snippet_language_menu_open =
+                                            !this.snippet_language_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        languages
+                                            .iter()
+                                            .find(|(token, _)| token == &self.snippet_language)
+                                            .map(|(_, name)| name.clone())
+                                            .unwrap_or_else(|| self.snippet_language.clone()),
+                                    )
+                                    .child(crate::ui::assets::tinted_fluent_icon(
+                                        "ChevronDownRegular",
+                                        theme.muted,
+                                        13.,
+                                    )),
+                            ),
+                    )
+                    .when(self.snippet_language_menu_open, |dialog| {
+                        let mut menu = div()
+                            .id("snippet-language-menu")
+                            .w_full()
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .p(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme.line))
+                            .bg(rgb(theme.surface2))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.));
+                        for (token, display_name) in languages {
+                            let selected = self.snippet_language == *token;
+                            let token_owned = token.clone();
+                            menu = menu.child(
+                                div()
+                                    .id(SharedString::from(format!("snippet-lang-{token}")))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if selected {
+                                        theme.brand
+                                    } else {
+                                        theme.color_rgb("surface3")
+                                    }))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if selected {
+                                        theme.color_rgb("textOnAccent")
+                                    } else {
+                                        theme.text
+                                    }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.snippet_language = token_owned.clone();
+                                        this.snippet_language_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(display_name.clone()),
+                            );
+                        }
+                        dialog.child(menu)
+                    })
+                    .child(code_input)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("snippet-editor-cancel")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme.line))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme.text))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme.surface2)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.snippet_editor_open = false;
+                                        this.snippet_language_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(tr(locale, "common.cancel", "Cancelar")),
+                            )
+                            .child(
+                                div()
+                                    .id("snippet-editor-save")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(theme.brand))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.color_rgb("textOnAccent")))
+                                    .when(!can_insert, |btn| btn.opacity(0.45))
+                                    .when(can_insert, |btn| {
+                                        btn.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                let code = this.snippet_code_draft.clone();
+                                                if code.trim().is_empty() {
+                                                    return;
+                                                }
+                                                let snippet = ComposerCodeSnippet {
+                                                    language: this.snippet_language.clone(),
+                                                    code,
+                                                };
+                                                if let Some(index) = this.snippet_editing_index {
+                                                    if index < this.composer_snippets.len() {
+                                                        this.composer_snippets[index] = snippet;
+                                                    }
+                                                } else {
+                                                    this.composer_snippets.push(snippet);
+                                                }
+                                                this.snippet_editor_open = false;
+                                                this.snippet_language_menu_open = false;
+                                                this.snippet_code_draft.clear();
+                                                this.snippet_code_input = None;
+                                                this.snippet_editing_index = None;
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .child(if editing {
+                                        tr(locale, "common.save", "Salvar")
+                                    } else {
+                                        tr(locale, "common.insert", "Inserir")
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_delete_message_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = self.theme;
         let locale = self.locale;
@@ -15934,6 +18292,7 @@ impl ChatView {
             window,
         );
         let composer_has_attachments = !self.attachments.is_empty()
+            || !self.composer_snippets.is_empty()
             || self
                 .composer_attachment_upload
                 .as_ref()
@@ -16212,20 +18571,59 @@ impl ChatView {
                     cx.notify();
                 }),
             ))
-            .child(self.header_icon_action(
-                "EmojiRegular",
-                tr(locale, "message-composer.emoji", "Emoji"),
-                composer_icon_tone,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.composer_emoji_open = !this.composer_emoji_open;
-                    if this.composer_emoji_open {
-                        this.composer_picker_tab = ComposerPickerTab::Emoji;
-                    }
-                    this.attachment_menu_open = false;
-                    cx.notify();
-                }),
-            ))
+            .child({
+                let is_open = self.composer_emoji_open;
+                let label = tr(locale, "message-composer.emoji", "Emoji");
+                let anchor_view = cx.entity().downgrade();
+                div()
+                    .on_children_prepainted(move |children, _, app| {
+                        if let Some(bounds) = children.first().copied()
+                            && let Some(view) = anchor_view.upgrade()
+                        {
+                            view.update(app, |this, _| {
+                                this.composer_picker_anchor = Some(bounds);
+                            });
+                        }
+                    })
+                    .id("composer-rich-media-toggle-anchor")
+                    .child(
+                        div()
+                            .id("composer-rich-media-toggle")
+                            .size(px(chat_layout::COMPOSER_ACTION_BUTTON_SIZE))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .when(is_open, |button| {
+                                button.bg(rgb(theme.color_rgb("brandWash")))
+                            })
+                            .when(!is_open, |button| {
+                                button.hover(|style| style.bg(rgb(theme.color_rgb("surface3"))))
+                            })
+                            .focus_visible(|style| {
+                                style
+                                    .border_1()
+                                    .border_color(rgb(theme.color_rgb("focusOutline")))
+                            })
+                            .child(crate::ui::assets::fluent_icon(
+                                "EmojiRegular",
+                                if is_open { "brand" } else { composer_icon_tone },
+                                chat_layout::COMPOSER_ACTION_ICON_SIZE,
+                            ))
+                            .when(!is_open, |button| {
+                                button.tooltip(move |_, cx| {
+                                    cx.new(|_| StyledToolTip::new(theme, label.clone())).into()
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_composer_picker(window, cx);
+                            })),
+                    )
+            })
             .child(self.header_icon_action(
                 "AttachRegular",
                 tr(locale, "message-composer.addFile", "Anexar arquivo"),
@@ -16233,7 +18631,7 @@ impl ChatView {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.attachment_menu_open = !this.attachment_menu_open;
-                    this.composer_emoji_open = false;
+                    this.close_composer_picker(cx);
                     cx.notify();
                 }),
             ))
@@ -16244,7 +18642,7 @@ impl ChatView {
                 true,
                 cx.listener(|this, _, _, cx| {
                     this.attachment_menu_open = !this.attachment_menu_open;
-                    this.composer_emoji_open = false;
+                    this.close_composer_picker(cx);
                     cx.notify();
                 }),
             ))
@@ -16287,6 +18685,9 @@ impl ChatView {
                 .w_full()
                 .min_w(px(0.))
                 .child(composer_editor)
+                .when(!self.composer_snippets.is_empty(), |composer| {
+                    composer.child(self.render_composer_snippets(cx))
+                })
                 .when(!attachment_source.is_empty(), |composer| {
                     composer.child(composer_attachments)
                 })
@@ -16406,7 +18807,7 @@ impl ChatView {
                             composer_icon_tone,
                             format_button_pressed,
                             cx.listener(|this, _, _, cx| {
-                                this.wrap_composer_selection("```\n", "\n```", cx);
+                                this.open_snippet_editor(None, cx);
                             }),
                         ))
                         .child(self.composer_format_action(
@@ -16435,6 +18836,8 @@ impl ChatView {
                             format_button_pressed,
                             cx.listener(|this, _, _, cx| {
                                 this.draft.clear();
+                                this.composer_format_markdown = true;
+                                this.composer_snippets.clear();
                                 this.sync_composer_text_with_undo(cx);
                                 this.attachments.clear();
                                 this.important_draft = false;
@@ -16546,6 +18949,7 @@ impl ChatView {
                     } else {
                         theme.surface
                     }))
+                    .cursor_pointer()
                     .child(
                         div()
                             .size(px(26.))
@@ -16582,129 +18986,6 @@ impl ChatView {
             })
             .collect::<Vec<_>>();
         let mention_popup_height = self.mention_candidates.len().min(8) as f32 * 38. + 8.;
-        let composer_emoji_search = (self.composer_emoji_open
-            && self.composer_picker_tab == ComposerPickerTab::Emoji)
-            .then(|| self.ensure_composer_emoji_search(cx));
-        let composer_gif_search = (self.composer_emoji_open
-            && matches!(
-                self.composer_picker_tab,
-                ComposerPickerTab::Gif | ComposerPickerTab::Sticker
-            ))
-        .then(|| self.ensure_composer_gif_search(cx));
-        let emoji_query = self.composer_emoji_query.trim().to_lowercase();
-        let mut seen_composer_emoji = HashSet::new();
-        let composer_emoji_entries = crate::ui::chat::reaction_emoji_catalog::categories()
-            .iter()
-            .flat_map(|category| category.items.iter())
-            .filter(|entry| {
-                seen_composer_emoji.insert(entry.glyph.clone())
-                    && (emoji_query.is_empty()
-                        || entry.label.to_lowercase().contains(&emoji_query)
-                        || entry.glyph.contains(&emoji_query)
-                        || composer_emoji_aliases(&entry.glyph).contains(&emoji_query))
-            })
-            .take(if emoji_query.is_empty() { 80 } else { 96 })
-            .map(|entry| {
-                (
-                    crate::domain::appearance_settings::apply_default_skin_tone(
-                        &entry.glyph,
-                        self.emoji_skin_tone,
-                    ),
-                    entry.label.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let composer_emoji_rows = composer_emoji_entries
-            .into_iter()
-            .map(|(emoji, label)| {
-                let insertion = emoji.clone();
-                div()
-                    .id(SharedString::from(format!("composer-emoji-{emoji}")))
-                    .size(px(30.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .text_size(px(19.))
-                    .hover(|button| button.bg(rgb(theme.surface2)))
-                    .child(emoji)
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| StyledToolTip::new(theme, label.clone())).into()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.insert_composer_text(&insertion, cx);
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let composer_gif_results = self.composer_gif_results.clone();
-        let composer_media_alt = if self.composer_picker_tab == ComposerPickerTab::Sticker {
-            "Figurinha"
-        } else {
-            "GIF"
-        };
-        let composer_gif_rows = composer_gif_results
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(index, gif)| {
-                let title = gif.title.clone();
-                let insertion = format!("![{composer_media_alt}]({})", gif.url);
-                let preview = gpui::ImageSource::from(gif.preview_url);
-                let fallback_background = rgb(theme.color_rgb("meetingVideoSurface"));
-                div()
-                    .id(SharedString::from(format!("composer-gif-{index}")))
-                    .w(px(82.))
-                    .h(px(70.))
-                    .p(px(3.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|tile| tile.bg(rgb(theme.surface2)))
-                    .child(
-                        img(preview)
-                            .w_full()
-                            .h(px(62.))
-                            .object_fit(ObjectFit::Cover)
-                            .with_fallback(move || {
-                                div().size_full().bg(fallback_background).into_any_element()
-                            }),
-                    )
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| StyledToolTip::new(theme, title.clone())).into()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.insert_composer_text(&insertion, cx);
-                        this.composer_emoji_open = false;
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let composer_picker_tab = self.composer_picker_tab;
-        let composer_media_results_id = if composer_picker_tab == ComposerPickerTab::Sticker {
-            "composer-sticker-results"
-        } else {
-            "composer-gif-results"
-        };
-        let gif_search_busy = self.composer_gif_search_busy;
-        let gif_search_issue = self
-            .composer_gif_search_issue
-            .as_deref()
-            .map(|issue| localize_backend_text(locale, issue));
-        let gif_empty_label = if gif_search_busy {
-            tr(locale, "common.loading", "Carregando…")
-        } else if gif_search_issue.is_some() {
-            tr(
-                locale,
-                "message-composer.gifSearchBlocked",
-                "A organização pode bloquear a busca de GIFs.",
-            )
-        } else {
-            tr(
-                locale,
-                "message-composer.gifNoResults",
-                "Nenhum resultado encontrado.",
-            )
-        };
         let composer_closing = self.calls_panel_closing;
         let composer_generation = self.calls_panel_generation;
         let composer = div()
@@ -16729,194 +19010,6 @@ impl ChatView {
                         .bg(theme.color("surface1"))
                         .shadow(crate::ui::shared::floating_surface_shadow())
                         .children(mention_rows),
-                )
-            })
-            .when(self.composer_emoji_open, |element| {
-                element.child(
-                    div()
-                        .id("composer-emoji-picker")
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .absolute()
-                        .right(px(42.))
-                        .top(px(-258.))
-                        .w(px(286.))
-                        .h(px(250.))
-                        .p(px(8.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(theme.line))
-                        .bg(rgb(theme.surface))
-                        .shadow(crate::ui::shared::floating_surface_shadow())
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .id("composer-picker-tab-emoji")
-                                        .flex_1()
-                                        .h(px(24.))
-                                        .rounded(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(
-                                            if composer_picker_tab == ComposerPickerTab::Emoji {
-                                                theme.text
-                                            } else {
-                                                theme.muted
-                                            },
-                                        ))
-                                        .when(
-                                            composer_picker_tab == ComposerPickerTab::Emoji,
-                                            |tab| tab.bg(rgb(theme.surface2)),
-                                        )
-                                        .child(tr(locale, "message-composer.emojiTab", "Emoji"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_composer_picker_tab(
-                                                ComposerPickerTab::Emoji,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("composer-picker-tab-gif")
-                                        .flex_1()
-                                        .h(px(24.))
-                                        .rounded(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(
-                                            if composer_picker_tab == ComposerPickerTab::Gif {
-                                                theme.text
-                                            } else {
-                                                theme.muted
-                                            },
-                                        ))
-                                        .when(
-                                            composer_picker_tab == ComposerPickerTab::Gif,
-                                            |tab| tab.bg(rgb(theme.surface2)),
-                                        )
-                                        .child(tr(locale, "message-composer.gifTab", "GIF"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_composer_picker_tab(
-                                                ComposerPickerTab::Gif,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("composer-picker-tab-stickers")
-                                        .flex_1()
-                                        .h(px(24.))
-                                        .rounded(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(
-                                            if composer_picker_tab == ComposerPickerTab::Sticker {
-                                                theme.text
-                                            } else {
-                                                theme.muted
-                                            },
-                                        ))
-                                        .when(
-                                            composer_picker_tab == ComposerPickerTab::Sticker,
-                                            |tab| tab.bg(rgb(theme.surface2)),
-                                        )
-                                        .child(tr(
-                                            locale,
-                                            "message-composer.stickersTab",
-                                            "Figurinhas",
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_composer_picker_tab(
-                                                ComposerPickerTab::Sticker,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .when(composer_picker_tab == ComposerPickerTab::Emoji, |picker| {
-                            picker
-                                .child(
-                                    composer_emoji_search
-                                        .clone()
-                                        .expect("emoji search initialized"),
-                                )
-                                .child(
-                                    div()
-                                        .id("composer-emoji-results")
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(2.))
-                                        .overflow_y_scroll()
-                                        .flex_1()
-                                        .when(composer_emoji_rows.is_empty(), |results| {
-                                            results.child(
-                                                div()
-                                                    .w_full()
-                                                    .py(px(14.))
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.muted))
-                                                    .child(tr(
-                                                        locale,
-                                                        "message-composer.noEmoji",
-                                                        "Nenhum emoji encontrado",
-                                                    )),
-                                            )
-                                        })
-                                        .children(composer_emoji_rows),
-                                )
-                        })
-                        .when(
-                            matches!(
-                                composer_picker_tab,
-                                ComposerPickerTab::Gif | ComposerPickerTab::Sticker
-                            ),
-                            |picker| {
-                                picker
-                                    .child(
-                                        composer_gif_search
-                                            .clone()
-                                            .expect("media search initialized"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(composer_media_results_id)
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(4.))
-                                            .overflow_y_scroll()
-                                            .flex_1()
-                                            .when(composer_gif_rows.is_empty(), |results| {
-                                                results.child(
-                                                    div()
-                                                        .w_full()
-                                                        .py(px(14.))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.muted))
-                                                        .child(
-                                                            gif_search_issue
-                                                                .clone()
-                                                                .unwrap_or_else(|| {
-                                                                    gif_empty_label.into()
-                                                                }),
-                                                        ),
-                                                )
-                                            })
-                                            .children(composer_gif_rows),
-                                    )
-                            },
-                        ),
                 )
             });
         let composer = if self.calls_panel_visible && calls_reservation > 0. {
@@ -17429,6 +19522,7 @@ impl ChatView {
                     .border_2()
                     .border_color(t.color("transparent"))
                     .focus_visible(|style| style.border_2().border_color(rgb(focus_color)))
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(t.meeting_control_hover())))
                     .font_weight(FontWeight::NORMAL)
                     .text_size(px(14.))
@@ -17747,6 +19841,7 @@ impl ChatView {
                     .border_2()
                     .border_color(t.color("transparent"))
                     .focus_visible(|style| style.border_2().border_color(rgb(focus_color)))
+                    .cursor_pointer()
                     .when(selected, |row| row.bg(rgb(t.meeting_control_hover())))
                     .hover(|row| row.bg(rgb(t.meeting_control_hover())))
                     .font_weight(FontWeight::NORMAL)
@@ -17831,6 +19926,7 @@ impl ChatView {
                     .border_2()
                     .border_color(t.color("transparent"))
                     .focus_visible(|style| style.border_2().border_color(rgb(focus_color)))
+                    .cursor_pointer()
                     .hover(|row| row.bg(rgb(t.meeting_control_hover())))
                     .font_weight(FontWeight::NORMAL)
                     .text_size(px(14.))

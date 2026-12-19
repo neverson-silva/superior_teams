@@ -74,6 +74,7 @@ mod calendar_handlers;
 mod chat;
 mod chat_list_settings;
 mod dispatch;
+mod incoming_calls;
 mod meeting;
 mod meeting_feedback;
 mod meeting_notification_toast;
@@ -89,6 +90,11 @@ mod search;
 mod settings;
 mod windows;
 
+#[cfg(debug_assertions)]
+pub(crate) fn run_meeting_feedback_preview() {
+    meeting_feedback::run_preview();
+}
+
 use crate::ui::native_tray::{NativeTray, TrayAction};
 use meeting_feedback::MeetingFeedbackView;
 use meeting_notification_toast::{MeetingToastData, MeetingToastView};
@@ -102,7 +108,12 @@ use windows::WindowOpenKey;
 
 gpui::actions!(
     superior_teams,
-    [FocusGlobalSearch, FocusConversationSearch, StartNewChat]
+    [
+        FocusGlobalSearch,
+        FocusConversationSearch,
+        StartNewChat,
+        CloseMeetingFeedbackWindow
+    ]
 );
 
 const AUTH_CHECKING: i32 = 0;
@@ -133,6 +144,11 @@ enum AppIntent {
         notification_id: String,
         action: MeetingToastAction,
     },
+    IncomingCall {
+        call_id: String,
+        generation: u64,
+        action: crate::domain::incoming_call::IncomingCallAction,
+    },
     MeetingFeedback(MeetingFeedbackAction),
     Meeting(MeetingViewAction),
     Authentication(AuthenticationIntent),
@@ -159,7 +175,6 @@ enum MeetingToastAction {
 #[derive(Clone, Copy)]
 enum MeetingFeedbackAction {
     Dismiss,
-    Submit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +220,7 @@ pub struct AppRoot {
     main_window_display_id: Option<gpui::DisplayId>,
     chat_activation_subscription: Option<gpui::Subscription>,
     conversation_search_subscription: Option<gpui::Subscription>,
+    composer_media_search_tasks: HashMap<crate::domain::rich_media::RichMediaKind, gpui::Task<()>>,
     main_window_active: bool,
     main_window_presented: bool,
     start_hidden: bool,
@@ -218,7 +234,15 @@ pub struct AppRoot {
     teams_reconnect_in_progress: bool,
     last_incoming_call_json: Arc<str>,
     notifications: notifications::AppNotifications,
-    active_incoming_call: Option<crate::ui::meeting::IncomingCallToastData>,
+    active_incoming_call: Option<crate::domain::incoming_call::IncomingCallSnapshot>,
+    incoming_notification: Option<
+        WindowHandle<crate::ui::meeting::incoming_call_notification::IncomingCallNotificationView>,
+    >,
+    incoming_notification_id: Option<String>,
+    dismissed_incoming_id: Option<String>,
+    incoming_native_fallback_id: Option<String>,
+    incoming_ringtone:
+        Option<crate::infrastructure::local::incoming_call_ringtone::IncomingRingtone>,
     last_live_meetings_json: Arc<str>,
     active_live_meetings: Vec<crate::application::live_meeting_monitor::LiveMeetingInfo>,
     seen_live_meeting_notice_threads: HashSet<String>,
@@ -254,12 +278,32 @@ pub struct AppRoot {
     settings_test_call_bot_connected: bool,
     settings_test_call_microphone: String,
     settings_test_call_speaker: String,
+    call_report_started_at: Option<chrono::DateTime<Utc>>,
+    call_report_started_clock: Option<std::time::Instant>,
+    call_report_timeline: Vec<crate::application::call_report::CallReportEvent>,
+    call_report_network_samples: Vec<crate::application::call_report::CallReportNetworkSample>,
+    call_report_last_state: Option<String>,
+    call_report_last_network: Option<String>,
+    call_report_offer_created: bool,
+    call_report_answer_received: bool,
+    call_report_audio_negotiated: bool,
+    call_report_video_negotiated: bool,
+    call_report_camera_used: bool,
+    call_report_screen_sharing_used: bool,
+    call_report_microphone_capture_observed: bool,
+    call_report_remote_audio_received: bool,
     meeting_camera_enabled: bool,
     meeting_microphone_enabled: bool,
     meeting_call_was_connected: bool,
+    meeting_end_sound_played: bool,
+    meeting_leave_window_closed_optimistically: bool,
     service_notice: Option<String>,
     last_auth_url: Arc<str>,
     last_calendar_events: Arc<str>,
+    last_call_history_json: Arc<str>,
+    last_call_history_issue: Arc<str>,
+    last_call_history_busy: bool,
+    last_calls_agenda_json: Arc<str>,
     last_calendar_attendees: Arc<str>,
     last_meeting_prejoin_roster: Arc<str>,
     last_calendar_activity: Arc<str>,
@@ -293,6 +337,10 @@ pub struct AppRoot {
     last_channel_files_request_id: Arc<str>,
     last_channel_files_issue: Arc<str>,
     last_channel_files_busy: bool,
+    last_channel_tabs_json: Arc<str>,
+    last_channel_tabs_request_id: Arc<str>,
+    last_channel_tabs_issue: Arc<str>,
+    last_channel_tabs_busy: bool,
     last_projected_counts: (usize, usize),
     last_chrome_synced: Option<(Theme, Locale, NavigationTarget)>,
     last_search_query: String,
@@ -324,6 +372,7 @@ pub struct AppRoot {
     last_meeting_participant_video_frame_ids: HashMap<String, usize>,
     last_meeting_camera_preview_image_id: Option<usize>,
     last_meeting_live_key: Option<(
+        Arc<str>,
         Arc<str>,
         Arc<str>,
         Arc<str>,
@@ -385,6 +434,12 @@ pub struct AppRoot {
     #[cfg(target_os = "linux")]
     linux_window_frame: crate::ui::windowing::LinuxWindowFrame,
     window_open_requests: HashMap<WindowOpenKey, Rc<()>>,
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "linux",
+        all(target_os = "macos", feature = "dev-profiling")
+    ))]
+    desktop_notification_windows: HashMap<String, gpui::AnyWindowHandle>,
     main_window: Option<WindowHandle<AppRoot>>,
     authentication_window_bounds: Option<Bounds<gpui::Pixels>>,
     meeting_prejoin_window: Option<WindowHandle<MeetingView>>,
@@ -447,6 +502,12 @@ struct BackendSnapshot {
     channel_files_request_id: Arc<str>,
     channel_files_busy: bool,
     channel_files_issue: Arc<str>,
+    channel_tabs_json: Arc<str>,
+    channel_tabs_request_id: Arc<str>,
+    channel_tabs_team_id: Arc<str>,
+    channel_tabs_channel_id: Arc<str>,
+    channel_tabs_busy: bool,
+    channel_tabs_issue: Arc<str>,
     hidden_chat_ids: Arc<HashSet<String>>,
     next_conversations_json: Arc<str>,
     chat_sync_updates_json: Arc<str>,
@@ -478,6 +539,9 @@ struct BackendSnapshot {
     chat_sections_saving: bool,
     chat_sections_issue: Arc<str>,
     calendar_events_json: Arc<str>,
+    call_history_json: Arc<str>,
+    call_history_issue: Arc<str>,
+    call_history_busy: bool,
     calendar_attendees_json: Arc<str>,
     meeting_prejoin_roster_json: Arc<str>,
     calendar_activity_json: Arc<str>,
@@ -496,6 +560,7 @@ struct BackendSnapshot {
     meeting_call_roster_json: Arc<str>,
     meeting_call_reactions_json: Arc<str>,
     meeting_call_network_json: Arc<str>,
+    meeting_call_media_status_json: Arc<str>,
     meeting_call_busy: bool,
     meeting_screen_share_active: bool,
     meeting_microphone_enabled: bool,
@@ -542,6 +607,14 @@ fn media_video_preview_ref_to_render_image(
 ) -> Option<Arc<gpui::RenderImage>> {
     let bgra =
         crate::infrastructure::local::media_devices::video_preview_frame_data_to_bgra(frame)?;
+    #[cfg(feature = "dev-profiling")]
+    crate::dev_profiling::video_snapshot_bgra(
+        "before-upload",
+        "meeting",
+        frame.width,
+        frame.height,
+        &bgra,
+    );
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, bgra)?;
     video_preview_to_render_image(buffer)
 }
@@ -608,12 +681,6 @@ impl AppRoot {
             || self.is_opening_window(WindowRole::Authentication)
         {
             Some(WindowRole::Authentication)
-        } else if WindowRole::MeetingPrejoin.relationship().modality
-            == WindowModality::ApplicationModal
-            && (self.meeting_prejoin_window.is_some()
-                || self.is_opening_window(WindowRole::MeetingPrejoin))
-        {
-            Some(WindowRole::MeetingPrejoin)
         } else if WindowRole::MeetingFeedback.relationship().modality
             == WindowModality::ApplicationModal
             && (self.meeting_feedback_window.is_some()
@@ -631,9 +698,6 @@ impl AppRoot {
         };
         let intent_kind = match intent {
             AppIntent::Authentication(_) => ApplicationIntentKind::Authentication,
-            AppIntent::Meeting(MeetingViewAction::Prejoin(_)) => {
-                ApplicationIntentKind::MeetingPrejoin
-            }
             AppIntent::MeetingFeedback(_) => ApplicationIntentKind::MeetingFeedback,
             _ => ApplicationIntentKind::Other,
         };
@@ -676,7 +740,6 @@ impl AppRoot {
             general_settings.start_in_background = false;
             let _ = save_general_settings(&general_settings, locale);
         }
-        let reaction_recent_emojis = preferences.reaction_recent_emojis.clone();
         let appearance_settings = preferences
             .appearance_settings
             .clone()
@@ -757,7 +820,9 @@ impl AppRoot {
                 let _ = chat_sender.send(AppIntent::Chat(action));
             })
             .with_emoji_skin_tone(appearance_settings.emoji_skin_tone);
-            view.set_recent_reactions(reaction_recent_emojis);
+            // Recents are loaded from the account-bound local database after
+            // authentication; the older global preference list can leak across accounts.
+            view.set_recent_reactions(Vec::new(), cx);
             view.set_chat_list_width(chat_list_width, cx);
             view.set_chat_list_section_visibility(show_muted_chats, show_meeting_chats, cx);
             view.set_hidden_team_ids(chat_hidden_team_ids, cx);
@@ -795,8 +860,14 @@ impl AppRoot {
             });
             view
         });
-        let team_tabs_view =
-            cx.new(|_| TeamChannelTabs::new(theme, locale, "Devs Sem Líderes", "Geral"));
+        let team_tabs_sender = intent_sender.clone();
+        let team_tabs_view = cx.new(|_| {
+            let mut view = TeamChannelTabs::new(theme, locale, "", "");
+            view.set_action_handler(move |action| {
+                let _ = team_tabs_sender.send(AppIntent::Team(action));
+            });
+            view
+        });
         let team_width_sender = intent_sender.clone();
         let teams = cx.new(|cx| {
             let mut view = TeamsView::with_action_handler(theme, locale, move |action| {
@@ -897,6 +968,9 @@ impl AppRoot {
             view.set_emoji_skin_tone(appearance_settings.emoji_skin_tone, cx);
             view
         });
+        let caption_language = device_settings.live_captions_language.clone();
+        let caption_size = device_settings.live_captions_size.clone();
+        let caption_position = device_settings.live_captions_position.clone();
         meeting.update(cx, |view, cx| {
             view.set_prejoin_preferences(
                 cx,
@@ -904,6 +978,12 @@ impl AppRoot {
                 meeting_microphone_enabled,
                 AudioMode::Computer,
                 "none",
+            );
+            view.set_live_caption_preferences(
+                cx,
+                &caption_language,
+                &caption_size,
+                &caption_position,
             );
         });
         let auth_sender = intent_sender.clone();
@@ -972,6 +1052,7 @@ impl AppRoot {
             main_window_display_id: None,
             chat_activation_subscription: None,
             conversation_search_subscription: None,
+            composer_media_search_tasks: HashMap::new(),
             main_window_active: false,
             main_window_presented: false,
             start_hidden,
@@ -986,6 +1067,11 @@ impl AppRoot {
             last_incoming_call_json: crate::app_backend::shared_empty_str(),
             notifications: notifications::AppNotifications::new(preferences.notifications, cx),
             active_incoming_call: None,
+            incoming_notification: None,
+            incoming_notification_id: None,
+            dismissed_incoming_id: None,
+            incoming_native_fallback_id: None,
+            incoming_ringtone: None,
             last_live_meetings_json: crate::app_backend::shared_empty_array_json(),
             active_live_meetings: Vec::new(),
             seen_live_meeting_notice_threads: HashSet::new(),
@@ -1021,12 +1107,32 @@ impl AppRoot {
             settings_test_call_bot_connected: false,
             settings_test_call_microphone: String::new(),
             settings_test_call_speaker: String::new(),
+            call_report_started_at: None,
+            call_report_started_clock: None,
+            call_report_timeline: Vec::new(),
+            call_report_network_samples: Vec::new(),
+            call_report_last_state: None,
+            call_report_last_network: None,
+            call_report_offer_created: false,
+            call_report_answer_received: false,
+            call_report_audio_negotiated: false,
+            call_report_video_negotiated: false,
+            call_report_camera_used: false,
+            call_report_screen_sharing_used: false,
+            call_report_microphone_capture_observed: false,
+            call_report_remote_audio_received: false,
             meeting_camera_enabled,
             meeting_microphone_enabled,
             meeting_call_was_connected: false,
+            meeting_end_sound_played: false,
+            meeting_leave_window_closed_optimistically: false,
             service_notice: None,
             last_auth_url: crate::app_backend::shared_empty_str(),
             last_calendar_events: crate::app_backend::shared_empty_str(),
+            last_call_history_json: crate::app_backend::shared_empty_array_json(),
+            last_call_history_issue: crate::app_backend::shared_empty_str(),
+            last_call_history_busy: false,
+            last_calls_agenda_json: crate::app_backend::shared_empty_str(),
             last_calendar_attendees: crate::app_backend::shared_empty_str(),
             last_meeting_prejoin_roster: crate::app_backend::shared_empty_str(),
             last_calendar_activity: crate::app_backend::shared_empty_str(),
@@ -1060,6 +1166,10 @@ impl AppRoot {
             last_channel_files_request_id: crate::app_backend::shared_empty_str(),
             last_channel_files_issue: crate::app_backend::shared_empty_str(),
             last_channel_files_busy: false,
+            last_channel_tabs_json: crate::app_backend::shared_empty_str(),
+            last_channel_tabs_request_id: crate::app_backend::shared_empty_str(),
+            last_channel_tabs_issue: crate::app_backend::shared_empty_str(),
+            last_channel_tabs_busy: false,
             last_projected_counts: (0, 0),
             last_chrome_synced: None,
             last_search_query: String::new(),
@@ -1138,6 +1248,12 @@ impl AppRoot {
             linux_window_frame: crate::ui::windowing::LinuxWindowFrame::default(),
             main_window: None,
             window_open_requests: HashMap::new(),
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "linux",
+                all(target_os = "macos", feature = "dev-profiling")
+            ))]
+            desktop_notification_windows: HashMap::new(),
             authentication_window_bounds: None,
             meeting_prejoin_window: None,
             live_meeting_window: None,
@@ -1221,8 +1337,9 @@ impl AppRoot {
                             for update in pending {
                                 update(&mut root.backend);
                             }
-                            root.sync_backend(cx);
-                            cx.notify();
+                            if root.sync_backend_and_report_root_dirty(cx) {
+                                cx.notify();
+                            }
                         })
                         .is_err()
                     {
@@ -1311,6 +1428,8 @@ pub(super) fn open_app_window_with_preferences(cx: &mut gpui::App, preferences: 
         KeyBinding::new("cmd-f", FocusConversationSearch, None),
         KeyBinding::new("ctrl-n", StartNewChat, None),
         KeyBinding::new("cmd-n", StartNewChat, None),
+        KeyBinding::new("cmd-w", CloseMeetingFeedbackWindow, None),
+        KeyBinding::new("ctrl-w", CloseMeetingFeedbackWindow, None),
     ]);
     let initial_main_window_bounds = main_window_bounds(&preferences, cx);
     let root = cx.new(|cx| {

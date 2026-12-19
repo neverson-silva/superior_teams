@@ -694,6 +694,7 @@ impl Render for TeamChannelFiles {
                         .flex_1()
                         .text_size(px(10.))
                         .child(name.clone())
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_folder {
                                 this.folder_stack.push((
@@ -739,6 +740,7 @@ impl Render for TeamChannelFiles {
                         .px(px(5.))
                         .text_color(rgb(t.muted))
                         .child("⋯")
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_index = Some(index);
                             this.context_menu_open = true;
@@ -805,6 +807,7 @@ impl Render for TeamChannelFiles {
                         .px(px(7.))
                         .text_size(px(10.))
                         .text_color(rgb(t.brand_bright))
+                        .cursor_pointer()
                         .child(fluent_icon("ChevronLeftRegular", icon_tone, 16.0))
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
@@ -841,6 +844,7 @@ impl Render for TeamChannelFiles {
                             .px(px(7.))
                             .text_size(px(10.))
                             .text_color(rgb(t.brand_bright))
+                            .cursor_pointer()
                             .child(fluent_icon("AlertRegular", icon_tone, 16.0))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
@@ -867,6 +871,7 @@ impl Render for TeamChannelFiles {
                             .px(px(7.))
                             .text_size(px(10.))
                             .text_color(rgb(t.brand_bright))
+                            .cursor_pointer()
                             .child(fluent_icon("ArrowUploadRegular", icon_tone, 16.0))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
@@ -898,6 +903,7 @@ impl Render for TeamChannelFiles {
                             .px(px(7.))
                             .text_size(px(10.))
                             .text_color(rgb(t.brand_bright))
+                            .cursor_pointer()
                             .child(fluent_icon("FolderAddRegular", icon_tone, 16.0))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| {
@@ -945,6 +951,7 @@ impl Render for TeamChannelFiles {
                         .text_size(px(9.))
                         .hover(|style| style.bg(rgb(t.surface2)))
                         .child(tr(l, "channel-files.rename", "Renomear"))
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_dialog(TeamFileDialog::Rename, cx);
                         })),
@@ -960,6 +967,7 @@ impl Render for TeamChannelFiles {
                         .text_color(rgb(t.danger))
                         .hover(|style| style.bg(rgb(t.surface2)))
                         .child(tr(l, "channel-files.moveToTrash", "Mover para a lixeira"))
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_dialog(TeamFileDialog::Remove, cx);
                         })),
@@ -995,6 +1003,7 @@ impl Render for TeamChannelFiles {
                         15.0,
                     ))
                     .child(label)
+                    .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.notifications_menu_open = false;
                         this.emit(TeamAction::SetChannelNotifications {
@@ -1060,6 +1069,7 @@ impl Render for TeamChannelFiles {
                             "channel-files.includeReplies",
                             "Incluir respostas",
                         ))
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             let include_replies = !this.include_replies;
                             this.notifications_menu_open = false;
@@ -1165,6 +1175,7 @@ impl Render for TeamChannelFiles {
                                 .bg(rgb(t.surface2))
                                 .text_size(px(9.))
                                 .child(tr(l, "common.cancel", "Cancelar"))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
                                     this.name_input.clear();
@@ -1187,6 +1198,7 @@ impl Render for TeamChannelFiles {
                                 } else {
                                     tr(l, "common.save", "Salvar")
                                 })
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.submit_dialog(cx);
                                 })),

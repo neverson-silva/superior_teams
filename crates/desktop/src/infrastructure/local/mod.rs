@@ -64,3 +64,6 @@ pub(crate) fn app_dirs() -> Option<directories::ProjectDirs> {
         .unwrap_or(app_name);
     directories::ProjectDirs::from("com", "superiorteams", &app_name)
 }
+
+pub(crate) mod incoming_call_ringtone;
+pub(crate) mod sound_cues;

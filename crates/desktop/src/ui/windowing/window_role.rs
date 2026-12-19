@@ -17,6 +17,8 @@ pub enum WindowRole {
     MeetingPrejoin,
     LiveMeeting,
     MeetingToast,
+    IncomingCall,
+    DesktopNotification,
     MeetingFeedback,
 }
 
@@ -36,7 +38,6 @@ pub struct WindowRelationship {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApplicationIntentKind {
     Authentication,
-    MeetingPrejoin,
     MeetingFeedback,
     Other,
 }
@@ -54,36 +55,21 @@ impl WindowRole {
                 modality: WindowModality::ApplicationModal,
                 topmost: false,
             },
-            // A macOS preview is an independent window. Minimizing it must
-            // leave the main window usable and let the user restore it there.
-            Self::MeetingPrejoin if cfg!(target_os = "macos") => WindowRelationship {
+            // Prejoin and live calls are first-class application windows on
+            // every platform. Native ownership would couple their minimize,
+            // taskbar/window-cycle and workspace behavior to the main window.
+            Self::MeetingPrejoin | Self::LiveMeeting => WindowRelationship {
                 transient_owner: None,
                 modality: WindowModality::Modeless,
                 topmost: false,
             },
-            Self::MeetingPrejoin => WindowRelationship {
-                transient_owner: Some(Self::Main),
-                modality: WindowModality::ApplicationModal,
-                topmost: false,
-            },
-            // The meeting is a first-class macOS window, like Teams' call
-            // window. Attaching it as a child of Main makes it behave like an
-            // overlay and prevents normal window cycling/full-screen behavior.
-            Self::LiveMeeting if cfg!(target_os = "macos") => WindowRelationship {
-                transient_owner: None,
-                modality: WindowModality::Modeless,
-                topmost: false,
-            },
-            Self::LiveMeeting => WindowRelationship {
-                transient_owner: Some(Self::Main),
-                modality: WindowModality::Modeless,
-                topmost: false,
-            },
-            Self::MeetingToast => WindowRelationship {
-                transient_owner: None,
-                modality: WindowModality::Modeless,
-                topmost: true,
-            },
+            Self::MeetingToast | Self::IncomingCall | Self::DesktopNotification => {
+                WindowRelationship {
+                    transient_owner: None,
+                    modality: WindowModality::Modeless,
+                    topmost: true,
+                }
+            }
             Self::MeetingFeedback => WindowRelationship {
                 transient_owner: Some(Self::Main),
                 modality: WindowModality::ApplicationModal,
@@ -99,21 +85,19 @@ impl WindowRole {
     /// Select the closest GPUI window kind for a platform.
     pub const fn gpui_kind_for_platform(self, platform: WindowPlatform) -> WindowKind {
         match (self, platform) {
-            // Use a regular NSWindow so macOS exposes it in the window
-            // switcher and provides the standard zoom/full-screen control.
-            (Self::LiveMeeting, WindowPlatform::MacOs) => WindowKind::Normal,
-            (Self::MeetingToast, _) => WindowKind::PopUp,
-            (Self::MeetingFeedback, _) => WindowKind::Normal,
-            // GPUI 0.3.0 creates an NSPanel for Floating, which its macOS window
-            // enumeration does not report as a main window. Keep these windows
-            // listable; native_window still applies their topmost and modal policy.
-            (Self::Authentication | Self::MeetingPrejoin, WindowPlatform::MacOs) => {
-                WindowKind::Normal
-            }
-            (Self::Main, _) => WindowKind::Normal,
-            (Self::Authentication | Self::MeetingPrejoin | Self::LiveMeeting, _) => {
+            (Self::IncomingCall | Self::DesktopNotification, WindowPlatform::Linux) => {
                 WindowKind::Floating
             }
+            (Self::MeetingToast | Self::IncomingCall | Self::DesktopNotification, _) => {
+                WindowKind::PopUp
+            }
+            (Self::MeetingFeedback, _) => WindowKind::Normal,
+            // Prejoin and live meetings must participate in the same native
+            // window-management features as the main application window.
+            (Self::MeetingPrejoin | Self::LiveMeeting, _) => WindowKind::Normal,
+            (Self::Main, _) => WindowKind::Normal,
+            (Self::Authentication, WindowPlatform::MacOs) => WindowKind::Normal,
+            (Self::Authentication, _) => WindowKind::Floating,
         }
     }
 
@@ -227,7 +211,6 @@ impl WindowRole {
     pub const fn allows_application_intent(self, intent: ApplicationIntentKind) -> bool {
         match (self, intent) {
             (Self::Authentication, ApplicationIntentKind::Authentication) => true,
-            (Self::MeetingPrejoin, ApplicationIntentKind::MeetingPrejoin) => true,
             (Self::Main | Self::LiveMeeting, _) => true,
             (Self::MeetingFeedback, ApplicationIntentKind::MeetingFeedback) => true,
             _ => false,
@@ -242,28 +225,50 @@ mod tests {
     use gpui::WindowKind;
 
     #[test]
-    fn live_meeting_is_a_regular_independent_macos_window() {
-        assert_eq!(
-            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::MacOs),
-            WindowKind::Normal
-        );
-
-        if cfg!(target_os = "macos") {
-            let relationship = WindowRole::LiveMeeting.relationship();
-            assert_eq!(relationship.transient_owner, None);
-            assert_eq!(relationship.modality, WindowModality::Modeless);
+    fn meeting_windows_are_regular_modeless_windows_on_every_platform() {
+        for platform in [
+            WindowPlatform::MacOs,
+            WindowPlatform::Windows,
+            WindowPlatform::Linux,
+            WindowPlatform::Other,
+        ] {
+            for role in [WindowRole::MeetingPrejoin, WindowRole::LiveMeeting] {
+                assert_eq!(role.gpui_kind_for_platform(platform), WindowKind::Normal);
+                let relationship = role.relationship();
+                assert_eq!(
+                    relationship.transient_owner, None,
+                    "{role:?} on {platform:?}"
+                );
+                assert_eq!(relationship.modality, WindowModality::Modeless);
+                assert!(!relationship.topmost);
+            }
         }
     }
 
     #[test]
-    fn live_meeting_keeps_platform_specific_floating_kind_elsewhere() {
-        assert_eq!(
-            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::Linux),
-            WindowKind::Floating
-        );
-        assert_eq!(
-            WindowRole::LiveMeeting.gpui_kind_for_platform(WindowPlatform::Windows),
-            WindowKind::Floating
-        );
+    fn native_owner_and_modality_are_limited_to_dialog_roles() {
+        for role in [
+            WindowRole::Main,
+            WindowRole::Authentication,
+            WindowRole::MeetingPrejoin,
+            WindowRole::LiveMeeting,
+            WindowRole::MeetingToast,
+            WindowRole::IncomingCall,
+            WindowRole::DesktopNotification,
+            WindowRole::MeetingFeedback,
+        ] {
+            let relationship = role.relationship();
+            let expected_owner = (role == WindowRole::MeetingFeedback).then_some(WindowRole::Main);
+            let expected_modality = if matches!(
+                role,
+                WindowRole::Authentication | WindowRole::MeetingFeedback
+            ) {
+                WindowModality::ApplicationModal
+            } else {
+                WindowModality::Modeless
+            };
+            assert_eq!(relationship.transient_owner, expected_owner, "{role:?}");
+            assert_eq!(relationship.modality, expected_modality, "{role:?}");
+        }
     }
 }

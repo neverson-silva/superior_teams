@@ -258,6 +258,7 @@ impl ActivityFeedView {
                         .bg(rgb(theme.brand)),
                 )
             })
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected_message_id = Some(id.clone());
                 cx.notify();

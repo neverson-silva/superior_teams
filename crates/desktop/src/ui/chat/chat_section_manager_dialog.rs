@@ -79,15 +79,16 @@ impl Render for ChatSectionManagerDialog {
                             .rounded(px(5.))
                             .bg(rgb(theme.brand))
                             .text_color(rgb(theme.color_rgb("textOnAccent")))
-                            .child(tr(locale, "chat-sections.add", "Adicionar")),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.section_name.trim().is_empty() {
-                            this.issue = None;
-                            this.section_name.clear();
-                        }
-                        cx.notify();
-                    })),
+                            .child(tr(locale, "chat-sections.add", "Adicionar"))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.section_name.trim().is_empty() {
+                                    this.issue = None;
+                                    this.section_name.clear();
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .when(self.issue.is_some(), |el| {
                 el.child(

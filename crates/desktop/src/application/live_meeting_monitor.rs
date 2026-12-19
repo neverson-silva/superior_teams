@@ -1,20 +1,41 @@
 //! Event-driven monitor for scheduled meetings that have become live/active.
 //!
-//! Zero polling: triggered exclusively by Trouter push frames (`Event/Call`,
-//! `Signal/Flamingo`, `ThreadActivity/MemberJoined`, `ThreadUpdate`) on
-//! `19:meeting_*@thread.v2` threads, validating `awareness_conversationLiveState`.
+//! Startup and reconnect reconciliation checks only calendar entries whose
+//! scheduled interval contains the current time. Trouter push frames
+//! (`Event/Call`, `Signal/Flamingo`, `ThreadActivity/MemberJoined`,
+//! `ThreadUpdate`) keep those snapshots current between reconciliations by
+//! validating `awareness_conversationLiveState` on `19:meeting_*@thread.v2`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::AuthService;
+use crate::domain::{calendar::CalendarRange, message::is_meeting_chat_id};
 
 const IC3_RESOURCE: &str = "https://ic3.teams.office.com";
 const IC3_SCOPE: &str = "Teams.AccessAsUser.All";
 const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
+const CALENDAR_LOOKUP_LIMIT: usize = 8;
+const CALENDAR_LOOKUP_CONCURRENCY: usize = 4;
+
+struct CalendarMeetingCandidate {
+    thread_id: String,
+    title: String,
+    join_url: Option<String>,
+    starts_at_ms: i64,
+}
+
+#[derive(Default)]
+pub struct CalendarLiveMeetingSnapshot {
+    pub meetings: Vec<LiveMeetingInfo>,
+    pub lookups_attempted: usize,
+    pub lookups_failed: usize,
+    pub complete: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,8 +166,7 @@ pub async fn fetch_live_meeting_state(
         .access_token(IC3_RESOURCE, IC3_SCOPE)
         .await
         .map_err(|e| e.message)?;
-    let encoded_thread =
-        percent_encoding::utf8_percent_encode(thread_id, percent_encoding::NON_ALPHANUMERIC);
+    let encoded_thread = thread_id.replace(':', "%3A").replace('@', "%40");
     let url = format!(
         "https://teams.cloud.microsoft/api/chatsvc/{mt_region}/v1/users/ME/conversations/{encoded_thread}?view=msnp24Equivalent"
     );
@@ -179,10 +199,150 @@ pub async fn fetch_live_meeting_state_from_url(
     Ok(parse_awareness_live_state(thread_id, &body, now_ms))
 }
 
+/// Revalidates scheduled meetings that overlap `now` against Teams' live
+/// conversation state. This is the cold-start/reconnect counterpart to the
+/// Trouter-driven updates handled by [`LiveMeetingMonitor`].
+pub async fn reconcile_calendar_snapshot(
+    auth: &AuthService,
+    http: &reqwest::Client,
+    mt_region: &str,
+    calendar: &CalendarRange,
+    monitor: &tokio::sync::Mutex<LiveMeetingMonitor>,
+    now_ms: i64,
+) -> CalendarLiveMeetingSnapshot {
+    let candidates = in_progress_meeting_candidates(calendar, now_ms);
+    let candidates = {
+        let mut monitor = monitor.lock().await;
+        candidates
+            .into_iter()
+            .filter(|candidate| monitor.begin_lookup(&candidate.thread_id))
+            .collect::<Vec<_>>()
+    };
+    let lookups_attempted = candidates.len();
+    let auth = auth.clone();
+    let http = http.clone();
+    let mt_region = mt_region.to_owned();
+    let results = futures_util::stream::iter(candidates.into_iter().map(|candidate| {
+        let auth = auth.clone();
+        let http = http.clone();
+        let mt_region = mt_region.clone();
+        async move {
+            let result =
+                fetch_live_meeting_state(&auth, &http, &mt_region, &candidate.thread_id).await;
+            (candidate, result)
+        }
+    }))
+    .buffer_unordered(CALENDAR_LOOKUP_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut lookups_failed = 0;
+    for (candidate, result) in results {
+        let mut monitor = monitor.lock().await;
+        match result {
+            Ok(mut state) => {
+                if let Some(info) = state.as_mut() {
+                    if crate::domain::calendar::calendar_event_title_needs_fallback(&info.title)
+                        || info.title == "Reunião"
+                    {
+                        info.title.clone_from(&candidate.title);
+                    }
+                    if info.join_url.as_deref().is_none_or(str::is_empty) {
+                        info.join_url.clone_from(&candidate.join_url);
+                    }
+                }
+                monitor.complete_lookup(&candidate.thread_id, state, now_ms);
+            }
+            Err(_) => {
+                monitor.cancel_lookup(&candidate.thread_id);
+                lookups_failed += 1;
+            }
+        }
+    }
+
+    let monitor = monitor.lock().await;
+    CalendarLiveMeetingSnapshot {
+        meetings: monitor.active_meetings(Utc::now().timestamp_millis()),
+        lookups_attempted,
+        lookups_failed,
+        complete: !monitor.has_lookups_in_flight(),
+    }
+}
+
+fn in_progress_meeting_candidates(
+    calendar: &CalendarRange,
+    now_ms: i64,
+) -> Vec<CalendarMeetingCandidate> {
+    let mut candidates = calendar
+        .events
+        .iter()
+        .filter_map(|event| {
+            if event.cancelled
+                || event.all_day
+                || (!event.is_online_meeting && event.join_url.is_none())
+            {
+                return None;
+            }
+            let starts_at_ms = chrono::DateTime::parse_from_rfc3339(&event.starts_at)
+                .ok()?
+                .timestamp_millis();
+            let ends_at_ms = chrono::DateTime::parse_from_rfc3339(&event.ends_at)
+                .ok()?
+                .timestamp_millis();
+            if starts_at_ms > now_ms || ends_at_ms <= now_ms {
+                return None;
+            }
+
+            let join_url = event
+                .join_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned);
+            let thread_id = event
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|thread_id| !thread_id.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    join_url
+                        .as_deref()
+                        .and_then(
+                            crate::infrastructure::remote::meeting_protocol::target_from_join_url,
+                        )
+                        .and_then(|target| target.thread_id)
+                })?;
+            if !is_meeting_chat_id(&thread_id) {
+                return None;
+            }
+
+            let title =
+                if crate::domain::calendar::calendar_event_title_needs_fallback(&event.title) {
+                    "Reunião".to_owned()
+                } else {
+                    event.title.clone()
+                };
+            Some(CalendarMeetingCandidate {
+                thread_id,
+                title,
+                join_url,
+                starts_at_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|candidate| candidate.starts_at_ms);
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| seen.insert(candidate.thread_id.clone()));
+    candidates.truncate(CALENDAR_LOOKUP_LIMIT);
+    candidates
+}
+
 /// Tracks active live meetings without polling; pruned on updates and reads.
 #[derive(Default)]
 pub struct LiveMeetingMonitor {
     active: HashMap<String, LiveMeetingInfo>,
+    lookups_in_flight: HashSet<String>,
 }
 
 impl LiveMeetingMonitor {
@@ -198,6 +358,7 @@ impl LiveMeetingMonitor {
         state: Option<LiveMeetingInfo>,
         now_ms: i64,
     ) -> Option<LiveMeetingInfo> {
+        self.lookups_in_flight.remove(thread_id);
         self.prune_expired(now_ms);
         match state {
             Some(info) if info.is_active(now_ms) => {
@@ -210,6 +371,27 @@ impl LiveMeetingMonitor {
                 None
             }
         }
+    }
+
+    pub fn begin_lookup(&mut self, thread_id: &str) -> bool {
+        self.lookups_in_flight.insert(thread_id.to_owned())
+    }
+
+    pub fn cancel_lookup(&mut self, thread_id: &str) {
+        self.lookups_in_flight.remove(thread_id);
+    }
+
+    pub fn complete_lookup(
+        &mut self,
+        thread_id: &str,
+        state: Option<LiveMeetingInfo>,
+        now_ms: i64,
+    ) -> Option<LiveMeetingInfo> {
+        self.update(thread_id, state, now_ms)
+    }
+
+    pub fn has_lookups_in_flight(&self) -> bool {
+        !self.lookups_in_flight.is_empty()
     }
 
     pub fn prune_expired(&mut self, now_ms: i64) {

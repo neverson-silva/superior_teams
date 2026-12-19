@@ -219,7 +219,7 @@ impl AppRailView {
     fn destination_label(&self, target: NavigationTarget) -> gpui::SharedString {
         let (key, fallback) = match target {
             NavigationTarget::Activity => ("app-rail.activity", "Atividade"),
-            NavigationTarget::Teams => ("app-rail.teams", "Equipes"),
+            NavigationTarget::Teams => ("app-rail.teams", "Equipes e canais"),
             NavigationTarget::Calendar => ("app-rail.calendar", "Calendário"),
             NavigationTarget::Chat => ("app-rail.chat", "Chat"),
             NavigationTarget::Calls => ("app-rail.calls", "Chamadas"),

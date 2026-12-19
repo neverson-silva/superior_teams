@@ -573,6 +573,7 @@ impl Render for UserProfileDialog {
                     .items_center()
                     .justify_center()
                     .hover(|style| style.bg(rgb(t.surface2)))
+                    .cursor_pointer()
                     .child(fluent_icon(
                         "DismissRegular",
                         if t.variant == crate::ui::theme::ThemeVariant::HighContrast {

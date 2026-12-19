@@ -18,6 +18,9 @@ impl SettingsApplicationService {
     ) -> AppearanceSettings {
         let mut next = current.clone();
         match change {
+            AppearanceSettingsChange::IncomingCallGlass(enabled) => {
+                next.incoming_call_glass = enabled
+            }
             AppearanceSettingsChange::Theme(theme) => next.theme = theme,
             AppearanceSettingsChange::AlwaysDarkMeetings(enabled) => {
                 next.always_dark_meetings = enabled;

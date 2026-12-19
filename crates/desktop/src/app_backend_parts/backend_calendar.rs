@@ -54,6 +54,270 @@ mod meeting_roster_avatar_tests {
     }
 }
 
+async fn publish_meeting_presence_snapshot(
+    snapshot: crate::infrastructure::local::database::CachedPresence,
+    message_engine: Arc<tokio::sync::Mutex<Option<MessageEngine<StartupData>>>>,
+    dispatcher: backend_model::UiDispatcher,
+    call_generation: Arc<AtomicU64>,
+    expected_call_generation: u64,
+    startup_generation: Arc<AtomicU64>,
+    expected_startup_generation: u64,
+) {
+    if call_generation.load(Ordering::Acquire) != expected_call_generation
+        || startup_generation.load(Ordering::Acquire) != expected_startup_generation
+    {
+        return;
+    }
+    let availability = snapshot.availability.clone();
+    let activity = snapshot.activity.clone();
+    let out_of_office = snapshot.out_of_office;
+    let updates = crate::startup_data::presence_updates_json(std::slice::from_ref(&snapshot));
+    let ui_call_generation = call_generation.clone();
+    let ui_startup_generation = startup_generation.clone();
+    let _ = dispatcher.queue(move |mut object| {
+        if ui_call_generation.load(Ordering::Acquire) == expected_call_generation
+            && ui_startup_generation.load(Ordering::Acquire) == expected_startup_generation
+        {
+            object.as_mut().queue_chat_presence_updates(updates);
+            let mut current: serde_json::Value =
+                serde_json::from_str(object.account_presence_json())
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(map) = current.as_object_mut() {
+                map.insert(
+                    "availability".into(),
+                    serde_json::Value::String(availability),
+                );
+                if let Some(act) = activity {
+                    map.insert("activity".into(), serde_json::Value::String(act));
+                }
+                map.insert("outOfOffice".into(), serde_json::Value::Bool(out_of_office));
+            }
+            object
+                .as_mut()
+                .set_account_presence_json(current.to_string());
+        }
+    });
+    if let Some(engine) = message_engine.lock().await.clone()
+        && call_generation.load(Ordering::Acquire) == expected_call_generation
+        && startup_generation.load(Ordering::Acquire) == expected_startup_generation
+        && let Err(error) = engine.save_interactive_presence(vec![snapshot]).await
+    {
+        eprintln!(
+            "[teams-presence] call status cache write failed: {}",
+            error.code
+        );
+    }
+}
+
+async fn manage_meeting_presence(
+    auth: AuthService,
+    user_id: String,
+    mut call_state: tokio::sync::watch::Receiver<String>,
+    message_engine: Arc<tokio::sync::Mutex<Option<MessageEngine<StartupData>>>>,
+    dispatcher: backend_model::UiDispatcher,
+    call_generation: Arc<AtomicU64>,
+    expected_call_generation: u64,
+    startup_generation: Arc<AtomicU64>,
+    expected_startup_generation: u64,
+    operation: String,
+    appear_offline: bool,
+) {
+    if appear_offline {
+        return;
+    }
+    let mut presence_active = false;
+    let mut renew_at = tokio::time::Instant::now() + std::time::Duration::from_secs(3 * 60 * 60);
+    let mut retry_at = tokio::time::Instant::now();
+    loop {
+        if call_generation.load(Ordering::Acquire) != expected_call_generation {
+            break;
+        }
+        let state = call_state.borrow_and_update().clone();
+        if matches!(state.as_str(), "ended" | "failed" | "idle") {
+            break;
+        }
+        if state == "connected" && !presence_active {
+            let set_result =
+                match crate::infrastructure::remote::teams_presence::set_call_endpoint_presence(
+                    &auth, "Busy", "InACall",
+                )
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        crate::infrastructure::remote::graph_presence_write::set_call_presence(
+                            &auth, &user_id,
+                        )
+                        .await
+                    }
+                };
+            match set_result {
+                Ok(()) => {
+                    presence_active = true;
+                    renew_at =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(3 * 60 * 60);
+                    crate::startup_trace::meeting_event(
+                        "meeting_presence",
+                        expected_call_generation,
+                        &operation,
+                        "phase=set outcome=ok state=busy_in_a_call",
+                    );
+                    let optimistic = crate::infrastructure::local::database::CachedPresence {
+                        user_id: user_id.clone(),
+                        availability: "Busy".to_owned(),
+                        activity: Some("InACall".to_owned()),
+                        out_of_office: false,
+                        observed_at: chrono::Utc::now().timestamp_millis().max(0) as u64,
+                        last_seen_at: None,
+                    };
+                    publish_meeting_presence_snapshot(
+                        optimistic,
+                        message_engine.clone(),
+                        dispatcher.clone(),
+                        call_generation.clone(),
+                        expected_call_generation,
+                        startup_generation.clone(),
+                        expected_startup_generation,
+                    )
+                    .await;
+                    if let Ok(snapshots) = crate::infrastructure::remote::teams_presence::lookup(
+                        &auth,
+                        std::slice::from_ref(&user_id),
+                    )
+                    .await
+                        && let Some(snapshot) = snapshots.into_iter().next()
+                    {
+                        publish_meeting_presence_snapshot(
+                            snapshot,
+                            message_engine.clone(),
+                            dispatcher.clone(),
+                            call_generation.clone(),
+                            expected_call_generation,
+                            startup_generation.clone(),
+                            expected_startup_generation,
+                        )
+                        .await;
+                    }
+                }
+                Err(error) => {
+                    retry_at = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                    crate::startup_trace::meeting_event(
+                        "meeting_presence",
+                        expected_call_generation,
+                        &operation,
+                        &format!(
+                            "phase=set outcome=error error_hash={}",
+                            crate::startup_trace::short_hash(&error)
+                        ),
+                    );
+                    eprintln!("[teams-presence] call status update failed: {error}");
+                }
+            }
+        }
+
+        if presence_active {
+            tokio::select! {
+                changed = call_state.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(renew_at) => {
+                    if call_generation.load(Ordering::Acquire) != expected_call_generation {
+                        break;
+                    }
+                    renew_at = tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(3 * 60 * 60);
+                    let renew_result = match crate::infrastructure::remote::teams_presence::set_call_endpoint_presence(
+                        &auth,
+                        "Busy",
+                        "InACall",
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            crate::infrastructure::remote::graph_presence_write::set_call_presence(
+                                &auth, &user_id,
+                            )
+                            .await
+                        }
+                    };
+                    if let Err(error) = renew_result {
+                        eprintln!("[teams-presence] call status renewal failed: {error}");
+                    }
+                }
+            }
+        } else if state == "connected" {
+            tokio::select! {
+                changed = call_state.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(retry_at) => {}
+            }
+        } else if call_state.changed().await.is_err() {
+            break;
+        }
+    }
+
+    if call_generation.load(Ordering::Acquire) != expected_call_generation {
+        return;
+    }
+    if presence_active {
+        let reset_result =
+            match crate::infrastructure::remote::teams_presence::set_call_endpoint_presence(
+                &auth,
+                "Available",
+                "Available",
+            )
+            .await
+            {
+                Ok(()) => Ok(true),
+                Err(_) => {
+                    crate::infrastructure::remote::graph_presence_write::clear_call_presence(
+                        &auth, &user_id,
+                    )
+                    .await
+                }
+            };
+        match reset_result {
+            Ok(true) => {
+                let refreshed = match crate::infrastructure::remote::teams_presence::lookup(
+                    &auth,
+                    std::slice::from_ref(&user_id),
+                )
+                .await
+                {
+                    Ok(snapshots) if !snapshots.is_empty() => snapshots.into_iter().next(),
+                    _ => {
+                        crate::infrastructure::remote::teams_presence::graph_current_user_presence(
+                            &auth, &user_id,
+                        )
+                        .await
+                        .ok()
+                    }
+                };
+                if let Some(snapshot) = refreshed {
+                    publish_meeting_presence_snapshot(
+                        snapshot,
+                        message_engine,
+                        dispatcher,
+                        call_generation,
+                        expected_call_generation,
+                        startup_generation,
+                        expected_startup_generation,
+                    )
+                    .await;
+                }
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("[teams-presence] call status reset failed: {error}"),
+        }
+    }
+}
+
 pub(super) fn load_calendar_range(
     mut this: Pin<&mut backend_model::AppBackend>,
     starts_at: String,
@@ -201,7 +465,19 @@ pub(super) fn load_calendar_range(
                         .save_calendar_range(starts_at, ends_at, range.clone())
                         .await
                     {
-                        eprintln!("[calendar-cache] persist-failed code={}", error.code);
+                        tracing::warn!(
+                            target: "superior_teams::calendar",
+                            event = "calendar_cache_persist_failed",
+                            code = %error.code,
+                            detail = %error.message,
+                            "[calendar-cache] persist-failed code={} detail={}",
+                            error.code,
+                            error.message,
+                        );
+                        eprintln!(
+                            "[calendar-cache] persist-failed code={} detail={}",
+                            error.code, error.message
+                        );
                     }
                     Ok(Some(calendar_events_ui_json(&range, zone)))
                 }
@@ -362,6 +638,8 @@ pub(super) fn load_meeting_prejoin_roster(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let cached_identity =
+        crate::application::meeting_call::identity_from_profile_json(this.profile_json());
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
         return;
@@ -375,6 +653,7 @@ pub(super) fn load_meeting_prejoin_roster(
             auth,
             authz_cache,
             realtime_hub,
+            cached_identity,
             expected,
             &operation,
             &join_url,
@@ -820,12 +1099,29 @@ pub(super) fn join_meeting(
     this.as_mut().set_meeting_call_camera_enabled(false);
     this.as_mut()
         .set_meeting_call_roster_json(String::from("{\"participants\":{}}"));
+    this.as_mut().set_meeting_call_media_status_json(String::from(
+        "{\"recording\":false,\"transcribing\":false,\"recordingAudioOnly\":false,\"recordingPending\":false,\"recordingError\":null,\"consentRequired\":false,\"captionsEnabled\":false,\"captionsStarting\":false,\"captionsError\":null,\"captions\":[]}",
+    ));
     this.as_mut().set_meeting_call_screen_share_active(false);
     this.as_mut().set_meeting_call_video_frame(None);
     this.as_mut().set_meeting_call_busy(true);
 
+    let incoming_registry = this.rust().active_incoming_ring.clone();
+    let incoming_call_id = meeting_data
+        .as_ref()
+        .and_then(|data| data.get("_incomingCallId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let auth = this.rust().auth.clone();
     let authz_cache = this.rust().authz_cache.clone();
+    let realtime_hub = this
+        .rust()
+        .realtime_hub
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let cached_identity =
+        crate::application::meeting_call::identity_from_profile_json(this.profile_json());
     let other_device_tracker = this.rust().other_device_call_tracker.clone();
     let startup_generation = this.rust().startup_generation.clone();
     let expected_startup = startup_generation.load(Ordering::Acquire);
@@ -887,11 +1183,40 @@ pub(super) fn join_meeting(
                 .map(str::to_owned)
         })
         .unwrap_or_default();
+    let appear_offline = serde_json::from_str::<serde_json::Value>(this.account_presence_json())
+        .ok()
+        .and_then(|presence| {
+            presence
+                .get("availability")
+                .and_then(serde_json::Value::as_str)
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "offline" | "appearoffline"
+                    )
+                })
+        })
+        .unwrap_or(false);
     let dispatcher_runtime = runtime.clone();
     let dispatcher_operation = operation.clone();
     runtime.spawn(async move {
         let (updates_tx, mut updates_rx) =
             crate::application::meeting_call::meeting_call_update_channel(64);
+        let (presence_state_tx, presence_state_rx) =
+            tokio::sync::watch::channel(String::from("starting"));
+        let presence_task = dispatcher_runtime.spawn(manage_meeting_presence(
+            auth.clone(),
+            current_user_id.clone(),
+            presence_state_rx,
+            avatar_message_engine.clone(),
+            ui_dispatcher.clone(),
+            generation.clone(),
+            expected,
+            startup_generation.clone(),
+            expected_startup,
+            operation.clone(),
+            appear_offline,
+        ));
         let update_generation = generation.clone();
         let update_thread = ui_dispatcher.clone();
         let mut video_frames = updates_rx.subscribe_video_frames();
@@ -928,28 +1253,71 @@ pub(super) fn join_meeting(
         let participant_frame_generation = generation.clone();
         let participant_frame_thread = ui_dispatcher.clone();
         let participant_frame_dispatcher = dispatcher_runtime.spawn(async move {
-            let mut cached_frames: HashMap<String, (usize, Arc<gpui::RenderImage>)> =
-                HashMap::new();
+            // Keep allocation identity alive without retaining the raw pixels.
+            // A naked address can be reused for another frame after conversion.
+            let mut cached_frames: HashMap<
+                String,
+                (std::sync::Weak<crate::application::meeting_call::MeetingVideoFrame>, Arc<gpui::RenderImage>),
+            > = HashMap::new();
+            #[cfg(feature = "dev-profiling")]
+            let trace_video_latency = crate::startup_trace::meeting_enabled();
+            #[cfg(feature = "dev-profiling")]
+            let mut publish_to_conversion_samples =
+                crate::application::meeting_call::VideoLatencySamples::default();
+            #[cfg(feature = "dev-profiling")]
+            let mut conversion_samples =
+                crate::application::meeting_call::VideoLatencySamples::default();
+            #[cfg(feature = "dev-profiling")]
+            let mut ui_apply_samples =
+                crate::application::meeting_call::VideoLatencySamples::default();
+            #[cfg(feature = "dev-profiling")]
+            let mut latency_window_started_at = std::time::Instant::now();
+            #[cfg(feature = "dev-profiling")]
+            let mut converted_frames = 0_u64;
             while participant_video_frames.changed().await.is_ok() {
                 let frames = participant_video_frames.borrow_and_update().clone();
                 let mut rendered = HashMap::with_capacity(frames.len());
                 let mut next_cache = HashMap::with_capacity(frames.len());
                 for (participant_id, frame) in frames {
-                    let frame_identity = Arc::as_ptr(&frame) as usize;
+                    let frame_identity = Arc::downgrade(&frame);
+                    #[cfg(feature = "dev-profiling")]
+                    let frame_published_at = frame.received_at;
                     let image = cached_frames
                         .get(&participant_id)
-                        .filter(|(cached_identity, _)| *cached_identity == frame_identity)
+                        .filter(|(cached_identity, _)| cached_identity.ptr_eq(&frame_identity))
                         .map(|(_, image)| image.clone());
                     let image = match image {
                         Some(image) => Some(image),
-                        None => tokio::task::spawn_blocking(move || {
-                            crate::ui::app::meeting_video_to_render_image(frame)
-                        })
-                        .await
-                        .ok()
-                        .flatten(),
+                        None => {
+                            #[cfg(feature = "dev-profiling")]
+                            if trace_video_latency {
+                                publish_to_conversion_samples
+                                    .record(frame_published_at.elapsed());
+                            }
+                            #[cfg(feature = "dev-profiling")]
+                            let conversion_started_at = std::time::Instant::now();
+                            let image = tokio::task::spawn_blocking(move || {
+                                crate::ui::app::meeting_video_to_render_image(frame)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            #[cfg(feature = "dev-profiling")]
+                            if trace_video_latency {
+                                conversion_samples.record(conversion_started_at.elapsed());
+                            }
+                            #[cfg(feature = "dev-profiling")]
+                            {
+                                converted_frames = converted_frames.saturating_add(1);
+                            }
+                            image
+                        }
                     };
                     if let Some(image) = image {
+                        #[cfg(feature = "dev-profiling")]
+                        crate::dev_profiling::video_image_converted(
+                            expected, &participant_id, image.id.0, frame_published_at,
+                        );
                         rendered.insert(participant_id.clone(), image.clone());
                         next_cache.insert(participant_id, (frame_identity, image));
                     }
@@ -957,6 +1325,8 @@ pub(super) fn join_meeting(
                 cached_frames = next_cache;
                 let generation = participant_frame_generation.clone();
                 let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
+                #[cfg(feature = "dev-profiling")]
+                let ui_apply_started_at = std::time::Instant::now();
                 let _ = participant_frame_thread.queue(move |mut object| {
                     if generation.load(Ordering::Acquire) == expected {
                         object
@@ -966,6 +1336,25 @@ pub(super) fn join_meeting(
                     let _ = applied_tx.send(());
                 });
                 let _ = applied_rx.await;
+                #[cfg(feature = "dev-profiling")]
+                if trace_video_latency {
+                    ui_apply_samples.record(ui_apply_started_at.elapsed());
+                    if latency_window_started_at.elapsed() >= std::time::Duration::from_secs(5) {
+                        crate::startup_trace::meeting_event(
+                            "meeting_video_ui_window",
+                            expected,
+                            "participant-video",
+                            &format!(
+                                "converted_frames={converted_frames} publish_to_conversion=[{}] conversion=[{}] ui_queue_apply=[{}]",
+                                publish_to_conversion_samples.summary(),
+                                conversion_samples.summary(),
+                                ui_apply_samples.summary(),
+                            ),
+                        );
+                        converted_frames = 0;
+                        latency_window_started_at = std::time::Instant::now();
+                    }
+                }
             }
         });
         let avatar_startup_data = avatar_startup_data.clone();
@@ -975,9 +1364,15 @@ pub(super) fn join_meeting(
         let avatar_update_thread = update_thread.clone();
         let avatar_runtime = dispatcher_runtime.clone();
         let current_user_id = current_user_id.clone();
+        let dispatcher_presence_state_tx = presence_state_tx.clone();
         let requested_avatar_ids = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
         let dispatcher = dispatcher_runtime.spawn(async move {
             while let Some(update) = updates_rx.recv().await {
+                if update.kind == "state"
+                    && let Some(state) = update.data.get("value").and_then(serde_json::Value::as_str)
+                {
+                    dispatcher_presence_state_tx.send_replace(state.to_owned());
+                }
                 // Only updates consumed by AppBackend need to cross onto the
                 // GPUI thread. RTC packet telemetry and track notifications
                 // have no UI consumer; queueing a no-op entity update for each
@@ -1138,8 +1533,14 @@ pub(super) fn join_meeting(
                                     object.as_mut().set_meeting_call_camera_enabled(false);
                                     object.as_mut().set_meeting_call_video_frame(None);
                                     object.as_mut().set_meeting_call_reactions_json("[]".into());
+                                    object.as_mut().set_meeting_call_media_status_json(String::from(
+                                        "{\"recording\":false,\"transcribing\":false,\"recordingAudioOnly\":false,\"recordingPending\":false,\"recordingError\":null,\"consentRequired\":false,\"captionsEnabled\":false,\"captionsStarting\":false,\"captionsError\":null,\"captions\":[]}",
+                                    ));
                                 } else if state == "starting" {
                                     object.as_mut().set_meeting_call_reactions_json("[]".into());
+                                    object.as_mut().set_meeting_call_media_status_json(String::from(
+                                        "{\"recording\":false,\"transcribing\":false,\"recordingAudioOnly\":false,\"recordingPending\":false,\"recordingError\":null,\"consentRequired\":false,\"captionsEnabled\":false,\"captionsStarting\":false,\"captionsError\":null,\"captions\":[]}",
+                                    ));
                                 }
                             }
                             "roster" => {
@@ -1168,6 +1569,12 @@ pub(super) fn join_meeting(
                             }
                             "network" => {
                                 object.as_mut().set_meeting_call_network_json(String::from(
+                                    serde_json::to_string(&update.data)
+                                        .unwrap_or_else(|_| "{}".into()),
+                                ))
+                            }
+                            "mediaStatus" => {
+                                object.as_mut().set_meeting_call_media_status_json(String::from(
                                     serde_json::to_string(&update.data)
                                         .unwrap_or_else(|_| "{}".into()),
                                 ))
@@ -1213,22 +1620,31 @@ pub(super) fn join_meeting(
         });
 
         let setup_started = std::time::Instant::now();
-        let joined = MeetingCall::join_traced(
-            auth,
-            authz_cache,
-            expected,
-            &operation,
-            &join_url,
-            meeting_data,
-            &audio_mode,
-            camera_enabled,
-            camera_device_id,
-            microphone_enabled,
-            microphone_device_id,
-            speaker_device_id,
-            transfer_other_devices,
-        )
-        .await;
+        let incoming = if let Some(call_id) = incoming_call_id {
+            super::backend_incoming::claim_for_answer(&incoming_registry,&call_id,&ui_dispatcher,&startup_generation,expected_startup).await.map(Some)
+        } else { Ok(None) };
+        let joined = match incoming {
+            Ok(incoming) => MeetingCall::join_traced(
+                auth,
+                authz_cache,
+                realtime_hub,
+                cached_identity,
+                expected,
+                &operation,
+                &join_url,
+                meeting_data,
+                &audio_mode,
+                camera_enabled,
+                camera_device_id,
+                microphone_enabled,
+                microphone_device_id,
+                speaker_device_id,
+                transfer_other_devices,
+                incoming,
+            )
+            .await,
+            Err(error) => Err(error),
+        };
         let result = match joined {
             Ok(call) => {
                 crate::startup_trace::meeting_event(
@@ -1280,6 +1696,11 @@ pub(super) fn join_meeting(
                 Err(error)
             }
         };
+        presence_state_tx.send_replace(if result.is_ok() {
+            String::from("ended")
+        } else {
+            String::from("failed")
+        });
         let _ = dispatcher.await;
         let _ = frame_dispatcher.await;
         let _ = participant_frame_dispatcher.await;
@@ -1345,10 +1766,99 @@ pub(super) fn join_meeting(
                 }
             }
         });
+        drop(presence_task);
     });
 }
 
-pub(super) fn leave_meeting(mut this: Pin<&mut backend_model::AppBackend>) {
+pub(super) fn leave_meeting(this: Pin<&mut backend_model::AppBackend>) {
+    teardown_meeting(this, MeetingCallCommand::Leave);
+}
+
+pub(super) fn end_meeting_for_all(mut this: Pin<&mut backend_model::AppBackend>) {
+    if this.meeting_call_state() == "leaving" {
+        return;
+    }
+    let commands = this.rust().meeting_call_commands.clone();
+    let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
+    let Some(command) = command else {
+        this.as_mut().set_meeting_call_busy(false);
+        this.as_mut().set_meeting_call_state(String::from("ended"));
+        return;
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if command
+        .send(MeetingCallCommand::EndForAll(reply_tx))
+        .is_err()
+    {
+        this.as_mut().set_meeting_call_busy(false);
+        this.as_mut().set_meeting_call_state(String::from("ended"));
+        return;
+    }
+    let dispatcher = this.ui_dispatcher();
+    let tracker = this.rust().other_device_call_tracker.clone();
+    let start_gen = this.rust().startup_generation.clone();
+    let expected = start_gen.load(Ordering::Acquire);
+    let camera_gen = this.rust().meeting_call_camera_access_generation.clone();
+    let mic_gen = this
+        .rust()
+        .meeting_call_microphone_access_generation
+        .clone();
+    let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        return;
+    };
+    runtime.spawn(async move {
+        match reply_rx.await {
+            Ok(Ok(())) => {
+                camera_gen.fetch_add(1, Ordering::AcqRel);
+                mic_gen.fetch_add(1, Ordering::AcqRel);
+                let ui_start_gen = start_gen.clone();
+                let _ = dispatcher.queue(move |mut object| {
+                    if ui_start_gen.load(Ordering::Acquire) != expected {
+                        return;
+                    }
+                    object
+                        .as_mut()
+                        .set_meeting_call_state(String::from("leaving"));
+                });
+                let mut guard = tracker.lock().await;
+                if guard.set_local_active(None, None) {
+                    let next = guard.current_banner_call();
+                    drop(guard);
+                    super::publish_other_device_banner_snapshot(
+                        next,
+                        &dispatcher,
+                        &start_gen,
+                        expected,
+                    );
+                }
+            }
+            Ok(Err(error)) => {
+                let issue = error.message;
+                let _ = dispatcher.queue(move |mut object| {
+                    if start_gen.load(Ordering::Acquire) != expected {
+                        return;
+                    }
+                    object.as_mut().set_meeting_issue(issue);
+                });
+            }
+            Err(_) => {
+                let _ = dispatcher.queue(move |mut object| {
+                    if start_gen.load(Ordering::Acquire) != expected {
+                        return;
+                    }
+                    object.as_mut().set_meeting_issue(String::from(
+                        "Não foi possível encerrar a reunião para todos.",
+                    ));
+                });
+            }
+        }
+    });
+}
+
+fn teardown_meeting(
+    mut this: Pin<&mut backend_model::AppBackend>,
+    command_kind: MeetingCallCommand,
+) {
     // A second Leave (for example, the window-close event arriving after the
     // toolbar action) must not enqueue another teardown or invalidate pending
     // local media permission work while the first teardown is in flight.
@@ -1362,12 +1872,11 @@ pub(super) fn leave_meeting(mut this: Pin<&mut backend_model::AppBackend>) {
         .meeting_call_microphone_access_generation
         .fetch_add(1, Ordering::AcqRel);
     let commands = this.rust().meeting_call_commands.clone();
-    // Keep the sender registered until the call worker has finished closing
-    // media and signaling. The UI uses this slot as the teardown-in-progress
-    // marker before it removes the live meeting window.
+    // Keep the sender registered until the call worker finishes closing media
+    // and signaling so an unconfirmed leave can still be retried.
     let command = commands.lock().ok().and_then(|slot| slot.as_ref().cloned());
     if let Some(command) = command {
-        let _ = command.send(MeetingCallCommand::Leave);
+        let _ = command.send(command_kind);
         this.as_mut()
             .set_meeting_call_state(String::from("leaving"));
     } else {
@@ -1924,6 +2433,9 @@ pub(super) fn set_meeting_video_background(
         }
         "blur" => {
             let _ = effects.video().set_background_blur(BlurIntensity::High);
+        }
+        "blur_portrait" => {
+            let _ = effects.video().set_background_blur(BlurIntensity::Medium);
         }
         "custom" => {
             // Custom file selection is applied via `set_meeting_custom_background_path`.

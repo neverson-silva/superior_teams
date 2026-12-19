@@ -331,7 +331,21 @@ pub(super) fn load_chat_pins(this: Pin<&mut backend_model::AppBackend>, chat_id:
                     }
                 });
             }
-            Err(error) => eprintln!("[chat-pins] refresh failed code={}", error.code),
+            Err(error) => {
+                tracing::warn!(
+                    target: "superior_teams::chat_pins",
+                    event = "refresh_failed",
+                    code = %error.code,
+                    detail = %error.message,
+                    "[chat-pins] refresh failed code={} detail={}",
+                    error.code,
+                    error.message,
+                );
+                eprintln!(
+                    "[chat-pins] refresh failed code={} detail={}",
+                    error.code, error.message
+                );
+            }
         }
     });
 }
@@ -1590,6 +1604,8 @@ pub(super) fn set_chat_muted(
             .set_message_issue(String::from(crate::errors::ui_issue_json("chat_list_busy")));
         return;
     };
+    let optimistic_patch = serde_json::json!([{ "chatId": chat_id, "muted": muted }]).to_string();
+    this.as_mut().set_chat_sync_updates_json(optimistic_patch);
     runtime.spawn(async move {
         let result = async {
             let engine = engine_slot.lock().await.clone().ok_or_else(|| {
@@ -1598,56 +1614,31 @@ pub(super) fn set_chat_muted(
                     "A lista de conversas ainda não está pronta.",
                 )
             })?;
-            let previous_chat = engine.cached_chat(chat_id.clone()).await?;
-            let mutation = engine.set_chat_muted(chat_id.clone(), muted).await;
-            let chat = if mutation.is_err() {
-                previous_chat
-            } else {
-                engine.cached_chat(chat_id).await?
-            };
+            engine.set_chat_muted(chat_id.clone(), muted).await?;
             let unread_count = engine.unread_non_muted_chat_count().await.ok();
-            Ok::<_, AppError>((chat, unread_count, mutation))
+            Ok::<_, AppError>(unread_count)
         }
         .await;
         if let Err(error) = &result {
-            eprintln!("[chat-mute] preference persistence failed: {error}");
-        } else if let Ok((_, _, Err(error))) = &result {
             eprintln!("[chat-mute] remote preference update failed: {error}");
         }
+        let revert_patch = serde_json::json!([{ "chatId": chat_id, "muted": !muted }]).to_string();
         let _ = ui_dispatcher.queue(move |mut object| {
             if startup_generation.load(Ordering::Acquire) != expected_generation {
                 return;
             }
             match result {
-                Ok((chat, unread_count, mutation)) => {
-                    if let Some(conversation) = chat {
-                        if let Some(updated) = super::replace_conversation_json(
-                            object.conversations_json(),
-                            &conversation,
-                        ) {
-                            object
-                                .as_mut()
-                                .set_conversations_json(String::from(updated));
-                        }
-                    }
+                Ok(unread_count) => {
                     if let Some(count) = unread_count {
                         object.as_mut().set_chat_unread_count(count);
                     }
-                    match mutation {
-                        Ok(()) => {
-                            let storage_issue = crate::errors::ui_issue_json("local_store");
-                            if object.message_issue() == &storage_issue {
-                                object.as_mut().set_message_issue(String::from(""));
-                            }
-                        }
-                        Err(error) => {
-                            object
-                                .as_mut()
-                                .set_message_issue(String::from(error.ui_issue_json()));
-                        }
+                    let storage_issue = crate::errors::ui_issue_json("local_store");
+                    if object.message_issue() == &storage_issue {
+                        object.as_mut().set_message_issue(String::from(""));
                     }
                 }
                 Err(error) => {
+                    object.as_mut().set_chat_sync_updates_json(revert_patch);
                     object
                         .as_mut()
                         .set_message_issue(String::from(error.ui_issue_json()));

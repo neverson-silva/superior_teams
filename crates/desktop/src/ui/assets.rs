@@ -242,7 +242,14 @@ pub(super) fn tinted_fluent_icon(name: &'static str, color: u32, size: f32) -> A
         "CalendarMonthRegular" => "CalendarMonthRegular-muted.svg",
         "PeopleRegular" => "PeopleRegular-muted.svg",
         "Important16Filled" => "Important16Filled-muted.svg",
-        _ => unreachable!("tinted icon must have a bundled Fluent asset"),
+        other => {
+            let candidate = format!("{other}-muted.svg");
+            fluent_asset_names()
+                .iter()
+                .find(|asset| asset.as_str() == candidate.as_str())
+                .map(String::as_str)
+                .unwrap_or("InfoRegular-muted.svg")
+        }
     };
     vector_icon(
         &format!("fluent/{}", canonical_fluent_file(file)),

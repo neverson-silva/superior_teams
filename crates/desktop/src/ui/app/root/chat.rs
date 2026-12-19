@@ -123,6 +123,71 @@ impl AppRoot {
             ChatAction::JoinMeeting { title } => {
                 self.begin_instant_meeting(title, cx);
             }
+            ChatAction::JoinMeetingInput { value, passcode } => {
+                match crate::application::meeting_join::parse_meeting_invitation_input(
+                    &value, &passcode,
+                ) {
+                    Ok(invitation) => {
+                        let title = tr(self.locale, "calls.joinMeetingTitle", "Entrar na reunião")
+                            .to_string();
+                        self.open_prejoin_for_realtime_meeting(
+                            title,
+                            invitation.join_url,
+                            self.meeting_camera_enabled,
+                            cx,
+                        );
+                        self.meeting_data_json = invitation.meeting_data_json;
+                        self.service_notice = None;
+                    }
+                    Err(_) => {
+                        self.service_notice = Some(
+                            tr(
+                                self.locale,
+                                "calls.meetingInputInvalid",
+                                "Informe um link de reunião do Teams ou um ID válido.",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                    }
+                }
+            }
+            ChatAction::LoadCallHistory => {
+                Pin::new(&mut self.backend).load_call_history();
+                self.request_calendar_range(0, cx);
+            }
+            ChatAction::CallBack { peer_id } => {
+                let chat_id = self
+                    .chat_catalog
+                    .models()
+                    .iter()
+                    .find(|conversation| {
+                        !conversation.group
+                            && !conversation.meeting
+                            && !conversation.is_team_channel
+                            && crate::domain::message::same_user(&conversation.profile_id, &peer_id)
+                    })
+                    .map(|conversation| conversation.chat_id.clone());
+                if let Some(chat_id) = chat_id {
+                    self.handle_chat(
+                        ChatAction::StartCall {
+                            chat_id,
+                            video: false,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.service_notice = Some(
+                        tr(
+                            self.locale,
+                            "calls.callbackUnavailable",
+                            "Não foi encontrada uma conversa com este contato para retornar a chamada.",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                }
+            }
             ChatAction::JoinLiveMeeting {
                 thread_id,
                 title,
@@ -165,12 +230,31 @@ impl AppRoot {
                 chat_id,
                 client_message_id,
                 body,
+                custom_emojis,
                 mentions,
                 important,
                 attachments,
                 quote,
+                format_markdown,
+                snippets,
             } => {
                 let locale = self.locale;
+                if !attachments.is_empty() && !custom_emojis.is_empty() {
+                    self.chat.update(cx, |view, cx| {
+                        view.set_message_issue(
+                            Some(
+                                tr(
+                                    locale,
+                                    "message-composer.customEmojiWithAttachment",
+                                    "Envie os emojis personalizados da organização sem anexos nesta mensagem.",
+                                )
+                                .to_string(),
+                            ),
+                            cx,
+                        );
+                    });
+                    return;
+                }
                 if !attachments.is_empty() && !mentions.is_empty() {
                     self.chat.update(cx, |view, cx| {
                         view.set_message_issue(
@@ -257,6 +341,14 @@ impl AppRoot {
                         file_blocks.push(crate::domain::message_content::OutgoingBlock::Text {
                             text: body,
                             mentions: Vec::new(),
+                            custom_emojis: Vec::new(),
+                            format_markdown,
+                        });
+                    }
+                    for snippet in &snippets {
+                        file_blocks.push(crate::domain::message_content::OutgoingBlock::Code {
+                            language: snippet.language.clone(),
+                            code: snippet.code.clone(),
                         });
                     }
                     for attachment in attachments {
@@ -332,9 +424,13 @@ impl AppRoot {
                         client_message_id,
                         progress,
                     );
-                } else if let Some(quote) = quote_block {
-                    let mut blocks = vec![quote];
-                    if !body.is_empty() || !mentions.is_empty() {
+                } else if quote_block.is_some()
+                    || !custom_emojis.is_empty()
+                    || format_markdown
+                    || !snippets.is_empty()
+                {
+                    let mut blocks = quote_block.into_iter().collect::<Vec<_>>();
+                    if !body.is_empty() || !mentions.is_empty() || !custom_emojis.is_empty() {
                         blocks.push(crate::domain::message_content::OutgoingBlock::Text {
                             text: body,
                             mentions: mentions
@@ -345,6 +441,26 @@ impl AppRoot {
                                     user_id: mention.user_id,
                                 })
                                 .collect(),
+                            custom_emojis: custom_emojis
+                                .into_iter()
+                                .map(|emoji| {
+                                    use base64::Engine as _;
+                                    crate::domain::message_content::OutgoingCustomEmoji {
+                                        id: emoji.id,
+                                        display_name: emoji.display_name,
+                                        content_type: emoji.content_type,
+                                        content_base64: base64::engine::general_purpose::STANDARD
+                                            .encode(emoji.content_bytes),
+                                    }
+                                })
+                                .collect(),
+                            format_markdown,
+                        });
+                    }
+                    for snippet in snippets {
+                        blocks.push(crate::domain::message_content::OutgoingBlock::Code {
+                            language: snippet.language,
+                            code: snippet.code,
                         });
                     }
                     let blocks_json =
@@ -507,22 +623,23 @@ impl AppRoot {
                 })
                 .detach();
             }
-            ChatAction::SearchComposerGifs {
+            ChatAction::SearchComposerMedia {
                 query,
                 language,
-                stickers,
+                kind,
                 revision,
             } => {
+                self.composer_media_search_tasks.remove(&kind);
                 let auth = self.backend.rust().auth.clone();
                 let chat = self.chat.downgrade();
                 let query_for_search = query.clone();
-                cx.spawn(async move |_, cx| {
+                let task = cx.spawn(async move |root, cx| {
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(220))
+                        .timer(std::time::Duration::from_millis(280))
                         .await;
                     let query_is_current = chat
                         .update(cx, |view, _| {
-                            view.composer_gif_search_is_current(&query, revision)
+                            view.composer_media_search_is_current(kind, &query, revision)
                         })
                         .unwrap_or(false);
                     if !query_is_current {
@@ -532,16 +649,52 @@ impl AppRoot {
                         .background_executor()
                         .spawn(async move {
                             crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .search_composer_gifs(&query_for_search, &language, stickers)
+                                .search_composer_media(&query_for_search, &language, kind)
+                                .await
+                                .map_err(|error| error.ui_issue_json())
+                        })
+                        .await;
+                    let _ = root.update(cx, |root, cx| {
+                        let current = root.chat.update(cx, |view, _| {
+                            view.composer_media_search_is_current(kind, &query, revision)
+                        });
+                        if current {
+                            root.chat.update(cx, |view, cx| {
+                                view.set_composer_media_search_result(
+                                    kind, &query, revision, result, cx,
+                                );
+                            });
+                            root.composer_media_search_tasks.remove(&kind);
+                        }
+                    });
+                });
+                self.composer_media_search_tasks.insert(kind, task);
+            }
+            ChatAction::LoadOrganizationCustomEmojis { revision } => {
+                let auth = self.backend.rust().auth.clone();
+                let chat = self.chat.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::infrastructure::remote::teams::StartupData::new(auth)
+                                .organization_custom_emojis()
                                 .await
                                 .map_err(|error| error.ui_issue_json())
                         })
                         .await;
                     let _ = chat.update(cx, |view, cx| {
-                        view.set_composer_gif_search_result(&query, revision, result, cx);
+                        view.set_composer_organization_custom_emojis(revision, result, cx);
                     });
                 })
                 .detach();
+            }
+            ChatAction::CancelComposerMediaSearch { kind } => {
+                if let Some(kind) = kind {
+                    self.composer_media_search_tasks.remove(&kind);
+                } else {
+                    self.composer_media_search_tasks.clear();
+                }
             }
             ChatAction::ChangeMessage {
                 chat_id,
@@ -1181,7 +1334,56 @@ impl AppRoot {
                 })
                 .detach();
             }
-            ChatAction::RememberReaction { reaction } => save_reaction_recent(&reaction),
+            ChatAction::RememberReaction { reaction } => {
+                let account_id = self.authenticated_account_id.clone();
+                if account_id.is_empty() {
+                    return;
+                }
+                let database = self.backend.rust().database.clone();
+                cx.spawn(async move |root, cx| {
+                    let database = database.lock().await.clone();
+                    let Some(database) = database else { return };
+                    let Ok(recent) = database
+                        .remember_rich_media_emoji(account_id.clone(), reaction)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = root.update(cx, |root, cx| {
+                        if root.authenticated_account_id == account_id {
+                            root.chat.update(cx, |view, cx| {
+                                view.set_recent_reactions(recent, cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+            ChatAction::RememberSticker { sticker_id } => {
+                let account_id = self.authenticated_account_id.clone();
+                if account_id.is_empty() {
+                    return;
+                }
+                let database = self.backend.rust().database.clone();
+                cx.spawn(async move |root, cx| {
+                    let database = database.lock().await.clone();
+                    let Some(database) = database else { return };
+                    let Ok(recent) = database
+                        .remember_rich_media_sticker(account_id.clone(), sticker_id)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = root.update(cx, |root, cx| {
+                        if root.authenticated_account_id == account_id {
+                            root.chat.update(cx, |view, cx| {
+                                view.set_recent_sticker_ids(recent, cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
             ChatAction::RemoveHistory { .. } => {}
         }
     }
@@ -1201,9 +1403,14 @@ impl AppRoot {
             view.set_selected_team_channel_ids(Some(&team_id), Some(&channel_id), cx);
         });
         Pin::new(&mut self.backend).load_channel_post_threads(
+            team_id.clone(),
+            channel_id.clone(),
+            channel_name,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        Pin::new(&mut self.backend).load_channel_tabs(
             team_id,
             channel_id,
-            channel_name,
             uuid::Uuid::new_v4().to_string(),
         );
     }
@@ -1527,10 +1734,23 @@ impl AppRoot {
     ) {
         let engine_slot = self.backend.rust().message_engine.clone();
         let locale = self.locale;
-        cx.spawn(async move |root, cx| {
-            let result = match engine_slot.lock().await.clone() {
-                Some(engine) => engine.sync_chat(chat_id.clone()).await,
+        let Some(runtime) = crate::app_backend::TOKIO_HANDLE.get().cloned() else {
+            return;
+        };
+        let chat_id_for_task = chat_id.clone();
+        let task = runtime.spawn(async move {
+            match engine_slot.lock().await.clone() {
+                Some(engine) => engine.sync_chat(chat_id_for_task).await,
                 None => Err(crate::errors::AppError::new(
+                    "chat_engine_unavailable",
+                    "A sessão de mensagens não está disponível.",
+                )),
+            }
+        });
+        cx.spawn(async move |root, cx| {
+            let result = match task.await {
+                Ok(result) => result,
+                Err(_) => Err(crate::errors::AppError::new(
                     "chat_engine_unavailable",
                     "A sessão de mensagens não está disponível.",
                 )),
@@ -1577,25 +1797,31 @@ impl AppRoot {
         let session = self.detached_chat_session_key();
         let locale = self.locale;
         let client_message_id = uuid::Uuid::new_v4().to_string();
-        cx.spawn(async move |root, cx| {
-            let result = match engine_slot.lock().await.clone() {
+        let Some(runtime) = crate::app_backend::TOKIO_HANDLE.get().cloned() else {
+            return;
+        };
+        let chat_id_for_task = chat_id.clone();
+        let task = runtime.spawn(async move {
+            match engine_slot.lock().await.clone() {
                 Some(engine) => {
                     let send = engine
                         .send_rich_message(
-                            chat_id.clone(),
+                            chat_id_for_task.clone(),
                             vec![crate::domain::message_content::OutgoingBlock::Text {
                                 text: message.body,
                                 mentions: Vec::new(),
+                                custom_emojis: Vec::new(),
+                                format_markdown: true,
                             }],
                             client_message_id,
                             message.important,
                         )
                         .await;
                     match send {
-                        Ok(_) => match engine.sync_chat(chat_id.clone()).await {
+                        Ok(_) => match engine.sync_chat(chat_id_for_task.clone()).await {
                             Ok(page) => {
                                 let update = engine
-                                    .cached_chat(chat_id.clone())
+                                    .cached_chat(chat_id_for_task)
                                     .await
                                     .ok()
                                     .flatten()
@@ -1610,6 +1836,15 @@ impl AppRoot {
                     }
                 }
                 None => Err(crate::errors::AppError::new(
+                    "chat_engine_unavailable",
+                    "A sessão de mensagens não está disponível.",
+                )),
+            }
+        });
+        cx.spawn(async move |root, cx| {
+            let result = match task.await {
+                Ok(result) => result,
+                Err(_) => Err(crate::errors::AppError::new(
                     "chat_engine_unavailable",
                     "A sessão de mensagens não está disponível.",
                 )),

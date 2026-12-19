@@ -263,6 +263,37 @@ impl TeamTextArea {
         self
     }
 
+    pub(crate) fn set_code_language(
+        &mut self,
+        language: String,
+        outgoing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.text.clone();
+        let task = cx.spawn(async move |view, cx| {
+            let spans = cx
+                .background_executor()
+                .spawn(async move { crate::syntax_highlighting::spans(&text, &language) })
+                .await;
+            let _ = view.update(cx, |field, cx| {
+                if let Some(code) = &mut field.code {
+                    code.spans = spans;
+                    cx.notify();
+                }
+            });
+        });
+        let existing_spans = self
+            .code
+            .as_ref()
+            .map(|code| code.spans.clone())
+            .unwrap_or_default();
+        self.code = Some(CodeFormatting {
+            outgoing,
+            spans: existing_spans,
+            _task: task,
+        });
+    }
+
     pub fn with_text_metrics(mut self, font_size: f32, line_height: f32) -> Self {
         self.font_size = font_size.max(1.);
         self.line_height = line_height.max(self.font_size);

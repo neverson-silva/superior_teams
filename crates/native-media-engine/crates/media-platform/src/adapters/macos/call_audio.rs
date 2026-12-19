@@ -5,7 +5,7 @@ use superiorteams_media_application::ports::{
     audio::{AudioPlaybackPort, MicrophoneCapturePort},
     call_audio::{
         CallAudioError, CallAudioPort, MAX_OPUS_CALL_BYTES, OPUS_CALL_FRAME_SAMPLES, OPUS_CLOCK_HZ,
-        VoiceCapture, VoicePacket, VoicePlayback, VoiceProcessingSettings,
+        VoiceCapture, VoicePacket, VoicePlayback,
     },
 };
 use superiorteams_media_core::{
@@ -13,9 +13,7 @@ use superiorteams_media_core::{
     processing::{AudioProcessor, AudioRenderReferenceSink},
 };
 
-use super::{
-    NativePlatformAdapters, core_audio_endpoint_id, noise_suppression::VoiceNoiseSuppressor,
-};
+use super::{NativePlatformAdapters, core_audio_endpoint_id};
 use crate::{
     MacAudioCapture, MacAudioCaptureConfig, MacAudioCaptureError, MacAudioPlayback,
     MacAudioPlaybackBufferUnavailable, MacAudioPlaybackConfig, MacAudioPlaybackSubmitError,
@@ -39,7 +37,6 @@ struct CoreAudioVoiceCapture {
     device: VoiceInput,
     encoder: OpusEncoder,
     converter: AudioFormatConverter,
-    noise_suppressor: VoiceNoiseSuppressor,
     pcm: Vec<f32>,
     position: usize,
     end: usize,
@@ -91,7 +88,6 @@ impl CallAudioPort for NativePlatformAdapters {
     fn open_voice_capture(
         &self,
         device_id: Option<&str>,
-        processing: VoiceProcessingSettings,
     ) -> Result<Box<dyn VoiceCapture>, CallAudioError> {
         let mut config = MacAudioCaptureConfig::default();
         if let Some(id) = device_id {
@@ -114,7 +110,6 @@ impl CallAudioPort for NativePlatformAdapters {
             device: VoiceInput::Microphone(device),
             encoder,
             converter,
-            noise_suppressor: VoiceNoiseSuppressor::new(processing),
             pcm: vec![0.0; converted_max + FRAME_SAMPLES],
             position: 0,
             end: 0,
@@ -149,10 +144,6 @@ impl CallAudioPort for NativePlatformAdapters {
             device: VoiceInput::System(device),
             encoder,
             converter,
-            noise_suppressor: VoiceNoiseSuppressor::new(VoiceProcessingSettings {
-                music_mode: true,
-                ..VoiceProcessingSettings::default()
-            }),
             pcm: vec![0.0; converted_max + FRAME_SAMPLES],
             position: 0,
             end: 0,
@@ -231,9 +222,6 @@ impl VoiceCapture for CoreAudioVoiceCapture {
             .map_err(backend)?;
             processor.process(&mut block).map_err(backend)?;
             self.pcm[self.position..frame_end].copy_from_slice(block.samples());
-        } else {
-            self.noise_suppressor
-                .process(&mut self.pcm[self.position..frame_end]);
         }
         let pcm = &self.pcm[self.position..frame_end];
         let rms = frame_rms(pcm);
@@ -251,11 +239,6 @@ impl VoiceCapture for CoreAudioVoiceCapture {
             microphone_rms,
             voice_detected,
         }))
-    }
-
-    fn set_processing(&mut self, settings: VoiceProcessingSettings) -> Result<(), CallAudioError> {
-        self.noise_suppressor.set_settings(settings);
-        Ok(())
     }
 
     fn set_system_audio_mix(&mut self, enabled: bool) -> Result<(), CallAudioError> {

@@ -3,6 +3,7 @@ use std::{sync::OnceLock, time::Duration};
 pub mod graph_presence_write;
 pub mod meeting_protocol;
 pub mod meeting_realtime;
+mod meeting_recorder;
 pub mod meeting_rtc;
 pub mod meeting_sdp;
 pub mod message_content;
@@ -18,6 +19,7 @@ pub(crate) fn shared_http_client() -> reqwest::Client {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
+                .tcp_nodelay(true)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -31,6 +33,7 @@ pub(crate) fn shared_no_redirect_http_client() -> reqwest::Client {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
+                .tcp_nodelay(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())

@@ -42,11 +42,16 @@ mod sonora_impl {
     };
     use sonora::{AudioProcessing, Config, StreamConfig};
 
+    use super::super::deep_filter::{
+        DEEP_FILTER_FRAME_BUDGET, DEEP_FILTER_SAMPLE_RATE, DeepFilterSuppressor,
+    };
     use super::*;
     use crate::domain::audio::NoiseSuppressionLevel;
 
     /// Real-time audio DSP adapter powered by `sonora` (WebRTC APM in pure Rust):
-    /// AEC3, Noise Suppression, AGC2, High-Pass Filter, and optional Noise Gate.
+    /// AEC3, AGC2, High-Pass Filter, and optional Noise Gate. DeepFilterNet3
+    /// handles neural suppression for 48 kHz mono capture; Sonora's NS is the
+    /// fallback for other formats or unavailable inference.
     pub struct SonoraAudioDspAdapter {
         apm: Option<AudioProcessing>,
         capture_rate_hz: u32,
@@ -54,6 +59,10 @@ mod sonora_impl {
         render_rate_hz: u32,
         render_channels: u16,
         config: AudioEffectsConfig,
+        deep_filter: Option<DeepFilterSuppressor>,
+        deep_filter_attempted: bool,
+        deep_filter_fallback_reason: Option<String>,
+        neural_active: bool,
         /// Pre-allocated per-channel deinterleaved scratch buffers (10 ms).
         cap_in: Vec<Vec<f32>>,
         cap_out: Vec<Vec<f32>>,
@@ -73,6 +82,10 @@ mod sonora_impl {
                 render_rate_hz: 48_000,
                 render_channels: 2,
                 config: AudioEffectsConfig::default(),
+                deep_filter: None,
+                deep_filter_attempted: false,
+                deep_filter_fallback_reason: None,
+                neural_active: false,
                 cap_in: Vec::new(),
                 cap_out: Vec::new(),
                 ren_in: Vec::new(),
@@ -96,7 +109,8 @@ mod sonora_impl {
             self.render_rate_hz = ren_rate;
             self.render_channels = ren_ch;
 
-            let sonora_cfg = build_sonora_config(&self.config);
+            let use_neural = self.should_use_neural_suppression(cap_rate, cap_ch);
+            let sonora_cfg = build_sonora_config(&self.config, use_neural);
             let apm = AudioProcessing::builder()
                 .config(sonora_cfg)
                 .capture_config(StreamConfig::new(cap_rate, cap_ch))
@@ -115,6 +129,147 @@ mod sonora_impl {
             self.ren_in = vec![vec![0.0; ren_frames_10ms]; ren_ch as usize];
             self.ren_out = vec![vec![0.0; ren_frames_10ms]; ren_ch as usize];
         }
+
+        fn ensure_deep_filter(&mut self) {
+            if self.deep_filter_attempted
+                || self.config.noise_suppression == NoiseSuppressionLevel::Off
+                || self.config.music_mode
+            {
+                return;
+            }
+            self.deep_filter_attempted = true;
+            match DeepFilterSuppressor::new(self.config.noise_suppression) {
+                Ok(model) => {
+                    self.deep_filter = Some(model);
+                    self.deep_filter_fallback_reason = None;
+                }
+                Err(error) => {
+                    self.deep_filter = None;
+                    self.deep_filter_fallback_reason = Some(format!(
+                        "DeepFilterNet3 initialization failed; using Sonora noise suppression: {error}"
+                    ));
+                    tracing::warn!(
+                        error = %error,
+                        "DeepFilterNet3 is unavailable; using Sonora noise suppression"
+                    );
+                }
+            }
+        }
+
+        fn should_use_neural_suppression(&self, rate: u32, channels: u16) -> bool {
+            self.config.noise_suppression != NoiseSuppressionLevel::Off
+                && !self.config.music_mode
+                && rate == DEEP_FILTER_SAMPLE_RATE
+                && channels == 1
+                && self
+                    .deep_filter
+                    .as_ref()
+                    .is_some_and(DeepFilterSuppressor::is_available)
+        }
+
+        fn sync_neural_mode(&mut self, should_run: bool) {
+            if self.neural_active && !should_run {
+                let reset_failed = self
+                    .deep_filter
+                    .as_mut()
+                    .is_some_and(|model| model.reset().is_err());
+                if reset_failed {
+                    self.deep_filter = None;
+                    self.deep_filter_attempted = false;
+                    self.deep_filter_fallback_reason = Some(
+                        "DeepFilterNet3 could not reset its stream state; using Sonora noise suppression"
+                            .to_owned(),
+                    );
+                }
+            }
+            let neural_active = should_run
+                && self
+                    .deep_filter
+                    .as_ref()
+                    .is_some_and(DeepFilterSuppressor::is_available);
+            let suppression_requested = self.config.noise_suppression != NoiseSuppressionLevel::Off
+                && !self.config.music_mode;
+            if !suppression_requested || neural_active {
+                self.deep_filter_fallback_reason = None;
+            } else if self.deep_filter_fallback_reason.is_none()
+                && self
+                    .deep_filter
+                    .as_ref()
+                    .is_some_and(DeepFilterSuppressor::is_available)
+            {
+                self.deep_filter_fallback_reason = Some(
+                    "DeepFilterNet3 requires mono 48 kHz capture; using Sonora noise suppression"
+                        .to_owned(),
+                );
+            }
+            self.neural_active = neural_active;
+        }
+
+        fn process_capture_chunk(
+            apm: &mut Option<AudioProcessing>,
+            config: &AudioEffectsConfig,
+            neural_active: &mut bool,
+            deep_filter: &mut Option<DeepFilterSuppressor>,
+            fallback_reason: &mut Option<String>,
+            cap_in: &mut Vec<Vec<f32>>,
+            cap_out: &mut Vec<Vec<f32>>,
+            samples: &mut [f32],
+            frames: usize,
+            channels: usize,
+        ) -> Result<(), EffectsError> {
+            process_10ms_capture_chunk(
+                apm.as_mut().expect("apm initialized"),
+                config,
+                samples,
+                frames,
+                channels,
+                cap_in,
+                cap_out,
+            )?;
+
+            if !*neural_active {
+                return Ok(());
+            }
+
+            let result = deep_filter
+                .as_mut()
+                .ok_or_else(|| {
+                    EffectsError::ModelUnavailable(
+                        "DeepFilterNet3 stream is not initialized".to_owned(),
+                    )
+                })?
+                .process(samples);
+
+            let exceeded_budget = match result {
+                Ok(exceeded_budget) => exceeded_budget,
+                Err(error) => {
+                    let reason = format!(
+                        "DeepFilterNet3 processing failed; using Sonora noise suppression: {error}"
+                    );
+                    *fallback_reason = Some(reason.clone());
+                    *neural_active = false;
+                    apm.as_mut()
+                        .expect("apm initialized")
+                        .apply_config(build_sonora_config(config, false));
+                    tracing::warn!(reason, "switching call audio to Sonora noise suppression");
+                    return Ok(());
+                }
+            };
+
+            if exceeded_budget {
+                let reason = format!(
+                    "DeepFilterNet3 exceeded the {DEEP_FILTER_FRAME_BUDGET:?} frame budget; using Sonora noise suppression"
+                );
+                *fallback_reason = Some(reason.clone());
+                *neural_active = false;
+                apm.as_mut()
+                    .expect("apm initialized")
+                    .apply_config(build_sonora_config(config, false));
+                tracing::warn!(reason, "switching call audio to Sonora noise suppression");
+            }
+
+            Ok(())
+        }
     }
 
     impl Default for SonoraAudioDspAdapter {
@@ -132,11 +287,31 @@ mod sonora_impl {
             }
         }
 
+        fn degraded_reason(&self) -> Option<&str> {
+            self.deep_filter_fallback_reason.as_deref()
+        }
+
         fn configure(&mut self, config: &AudioEffectsConfig) -> Result<(), EffectsError> {
             config.validate()?;
             self.config = config.clone();
+            if self.config.noise_suppression == NoiseSuppressionLevel::Off || self.config.music_mode
+            {
+                self.deep_filter_fallback_reason = None;
+            }
+            self.ensure_deep_filter();
+            if let Some(model) = self.deep_filter.as_mut()
+                && let Some(level) = (self.config.noise_suppression != NoiseSuppressionLevel::Off
+                    && !self.config.music_mode)
+                    .then_some(self.config.noise_suppression)
+            {
+                model.set_level(level);
+            }
+
+            let neural_active =
+                self.should_use_neural_suppression(self.capture_rate_hz, self.capture_channels);
+            self.sync_neural_mode(neural_active);
             if let Some(apm) = self.apm.as_mut() {
-                apm.apply_config(build_sonora_config(&self.config));
+                apm.apply_config(build_sonora_config(&self.config, neural_active));
                 if self.config.echo_cancellation.enabled {
                     let _ = apm.set_stream_delay_ms(i32::from(
                         self.config.echo_cancellation.stream_delay_ms,
@@ -160,6 +335,8 @@ mod sonora_impl {
             }
 
             self.ensure_apm(rate, ch, self.render_rate_hz, self.render_channels);
+            let use_neural = self.should_use_neural_suppression(rate, ch);
+            self.sync_neural_mode(use_neural);
             let frames_10ms = (rate / 100) as usize;
             let chunk_samples = frames_10ms * usize::from(ch);
 
@@ -173,14 +350,17 @@ mod sonora_impl {
             if total_samples.is_multiple_of(chunk_samples) && self.cap_stage.is_empty() {
                 // Fast path: exact 10 ms multiples, zero staging overhead.
                 for chunk in samples.chunks_exact_mut(chunk_samples) {
-                    process_10ms_capture_chunk(
-                        self.apm.as_mut().expect("apm initialized"),
+                    Self::process_capture_chunk(
+                        &mut self.apm,
                         &self.config,
+                        &mut self.neural_active,
+                        &mut self.deep_filter,
+                        &mut self.deep_filter_fallback_reason,
+                        &mut self.cap_in,
+                        &mut self.cap_out,
                         chunk,
                         frames_10ms,
                         usize::from(ch),
-                        &mut self.cap_in,
-                        &mut self.cap_out,
                     )?;
                 }
             } else {
@@ -191,14 +371,17 @@ mod sonora_impl {
                     && written + chunk_samples <= total_samples
                 {
                     let slice = &mut self.cap_stage[written..written + chunk_samples];
-                    process_10ms_capture_chunk(
-                        self.apm.as_mut().expect("apm initialized"),
+                    Self::process_capture_chunk(
+                        &mut self.apm,
                         &self.config,
+                        &mut self.neural_active,
+                        &mut self.deep_filter,
+                        &mut self.deep_filter_fallback_reason,
+                        &mut self.cap_in,
+                        &mut self.cap_out,
                         slice,
                         frames_10ms,
                         usize::from(ch),
-                        &mut self.cap_in,
-                        &mut self.cap_out,
                     )?;
                     samples[written..written + chunk_samples].copy_from_slice(slice);
                     written += chunk_samples;
@@ -284,28 +467,46 @@ mod sonora_impl {
             self.cap_stage.clear();
             self.ren_stage.clear();
             self.apm = None;
+            self.neural_active = false;
+            self.deep_filter_fallback_reason = None;
+            let reset_failed = self
+                .deep_filter
+                .as_mut()
+                .is_some_and(|model| model.reset().is_err());
+            if reset_failed {
+                self.deep_filter = None;
+                self.deep_filter_attempted = false;
+                self.deep_filter_fallback_reason = Some(
+                    "DeepFilterNet3 could not reset its stream state; using Sonora noise suppression"
+                        .to_owned(),
+                );
+            }
         }
     }
 
-    fn build_sonora_config(cfg: &AudioEffectsConfig) -> Config {
-        let ns = match cfg.noise_suppression {
-            NoiseSuppressionLevel::Off => None,
-            NoiseSuppressionLevel::Low => Some(NoiseSuppression {
-                level: SonoraNsLevel::Low,
-                analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
-            }),
-            NoiseSuppressionLevel::Moderate => Some(NoiseSuppression {
-                level: SonoraNsLevel::Moderate,
-                analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
-            }),
-            NoiseSuppressionLevel::High => Some(NoiseSuppression {
-                level: SonoraNsLevel::High,
-                analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
-            }),
-            NoiseSuppressionLevel::VeryHigh => Some(NoiseSuppression {
-                level: SonoraNsLevel::VeryHigh,
-                analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
-            }),
+    fn build_sonora_config(cfg: &AudioEffectsConfig, use_neural_suppression: bool) -> Config {
+        let ns = if use_neural_suppression || cfg.music_mode {
+            None
+        } else {
+            match cfg.noise_suppression {
+                NoiseSuppressionLevel::Off => None,
+                NoiseSuppressionLevel::Low => Some(NoiseSuppression {
+                    level: SonoraNsLevel::Low,
+                    analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
+                }),
+                NoiseSuppressionLevel::Moderate => Some(NoiseSuppression {
+                    level: SonoraNsLevel::Moderate,
+                    analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
+                }),
+                NoiseSuppressionLevel::High => Some(NoiseSuppression {
+                    level: SonoraNsLevel::High,
+                    analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
+                }),
+                NoiseSuppressionLevel::VeryHigh => Some(NoiseSuppression {
+                    level: SonoraNsLevel::VeryHigh,
+                    analyze_linear_aec_output_when_available: cfg.echo_cancellation.enabled,
+                }),
+            }
         };
 
         let aec = if cfg.echo_cancellation.enabled {

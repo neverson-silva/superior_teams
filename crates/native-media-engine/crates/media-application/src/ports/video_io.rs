@@ -212,6 +212,15 @@ pub trait VideoCaptureSession {
 /// the adapter-owned storage until the transport releases them.
 pub trait RealtimeVideoEncoder {
     fn stream_config(&self) -> Option<Arc<EncodedVideoStreamConfig>>;
+    /// Applies a new average bitrate without recreating the encoder when the
+    /// backend supports live rate-control updates.
+    fn set_target_bitrate(&mut self, _bitrate_bps: u32) -> Result<(), VideoIoError> {
+        Err(VideoIoError::Unavailable("live video encoder rate control"))
+    }
+    /// Requests an IDR/intra frame without replacing the encoder session.
+    fn request_keyframe(&mut self) -> Result<(), VideoIoError> {
+        Err(VideoIoError::Unavailable("live video encoder keyframes"))
+    }
     /// Returns a retained view of the latest frame after adapter processing,
     /// when that same native frame can also be shown locally. Hosts choose
     /// whether to request/copy it; other adapters may omit it.

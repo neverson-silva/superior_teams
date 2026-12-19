@@ -16,8 +16,6 @@ serde.workspace = true
 symphonia = { version = "=0.5.5", features = ["all"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-deep_filter = { path = "../../vendor/deep_filter" }
-ndarray = "0.17"
 ruopus = { version = "0.1.2", default-features = false, features = ["std"] }
 crossbeam-queue.workspace = true
 core-graphics-types = "0.2.0"

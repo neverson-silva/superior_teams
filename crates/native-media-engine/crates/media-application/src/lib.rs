@@ -14,7 +14,7 @@ pub use ports::audio::{
 pub use ports::audio_decode::{
     AudioDecodePort, StreamingAudioDecoder, StreamingPacketAudioDecoder,
 };
-pub use ports::call_audio::{NoiseSuppression, VoiceCallRouteLease, VoiceProcessingSettings};
+pub use ports::call_audio::VoiceCallRouteLease;
 pub use ports::camera_video::{
     CameraCapturePort, CameraCaptureSessionPort, VideoFrameCaptureSessionPort,
     VideoSourceCapturePort,

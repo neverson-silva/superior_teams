@@ -239,7 +239,6 @@ impl StartupData {
         );
         let snapshot_started = Instant::now();
         let local_snapshot = database.local_startup_snapshot(profile.id.clone()).await?;
-        let has_more_conversations = local_snapshot.has_more_conversations;
         let page_count = local_snapshot.base_conversation_count;
         let local_catalog_count = page_count;
         let conversations = local_snapshot.conversations;
@@ -255,9 +254,8 @@ impl StartupData {
             startup_generation,
             &operation,
             &format!(
-                "entity=initial_ui_snapshot conversation_count={} has_more={} sections={} selected_chat={} messages={} unread={} duration_us={}",
+                "entity=initial_ui_snapshot conversation_count={} sections={} selected_chat={} messages={} unread={} duration_us={}",
                 conversations.len(),
-                has_more_conversations,
                 chat_sections.len(),
                 selected_chat_id.is_some(),
                 initial_messages.len(),
@@ -301,9 +299,6 @@ impl StartupData {
         {
             all_avatar_ids.push(current_user_photo_id.clone());
         }
-        let cached_photos = database
-            .cached_profile_photos(all_avatar_ids.clone())
-            .await?;
         // O bootstrap local não consulta a rede para resolver a foto do
         // usuário. A hidratação remota acontece em background assim que o ID
         // da conta está disponível, sem segurar a abertura da Chat List.
@@ -315,12 +310,14 @@ impl StartupData {
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .cloned()
             .collect::<Vec<_>>();
-        let cached_presence = database
-            .cached_presence(
+        let (cached_photos, cached_presence, cached_custom_avatars) = tokio::try_join!(
+            database.cached_profile_photos(all_avatar_ids),
+            database.cached_presence(
                 presence_ids,
                 crate::infrastructure::local::database::PRESENCE_DISPLAY_MAX_AGE_MS,
-            )
-            .await?;
+            ),
+            database.cached_profile_photos(custom_avatar_keys),
+        )?;
         let fresh_after = (chrono::Utc::now().timestamp_millis().max(0) as u64)
             .saturating_sub(crate::infrastructure::local::database::PRESENCE_FRESH_MAX_AGE_MS);
         let fresh_ids = cached_presence
@@ -415,7 +412,6 @@ impl StartupData {
                 &cached_photos,
                 Some(&profile),
             );
-        let cached_custom_avatars = database.cached_profile_photos(custom_avatar_keys).await?;
         let custom_avatars_json = crate::infrastructure::remote::teams::chat_custom_avatars_json(
             &conversations,
             &cached_custom_avatars,
@@ -447,7 +443,6 @@ impl StartupData {
             hidden_chat_ids,
             chat_sections,
             local_snapshot_ready,
-            has_more_conversations,
             selected_chat_id,
             initial_messages,
             initial_messages_has_more_older,

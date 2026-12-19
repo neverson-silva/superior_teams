@@ -536,6 +536,7 @@ impl AccountMenuView {
             .px(px(8.))
             .rounded(px(6.))
             .hover(|style| style.bg(theme.color("surface2")))
+            .cursor_pointer()
             .focus_visible(|style| {
                 style
                     .border_1()

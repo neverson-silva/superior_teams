@@ -327,6 +327,7 @@ pub(super) fn render_row_with_profile_hover(
     avatar_wrapper = avatar_wrapper.child(avatar);
     if has_profile_hover {
         avatar_wrapper = avatar_wrapper
+            .cursor_pointer()
             .on_hover(on_profile_avatar_hover)
             .on_click(on_profile_avatar_click);
     }
