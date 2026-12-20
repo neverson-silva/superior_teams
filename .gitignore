@@ -44,3 +44,4 @@ target/
 .playwright-mcp/
 # Archived frontend checkouts
 crates/*_tauri/
+docs/

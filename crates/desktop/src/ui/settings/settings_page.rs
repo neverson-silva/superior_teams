@@ -1494,7 +1494,7 @@ impl SettingsPageView {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme.muted))
+                            .text_color(rgb(self.theme.muted))
                             .child(tr(
                                 self.locale,
                                 "settings.useNativeTitlebarHelp",
@@ -1502,7 +1502,7 @@ impl SettingsPageView {
                             )),
                     ),
             )
-            .child(SettingsSwitch::track(theme, palette, enabled, true))
+            .child(SettingsSwitch::track(self.theme, palette, enabled, true))
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -6,6 +6,10 @@ use std::{
 };
 
 use bytes::Bytes;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
 use rtc_media::Sample;
 use rtc_rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use tokio::{
@@ -20,8 +24,7 @@ use webrtc::{
     },
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCIceGatheringState, RTCPeerConnectionState, RTCRtpCodec, RTCRtpCodecParameters,
-        RTCRtpCodingParameters, RTCRtpEncodingParameters, Registry, RtpCodecKind, StatsSelector,
+        RTCIceGatheringState, RTCPeerConnectionState, Registry, StatsSelector,
         register_default_interceptors,
     },
 };
